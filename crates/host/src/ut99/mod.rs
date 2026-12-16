@@ -9,8 +9,11 @@
 //!   object of the launcher's state file.
 //! - [`ini`]: reading and editing the game's `.ini` files without disturbing
 //!   anything the launcher does not manage.
+//! - [`iso`]: reading the original GOTY CD image, which the install copies
+//!   the game's data folders from.
 
 pub mod ini;
+pub mod iso;
 pub mod state;
 
 pub use self::state::{InstalledBuild, Ut99State};
