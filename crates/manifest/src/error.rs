@@ -99,4 +99,23 @@ pub enum Error {
         /// The rejected filename.
         filename: String,
     },
+
+    /// A UT99 manifest names a download that is not `https://`. Integrity
+    /// comes from the signed digest either way, but nothing the launcher
+    /// fetches for a player is meant to travel in the clear.
+    #[error("{what}: download URL {url:?} is not https")]
+    InsecureUrl {
+        /// Which entry of the manifest the URL belongs to.
+        what: String,
+        /// The rejected URL.
+        url: String,
+    },
+
+    /// A UT99 manifest entry names nothing to download: the base game has no
+    /// mirror, or a build has no archive for any architecture.
+    #[error("{what}: nothing to download")]
+    NoArtifact {
+        /// Which entry of the manifest is empty.
+        what: String,
+    },
 }

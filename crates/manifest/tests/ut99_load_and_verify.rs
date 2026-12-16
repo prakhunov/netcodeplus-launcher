@@ -1,0 +1,320 @@
+//! Integration tests for [`ncp_manifest::ut99::Ut99Manifest`]: verification
+//! and build selection.
+
+use std::io::Cursor;
+
+use chrono::{DateTime, Duration, Utc};
+use minisign::{sign, KeyPair, PublicKeyBox, SignatureBox};
+use minisign_verify::PublicKey;
+use ncp_manifest::ut99::{Arch, Artifact, BaseGame, Build, Ut99Manifest, UT99_SCHEMA_VERSION};
+use ncp_manifest::{Error, Sha256Digest};
+use semver::Version;
+
+// ---------- helpers --------------------------------------------------
+
+struct TestKeys {
+    keypair: KeyPair,
+    verify_pk: PublicKey,
+}
+
+fn fresh_keys() -> TestKeys {
+    let kp = KeyPair::generate_unencrypted_keypair().expect("keypair generation should not fail");
+    let pk_box: PublicKeyBox = kp.pk.to_box().expect("pk to box");
+    let verify_pk =
+        PublicKey::decode(&pk_box.to_string()).expect("pubkey roundtrip should not fail");
+    TestKeys {
+        keypair: kp,
+        verify_pk,
+    }
+}
+
+fn sign_blob(data: &[u8], keys: &TestKeys) -> String {
+    let sig_box: SignatureBox = sign(None, &keys.keypair.sk, Cursor::new(data), None, None)
+        .expect("signing should not fail");
+    sig_box.into_string()
+}
+
+fn current_launcher() -> Version {
+    Version::parse("1.0.0").expect("static version literal parses")
+}
+
+fn artifact(name: &str, fill: u8) -> Artifact {
+    Artifact {
+        url: format!("https://example.test/{name}"),
+        sha256: Sha256Digest::from_bytes([fill; 32]),
+        size_bytes: 1_000 + u64::from(fill),
+    }
+}
+
+/// The shape of the real thing: a final release that only exists in 32-bit and
+/// a release candidate that ships both.
+fn sample_manifest(now: DateTime<Utc>) -> Ut99Manifest {
+    Ut99Manifest {
+        schema_version: UT99_SCHEMA_VERSION,
+        generated_at: now - Duration::minutes(5),
+        expires_at: now + Duration::days(30),
+        sequence: 1,
+        min_launcher_version: Version::parse("0.1.0").unwrap(),
+        base_game: BaseGame {
+            urls: vec![
+                "https://mirror-a.example.test/UT_GOTY_CD1.ISO".to_string(),
+                "https://mirror-b.example.test/UT_GOTY_CD1.ISO".to_string(),
+            ],
+            sha256: Sha256Digest::from_bytes([9; 32]),
+            size_bytes: 649_633_792,
+        },
+        stable: Build {
+            tag: "v469e".to_string(),
+            windows_amd64: None,
+            windows_x86: Some(artifact("469e-x86.zip", 1)),
+        },
+        testing: Some(Build {
+            tag: "v469f-rc7".to_string(),
+            windows_amd64: Some(artifact("469f-amd64.zip", 2)),
+            windows_x86: Some(artifact("469f-x86.zip", 3)),
+        }),
+    }
+}
+
+fn verify(manifest: &Ut99Manifest, now: DateTime<Utc>) -> Result<Ut99Manifest, Error> {
+    let keys = fresh_keys();
+    let json = serde_json::to_vec(manifest).unwrap();
+    let sig = sign_blob(&json, &keys);
+    Ut99Manifest::load_and_verify(&json, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+}
+
+// ---------- verification ---------------------------------------------
+
+#[test]
+fn valid_manifest_round_trips() {
+    let now = Utc::now();
+    let manifest = sample_manifest(now);
+    assert_eq!(verify(&manifest, now).expect("should verify"), manifest);
+}
+
+#[test]
+fn tampered_bytes_are_rejected_before_parsing() {
+    let now = Utc::now();
+    let keys = fresh_keys();
+    let json = serde_json::to_vec(&sample_manifest(now)).unwrap();
+    let sig = sign_blob(&json, &keys);
+    // Not even JSON any more: the signature check must reject it first.
+    let tampered = b"not json at all";
+    let err =
+        Ut99Manifest::load_and_verify(tampered, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+            .unwrap_err();
+    assert!(matches!(err, Error::SignatureInvalid), "got {err:?}");
+}
+
+#[test]
+fn a_manifest_signed_by_another_key_is_rejected() {
+    // The UT4 key must not be able to publish UT99 content, nor the reverse:
+    // each manifest verifies only against its own key.
+    let now = Utc::now();
+    let (ours, theirs) = (fresh_keys(), fresh_keys());
+    let json = serde_json::to_vec(&sample_manifest(now)).unwrap();
+    let sig = sign_blob(&json, &theirs);
+    let err =
+        Ut99Manifest::load_and_verify(&json, &sig, &ours.verify_pk, now, &current_launcher(), 0)
+            .unwrap_err();
+    assert!(matches!(err, Error::SignatureInvalid), "got {err:?}");
+}
+
+#[test]
+fn expired_manifest_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.expires_at = now;
+    assert!(matches!(verify(&manifest, now), Err(Error::Expired { .. })));
+}
+
+#[test]
+fn unsupported_schema_version_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.schema_version = UT99_SCHEMA_VERSION + 1;
+    assert!(matches!(
+        verify(&manifest, now),
+        Err(Error::SchemaVersionUnsupported { .. })
+    ));
+}
+
+#[test]
+fn manifest_needing_a_newer_launcher_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.min_launcher_version = Version::parse("9.0.0").unwrap();
+    assert!(matches!(
+        verify(&manifest, now),
+        Err(Error::LauncherTooOld { .. })
+    ));
+}
+
+#[test]
+fn replayed_older_sequence_is_rejected_and_equal_is_accepted() {
+    let now = Utc::now();
+    let keys = fresh_keys();
+    let mut manifest = sample_manifest(now);
+    manifest.sequence = 4;
+    let json = serde_json::to_vec(&manifest).unwrap();
+    let sig = sign_blob(&json, &keys);
+    let load = |floor| {
+        Ut99Manifest::load_and_verify(
+            &json,
+            &sig,
+            &keys.verify_pk,
+            now,
+            &current_launcher(),
+            floor,
+        )
+    };
+    assert!(load(4).is_ok());
+    assert!(matches!(
+        load(5),
+        Err(Error::SequenceTooOld { got: 4, minimum: 5 })
+    ));
+}
+
+#[test]
+fn plain_http_download_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.testing.as_mut().unwrap().windows_amd64 = Some(Artifact {
+        url: "http://example.test/469f-amd64.zip".to_string(),
+        ..artifact("x", 2)
+    });
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::InsecureUrl { what, .. } if what == "testing.windows_amd64"),
+        "got {err:?}"
+    );
+
+    let mut manifest = sample_manifest(now);
+    manifest.base_game.urls[1] = "http://mirror-b.example.test/UT_GOTY_CD1.ISO".to_string();
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::InsecureUrl { what, .. } if what == "base_game"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn base_game_without_a_mirror_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.base_game.urls.clear();
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::NoArtifact { what } if what == "base_game"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn build_without_any_archive_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.stable.windows_x86 = None;
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::NoArtifact { what } if what == "stable"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn manifest_without_testing_and_with_unknown_fields_parses() {
+    // A later launcher may add blocks (mods, announcements) and architectures;
+    // this one must keep reading the manifest and ignore what it does not know.
+    let now = Utc::now();
+    let keys = fresh_keys();
+    let mut value = serde_json::to_value(sample_manifest(now)).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("testing");
+    object.insert("mods".to_string(), serde_json::json!({"aimtrainer": {}}));
+    object["stable"]["linux_amd64"] = serde_json::json!({"url": "https://example.test/x"});
+    let json = serde_json::to_vec(&value).unwrap();
+    let sig = sign_blob(&json, &keys);
+    let loaded =
+        Ut99Manifest::load_and_verify(&json, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+            .expect("should verify");
+    assert_eq!(loaded.testing, None);
+    assert_eq!(loaded.stable.tag, "v469e");
+}
+
+// ---------- build selection ------------------------------------------
+
+#[test]
+fn testing_on_a_64bit_machine_gets_the_64bit_candidate() {
+    let manifest = sample_manifest(Utc::now());
+    let chosen = manifest.select_build(true, true).unwrap();
+    assert_eq!(chosen.build.tag, "v469f-rc7");
+    assert_eq!(chosen.arch, Arch::WindowsAmd64);
+    assert_eq!(chosen.artifact.url, "https://example.test/469f-amd64.zip");
+}
+
+#[test]
+fn testing_without_64bit_falls_back_to_the_32bit_candidate() {
+    let manifest = sample_manifest(Utc::now());
+    let chosen = manifest.select_build(true, false).unwrap();
+    assert_eq!(chosen.build.tag, "v469f-rc7");
+    assert_eq!(chosen.arch, Arch::WindowsX86);
+}
+
+#[test]
+fn stable_that_only_ships_32bit_is_installed_on_a_64bit_machine() {
+    let manifest = sample_manifest(Utc::now());
+    let chosen = manifest.select_build(false, true).unwrap();
+    assert_eq!(chosen.build.tag, "v469e");
+    assert_eq!(chosen.arch, Arch::WindowsX86);
+}
+
+#[test]
+fn testing_choice_gets_stable_when_no_candidate_is_published() {
+    let mut manifest = sample_manifest(Utc::now());
+    manifest.testing = None;
+    let chosen = manifest.select_build(true, true).unwrap();
+    assert_eq!(chosen.build.tag, "v469e");
+}
+
+#[test]
+fn a_64bit_only_release_offers_nothing_to_a_32bit_only_machine() {
+    let mut manifest = sample_manifest(Utc::now());
+    manifest.testing.as_mut().unwrap().windows_x86 = None;
+    assert_eq!(manifest.select_build(true, false), None);
+}
+
+// ---------- post-quantum signatures ----------------------------------
+
+/// A manifest signed with the `minisign` 2 command line and its default
+/// SLH-DSA key, as the UT99 manifest is in production. The helpers above sign
+/// with Ed25519, so this checked-in fixture is what proves the launcher reads
+/// the other algorithm. The key was made for this fixture and then discarded.
+mod slh_dsa_fixture {
+    use super::*;
+
+    const MANIFEST: &[u8] = include_bytes!("fixtures/ut99-slh-dsa/manifest.json");
+    const SIGNATURE: &str = include_str!("fixtures/ut99-slh-dsa/manifest.json.minisig2");
+    const PUBLIC_KEY: &str = include_str!("fixtures/ut99-slh-dsa/test-key.pub");
+
+    fn load(json: &[u8]) -> Result<Ut99Manifest, Error> {
+        let key = PublicKey::decode(PUBLIC_KEY).expect("fixture public key parses");
+        // Inside the fixture's validity window, so the test does not age out.
+        let now = "2026-12-20T00:00:00Z".parse().unwrap();
+        Ut99Manifest::load_and_verify(json, SIGNATURE, &key, now, &current_launcher(), 0)
+    }
+
+    #[test]
+    fn cli_signed_slh_dsa_manifest_verifies() {
+        assert_eq!(load(MANIFEST).expect("should verify").stable.tag, "v469e");
+    }
+
+    #[test]
+    fn cli_signed_slh_dsa_manifest_with_one_changed_byte_is_rejected() {
+        let mut tampered = MANIFEST.to_vec();
+        let at = tampered.iter().position(|&b| b == b'9').unwrap();
+        tampered[at] = b'8';
+        let err = load(&tampered).unwrap_err();
+        assert!(matches!(err, Error::SignatureInvalid), "got {err:?}");
+    }
+}
