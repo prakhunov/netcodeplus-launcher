@@ -37,7 +37,7 @@ use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use super::{fetch_verify, STATE_LOCK};
+use super::{fetch_verify, machine_64bit, STATE_LOCK};
 use crate::commands::state_path;
 
 /// Set by [`ut99_cancel`], polled by the downloads and between the steps of a
@@ -608,8 +608,7 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
         }
     };
 
-    let machine_64bit = cfg!(target_pointer_width = "64");
-    let allow_64bit = machine_64bit && !state.ut99.prefer_32bit;
+    let allow_64bit = machine_64bit() && !state.ut99.prefer_32bit;
     let selected = manifest
         .select_build(state.ut99.testing_channel, allow_64bit)
         .ok_or("the current UT99 release has no build this PC can run")?;
