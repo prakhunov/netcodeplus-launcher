@@ -44,3 +44,6 @@ src-tauri/icons/ios/
 
 # Signing keys never belong in this (public) repo.
 *.key
+
+# nix / direnv
+.direnv/
