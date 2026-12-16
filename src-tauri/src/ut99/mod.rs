@@ -236,6 +236,17 @@ fn status(manifest: &Ut99Manifest, state: &Ut99State, machine_64bit: bool) -> Ut
     }
 }
 
+/// Whether this machine can run the 64-bit game build. The one answer both
+/// the tab's preview and the installer use, so they can never disagree.
+///
+/// The launcher is a 64-bit program on every target it ships for, so if it
+/// runs, the machine can run 64-bit programs. A 32-bit build of the launcher
+/// (none exists) would answer `false` even on 64-bit Windows; if one is ever
+/// shipped, this is the place for a real probe (`IsWow64Process2`).
+pub(crate) fn machine_64bit() -> bool {
+    cfg!(target_pointer_width = "64")
+}
+
 /// Fetch and verify the signed UT99 manifest and summarise it for the UT99 tab.
 ///
 /// Any verification failure or transport error is surfaced as a stringified
@@ -243,11 +254,7 @@ fn status(manifest: &Ut99Manifest, state: &Ut99State, machine_64bit: bool) -> Ut
 #[tauri::command]
 pub async fn ut99_manifest_status(app: AppHandle) -> Result<Ut99ManifestStatus, String> {
     let (manifest, state) = fetch_verify(&app).await?;
-    // The launcher itself is a 64-bit program on every target we ship, so if
-    // it runs, the machine can run 64-bit programs; a 32-bit build of the
-    // launcher conservatively assumes it cannot.
-    let machine_64bit = cfg!(target_pointer_width = "64");
-    Ok(status(&manifest, &state.ut99, machine_64bit))
+    Ok(status(&manifest, &state.ut99, machine_64bit()))
 }
 
 #[cfg(test)]
