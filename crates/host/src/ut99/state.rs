@@ -33,8 +33,8 @@ pub struct Ut99State {
     #[serde(default)]
     pub install_path: Option<PathBuf>,
 
-    /// The testing box: follow the newest approved release candidate instead
-    /// of the newest final release. Off by default.
+    /// The testing box: follow the build being tried before it is approved
+    /// for everyone, when there is one. Off by default.
     #[serde(default)]
     pub testing_channel: bool,
 

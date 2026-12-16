@@ -217,13 +217,25 @@ function selectedLine(): string {
   return `${escape(sel.tag)}, ${archLabel(sel.arch)}, ${size(sel.size_bytes)} download`;
 }
 
+// Whether moving to the selected build is a switch and not an update: the
+// installed build is one the manifest still offers, so the difference comes
+// from the player's own options (the testing box, the 32-bit box), and the
+// selected build may well be the older one.
+function isSwitch(): boolean {
+  const tag = ut99.status?.installed?.tag;
+  const m = ut99.manifest;
+  return !!tag && !!m && (tag === m.stable_tag || tag === m.testing_tag);
+}
+
 function optionsHtml(s: Ut99Status, disabled: boolean): string {
   const dis = disabled ? " disabled" : "";
   return `
     <h3>Options</h3>
     <label class="discord-rpc-toggle"><input id="ut99-testing" type="checkbox"${
       s.testing_channel ? " checked" : ""
-    }${dis} /> Testing builds (the newest release candidate approved for our servers)</label>
+    }${dis} /> Testing builds (try the next build before it is approved for everyone${
+      ut99.manifest && !ut99.manifest.testing_tag ? "; none right now" : ""
+    })</label>
     <label class="discord-rpc-toggle"><input id="ut99-32bit" type="checkbox"${
       s.prefer_32bit ? " checked" : ""
     }${dis} /> Use the 32-bit build</label>`;
@@ -287,9 +299,11 @@ function drawUt99(): void {
   } else if (m && !m.selected) {
     update = `<div class="warn">No build fits this computer right now. Try the other options below.</div>`;
   } else if (m?.selected && !m.up_to_date) {
-    update = `<div class="warn">Update available: ${escape(m.selected.tag)}, ${archLabel(
-      m.selected.arch,
-    )}, ${size(m.selected.size_bytes)} download.
+    const build = `${escape(m.selected.tag)}, ${archLabel(m.selected.arch)}, ${size(m.selected.size_bytes)} download`;
+    update = isSwitch()
+      ? `<div class="warn">Your options select another build: ${build}.
+      <button type="button" data-ut99="update">Switch</button></div>`
+      : `<div class="warn">Update available: ${build}.
       <button type="button" data-ut99="update">Update</button></div>`;
   } else if (m?.up_to_date) {
     update = `<div class="ok">✓ Up to date.</div>`;
@@ -353,6 +367,9 @@ async function installUt99(isUpdate: boolean): Promise<void> {
     );
     if (!ok) return;
   }
+  // Worked out now: the manifest answer is cleared while the install runs.
+  const done = !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
+  const what = !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
   ut99.installing = true;
   ut99.cancelRequested = false;
   ut99.progress = null;
@@ -361,12 +378,10 @@ async function installUt99(isUpdate: boolean): Promise<void> {
   try {
     const s = await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
     keepRecovered(s);
-    ut99.message = `<span class="ok">✓ ${
-      isUpdate ? "Updated" : "Installed"
-    } ${escape(s.installed?.tag ?? "UT99")}.</span>`;
+    ut99.message = `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
   } catch (err) {
     ut99.message = ut99.cancelRequested
-      ? `<span class="warn">${isUpdate ? "Update" : "Install"} cancelled. Nothing was changed.</span>`
+      ? `<span class="warn">${what} cancelled. Nothing was changed.</span>`
       : `<span class="warn">${escape(String(err))}</span>`;
   } finally {
     ut99.installing = false;
