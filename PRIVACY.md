@@ -32,6 +32,7 @@ the UI, and/or delete `state.json`.
 | Destination | When | What is sent |
 |---|---|---|
 | **GitHub releases** (`github.com`) | On startup, to check for updates | Nothing about you — a plain `GET` of public, signed files (the update manifest + the NetcodePlus plugin download). |
+| **UT99 update manifest** (`launcher.ut.banko.gg`) | Only in builds with the UT99 tab, when you open it, to check for UT99 updates | Nothing about you — a plain `GET` of a public, signed file (the UT99 update manifest + its signature). |
 | **UT4 master server** (`master-ut4.timiimit.com`) | When you sign in, launch, or open the Servers tab | Your username + password **once** at sign-in (over TLS), then only a rotating refresh token; the server browser list is fetched anonymously (no login). |
 | **ut4stats.com** | When you view your stats (if linked) or on startup for News | Your public ut4stats player id when fetching your own stats; nothing identifying for News. |
 | **PUG bot** (`ut4stats.com`, launcher API) | Only if you've set a PUG launcher token — to join/leave/spectate and poll queue status (every few seconds while the token is set) | Your PUG launcher token (in a header, over HTTPS); the bot resolves your identity from it. |

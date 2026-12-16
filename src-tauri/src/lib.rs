@@ -15,7 +15,16 @@ mod installer;
 mod presence;
 mod trust_root;
 mod updates;
+#[cfg(feature = "ut99")]
+mod ut99;
 mod webview2;
+
+/// Whether this build carries the UT99 tab, so the front end can decide whether
+/// to show it.
+#[tauri::command]
+fn ut99_enabled() -> bool {
+    cfg!(feature = "ut99")
+}
 
 pub use elevated::{run_elevated_install, run_elevated_install_openal, run_elevated_install_ut4ac};
 
@@ -188,6 +197,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            ut99_enabled,
+            #[cfg(feature = "ut99")]
+            ut99::ut99_manifest_status,
             commands::detect_installs,
             commands::check_install,
             commands::affinity_presets,
