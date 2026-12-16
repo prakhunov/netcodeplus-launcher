@@ -211,6 +211,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::install::ut99_revert,
             #[cfg(feature = "ut99")]
+            ut99::install::ut99_discard_previous,
+            #[cfg(feature = "ut99")]
             ut99::install::ut99_launch,
             #[cfg(feature = "ut99")]
             ut99::install::ut99_open_folder,

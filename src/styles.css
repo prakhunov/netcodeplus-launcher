@@ -2441,3 +2441,12 @@ body {
     transform: rotate(360deg);
   }
 }
+
+/* UT99 tab: the folded-away choices, one per line. */
+.ut99-advanced {
+  margin-top: 0.6rem;
+}
+.ut99-advanced-row {
+  display: block;
+  margin: 0.45rem 0 0;
+}

@@ -59,6 +59,8 @@ const ut99 = {
   installing: false,
   cancelRequested: false,
   progress: null as Ut99Progress | null,
+  // The rarely needed choices (testing, 32-bit, previous build) are shown.
+  advancedOpen: false,
   // The last `recovered` sentence, kept until the tab is opened again.
   recovered: null as string | null,
   // One-line result of the last action (already escaped HTML).
@@ -151,6 +153,11 @@ export async function initUt99(): Promise<void> {
     if (action === "play") return void launchUt99();
     if (action === "folder") return void openUt99Folder();
     if (action === "revert") return void revertUt99();
+    if (action === "discard") return void discardUt99Previous();
+    if (action === "advanced") {
+      ut99.advancedOpen = !ut99.advancedOpen;
+      return drawUt99();
+    }
   });
   document.getElementById("view-ut99")?.addEventListener("change", (ev) => {
     const t = ev.target as HTMLElement | null;
@@ -229,18 +236,50 @@ function isSwitch(): boolean {
   return !ut99.manifest?.newer;
 }
 
+// Almost nobody needs these: there is one approved build. They stay folded
+// away until asked for.
 function optionsHtml(s: Ut99Status, disabled: boolean): string {
   const dis = disabled ? " disabled" : "";
+  const toggle = `<button type="button" class="link-btn" data-ut99="advanced">${
+    ut99.advancedOpen ? "Hide advanced options" : "Advanced options"
+  }</button>`;
+  if (!ut99.advancedOpen) return `<div class="ut99-advanced">${toggle}</div>`;
+  const previous =
+    s.can_revert && !disabled
+      ? `<div class="ut99-advanced-row">The build you had before the last change is kept.
+          <button type="button" class="link-btn" data-ut99="revert">Go back to it</button>
+          <button type="button" class="link-btn" data-ut99="discard">Delete it</button></div>`
+      : "";
   return `
-    <h3>Options</h3>
-    <label class="discord-rpc-toggle"><input id="ut99-testing" type="checkbox"${
-      s.testing_channel ? " checked" : ""
-    }${dis} /> Testing builds (try the next build before it is approved for everyone${
-      ut99.manifest && !ut99.manifest.testing_tag ? "; none right now" : ""
-    })</label>
-    <label class="discord-rpc-toggle"><input id="ut99-32bit" type="checkbox"${
-      s.prefer_32bit ? " checked" : ""
-    }${dis} /> Use the 32-bit build</label>`;
+    <div class="ut99-advanced">
+      ${toggle}
+      <label class="discord-rpc-toggle ut99-advanced-row"><input id="ut99-testing" type="checkbox"${
+        s.testing_channel ? " checked" : ""
+      }${dis} /> Testing builds (try the next build before it is approved for everyone${
+        ut99.manifest && !ut99.manifest.testing_tag ? "; none right now" : ""
+      })</label>
+      <label class="discord-rpc-toggle ut99-advanced-row"><input id="ut99-32bit" type="checkbox"${
+        s.prefer_32bit ? " checked" : ""
+      }${dis} /> Use the 32-bit build</label>
+      ${previous}
+    </div>`;
+}
+
+async function discardUt99Previous(): Promise<void> {
+  const ok = await confirm("Delete the build you had before the last change? You can't go back to it afterwards.", {
+    title: "Delete the previous build",
+    kind: "warning",
+    okLabel: "Delete",
+    cancelLabel: "Cancel",
+  });
+  if (!ok) return;
+  try {
+    keepRecovered(await invoke<Ut99Status>("ut99_discard_previous"));
+    ut99.message = `<span class="ok">✓ Previous build deleted.</span>`;
+  } catch (err) {
+    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+  }
+  drawUt99();
 }
 
 function drawUt99(): void {
@@ -316,16 +355,13 @@ function drawUt99(): void {
           s.kept_files === 1 ? "it was" : "they were"
         } moved to the <code>kept</code> folder.</div>`
       : "";
-  const revert = s.can_revert
-    ? ` <button type="button" class="link-btn" data-ut99="revert">Go back to the previous build</button>`
-    : "";
   panel.innerHTML = `
     <div class="game-install">
       <div>Installed: <strong>${escape(s.installed.tag)}</strong>, ${archLabel(s.installed.arch)}</div>
       ${s.install_path ? `<div class="src">${escape(s.install_path)}</div>` : ""}
       <div class="game-install-actions">
         <button type="button" data-ut99="play">Play</button>
-        <button type="button" class="link-btn" data-ut99="folder">Open folder</button>${revert}
+        <button type="button" class="link-btn" data-ut99="folder">Open folder</button>
       </div>
       ${update}
       ${kept}

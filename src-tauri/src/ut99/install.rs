@@ -14,16 +14,15 @@
 //! the signed manifest like [`crate::installer`]'s downloads), builds the new
 //! tree in `game.new` and only then switches it in. Until that switch the game
 //! in use is not touched, so a cancel or a failure at any earlier point leaves
-//! the player on the build they had. The previous tree is kept until the new
-//! build has started once (see [`ut99_launch`]), so [`ut99_revert`] can go
-//! back to it.
+//! the player on the build they had. The previous tree is kept until the next
+//! switch replaces it or the player deletes it ([`ut99_discard_previous`]), so
+//! [`ut99_revert`] can go back to it.
 
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::PoisonError;
-use std::time::Duration;
 
 use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
 use ncp_host::ut99::stage::{stage, PatchArchive, ProcessRunner, StagePhase, UccRunner};
@@ -45,8 +44,8 @@ use crate::commands::state_path;
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 /// Single-flight latch for everything that changes the install root
-/// ([`ut99_install`], [`ut99_revert`], and dropping the previous tree after a
-/// launch). Claimed by compare-exchange; released by [`InstallSlot`]'s `Drop`
+/// ([`ut99_install`], [`ut99_revert`], [`ut99_discard_previous`]). Claimed by
+/// compare-exchange; released by [`InstallSlot`]'s `Drop`
 /// on every exit path.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -84,10 +83,6 @@ const GAME_EXE: &str = "System/UnrealTournament.exe";
 
 /// Free space kept on top of every estimate.
 const HEADROOM: u64 = 512 * 1024 * 1024;
-
-/// How long a freshly started game must keep running (or how soon it must exit
-/// cleanly) before the previous build is dropped.
-const PROVEN_AFTER: Duration = Duration::from_secs(15);
 
 /// The installed build, as the tab shows it.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -818,9 +813,22 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     current_status(&path, None)
 }
 
-/// Start the installed game. Once it has proven itself (still running after
-/// [`PROVEN_AFTER`], or exited cleanly before), the previous build is dropped;
-/// otherwise it is kept so the player can go back to it.
+/// Delete the build kept from before the last update, to free its disk space.
+#[tauri::command]
+pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
+    let _slot = InstallSlot::claim()?;
+    let path = state_path(&app)?;
+    let root = read_state(&path)?
+        .ut99
+        .install_path
+        .ok_or("UT99 isn't installed")?;
+    recover(&root).map_err(|e| e.to_string())?;
+    discard_old(&root).map_err(|e| e.to_string())?;
+    current_status(&path, None)
+}
+
+/// Start the installed game. The previous build is left alone: a game that
+/// starts is not proof the player is happy with it.
 #[tauri::command]
 pub fn ut99_launch(app: AppHandle) -> Result<(), String> {
     if ACTIVE.load(Ordering::Acquire) {
@@ -842,29 +850,7 @@ pub fn ut99_launch(app: AppHandle) -> Result<(), String> {
         .parent()
         .ok_or("the game exe has no containing folder")?
         .to_path_buf();
-    let mut child = spawn_game(&exe, &work)?;
-
-    if old_dir(&root).exists() {
-        std::thread::spawn(move || {
-            let step = Duration::from_millis(500);
-            let mut waited = Duration::ZERO;
-            let proven = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break status.success(),
-                    Ok(None) if waited >= PROVEN_AFTER => break true,
-                    Ok(None) => {}
-                    Err(_) => break false,
-                }
-                std::thread::sleep(step);
-                waited += step;
-            };
-            if proven {
-                if let Ok(_slot) = InstallSlot::claim() {
-                    let _ = discard_old(&root);
-                }
-            }
-        });
-    }
+    spawn_game(&exe, &work)?;
     Ok(())
 }
 
