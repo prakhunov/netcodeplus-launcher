@@ -889,13 +889,20 @@ fn vc_redist_file_name(sha256: &Sha256Digest) -> String {
 
 /// Download Microsoft's Visual C++ runtime installer `redist` into
 /// `downloads` (resumable, cancellable, verified like the patch), run it
-/// silently and delete it again.
+/// silently and delete it again. Refused, before anything is downloaded, when
+/// its digest is not one this launcher was built to trust.
 async fn install_vc_runtime(
     app: &AppHandle,
     redist: &Artifact,
     downloads: &Path,
     client: &ncp_net::Client,
 ) -> Result<(), String> {
+    if !ncp_host::ut99::vcruntime::approved(&redist.sha256) {
+        return Err(
+            "this launcher doesn't know the Visual C++ runtime installer on offer — update the launcher"
+                .into(),
+        );
+    }
     let file = Download {
         sha256: redist.sha256,
         size: redist.size_bytes,
