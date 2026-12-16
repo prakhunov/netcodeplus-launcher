@@ -28,8 +28,8 @@ use std::time::Duration;
 use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
 use ncp_host::ut99::stage::{stage, PatchArchive, ProcessRunner, StagePhase, UccRunner};
 use ncp_host::ut99::switch::{
-    discard_old, game_dir, kept_dir, old_dir, recover, revert, staging_dir, switch, Operation,
-    Recovery,
+    discard_old, game_dir, journal_path, kept_dir, old_dir, recover, revert, staging_dir, switch,
+    Operation, Recovery,
 };
 use ncp_host::{InstalledBuild, LauncherState, Ut99State};
 use ncp_manifest::ut99::Arch;
@@ -204,6 +204,64 @@ fn check_fresh_root(root: &Path) -> Result<(), String> {
         Err(e) if root.is_file() => Err(format!("that path is a file, not a folder ({e})")),
         Err(e) => Err(format!("can't use that folder: {e}")),
     }
+}
+
+/// Where [`ut99_install`] works.
+#[derive(Debug, PartialEq, Eq)]
+enum RootChoice {
+    /// A build is installed here: update it in place.
+    Update(PathBuf),
+    /// No build is installed yet: validate this root as fresh, record it, and
+    /// install into it.
+    Fresh(PathBuf),
+}
+
+/// Decide where an install goes. A root with a build installed is updated and
+/// `picked` is ignored. A recorded root without one ("pending": an install that
+/// never finished) is retried, unless the player picked another folder, which
+/// is allowed only while the pending root has no game in it and no switch
+/// journal (nothing of a game to lose track of). With nothing recorded,
+/// `picked` or `default` is used.
+fn choose_root(
+    state: &Ut99State,
+    picked: Option<PathBuf>,
+    default: PathBuf,
+) -> Result<RootChoice, String> {
+    let Some(recorded) = &state.install_path else {
+        return Ok(RootChoice::Fresh(picked.unwrap_or(default)));
+    };
+    if state.installed_build.is_some() {
+        return Ok(RootChoice::Update(recorded.clone()));
+    }
+    let target = picked.unwrap_or_else(|| recorded.clone());
+    if &target != recorded && (game_dir(recorded).exists() || journal_path(recorded).exists()) {
+        return Err(format!(
+            "UT99 is already partly set up in {} — install it there, or close the launcher and remove that folder to start over somewhere else",
+            recorded.display()
+        ));
+    }
+    Ok(RootChoice::Fresh(target))
+}
+
+/// Validate `root` for a fresh install, create it, and record it as the
+/// install root (with no build yet) in the state file at `state_file`, before
+/// anything is downloaded.
+fn prepare_fresh_root(state_file: &Path, root: &Path) -> Result<(), String> {
+    check_fresh_root(root)?;
+    let downloads = root.join(DOWNLOADS);
+    std::fs::create_dir_all(&downloads)
+        .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+    if !ncp_host::dir_writable(&downloads) {
+        return Err(
+            "can't install there — that's a protected folder. Pick a normal folder you own, not Program Files or a drive root."
+                .into(),
+        );
+    }
+    update_ut99(state_file, |s| {
+        s.install_path = Some(root.to_path_buf());
+        s.installed_build = None;
+    })?;
+    Ok(())
 }
 
 /// The game program of the tree at `game`, checked against the tree's record so
@@ -581,32 +639,43 @@ pub fn ut99_cancel() {
 /// Install UT99, or update the recorded install to the build the manifest
 /// selects for this player.
 ///
-/// With no install recorded, `path` is the root to create (empty or not there
-/// yet; `None` takes the default). With one recorded, `path` is ignored.
+/// With no build installed yet, `path` is the root to install into (empty or
+/// not there yet, apart from what an earlier unfinished attempt left; `None`
+/// takes the recorded or default one). The root is recorded before anything is
+/// downloaded, so a crash after the game is switched in still leaves an install
+/// the launcher finds again. Picking another folder while an earlier install is
+/// unfinished records the new one instead; the old folder is left on disk as it
+/// is (it may hold a download that can still be resumed). With a build
+/// installed, `path` is ignored and the install is updated in place.
 /// Emits `ut99-progress` events.
 #[tauri::command]
 pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99Status, String> {
     let _slot = InstallSlot::claim()?;
     CANCEL.store(false, Ordering::Relaxed);
     let state_file = state_path(&app)?;
-    let (manifest, state) = fetch_verify(&app).await?;
+    let (manifest, mut state) = fetch_verify(&app).await?;
 
-    let root = match &state.ut99.install_path {
-        Some(root) => {
+    // A switch finished just before a crash leaves a game the state does not
+    // name yet; pick it up before deciding whether this is an update.
+    if let Some(root) = state.ut99.install_path.clone().filter(|r| r.is_dir()) {
+        recover_and_sync(&state_file, &root)?;
+        state = read_state(&state_file)?;
+    }
+
+    let default = default_root(state.install_path.as_deref(), &default_base());
+    let root = match choose_root(&state.ut99, path.map(PathBuf::from), default)? {
+        RootChoice::Update(root) => {
             if crate::commands::is_game_running("UnrealTournament.exe".to_string()) {
                 return Err("Close Unreal Tournament first — updating replaces its files.".into());
             }
-            root.clone()
+            root
         }
-        None => {
-            let root = path.map_or_else(
-                || default_root(state.install_path.as_deref(), &default_base()),
-                PathBuf::from,
-            );
-            check_fresh_root(&root)?;
+        RootChoice::Fresh(root) => {
+            prepare_fresh_root(&state_file, &root)?;
             root
         }
     };
+    let downloads = root.join(DOWNLOADS);
 
     let allow_64bit = machine_64bit() && !state.ut99.prefer_32bit;
     let selected = manifest
@@ -616,15 +685,8 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     let arch = selected.arch;
     let artifact = selected.artifact.clone();
 
-    let downloads = root.join(DOWNLOADS);
     std::fs::create_dir_all(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
-    if !ncp_host::dir_writable(&downloads) {
-        return Err(
-            "can't install there — that's a protected folder. Pick a normal folder you own, not Program Files or a drive root."
-                .into(),
-        );
-    }
 
     let base = &manifest.base_game;
     let image = Download {
@@ -1037,5 +1099,120 @@ mod tests {
         expected.ut99.testing_channel = true;
         expected.ut99.prefer_32bit = true;
         assert_eq!(read_state(&path).unwrap(), expected);
+    }
+
+    /// A pending root: recorded, no build installed.
+    fn pending(root: &Path) -> Ut99State {
+        Ut99State {
+            install_path: Some(root.to_path_buf()),
+            ..Ut99State::default()
+        }
+    }
+
+    /// The launcher dies after the first install's switch and before it saves
+    /// the build: the next status finds the game and records it.
+    #[test]
+    fn restart_between_switch_and_state_write_is_recovered_by_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let state_file = abs(&dir, "state.json");
+        prepare_fresh_root(&state_file, &root).unwrap();
+        let staging = staging_dir(&root);
+        fs::create_dir_all(staging.join("System")).unwrap();
+        fs::write(staging.join("System").join("UnrealTournament.exe"), b"MZ").unwrap();
+        record(&["System/UnrealTournament.exe"])
+            .save(&staging)
+            .unwrap();
+        switch(&root).unwrap();
+        // ... and the state write never happens.
+        assert_eq!(read_state(&state_file).unwrap().ut99, pending(&root));
+
+        assert_eq!(recover_and_sync(&state_file, &root).unwrap(), None);
+        let s = current_status(&state_file, None).unwrap();
+        assert_eq!(s.installed.unwrap().tag, "v469f-rc7");
+        assert_eq!(
+            s.install_path.as_deref(),
+            Some(root.to_string_lossy().as_ref())
+        );
+        // Now an update: a picked folder is ignored.
+        let state = read_state(&state_file).unwrap().ut99;
+        assert_eq!(
+            choose_root(&state, Some(abs(&dir, "elsewhere")), abs(&dir, "d")).unwrap(),
+            RootChoice::Update(root)
+        );
+    }
+
+    #[test]
+    fn pending_root_is_retried_or_moved_while_it_holds_no_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let other = abs(&dir, "Other");
+        let default = abs(&dir, "d");
+        fs::create_dir_all(root.join(DOWNLOADS)).unwrap();
+        fs::write(root.join(DOWNLOADS).join("a.zip.part"), b"x").unwrap();
+        fs::create_dir_all(staging_dir(&root)).unwrap();
+        let state = pending(&root);
+
+        assert_eq!(
+            choose_root(&state, None, default.clone()).unwrap(),
+            RootChoice::Fresh(root.clone())
+        );
+        assert_eq!(
+            choose_root(&state, Some(root.clone()), default.clone()).unwrap(),
+            RootChoice::Fresh(root.clone())
+        );
+        // The retry in the same folder passes the fresh check.
+        assert!(check_fresh_root(&root).is_ok());
+        assert_eq!(
+            choose_root(&state, Some(other.clone()), default.clone()).unwrap(),
+            RootChoice::Fresh(other.clone())
+        );
+
+        // Moving re-records the new root and leaves the old folder alone.
+        let state_file = abs(&dir, "state.json");
+        update_ut99(&state_file, |s| *s = pending(&root)).unwrap();
+        prepare_fresh_root(&state_file, &other).unwrap();
+        assert_eq!(read_state(&state_file).unwrap().ut99, pending(&other));
+        assert!(root.join(DOWNLOADS).join("a.zip.part").is_file());
+    }
+
+    #[test]
+    fn pending_root_with_a_game_or_journal_cannot_be_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let other = abs(&dir, "Other");
+        fs::create_dir_all(&root).unwrap();
+        let state = pending(&root);
+
+        fs::write(journal_path(&root), b"{}").unwrap();
+        assert!(choose_root(&state, Some(other.clone()), abs(&dir, "d")).is_err());
+        fs::remove_file(journal_path(&root)).unwrap();
+
+        fs::create_dir_all(game_dir(&root)).unwrap();
+        let err = choose_root(&state, Some(other), abs(&dir, "d")).unwrap_err();
+        assert!(err.contains("partly set up"), "{err}");
+        // Retrying in place is still allowed (the fresh check then decides).
+        assert_eq!(
+            choose_root(&state, None, abs(&dir, "d")).unwrap(),
+            RootChoice::Fresh(root)
+        );
+    }
+
+    #[test]
+    fn a_failed_state_write_before_download_leaves_nothing_live() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        // The state file's folder is a file, so the write fails.
+        fs::write(abs(&dir, "config"), b"x").unwrap();
+        let state_file = abs(&dir, "config").join("state.json");
+
+        assert!(prepare_fresh_root(&state_file, &root).is_err());
+        assert!(!game_dir(&root).exists());
+        assert!(!staging_dir(&root).exists());
+        assert_eq!(
+            fs::read_dir(root.join(DOWNLOADS)).unwrap().count(),
+            0,
+            "nothing downloaded"
+        );
     }
 }
