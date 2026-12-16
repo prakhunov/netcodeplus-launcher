@@ -8,6 +8,27 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use ncp_manifest::Sha256Digest;
+
+/// SHA-256 of every Microsoft installer this launcher is willing to run.
+///
+/// The installer asks Windows for administrator rights. The UT99 manifest
+/// says where to download it, but the manifest's key must not be able to name
+/// some other program for that: only a file with a digest listed here is run,
+/// so a new runtime version needs a new launcher.
+///
+/// - `VC_redist.x64.exe` 14.44.35211 (Visual C++ 2015-2022, x64).
+pub const APPROVED_INSTALLERS: [&str; 1] =
+    ["cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b"];
+
+/// Whether `digest` is one of [`APPROVED_INSTALLERS`].
+#[must_use]
+pub fn approved(digest: &Sha256Digest) -> bool {
+    APPROVED_INSTALLERS
+        .iter()
+        .any(|hex| Sha256Digest::from_hex(hex).is_ok_and(|d| d == *digest))
+}
+
 /// The runtime DLLs the 64-bit build imports.
 pub const DLLS: [&str; 3] = ["VCRUNTIME140.dll", "VCRUNTIME140_1.dll", "MSVCP140.dll"];
 
@@ -80,6 +101,13 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn only_listed_installers_are_approved() {
+        let listed = Sha256Digest::from_hex(APPROVED_INSTALLERS[0]).unwrap();
+        assert!(approved(&listed));
+        assert!(!approved(&Sha256Digest::from_bytes([7; 32])));
+    }
 
     #[test]
     fn all_present_is_not_missing() {
