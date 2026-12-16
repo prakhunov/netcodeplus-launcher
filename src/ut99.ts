@@ -41,8 +41,11 @@ interface Ut99Progress {
   total: number;
 }
 
-// The terms of service a UT99 player accepts by installing the game.
-const EPIC_TOS_URL = "https://www.epicgames.com/site/tos";
+// OldUnreal's own installers show this notice and this link before they
+// download the game (FullGameInstallers: Windows/NOTICE.txt and
+// Linux/src/steps/eula.sh). We download from the same hosts, so we show the
+// same notice.
+const EPIC_TOS_URL = "https://legal.epicgames.com/en-US/epicgames/tos";
 
 const ut99 = {
   status: null as Ut99Status | null,
@@ -248,7 +251,7 @@ function drawUt99(): void {
         <div style="margin-top:6px">Build: ${selectedLine()}</div>
         <div class="src">The first install also downloads the game itself once (about 650 MB).</div>
         <div style="margin-top:6px">Folder: <code>${escape(folder)}</code>${change}</div>
-        <div class="src">Installing means you accept Epic Games' <button type="button" class="link-btn" data-extlink="${EPIC_TOS_URL}">Terms of Service</button>.</div>
+        <div class="src">The Epic Games <button type="button" class="link-btn" data-extlink="${EPIC_TOS_URL}">Terms of Service</button> apply to the use and distribution of the game.</div>
         <div class="game-install-actions">
           <button type="button" data-ut99="install"${canInstall ? "" : " disabled"}>Install UT99</button>
         </div>
@@ -329,7 +332,7 @@ async function installUt99(isUpdate: boolean): Promise<void> {
   if (ut99.installing) return;
   if (!isUpdate) {
     const ok = await confirm(
-      `The game and OldUnreal's patch are downloaded from OldUnreal's servers.\n\nBy installing you accept Epic Games' Terms of Service:\n${EPIC_TOS_URL}`,
+      `The game and OldUnreal's patch are downloaded from OldUnreal's servers.\n\nThe Epic Games Terms of Service apply to the use and distribution of the game:\n${EPIC_TOS_URL}`,
       { title: "Install UT99", kind: "info", okLabel: "Accept and install", cancelLabel: "Cancel" },
     );
     if (!ok) return;
