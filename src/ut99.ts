@@ -1,0 +1,414 @@
+// ---- UT99 tab (installs, updates and launches Unreal Tournament 1999) -------
+//
+// Only shown when the launcher was built with the `ut99` feature
+// (`ut99_enabled`). The backend does every file operation; this file only
+// renders its state. The base game image and the OldUnreal patch both come
+// from OldUnreal's servers and are checked against PG's signed UT99 manifest.
+
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { confirm, open } from "@tauri-apps/plugin-dialog";
+
+// Mirrors ncp_manifest::ut99::Arch (kebab-case).
+type Ut99Arch = "windows-amd64" | "windows-x86";
+
+// Mirrors the `ut99_status` command's Ut99Status.
+interface Ut99Status {
+  install_path: string | null;
+  default_install_path: string;
+  installed: { tag: string; arch: Ut99Arch } | null;
+  testing_channel: boolean;
+  prefer_32bit: boolean;
+  busy: boolean;
+  can_revert: boolean;
+  kept_files: number;
+  recovered: string | null;
+}
+
+// Mirrors src-tauri ut99::Ut99ManifestStatus.
+interface Ut99ManifestStatus {
+  sequence: number;
+  expires_at: string;
+  stable_tag: string;
+  testing_tag: string | null;
+  selected: { tag: string; arch: Ut99Arch; size_bytes: number } | null;
+  up_to_date: boolean;
+}
+
+interface Ut99Progress {
+  phase: string;
+  done: number;
+  total: number;
+}
+
+// The terms of service a UT99 player accepts by installing the game.
+const EPIC_TOS_URL = "https://www.epicgames.com/site/tos";
+
+const ut99 = {
+  status: null as Ut99Status | null,
+  manifest: null as Ut99ManifestStatus | null,
+  manifestError: null as string | null,
+  manifestLoading: false,
+  // The folder picked for a fresh install; null = the default.
+  pickedPath: null as string | null,
+  // An install/update started from this window is running.
+  installing: false,
+  cancelRequested: false,
+  progress: null as Ut99Progress | null,
+  // The last `recovered` sentence, kept until the tab is opened again.
+  recovered: null as string | null,
+  // One-line result of the last action (already escaped HTML).
+  message: "",
+};
+
+let ut99Wired = false;
+
+function escape(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+// Same units as the UT4 download bars: GB for the big files, MB below that.
+function size(bytes: number): string {
+  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
+}
+
+function archLabel(arch: Ut99Arch): string {
+  return arch === "windows-amd64" ? "64-bit" : "32-bit";
+}
+
+function phaseLabel(phase: string): string {
+  switch (phase) {
+    case "download_image":
+      return "Downloading the game";
+    case "verify_image":
+      return "Checking the game download";
+    case "download_patch":
+      return "Downloading the patch";
+    case "verify_patch":
+      return "Checking the patch";
+    case "copy_image":
+      return "Copying the game files";
+    case "unpack_patch":
+      return "Unpacking the patch";
+    case "decompress_maps":
+      return "Unpacking the maps";
+    case "switch":
+      return "Finishing up";
+    default:
+      return "Working";
+  }
+}
+
+function progressText(p: Ut99Progress | null): string {
+  if (!p) return "Starting…";
+  const label = phaseLabel(p.phase);
+  if (p.total <= 0) return `${label}…`;
+  const pct = Math.floor((p.done / p.total) * 100);
+  // decompress_maps counts files, every other phase counts bytes.
+  const amount =
+    p.phase === "decompress_maps" ? `${p.done} / ${p.total} files` : `${size(p.done)} / ${size(p.total)}`;
+  return `${label} ${pct}% — ${amount}`;
+}
+
+function progressPct(p: Ut99Progress | null): number {
+  return p && p.total > 0 ? Math.floor((p.done / p.total) * 100) : 0;
+}
+
+// Reveal the nav tab when this build has UT99, and listen for install
+// progress. Safe to call more than once.
+export async function initUt99(): Promise<void> {
+  const enabled = await invoke<boolean>("ut99_enabled").catch(() => false);
+  if (!enabled || ut99Wired) return;
+  ut99Wired = true;
+  const nav = document.getElementById("nav-ut99");
+  if (nav) nav.style.display = "";
+  // The bar and label are re-created on every render, so the listener stays
+  // attached and only touches them when they exist.
+  await listen<Ut99Progress>("ut99-progress", (e) => {
+    ut99.progress = e.payload;
+    const bar = document.getElementById("ut99-progress-bar");
+    if (bar) bar.style.width = `${progressPct(e.payload)}%`;
+    const label = document.getElementById("ut99-progress-label");
+    if (label) label.textContent = progressText(e.payload);
+  });
+  document.getElementById("view-ut99")?.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ut99]");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.ut99;
+    if (action === "install") return void installUt99(false);
+    if (action === "update") return void installUt99(true);
+    if (action === "cancel") return void cancelUt99();
+    if (action === "pick") return void pickUt99Folder();
+    if (action === "play") return void launchUt99();
+    if (action === "folder") return void openUt99Folder();
+    if (action === "revert") return void revertUt99();
+  });
+  document.getElementById("view-ut99")?.addEventListener("change", (ev) => {
+    const t = ev.target as HTMLElement | null;
+    if (t?.id === "ut99-testing" || t?.id === "ut99-32bit") void setUt99Options();
+  });
+}
+
+// Called whenever the UT99 tab is opened: re-read the install state (no
+// network), then the manifest.
+export async function renderUt99(): Promise<void> {
+  ut99.recovered = null;
+  if (!ut99.installing) ut99.message = "";
+  await refreshUt99();
+}
+
+function keepRecovered(s: Ut99Status): void {
+  ut99.status = s;
+  if (s.recovered) ut99.recovered = s.recovered;
+}
+
+async function refreshUt99(): Promise<void> {
+  try {
+    keepRecovered(await invoke<Ut99Status>("ut99_status"));
+  } catch (err) {
+    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+  }
+  ut99.manifestLoading = true;
+  drawUt99();
+  try {
+    ut99.manifest = await invoke<Ut99ManifestStatus>("ut99_manifest_status");
+    ut99.manifestError = null;
+  } catch (err) {
+    ut99.manifest = null;
+    ut99.manifestError = String(err);
+  }
+  ut99.manifestLoading = false;
+  drawUt99();
+}
+
+// What the manifest offers, as one line ("v469e, 64-bit, 21.3 MB download").
+function selectedLine(): string {
+  if (ut99.manifestLoading && !ut99.manifest) return `<span class="src">Checking for the latest build…</span>`;
+  if (ut99.manifestError !== null)
+    return `<span class="warn">Couldn't check for builds: ${escape(ut99.manifestError)}</span>`;
+  const sel = ut99.manifest?.selected;
+  if (!sel)
+    return `<span class="warn">No build fits this computer right now. Try the other options below.</span>`;
+  return `${escape(sel.tag)}, ${archLabel(sel.arch)}, ${size(sel.size_bytes)} download`;
+}
+
+function optionsHtml(s: Ut99Status, disabled: boolean): string {
+  const dis = disabled ? " disabled" : "";
+  return `
+    <h3>Options</h3>
+    <label class="discord-rpc-toggle"><input id="ut99-testing" type="checkbox"${
+      s.testing_channel ? " checked" : ""
+    }${dis} /> Testing builds (the newest release candidate approved for our servers)</label>
+    <label class="discord-rpc-toggle"><input id="ut99-32bit" type="checkbox"${
+      s.prefer_32bit ? " checked" : ""
+    }${dis} /> Use the 32-bit build</label>`;
+}
+
+function drawUt99(): void {
+  const panel = document.getElementById("ut99-panel");
+  if (!panel) return;
+  const s = ut99.status;
+  if (!s) {
+    panel.innerHTML = ut99.message || `<span class="src">Loading…</span>`;
+    return;
+  }
+  const msg = `<div id="ut99-msg" class="launch-status">${ut99.message}</div>`;
+  const recovered = ut99.recovered ? `<div class="src">${escape(ut99.recovered)}</div>` : "";
+
+  if (ut99.installing || s.busy) {
+    panel.innerHTML = `
+      <div class="game-install">
+        <div><strong>${s.installed ? "Updating UT99" : "Installing UT99"}</strong></div>
+        <div class="game-progress"><div id="ut99-progress-bar" class="game-progress-bar" style="width:${progressPct(
+          ut99.progress,
+        )}%"></div></div>
+        <div class="src"><span id="ut99-progress-label">${escape(progressText(ut99.progress))}</span>
+          <button type="button" class="link-btn" data-ut99="cancel"${ut99.cancelRequested ? " disabled" : ""}>Cancel</button></div>
+      </div>
+      ${msg}
+      ${optionsHtml(s, true)}`;
+    return;
+  }
+
+  if (!s.installed) {
+    const folder = s.install_path ?? ut99.pickedPath ?? s.default_install_path;
+    // A recorded root can't be moved from here; only a fresh one can be picked.
+    const change = s.install_path
+      ? ""
+      : ` <button type="button" class="link-btn" data-ut99="pick">Change</button>`;
+    const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
+    panel.innerHTML = `
+      <div class="game-install">
+        <div>The launcher downloads Unreal Tournament (1999) and OldUnreal's patch, checks both, and sets the game up in a folder of its own.</div>
+        <div style="margin-top:6px">Build: ${selectedLine()}</div>
+        <div class="src">The first install also downloads the game itself once (about 650 MB).</div>
+        <div style="margin-top:6px">Folder: <code>${escape(folder)}</code>${change}</div>
+        <div class="src">Installing means you accept Epic Games' <button type="button" class="link-btn" data-extlink="${EPIC_TOS_URL}">Terms of Service</button>.</div>
+        <div class="game-install-actions">
+          <button type="button" data-ut99="install"${canInstall ? "" : " disabled"}>Install UT99</button>
+        </div>
+      </div>
+      ${msg}
+      ${recovered}
+      ${optionsHtml(s, false)}`;
+    return;
+  }
+
+  const m = ut99.manifest;
+  let update = "";
+  if (ut99.manifestError !== null) {
+    update = `<div class="warn">Couldn't check for updates: ${escape(ut99.manifestError)}</div>`;
+  } else if (ut99.manifestLoading && !m) {
+    update = `<div class="src">Checking for updates…</div>`;
+  } else if (m && !m.selected) {
+    update = `<div class="warn">No build fits this computer right now. Try the other options below.</div>`;
+  } else if (m?.selected && !m.up_to_date) {
+    update = `<div class="warn">Update available: ${escape(m.selected.tag)}, ${archLabel(
+      m.selected.arch,
+    )}, ${size(m.selected.size_bytes)} download.
+      <button type="button" data-ut99="update">Update</button></div>`;
+  } else if (m?.up_to_date) {
+    update = `<div class="ok">✓ Up to date.</div>`;
+  }
+  const kept =
+    s.kept_files > 0
+      ? `<div class="src">${s.kept_files} file${s.kept_files === 1 ? "" : "s"} of yours clashed with the new build, so ${
+          s.kept_files === 1 ? "it was" : "they were"
+        } moved to the <code>kept</code> folder.</div>`
+      : "";
+  const revert = s.can_revert
+    ? ` <button type="button" class="link-btn" data-ut99="revert">Go back to the previous build</button>`
+    : "";
+  panel.innerHTML = `
+    <div class="game-install">
+      <div>Installed: <strong>${escape(s.installed.tag)}</strong>, ${archLabel(s.installed.arch)}</div>
+      ${s.install_path ? `<div class="src">${escape(s.install_path)}</div>` : ""}
+      <div class="game-install-actions">
+        <button type="button" data-ut99="play">Play</button>
+        <button type="button" class="link-btn" data-ut99="folder">Open folder</button>${revert}
+      </div>
+      ${update}
+      ${kept}
+      ${recovered}
+    </div>
+    ${msg}
+    ${optionsHtml(s, false)}`;
+}
+
+function setMessage(html: string): void {
+  ut99.message = html;
+  const el = document.getElementById("ut99-msg");
+  if (el) el.innerHTML = html;
+}
+
+async function pickUt99Folder(): Promise<void> {
+  let dir: string | string[] | null;
+  try {
+    dir = await open({
+      directory: true,
+      multiple: false,
+      defaultPath: ut99.pickedPath ?? ut99.status?.default_install_path,
+      title: "Choose an empty folder for UT99",
+    });
+  } catch (err) {
+    console.error("ut99 folder dialog failed:", err);
+    return;
+  }
+  if (typeof dir !== "string") return;
+  ut99.pickedPath = dir;
+  drawUt99();
+}
+
+// Fresh install (asks first) or update of the recorded install.
+async function installUt99(isUpdate: boolean): Promise<void> {
+  if (ut99.installing) return;
+  if (!isUpdate) {
+    const ok = await confirm(
+      `The game and OldUnreal's patch are downloaded from OldUnreal's servers.\n\nBy installing you accept Epic Games' Terms of Service:\n${EPIC_TOS_URL}`,
+      { title: "Install UT99", kind: "info", okLabel: "Accept and install", cancelLabel: "Cancel" },
+    );
+    if (!ok) return;
+  }
+  ut99.installing = true;
+  ut99.cancelRequested = false;
+  ut99.progress = null;
+  ut99.message = "";
+  drawUt99();
+  try {
+    const s = await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
+    keepRecovered(s);
+    ut99.message = `<span class="ok">✓ ${
+      isUpdate ? "Updated" : "Installed"
+    } ${escape(s.installed?.tag ?? "UT99")}.</span>`;
+  } catch (err) {
+    ut99.message = ut99.cancelRequested
+      ? `<span class="warn">${isUpdate ? "Update" : "Install"} cancelled. Nothing was changed.</span>`
+      : `<span class="warn">${escape(String(err))}</span>`;
+  } finally {
+    ut99.installing = false;
+    ut99.cancelRequested = false;
+    ut99.progress = null;
+  }
+  await refreshUt99();
+}
+
+async function cancelUt99(): Promise<void> {
+  ut99.cancelRequested = true;
+  drawUt99();
+  try {
+    await invoke("ut99_cancel");
+  } catch (err) {
+    setMessage(`<span class="warn">${escape(String(err))}</span>`);
+  }
+}
+
+async function launchUt99(): Promise<void> {
+  try {
+    await invoke("ut99_launch");
+    setMessage(`<span class="ok">Launched UT99.</span>`);
+  } catch (err) {
+    setMessage(`<span class="warn">Launch failed: ${escape(String(err))}</span>`);
+  }
+}
+
+async function openUt99Folder(): Promise<void> {
+  try {
+    await invoke("ut99_open_folder");
+  } catch (err) {
+    setMessage(`<span class="warn">${escape(String(err))}</span>`);
+  }
+}
+
+async function revertUt99(): Promise<void> {
+  const ok = await confirm("Go back to the build you had before the last update?", {
+    title: "Go back to the previous build",
+    kind: "warning",
+    okLabel: "Go back",
+    cancelLabel: "Cancel",
+  });
+  if (!ok) return;
+  try {
+    keepRecovered(await invoke<Ut99Status>("ut99_revert"));
+    ut99.message = `<span class="ok">✓ Back on ${escape(ut99.status?.installed?.tag ?? "the previous build")}.</span>`;
+  } catch (err) {
+    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+  }
+  await refreshUt99();
+}
+
+async function setUt99Options(): Promise<void> {
+  const testing = (document.getElementById("ut99-testing") as HTMLInputElement | null)?.checked ?? false;
+  const bit32 = (document.getElementById("ut99-32bit") as HTMLInputElement | null)?.checked ?? false;
+  try {
+    keepRecovered(await invoke<Ut99Status>("ut99_set_options", { testingChannel: testing, prefer32bit: bit32 }));
+    ut99.message = "";
+  } catch (err) {
+    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+  }
+  await refreshUt99();
+}

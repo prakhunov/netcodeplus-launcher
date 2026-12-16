@@ -200,6 +200,20 @@ pub fn run() {
             ut99_enabled,
             #[cfg(feature = "ut99")]
             ut99::ut99_manifest_status,
+            #[cfg(feature = "ut99")]
+            ut99::install::ut99_status,
+            #[cfg(feature = "ut99")]
+            ut99::install::ut99_set_options,
+            #[cfg(feature = "ut99")]
+            ut99::install::ut99_install,
+            #[cfg(feature = "ut99")]
+            ut99::install::ut99_cancel,
+            #[cfg(feature = "ut99")]
+            ut99::install::ut99_revert,
+            #[cfg(feature = "ut99")]
+            ut99::install::ut99_launch,
+            #[cfg(feature = "ut99")]
+            ut99::install::ut99_open_folder,
             commands::detect_installs,
             commands::check_install,
             commands::affinity_presets,
