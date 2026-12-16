@@ -215,6 +215,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::install::ut99_launch,
             #[cfg(feature = "ut99")]
+            ut99::install::ut99_install_vc_runtime,
+            #[cfg(feature = "ut99")]
             ut99::install::ut99_open_folder,
             commands::detect_installs,
             commands::check_install,

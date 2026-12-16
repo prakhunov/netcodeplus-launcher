@@ -22,6 +22,7 @@ interface Ut99Status {
   busy: boolean;
   can_revert: boolean;
   kept_files: number;
+  vc_runtime_missing: boolean;
   recovered: string | null;
 }
 
@@ -57,6 +58,8 @@ const ut99 = {
   pickedPath: null as string | null,
   // An install/update started from this window is running.
   installing: false,
+  // The Visual C++ runtime install started from this window is running.
+  installingRuntime: false,
   cancelRequested: false,
   progress: null as Ut99Progress | null,
   // The rarely needed choices (testing, 32-bit, previous build) are shown.
@@ -105,6 +108,8 @@ function phaseLabel(phase: string): string {
       return "Unpacking the maps";
     case "switch":
       return "Finishing up";
+    case "runtime":
+      return "Downloading the Visual C++ runtime";
     default:
       return "Working";
   }
@@ -112,6 +117,9 @@ function phaseLabel(phase: string): string {
 
 function progressText(p: Ut99Progress | null): string {
   if (!p) return "Starting…";
+  // Sent with no total once the download is done and the installer runs.
+  if (p.phase === "runtime" && p.total <= 0)
+    return "Installing the Visual C++ runtime… Windows will ask for permission once.";
   const label = phaseLabel(p.phase);
   if (p.total <= 0) return `${label}…`;
   const pct = Math.floor((p.done / p.total) * 100);
@@ -154,6 +162,7 @@ export async function initUt99(): Promise<void> {
     if (action === "folder") return void openUt99Folder();
     if (action === "revert") return void revertUt99();
     if (action === "discard") return void discardUt99Previous();
+    if (action === "vcruntime") return void installUt99Runtime();
     if (action === "advanced") {
       ut99.advancedOpen = !ut99.advancedOpen;
       return drawUt99();
@@ -169,7 +178,7 @@ export async function initUt99(): Promise<void> {
 // network), then the manifest.
 export async function renderUt99(): Promise<void> {
   ut99.recovered = null;
-  if (!ut99.installing) ut99.message = "";
+  if (!ut99.installing && !ut99.installingRuntime) ut99.message = "";
   await refreshUt99();
 }
 
@@ -355,14 +364,19 @@ function drawUt99(): void {
           s.kept_files === 1 ? "it was" : "they were"
         } moved to the <code>kept</code> folder.</div>`
       : "";
+  const runtime = s.vc_runtime_missing
+    ? `<div class="warn">The game needs Microsoft's Visual C++ runtime, which this PC doesn't have.
+      <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install it</button></div>`
+    : "";
   panel.innerHTML = `
     <div class="game-install">
       <div>Installed: <strong>${escape(s.installed.tag)}</strong>, ${archLabel(s.installed.arch)}</div>
       ${s.install_path ? `<div class="src">${escape(s.install_path)}</div>` : ""}
       <div class="game-install-actions">
-        <button type="button" data-ut99="play">Play</button>
+        <button type="button" data-ut99="play"${s.vc_runtime_missing ? " disabled" : ""}>Play</button>
         <button type="button" class="link-btn" data-ut99="folder">Open folder</button>
       </div>
+      ${runtime}
       ${update}
       ${kept}
       ${recovered}
@@ -446,6 +460,23 @@ async function launchUt99(): Promise<void> {
   } catch (err) {
     setMessage(`<span class="warn">Launch failed: ${escape(String(err))}</span>`);
   }
+}
+
+// Installs Microsoft's Visual C++ runtime, which the 64-bit build needs.
+async function installUt99Runtime(): Promise<void> {
+  if (ut99.installingRuntime) return;
+  ut99.installingRuntime = true;
+  ut99.message = `<span class="ut99-checking">Installing the Visual C++ runtime… Windows will ask for permission once.</span>`;
+  drawUt99();
+  try {
+    keepRecovered(await invoke<Ut99Status>("ut99_install_vc_runtime"));
+    ut99.message = `<span class="ok">✓ Visual C++ runtime installed.</span>`;
+  } catch (err) {
+    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+  } finally {
+    ut99.installingRuntime = false;
+  }
+  await refreshUt99();
 }
 
 async function openUt99Folder(): Promise<void> {
