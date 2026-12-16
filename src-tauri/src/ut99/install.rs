@@ -466,13 +466,19 @@ fn sync_to(s: &mut Ut99State, recovery: &Recovery, live: &BuildRecord) {
 }
 
 /// Record that the player is now on `record`, the build kept from before. The
-/// boxes go back to what selected it, when that is known; otherwise they would
-/// still select the build just left and the tab would offer it again.
+/// boxes go back to what selected it; otherwise they would still select the
+/// build just left and the tab would offer it again. A tree built before the
+/// boxes were recorded with it still says one thing: a 64-bit build was never
+/// selected with the 32-bit box ticked.
 fn went_back_to(s: &mut Ut99State, record: &BuildRecord) {
     s.installed_build = Some(installed_from(record));
-    if let Some(options) = record.options {
-        s.testing_channel = options.testing_channel;
-        s.prefer_32bit = options.prefer_32bit;
+    match record.options {
+        Some(options) => {
+            s.testing_channel = options.testing_channel;
+            s.prefer_32bit = options.prefer_32bit;
+        }
+        None if record.arch == Arch::WindowsAmd64 => s.prefer_32bit = false,
+        None => {}
     }
 }
 
@@ -1191,17 +1197,32 @@ mod tests {
         assert_eq!(s.installed_build, Some(installed_from(&plain_record())));
     }
 
+    /// Banko 2026-12-16, second try: the 64-bit tree gone back to was built
+    /// before the boxes were recorded with it, so the 32-bit box stayed ticked
+    /// and the tab offered the 32-bit build again.
     #[test]
-    fn going_back_to_a_tree_without_boxes_leaves_them_alone() {
-        // A tree built before the boxes were recorded with it.
+    fn going_back_to_an_old_64bit_tree_unticks_the_32bit_box() {
         let mut s = Ut99State {
             testing_channel: true,
             prefer_32bit: true,
             ..Ut99State::default()
         };
         went_back_to(&mut s, &record(&[]));
-        assert!(s.testing_channel && s.prefer_32bit);
+        // The testing box cannot be told from such a tree and is left alone.
+        assert!(s.testing_channel && !s.prefer_32bit);
         assert_eq!(s.installed_build, Some(installed_from(&record(&[]))));
+    }
+
+    #[test]
+    fn going_back_to_an_old_32bit_tree_leaves_the_boxes_alone() {
+        // It may be a machine that can only run the 32-bit build.
+        let old = BuildRecord {
+            arch: Arch::WindowsX86,
+            ..record(&[])
+        };
+        let mut s = Ut99State::default();
+        went_back_to(&mut s, &old);
+        assert!(!s.testing_channel && !s.prefer_32bit);
     }
 
     /// Recovery that finishes an interrupted revert leaves the player on the
