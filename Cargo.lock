@@ -2842,6 +2842,7 @@ dependencies = [
  "dirs",
  "discord-rich-presence",
  "keyring",
+ "minisign",
  "minisign-verify",
  "ncp-host",
  "ncp-manifest",
@@ -2859,6 +2860,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
+ "tempfile",
  "windows-sys 0.59.0",
  "x11rb",
 ]
