@@ -445,9 +445,11 @@ fn count_files(dir: &Path) -> u64 {
 fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
     let recovery = recover(root).map_err(|e| e.to_string())?;
     if let Ok(live) = BuildRecord::load(&game_dir(root)) {
+        // After a revert the tree that was left sits where a staged one would.
+        let aside = BuildRecord::load(&staging_dir(root)).ok();
         update_ut99(state_file, |s| {
             if s.install_path.as_deref() == Some(root) {
-                sync_to(s, &recovery, &live);
+                sync_to(s, &recovery, &live, aside.as_ref());
             }
         })?;
     }
@@ -455,10 +457,23 @@ fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, St
 }
 
 /// Make the state match `live`, the record of the tree in use after
-/// `recovery`. A finished revert left the player on the previous build, so the
+/// `recovery`. After a revert the player is on the previous build, so the
 /// boxes follow it; otherwise only the build is synced.
-fn sync_to(s: &mut Ut99State, recovery: &Recovery, live: &BuildRecord) {
-    if matches!(recovery, Recovery::Finished(Operation::Revert)) {
+///
+/// A revert is known two ways: recovery just finished one, or it finished
+/// before a crash that came ahead of the state write. The second leaves no
+/// journal, but it does leave the state naming the build that now sits aside
+/// (`aside`, the record of `game.new`) while another one is in use.
+fn sync_to(
+    s: &mut Ut99State,
+    recovery: &Recovery,
+    live: &BuildRecord,
+    aside: Option<&BuildRecord>,
+) {
+    let recorded = s.installed_build.as_ref();
+    let unrecorded_revert = recorded != Some(&installed_from(live))
+        && aside.is_some_and(|a| recorded == Some(&installed_from(a)));
+    if matches!(recovery, Recovery::Finished(Operation::Revert)) || unrecorded_revert {
         went_back_to(s, live);
     } else {
         s.installed_build = Some(installed_from(live));
@@ -1238,6 +1253,7 @@ mod tests {
             &mut s,
             &Recovery::Finished(Operation::Revert),
             &plain_record(),
+            None,
         );
         assert!(!s.prefer_32bit);
         for recovery in [
@@ -1246,10 +1262,47 @@ mod tests {
             Recovery::RolledBack(Operation::Revert),
         ] {
             let mut s = ticked.clone();
-            sync_to(&mut s, &recovery, &plain_record());
+            sync_to(&mut s, &recovery, &plain_record(), None);
             assert!(s.prefer_32bit);
             assert_eq!(s.installed_build, Some(installed_from(&plain_record())));
         }
+    }
+
+    /// A crash after the revert finished (journal gone) but before the state
+    /// was written: the state still names the 32-bit build, which now sits
+    /// aside, and its box is still ticked.
+    #[test]
+    fn revert_that_crashed_before_the_state_write_puts_the_boxes_back() {
+        let left = BuildRecord {
+            arch: Arch::WindowsX86,
+            sha256: digest(2),
+            ..record(&[])
+        };
+        let stale = Ut99State {
+            prefer_32bit: true,
+            installed_build: Some(installed_from(&left)),
+            ..Ut99State::default()
+        };
+        let mut s = stale.clone();
+        sync_to(&mut s, &Recovery::Nothing, &plain_record(), Some(&left));
+        assert!(!s.prefer_32bit);
+        assert_eq!(s.installed_build, Some(installed_from(&plain_record())));
+
+        // A staged tree that was never switched in is not a revert: the state
+        // already names the tree in use.
+        let mut s = Ut99State {
+            prefer_32bit: true,
+            installed_build: Some(installed_from(&plain_record())),
+            ..Ut99State::default()
+        };
+        sync_to(&mut s, &Recovery::Nothing, &plain_record(), Some(&left));
+        assert!(s.prefer_32bit);
+
+        // A switch that crashed before its state write keeps the old tree as
+        // game.old, so nothing sits aside.
+        let mut s = stale;
+        sync_to(&mut s, &Recovery::Nothing, &plain_record(), None);
+        assert!(s.prefer_32bit);
     }
 
     #[test]
