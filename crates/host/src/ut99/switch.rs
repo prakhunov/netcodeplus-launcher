@@ -1293,6 +1293,7 @@ mod tests {
             arch: Arch::WindowsAmd64,
             sha256: Sha256Digest::from_bytes([7; 32]),
             files: owned.iter().map(|f| (*f).to_string()).collect(),
+            options: None,
         }
         .save(tree)
         .unwrap();

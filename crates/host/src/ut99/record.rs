@@ -15,6 +15,7 @@ use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
+use super::state::BuildOptions;
 use crate::fs_util::annotate;
 
 /// Name of the record file at the root of a built tree.
@@ -34,6 +35,10 @@ pub struct BuildRecord {
     /// file is stable from one build to the next. [`RECORD_FILE`] itself is
     /// not listed.
     pub files: BTreeSet<String>,
+    /// The testing and 32-bit boxes as they stood when this tree was built.
+    /// `None` for a tree built before this was recorded.
+    #[serde(default)]
+    pub options: Option<BuildOptions>,
 }
 
 impl BuildRecord {
@@ -90,6 +95,10 @@ mod tests {
             files: ["System/Core.dll", "Maps/CTF-Face.unr"]
                 .map(String::from)
                 .into(),
+            options: Some(BuildOptions {
+                testing_channel: true,
+                prefer_32bit: false,
+            }),
         }
     }
 
@@ -113,6 +122,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = BuildRecord::load(dir.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn record_written_before_the_boxes_were_kept_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(record()).unwrap();
+        old.as_object_mut().unwrap().remove("options");
+        std::fs::write(dir.path().join(RECORD_FILE), old.to_string()).unwrap();
+        let loaded = BuildRecord::load(dir.path()).unwrap();
+        assert_eq!(loaded.options, None);
+        assert_eq!(loaded.files, record().files);
     }
 
     #[test]

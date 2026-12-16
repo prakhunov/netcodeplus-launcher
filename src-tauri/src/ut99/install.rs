@@ -30,7 +30,7 @@ use ncp_host::ut99::switch::{
     discard_old, game_dir, journal_path, kept_dir, old_dir, recover, revert, staging_dir, switch,
     Operation, Recovery,
 };
-use ncp_host::{InstalledBuild, LauncherState, Ut99State};
+use ncp_host::{BuildOptions, InstalledBuild, LauncherState, Ut99State};
 use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
@@ -444,17 +444,36 @@ fn count_files(dir: &Path) -> u64 {
 /// match the tree in use. Returns the sentence for the tab.
 fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
     let recovery = recover(root).map_err(|e| e.to_string())?;
-    let live = BuildRecord::load(&game_dir(root))
-        .ok()
-        .map(|r| installed_from(&r));
-    if live.is_some() {
+    if let Ok(live) = BuildRecord::load(&game_dir(root)) {
         update_ut99(state_file, |s| {
             if s.install_path.as_deref() == Some(root) {
-                s.installed_build.clone_from(&live);
+                sync_to(s, &recovery, &live);
             }
         })?;
     }
     Ok(recovery_sentence(recovery))
+}
+
+/// Make the state match `live`, the record of the tree in use after
+/// `recovery`. A finished revert left the player on the previous build, so the
+/// boxes follow it; otherwise only the build is synced.
+fn sync_to(s: &mut Ut99State, recovery: &Recovery, live: &BuildRecord) {
+    if matches!(recovery, Recovery::Finished(Operation::Revert)) {
+        went_back_to(s, live);
+    } else {
+        s.installed_build = Some(installed_from(live));
+    }
+}
+
+/// Record that the player is now on `record`, the build kept from before. The
+/// boxes go back to what selected it, when that is known; otherwise they would
+/// still select the build just left and the tab would offer it again.
+fn went_back_to(s: &mut Ut99State, record: &BuildRecord) {
+    s.installed_build = Some(installed_from(record));
+    if let Some(options) = record.options {
+        s.testing_channel = options.testing_channel;
+        s.prefer_32bit = options.prefer_32bit;
+    }
 }
 
 /// The status for the tab, reading the state file at `state_file`.
@@ -672,6 +691,12 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     };
     let downloads = root.join(DOWNLOADS);
 
+    // Taken from the same read that selects the build, so the tree records
+    // the boxes that actually chose it.
+    let options = BuildOptions {
+        testing_channel: state.ut99.testing_channel,
+        prefer_32bit: state.ut99.prefer_32bit,
+    };
     let allow_64bit = machine_64bit() && !state.ut99.prefer_32bit;
     let selected = manifest
         .select_build(state.ut99.testing_channel, allow_64bit)
@@ -758,6 +783,7 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
                 tag: &tag,
                 arch,
                 sha256: artifact.sha256,
+                options,
             },
             &staging,
             &mut runner,
@@ -781,7 +807,7 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     let installed = installed_from(&record);
     update_ut99(&state_file, |s| {
         s.install_path = Some(root.clone());
-        s.record_install(installed);
+        s.installed_build = Some(installed);
     })?;
     prune_downloads(&root, &downloads, patch_name);
     current_status(&state_file, None)
@@ -808,8 +834,7 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     recover(&root).map_err(|e| e.to_string())?;
     revert(&root).map_err(|e| e.to_string())?;
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
-    let installed = installed_from(&record);
-    update_ut99(&path, |s| s.record_revert(installed))?;
+    update_ut99(&path, |s| went_back_to(s, &record))?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)
@@ -826,7 +851,6 @@ pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
         .ok_or("UT99 isn't installed")?;
     recover(&root).map_err(|e| e.to_string())?;
     discard_old(&root).map_err(|e| e.to_string())?;
-    update_ut99(&path, |s| s.previous_options = None)?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)
@@ -914,6 +938,7 @@ mod tests {
                 .iter()
                 .map(|f| (*f).to_string())
                 .collect::<BTreeSet<_>>(),
+            options: None,
         }
     }
 
@@ -1111,16 +1136,28 @@ mod tests {
         let staging = staging_dir(&root);
         fs::create_dir_all(staging.join("System")).unwrap();
         fs::write(staging.join("System").join("UnrealTournament.exe"), b"MZ").unwrap();
-        record(&["System/UnrealTournament.exe"])
-            .save(&staging)
-            .unwrap();
+        // The 32-bit box selected this build.
+        update_ut99(&state_file, |s| s.prefer_32bit = true).unwrap();
+        BuildRecord {
+            options: Some(BuildOptions {
+                testing_channel: false,
+                prefer_32bit: true,
+            }),
+            ..record(&["System/UnrealTournament.exe"])
+        }
+        .save(&staging)
+        .unwrap();
         switch(&root).unwrap();
         // ... and the state write never happens.
-        assert_eq!(read_state(&state_file).unwrap().ut99, pending(&root));
+        let mut expected = pending(&root);
+        expected.prefer_32bit = true;
+        assert_eq!(read_state(&state_file).unwrap().ut99, expected);
 
         assert_eq!(recover_and_sync(&state_file, &root).unwrap(), None);
         let s = current_status(&state_file, None).unwrap();
         assert_eq!(s.installed.unwrap().tag, "v469f-rc7");
+        // The recovered state keeps the box that selected the new build.
+        assert!(read_state(&state_file).unwrap().ut99.prefer_32bit);
         assert_eq!(
             s.install_path.as_deref(),
             Some(root.to_string_lossy().as_ref())
@@ -1131,6 +1168,67 @@ mod tests {
             choose_root(&state, Some(abs(&dir, "elsewhere")), abs(&dir, "d")).unwrap(),
             RootChoice::Update(root)
         );
+    }
+
+    /// A record whose boxes were both clear.
+    fn plain_record() -> BuildRecord {
+        BuildRecord {
+            options: Some(BuildOptions::default()),
+            ..record(&[])
+        }
+    }
+
+    /// Banko 2026-12-16: ticked the 32-bit box, switched, went back. The box
+    /// stayed ticked and the tab offered the 32-bit build again.
+    #[test]
+    fn going_back_puts_the_boxes_back_too() {
+        let mut s = Ut99State {
+            prefer_32bit: true,
+            ..Ut99State::default()
+        };
+        went_back_to(&mut s, &plain_record());
+        assert!(!s.prefer_32bit && !s.testing_channel);
+        assert_eq!(s.installed_build, Some(installed_from(&plain_record())));
+    }
+
+    #[test]
+    fn going_back_to_a_tree_without_boxes_leaves_them_alone() {
+        // A tree built before the boxes were recorded with it.
+        let mut s = Ut99State {
+            testing_channel: true,
+            prefer_32bit: true,
+            ..Ut99State::default()
+        };
+        went_back_to(&mut s, &record(&[]));
+        assert!(s.testing_channel && s.prefer_32bit);
+        assert_eq!(s.installed_build, Some(installed_from(&record(&[]))));
+    }
+
+    /// Recovery that finishes an interrupted revert leaves the player on the
+    /// previous build, so the boxes follow it; any other outcome leaves them.
+    #[test]
+    fn recovered_revert_puts_the_boxes_back_too() {
+        let ticked = Ut99State {
+            prefer_32bit: true,
+            ..Ut99State::default()
+        };
+        let mut s = ticked.clone();
+        sync_to(
+            &mut s,
+            &Recovery::Finished(Operation::Revert),
+            &plain_record(),
+        );
+        assert!(!s.prefer_32bit);
+        for recovery in [
+            Recovery::Nothing,
+            Recovery::Finished(Operation::Switch),
+            Recovery::RolledBack(Operation::Revert),
+        ] {
+            let mut s = ticked.clone();
+            sync_to(&mut s, &recovery, &plain_record());
+            assert!(s.prefer_32bit);
+            assert_eq!(s.installed_build, Some(installed_from(&plain_record())));
+        }
     }
 
     #[test]

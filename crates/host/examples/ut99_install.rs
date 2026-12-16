@@ -13,6 +13,7 @@ use std::path::Path;
 
 use ncp_host::ut99::stage::{stage, PatchArchive, ProcessRunner, StagePhase};
 use ncp_host::ut99::switch::{recover, staging_dir, switch};
+use ncp_host::ut99::BuildOptions;
 use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 use sha2::{Digest, Sha256};
@@ -51,6 +52,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tag,
             arch,
             sha256,
+            options: BuildOptions::default(),
         },
         &staging,
         &mut runner,

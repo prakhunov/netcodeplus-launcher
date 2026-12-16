@@ -21,4 +21,4 @@ pub mod stage;
 pub mod state;
 pub mod switch;
 
-pub use self::state::{InstalledBuild, Ut99State};
+pub use self::state::{BuildOptions, InstalledBuild, Ut99State};
