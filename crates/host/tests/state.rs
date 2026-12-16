@@ -7,8 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use ncp_host::{
-    state, EditorInstall, LauncherState, OnboardingState, PakStamp, Priority, StateError,
+    state, EditorInstall, InstalledBuild, LauncherState, OnboardingState, PakStamp, Priority,
+    StateError, Ut99State,
 };
+use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 use ncp_planner::{InstalledPlugin, LocalInstall, LocalPak};
 use semver::Version;
@@ -130,6 +132,17 @@ fn sample_state() -> LauncherState {
         }),
         linux_gpu_accel: Some(true),
         linux_gaming_mode: Some(true),
+        ut99: Ut99State {
+            install_path: Some("D:/Games/PG-UT99".into()),
+            testing_channel: true,
+            prefer_32bit: false,
+            installed_build: Some(InstalledBuild {
+                tag: "v469f-rc7".to_string(),
+                arch: Arch::WindowsAmd64,
+                sha256: Sha256Digest::from_bytes([7u8; 32]),
+            }),
+            highest_manifest_sequence: 3,
+        },
     }
 }
 

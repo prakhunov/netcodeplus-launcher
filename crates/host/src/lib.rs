@@ -41,6 +41,7 @@ pub mod shortcut;
 pub mod state;
 pub mod stray;
 pub mod swap;
+pub mod ut99;
 mod zip_safety;
 
 pub use crate::dotnet::windowsdesktop_runtime_present;
@@ -100,6 +101,7 @@ pub use crate::state::{
 };
 pub use crate::stray::{remove_stray, scan_strays, StrayKind, StrayPlugin, StrayRemoveError};
 pub use crate::swap::{apply_binary_swap, swap_paths, SwapError};
+pub use crate::ut99::{InstalledBuild, Ut99State};
 
 /// (Linux) Apply the default WebKitGTK DMABUF-renderer preference *before* the
 /// webview process forks. WebKitGTK >= 2.42's DMABUF renderer white-screens on some
