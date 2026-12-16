@@ -11,6 +11,8 @@
 //!   anything the launcher does not manage.
 //! - `iso` (only with the `ut99` feature): reading the original GOTY CD image,
 //!   which the install copies the game's data folders from.
+//! - [`vcruntime`]: whether the Visual C++ runtime the 64-bit build needs is
+//!   there, and what its installer's exit code means.
 
 pub mod ini;
 #[cfg(feature = "ut99")]
@@ -20,5 +22,6 @@ pub mod record;
 pub mod stage;
 pub mod state;
 pub mod switch;
+pub mod vcruntime;
 
 pub use self::state::{BuildOptions, InstalledBuild, Ut99State};

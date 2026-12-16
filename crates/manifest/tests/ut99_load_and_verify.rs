@@ -73,6 +73,7 @@ fn sample_manifest(now: DateTime<Utc>) -> Ut99Manifest {
             windows_amd64: Some(artifact("469f-amd64.zip", 2)),
             windows_x86: Some(artifact("469f-x86.zip", 3)),
         }),
+        vc_redist_amd64: None,
     }
 }
 
@@ -240,6 +241,49 @@ fn manifest_without_testing_and_with_unknown_fields_parses() {
             .expect("should verify");
     assert_eq!(loaded.testing, None);
     assert_eq!(loaded.stable.tag, "v469e");
+}
+
+#[test]
+fn manifest_without_the_runtime_installer_has_none() {
+    let now = Utc::now();
+    let json = serde_json::to_value(sample_manifest(now)).unwrap();
+    assert!(json.get("vc_redist_amd64").is_none());
+    assert_eq!(
+        verify(&sample_manifest(now), now).unwrap().vc_redist_amd64,
+        None
+    );
+}
+
+#[test]
+fn manifest_with_the_runtime_installer_carries_it() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.vc_redist_amd64 = Some(artifact("VC_redist.x64.exe", 4));
+    let loaded = verify(&manifest, now).expect("should verify");
+    assert_eq!(
+        loaded.vc_redist_amd64,
+        Some(artifact("VC_redist.x64.exe", 4))
+    );
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(
+        json["vc_redist_amd64"]["url"],
+        "https://example.test/VC_redist.x64.exe"
+    );
+}
+
+#[test]
+fn runtime_installer_over_plain_http_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.vc_redist_amd64 = Some(Artifact {
+        url: "http://example.test/VC_redist.x64.exe".to_string(),
+        ..artifact("x", 4)
+    });
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::InsecureUrl { what, .. } if what == "vc_redist_amd64"),
+        "got {err:?}"
+    );
 }
 
 // ---------- build selection ------------------------------------------

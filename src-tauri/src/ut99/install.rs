@@ -30,8 +30,9 @@ use ncp_host::ut99::switch::{
     discard_old, game_dir, journal_path, kept_dir, old_dir, recover, revert, staging_dir, switch,
     Operation, Recovery,
 };
+use ncp_host::ut99::vcruntime;
 use ncp_host::{BuildOptions, InstalledBuild, LauncherState, Ut99State};
-use ncp_manifest::ut99::Arch;
+use ncp_manifest::ut99::{Arch, Artifact};
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -44,7 +45,8 @@ use crate::commands::state_path;
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 /// Single-flight latch for everything that changes the install root
-/// ([`ut99_install`], [`ut99_revert`], [`ut99_discard_previous`]). Claimed by
+/// ([`ut99_install`], [`ut99_install_vc_runtime`], [`ut99_revert`],
+/// [`ut99_discard_previous`]). Claimed by
 /// compare-exchange; released by [`InstallSlot`]'s `Drop`
 /// on every exit path.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -112,6 +114,10 @@ pub struct Ut99Status {
     pub can_revert: bool,
     /// How many of the player's files are set aside in `<root>/kept`.
     pub kept_files: u64,
+    /// The installed build is the 64-bit one and this PC lacks the Visual C++
+    /// runtime it needs, so it cannot start until
+    /// [`ut99_install_vc_runtime`] has run. Always `false` off Windows.
+    pub vc_runtime_missing: bool,
     /// One sentence when this call finished or undid a switch that was
     /// interrupted.
     pub recovered: Option<String>,
@@ -372,7 +378,21 @@ fn installed_from(record: &BuildRecord) -> InstalledBuild {
     }
 }
 
+/// Whether this PC is known to lack the Visual C++ runtime. Only Windows can
+/// tell; elsewhere the answer is no.
+fn system_lacks_vc_runtime() -> bool {
+    vcruntime::system_dir().is_some_and(|dir| vcruntime::missing_in(&dir))
+}
+
+/// Whether a build of `arch` cannot start for want of the runtime. Only the
+/// 64-bit build needs it.
+fn needs_vc_runtime(arch: Arch, system_lacks: bool) -> bool {
+    arch == Arch::WindowsAmd64 && system_lacks
+}
+
 /// Build the tab's status from the UT99 state and what is on disk.
+/// `lacks_vc_runtime` is [`system_lacks_vc_runtime`], passed in so tests do
+/// not depend on the machine they run on.
 fn build_status(
     state: &Ut99State,
     default_install_path: &Path,
@@ -380,6 +400,7 @@ fn build_status(
     can_revert: bool,
     kept_files: u64,
     recovered: Option<String>,
+    lacks_vc_runtime: bool,
 ) -> Ut99Status {
     Ut99Status {
         install_path: state
@@ -396,6 +417,10 @@ fn build_status(
         busy,
         can_revert,
         kept_files,
+        vc_runtime_missing: state
+            .installed_build
+            .as_ref()
+            .is_some_and(|b| needs_vc_runtime(b.arch, lacks_vc_runtime)),
         recovered,
     }
 }
@@ -511,6 +536,7 @@ fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99St
         can_revert,
         kept,
         recovered,
+        system_lacks_vc_runtime(),
     ))
 }
 
@@ -682,6 +708,9 @@ pub fn ut99_cancel() {
 /// unfinished records the new one instead; the old folder is left on disk as it
 /// is (it may hold a download that can still be resumed). With a build
 /// installed, `path` is ignored and the install is updated in place.
+/// When the build is the 64-bit one and this PC lacks the Visual C++ runtime,
+/// the runtime is installed afterwards; if that fails, the install still
+/// stands and the status says the runtime is missing.
 /// Emits `ut99-progress` events.
 #[tauri::command]
 pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99Status, String> {
@@ -831,6 +860,19 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
         s.installed_build = Some(installed);
     })?;
     prune_downloads(&root, &downloads, patch_name);
+
+    // The game is installed now. The runtime is a step of its own: when it
+    // fails or is declined, the tab says so next to Play instead of the
+    // install failing.
+    if let Some(redist) = manifest
+        .vc_redist_amd64
+        .as_ref()
+        .filter(|_| needs_vc_runtime(arch, system_lacks_vc_runtime()))
+    {
+        if !CANCEL.load(Ordering::Relaxed) {
+            let _ = install_vc_runtime(&app, redist, &downloads, &client).await;
+        }
+    }
     current_status(&state_file, None)
 }
 
@@ -838,6 +880,94 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
 /// resume: its bytes may not be the same file.
 fn image_left_reset(download: &Download) {
     let _ = std::fs::remove_file(download.part());
+}
+
+/// File name the Visual C++ runtime installer is downloaded under.
+fn vc_redist_file_name(sha256: &Sha256Digest) -> String {
+    format!("VC_redist.x64-{}.exe", &sha256.to_string()[..12])
+}
+
+/// Download Microsoft's Visual C++ runtime installer `redist` into
+/// `downloads` (resumable, cancellable, verified like the patch), run it
+/// silently and delete it again.
+async fn install_vc_runtime(
+    app: &AppHandle,
+    redist: &Artifact,
+    downloads: &Path,
+    client: &ncp_net::Client,
+) -> Result<(), String> {
+    let file = Download {
+        sha256: redist.sha256,
+        size: redist.size_bytes,
+        path: downloads.join(vc_redist_file_name(&redist.sha256)),
+        download_phase: "runtime",
+        verify_phase: "runtime",
+    };
+    if !file.kept_is_good(app).await? {
+        file.fetch(&redist.url, app, client).await?;
+    }
+    // A cancel is honoured up to here; a running installer is never stopped
+    // half-way.
+    if CANCEL.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    // No total: the installer reports no progress of its own.
+    emit(app, "runtime", 0, 0);
+    let exe = file.path.clone();
+    let ran = tauri::async_runtime::spawn_blocking(move || run_vc_installer(&exe)).await;
+    // Only needed once; should the runtime go missing again, it is fetched again.
+    let _ = std::fs::remove_file(&file.path);
+    let code = ran.map_err(|e| format!("the runtime install step failed to run: {e}"))??;
+    vcruntime::outcome(code).map_err(|e| e.to_string())
+}
+
+/// Run the runtime installer without any window of its own and wait for it.
+/// Windows still shows its permission prompt.
+#[cfg(windows)]
+fn run_vc_installer(exe: &Path) -> Result<Option<i32>, String> {
+    use std::os::windows::process::CommandExt;
+    /// `CREATE_NO_WINDOW` from the Win32 process creation flags.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new(exe)
+        .args(["/install", "/quiet", "/norestart"])
+        .stdin(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|status| status.code())
+        .map_err(|e| format!("couldn't start the Visual C++ runtime installer: {e}"))
+}
+
+/// The runtime is a Windows program.
+#[cfg(not(windows))]
+fn run_vc_installer(_exe: &Path) -> Result<Option<i32>, String> {
+    Err("installing the Visual C++ runtime is only supported on Windows".into())
+}
+
+/// Install Microsoft's Visual C++ runtime, which the 64-bit build needs, with
+/// the installer named by the signed manifest. Windows asks the player for
+/// permission once. Emits `ut99-progress` events.
+#[tauri::command]
+pub async fn ut99_install_vc_runtime(app: AppHandle) -> Result<Ut99Status, String> {
+    let slot = InstallSlot::claim()?;
+    CANCEL.store(false, Ordering::Relaxed);
+    let state_file = state_path(&app)?;
+    let (manifest, state) = fetch_verify(&app).await?;
+    let redist = manifest
+        .vc_redist_amd64
+        .as_ref()
+        .ok_or("there's no Visual C++ runtime installer on offer right now — try again later")?;
+    let root = state
+        .ut99
+        .install_path
+        .ok_or("install UT99 first — the runtime is only needed for the game")?;
+    let downloads = root.join(DOWNLOADS);
+    std::fs::create_dir_all(&downloads)
+        .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+    let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+    install_vc_runtime(&app, redist, &downloads, &client).await?;
+    // Released first: the status reports a held slot as "busy".
+    drop(slot);
+    current_status(&state_file, None)
 }
 
 /// Go back to the build kept from before the last update.
@@ -892,6 +1022,11 @@ pub fn ut99_launch(app: AppHandle) -> Result<(), String> {
     let game = game_dir(&root);
     let record = BuildRecord::load(&game)
         .map_err(|_| "the UT99 game folder is missing or incomplete — update UT99 again")?;
+    if needs_vc_runtime(record.arch, system_lacks_vc_runtime()) {
+        return Err(
+            "The Visual C++ runtime is missing — install it from the UT99 tab first.".into(),
+        );
+    }
     let exe = game_exe(&game, &record)?;
     if !exe.is_file() {
         return Err("UnrealTournament.exe is missing — update UT99 again".into());
@@ -1081,7 +1216,7 @@ mod tests {
             ..Ut99State::default()
         };
         let recovered = recovery_sentence(Recovery::Finished(Operation::Switch));
-        let s = build_status(&state, Path::new("/d"), false, true, 3, recovered);
+        let s = build_status(&state, Path::new("/d"), false, true, 3, recovered, false);
         assert_eq!(s.install_path.as_deref(), Some("/games/UnrealTournament99"));
         assert_eq!(
             s.installed,
@@ -1096,6 +1231,32 @@ mod tests {
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["installed"]["arch"], "windows-amd64");
         assert!(recovery_sentence(Recovery::Nothing).is_none());
+    }
+
+    #[test]
+    fn only_the_64bit_build_on_a_pc_without_the_runtime_is_flagged() {
+        let status = |arch, lacks| {
+            let mut built = record(&[]);
+            built.arch = arch;
+            let state = Ut99State {
+                installed_build: Some(installed_from(&built)),
+                ..Ut99State::default()
+            };
+            build_status(&state, Path::new("/d"), false, false, 0, None, lacks)
+        };
+        assert!(status(Arch::WindowsAmd64, true).vc_runtime_missing);
+        assert!(!status(Arch::WindowsAmd64, false).vc_runtime_missing);
+        assert!(!status(Arch::WindowsX86, true).vc_runtime_missing);
+        let none = build_status(
+            &Ut99State::default(),
+            Path::new("/d"),
+            false,
+            false,
+            0,
+            None,
+            true,
+        );
+        assert!(!none.vc_runtime_missing);
     }
 
     #[test]

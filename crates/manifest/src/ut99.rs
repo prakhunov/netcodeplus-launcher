@@ -52,6 +52,13 @@ pub struct Ut99Manifest {
     /// those players then get [`Self::stable`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub testing: Option<Build>,
+    /// Microsoft's Visual C++ runtime installer for 64-bit Windows. The 64-bit
+    /// build needs that runtime and the patch archive does not ship it, so it
+    /// is run when the 64-bit build is installed and the runtime is missing.
+    /// The URL is **untrusted** like every other; the digest is what counts.
+    /// `None` when none is published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vc_redist_amd64: Option<Artifact>,
 }
 
 /// The unpatched game image (the GOTY CD image OldUnreal's own installers use).
@@ -231,6 +238,9 @@ impl Ut99Manifest {
                     require_https(&format!("{name}.{arch}"), &artifact.url)?;
                 }
             }
+        }
+        if let Some(redist) = &self.vc_redist_amd64 {
+            require_https("vc_redist_amd64", &redist.url)?;
         }
         Ok(())
     }
