@@ -15,6 +15,10 @@
 pub mod ini;
 #[cfg(feature = "ut99")]
 pub mod iso;
+pub mod record;
+#[cfg(feature = "ut99")]
+pub mod stage;
 pub mod state;
+pub mod switch;
 
 pub use self::state::{InstalledBuild, Ut99State};
