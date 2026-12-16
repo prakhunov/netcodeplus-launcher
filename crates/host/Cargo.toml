@@ -60,3 +60,7 @@ windows-sys = { workspace = true }
 
 [dev-dependencies]
 ncp-manifest = { path = "../manifest" }
+
+[[example]]
+name = "ut99_install"
+required-features = ["ut99"]

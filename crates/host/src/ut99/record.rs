@@ -1,0 +1,125 @@
+//! The record a built game tree carries about itself.
+//!
+//! Every tree the launcher builds has a [`RECORD_FILE`] at its root naming the
+//! patch build it was made from and every file the launcher put there. That
+//! list is what tells the launcher's files from the player's: when a tree is
+//! replaced by a newer build, anything in the old tree that is not on its list
+//! (settings, downloaded maps, the player's own mods) is the player's and is
+//! carried over, and everything on it is dropped with the old build.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::Path;
+
+use ncp_manifest::ut99::Arch;
+use ncp_manifest::Sha256Digest;
+use serde::{Deserialize, Serialize};
+
+use crate::fs_util::annotate;
+
+/// Name of the record file at the root of a built tree.
+pub const RECORD_FILE: &str = "launcher-build.json";
+
+/// What the launcher knows about a tree it built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildRecord {
+    /// OldUnreal's release tag of the patch (e.g. `"v469f-rc7"`).
+    pub tag: String,
+    /// Architecture of the patch archive.
+    pub arch: Arch,
+    /// SHA-256 of the patch archive.
+    pub sha256: Sha256Digest,
+    /// Every file the launcher wrote into the tree, as a path relative to the
+    /// tree's root with `/` separators (`System/Core.dll`). Sorted, so the
+    /// file is stable from one build to the next. [`RECORD_FILE`] itself is
+    /// not listed.
+    pub files: BTreeSet<String>,
+}
+
+impl BuildRecord {
+    /// Whether the launcher wrote the file at `relative` (a `/`-separated
+    /// path from the tree's root). Compared without regard to ASCII case,
+    /// because the game's file names are case-insensitive on Windows and a
+    /// patch may respell one.
+    #[must_use]
+    pub fn owns(&self, relative: &str) -> bool {
+        self.files.iter().any(|f| f.eq_ignore_ascii_case(relative))
+    }
+
+    /// Read the record of the tree at `tree`.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error reading the file (kind [`io::ErrorKind::NotFound`] when
+    /// the tree has no record, which means the launcher did not build it), or
+    /// [`io::ErrorKind::InvalidData`] when it is not a valid record.
+    pub fn load(tree: &Path) -> io::Result<Self> {
+        let path = tree.join(RECORD_FILE);
+        let bytes = std::fs::read(&path).map_err(|e| annotate(e, "read build record", &path))?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            annotate(
+                io::Error::new(io::ErrorKind::InvalidData, e),
+                "parse build record",
+                &path,
+            )
+        })
+    }
+
+    /// Write the record into the tree at `tree`. Called last when a tree is
+    /// built, so a tree with a record is a complete one.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error writing the file, annotated with its path.
+    pub fn save(&self, tree: &Path) -> io::Result<()> {
+        let path = tree.join(RECORD_FILE);
+        let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        std::fs::write(&path, json).map_err(|e| annotate(e, "write build record", &path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> BuildRecord {
+        BuildRecord {
+            tag: "v469f-rc7".to_string(),
+            arch: Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([3; 32]),
+            files: ["System/Core.dll", "Maps/CTF-Face.unr"]
+                .map(String::from)
+                .into(),
+        }
+    }
+
+    #[test]
+    fn saved_record_loads_back_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        record().save(dir.path()).unwrap();
+        assert_eq!(BuildRecord::load(dir.path()).unwrap(), record());
+    }
+
+    #[test]
+    fn ownership_ignores_ascii_case_but_not_path() {
+        let record = record();
+        assert!(record.owns("system/core.dll"));
+        assert!(!record.owns("System/User.ini"));
+        assert!(!record.owns("Core.dll"));
+    }
+
+    #[test]
+    fn tree_without_a_record_reports_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = BuildRecord::load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn corrupt_record_is_invalid_data() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(RECORD_FILE), b"{").unwrap();
+        let err = BuildRecord::load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}
