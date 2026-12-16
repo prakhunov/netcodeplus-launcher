@@ -42,11 +42,14 @@ pub struct Ut99Manifest {
     pub min_launcher_version: Version,
     /// The unpatched game image every install starts from.
     pub base_game: BaseGame,
-    /// The newest final OldUnreal release the community's servers accept.
+    /// The build the community approves for everyone: the default. It is the
+    /// community's choice among the releases its servers accept, and may be a
+    /// release candidate (the field name is about the channel, not about
+    /// OldUnreal calling the release final).
     pub stable: Build,
-    /// The newest release candidate the community's servers accept, offered to
-    /// players who ticked the testing box. `None` when no candidate is
-    /// approved; those players then get [`Self::stable`].
+    /// A newer build being tried before it is approved for everyone, offered
+    /// to players who ticked the testing box. `None` when there is none;
+    /// those players then get [`Self::stable`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub testing: Option<Build>,
 }
