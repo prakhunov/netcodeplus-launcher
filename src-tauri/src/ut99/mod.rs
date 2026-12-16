@@ -209,6 +209,12 @@ pub struct Ut99ManifestStatus {
     pub selected: Option<Ut99SelectedBuild>,
     /// `true` when the installed build already is the selected one.
     pub up_to_date: bool,
+    /// `true` only when the selected build is a later OldUnreal release than
+    /// the installed one, judged by their tags. The tab says "update" for
+    /// that and nothing else: a move to an older release, to the other
+    /// architecture, to a re-issued archive of the same release, or to a tag
+    /// this launcher cannot read is a plain "switch", whatever caused it.
+    pub newer: bool,
 }
 
 /// Build the UI summary from a verified manifest and the UT99 state.
@@ -222,6 +228,15 @@ fn status(manifest: &Ut99Manifest, state: &Ut99State, machine_64bit: bool) -> Ut
         (Some(sel), Some(installed)) => installed.sha256 == sel.artifact.sha256,
         _ => false,
     };
+    let newer = match (selected, &state.installed_build) {
+        (Some(sel), Some(installed)) => {
+            matches!(
+                (release_rank(&sel.build.tag), release_rank(&installed.tag)),
+                (Some(new), Some(old)) if new > old
+            )
+        }
+        _ => false,
+    };
     Ut99ManifestStatus {
         sequence: manifest.sequence,
         expires_at: manifest.expires_at.to_rfc3339(),
@@ -233,7 +248,26 @@ fn status(manifest: &Ut99Manifest, state: &Ut99State, machine_64bit: bool) -> Ut
             size_bytes: sel.artifact.size_bytes,
         }),
         up_to_date,
+        newer,
     }
+}
+
+/// Where an OldUnreal release tag sits in release order: `v469e` before
+/// `v469f-rc7` before `v469f-rc8` before `v469f`. `None` for a tag of any
+/// other shape, which is then never called newer or older than anything.
+fn release_rank(tag: &str) -> Option<(u32, char, u32)> {
+    let rest = tag.strip_prefix('v')?;
+    let (release, candidate) = match rest.split_once("-rc") {
+        Some((release, n)) => (release, n.parse::<u32>().ok()?),
+        // A final release comes after every candidate for it.
+        None => (rest, u32::MAX),
+    };
+    let letter = release
+        .chars()
+        .next_back()
+        .filter(char::is_ascii_lowercase)?;
+    let number = release[..release.len() - 1].parse::<u32>().ok()?;
+    Some((number, letter, candidate))
 }
 
 /// Whether this machine can run the 64-bit game build. The one answer both
@@ -400,6 +434,59 @@ mod tests {
         state.prefer_32bit = false;
         state.testing_channel = false;
         assert!(!status(&m, &state, true).up_to_date);
+    }
+
+    #[test]
+    fn release_order_follows_oldunreal_tags() {
+        let rank = |t| release_rank(t).unwrap();
+        assert!(rank("v469e") < rank("v469f-rc7"));
+        assert!(rank("v469f-rc7") < rank("v469f-rc8"));
+        assert!(rank("v469f-rc8") < rank("v469f-rc10"));
+        assert!(rank("v469f-rc10") < rank("v469f"));
+        assert!(rank("v469f") < rank("v470a-rc1"));
+        for odd in [
+            "",
+            "469f",
+            "v469",
+            "vf",
+            "v469f-rc",
+            "v469f-rcx",
+            "v469F",
+            "latest",
+        ] {
+            assert_eq!(release_rank(odd), None, "{odd}");
+        }
+    }
+
+    /// "Update" is said only for a later release. The cause is never guessed.
+    /// Only the tags are judged here; whether a change is due at all is the
+    /// digest's business (`up_to_date`).
+    #[test]
+    fn newer_only_for_a_later_release() {
+        let m = manifest();
+        let on = |tag: &str, arch, testing| {
+            let mut build = installed(&m, "v469f-rc7", Arch::WindowsAmd64);
+            build.tag = tag.to_owned();
+            build.arch = arch;
+            let state = Ut99State {
+                testing_channel: testing,
+                installed_build: Some(build),
+                ..Ut99State::default()
+            };
+            status(&m, &state, true)
+        };
+        // Installed 469e, testing selects RC7.
+        assert!(on("v469e", Arch::WindowsX86, true).newer);
+        // The community rolled back: installed RC8, the manifest offers RC7.
+        assert!(!on("v469f-rc8", Arch::WindowsAmd64, true).newer);
+        // Unticking the testing box selects the older 469e.
+        assert!(!on("v469f-rc7", Arch::WindowsAmd64, false).newer);
+        // Same release: the other architecture, or a re-issued archive.
+        assert!(!on("v469f-rc7", Arch::WindowsX86, true).newer);
+        // A tag this launcher cannot read.
+        assert!(!on("nightly", Arch::WindowsAmd64, true).newer);
+        // Nothing installed.
+        assert!(!status(&m, &Ut99State::default(), true).newer);
     }
 
     // ---------- applying a fetched manifest to the state file ----------
