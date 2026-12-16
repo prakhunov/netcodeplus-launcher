@@ -781,7 +781,7 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     let installed = installed_from(&record);
     update_ut99(&state_file, |s| {
         s.install_path = Some(root.clone());
-        s.installed_build = Some(installed);
+        s.record_install(installed);
     })?;
     prune_downloads(&root, &downloads, patch_name);
     current_status(&state_file, None)
@@ -809,7 +809,7 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     revert(&root).map_err(|e| e.to_string())?;
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     let installed = installed_from(&record);
-    update_ut99(&path, |s| s.installed_build = Some(installed))?;
+    update_ut99(&path, |s| s.record_revert(installed))?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)
@@ -826,6 +826,7 @@ pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
         .ok_or("UT99 isn't installed")?;
     recover(&root).map_err(|e| e.to_string())?;
     discard_old(&root).map_err(|e| e.to_string())?;
+    update_ut99(&path, |s| s.previous_options = None)?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)

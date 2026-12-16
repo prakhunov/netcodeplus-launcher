@@ -24,6 +24,15 @@ pub struct InstalledBuild {
     pub sha256: Sha256Digest,
 }
 
+/// The two boxes as they stood when a build was installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildOptions {
+    /// [`Ut99State::testing_channel`] at that time.
+    pub testing_channel: bool,
+    /// [`Ut99State::prefer_32bit`] at that time.
+    pub prefer_32bit: bool,
+}
+
 /// What the UT99 tab remembers between runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ut99State {
@@ -47,6 +56,17 @@ pub struct Ut99State {
     #[serde(default)]
     pub installed_build: Option<InstalledBuild>,
 
+    /// The boxes as they stood when [`Self::installed_build`] was installed.
+    /// `None` for an install made before this was recorded.
+    #[serde(default)]
+    pub installed_options: Option<BuildOptions>,
+
+    /// The same for the build kept from before the last change. Going back to
+    /// that build puts the boxes back with it; otherwise they would still
+    /// select the build just left, and the tab would offer it again.
+    #[serde(default)]
+    pub previous_options: Option<BuildOptions>,
+
     /// Replay floor of the UT99 manifest: the highest sequence accepted from
     /// it. Kept apart from [`crate::LauncherState::highest_manifest_sequence`]
     /// because the two manifests are published independently, each with its
@@ -56,6 +76,30 @@ pub struct Ut99State {
 }
 
 impl Ut99State {
+    /// Record that `build` was just switched in under the current boxes. The
+    /// build it replaced becomes the previous one.
+    pub fn record_install(&mut self, build: InstalledBuild) {
+        self.previous_options = self.installed_options.take();
+        self.installed_options = Some(BuildOptions {
+            testing_channel: self.testing_channel,
+            prefer_32bit: self.prefer_32bit,
+        });
+        self.installed_build = Some(build);
+    }
+
+    /// Record that the player went back to `build`, the previous one. The
+    /// boxes go back to what they were for it, when that is known.
+    pub fn record_revert(&mut self, build: InstalledBuild) {
+        let left = self.installed_options.take();
+        if let Some(options) = self.previous_options.take() {
+            self.testing_channel = options.testing_channel;
+            self.prefer_32bit = options.prefer_32bit;
+            self.installed_options = Some(options);
+        }
+        self.previous_options = left;
+        self.installed_build = Some(build);
+    }
+
     /// Advance the UT99 manifest replay floor to `sequence` when it exceeds
     /// the highest previously accepted, returning `true` if the floor moved.
     /// Same contract as [`crate::LauncherState::record_manifest_sequence`].
@@ -78,7 +122,47 @@ impl Ut99State {
 
 #[cfg(test)]
 mod tests {
+    use super::{InstalledBuild, Ut99State};
     use crate::LauncherState;
+    use ncp_manifest::ut99::Arch;
+    use ncp_manifest::Sha256Digest;
+
+    fn build(arch: Arch) -> InstalledBuild {
+        InstalledBuild {
+            tag: "v469f-rc7".to_owned(),
+            arch,
+            sha256: Sha256Digest::from_bytes([arch as u8; 32]),
+        }
+    }
+
+    /// Banko 2026-12-16: ticked the 32-bit box, switched, went back. The box
+    /// stayed ticked and the tab offered the 32-bit build again.
+    #[test]
+    fn going_back_puts_the_boxes_back_too() {
+        let mut s = Ut99State::default();
+        s.record_install(build(Arch::WindowsAmd64));
+        s.prefer_32bit = true;
+        s.record_install(build(Arch::WindowsX86));
+
+        s.record_revert(build(Arch::WindowsAmd64));
+        assert!(!s.prefer_32bit);
+        assert_eq!(s.installed_build, Some(build(Arch::WindowsAmd64)));
+        // The build just left is now the previous one, with its boxes.
+        assert!(s.previous_options.is_some_and(|o| o.prefer_32bit));
+    }
+
+    #[test]
+    fn going_back_leaves_the_boxes_alone_when_the_old_ones_are_unknown() {
+        // An install made before the boxes were recorded per build.
+        let mut s = Ut99State {
+            installed_build: Some(build(Arch::WindowsAmd64)),
+            ..Ut99State::default()
+        };
+        s.testing_channel = true;
+        s.record_install(build(Arch::WindowsX86));
+        s.record_revert(build(Arch::WindowsAmd64));
+        assert!(s.testing_channel);
+    }
 
     #[test]
     fn replay_floor_is_separate_from_the_ut4_manifest() {
