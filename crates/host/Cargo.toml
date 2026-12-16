@@ -36,6 +36,9 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 # step re-verifies integrity itself (closes the verify→install TOCTOU) rather
 # than trusting bytes the unelevated parent verified.
 sha2 = { workspace = true }
+# Directory tree of the UT99 GOTY CD image (`ut99::iso`). Only the parsing;
+# name checks, extent bounds and the file copy stay in our code.
+hadris-iso = { workspace = true }
 
 # .lnk parsing is only used on Windows (desktop-shortcut detection);
 # other targets fall back to directory probing + the folder picker.
