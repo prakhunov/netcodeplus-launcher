@@ -796,7 +796,7 @@ fn image_left_reset(download: &Download) {
 /// Go back to the build kept from before the last update.
 #[tauri::command]
 pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
-    let _slot = InstallSlot::claim()?;
+    let slot = InstallSlot::claim()?;
     let path = state_path(&app)?;
     let root = read_state(&path)?
         .ut99
@@ -810,13 +810,15 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     let installed = installed_from(&record);
     update_ut99(&path, |s| s.installed_build = Some(installed))?;
+    // Released first: the status reports a held slot as "busy".
+    drop(slot);
     current_status(&path, None)
 }
 
 /// Delete the build kept from before the last update, to free its disk space.
 #[tauri::command]
 pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
-    let _slot = InstallSlot::claim()?;
+    let slot = InstallSlot::claim()?;
     let path = state_path(&app)?;
     let root = read_state(&path)?
         .ut99
@@ -824,6 +826,8 @@ pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
         .ok_or("UT99 isn't installed")?;
     recover(&root).map_err(|e| e.to_string())?;
     discard_old(&root).map_err(|e| e.to_string())?;
+    // Released first: the status reports a held slot as "busy".
+    drop(slot);
     current_status(&path, None)
 }
 
