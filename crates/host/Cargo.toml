@@ -11,6 +11,12 @@ description = "Host-system I/O for the NetcodePlus launcher: persistent state fi
 [lints]
 workspace = true
 
+[features]
+# Unreal Tournament (1999) install support. Off by default: it is the only
+# part of this crate that needs the CD image reader, so a build without the
+# UT99 tab does not carry that dependency tree.
+ut99 = ["dep:hadris-iso"]
+
 [dependencies]
 ncp-planner = { path = "../planner" }
 ncp-manifest = { path = "../manifest" }
@@ -38,7 +44,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 sha2 = { workspace = true }
 # Directory tree of the UT99 GOTY CD image (`ut99::iso`). Only the parsing;
 # name checks, extent bounds and the file copy stay in our code.
-hadris-iso = { workspace = true }
+hadris-iso = { workspace = true, optional = true }
 
 # .lnk parsing is only used on Windows (desktop-shortcut detection);
 # other targets fall back to directory probing + the folder picker.
