@@ -20,6 +20,12 @@ workspace = true
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# The UT99 tab is built only with this feature, so a release can be cut without
+# it until it is ready. Off by default; forwards to the host crate's UT99
+# install support.
+ut99 = ["ncp-host/ut99"]
+
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-opener = "2"
