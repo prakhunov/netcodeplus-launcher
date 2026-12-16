@@ -170,25 +170,38 @@ function keepRecovered(s: Ut99Status): void {
   if (s.recovered) ut99.recovered = s.recovered;
 }
 
+// Counts refreshes, so one that was overtaken by a newer one drops its
+// answers instead of drawing them over the newer ones.
+let ut99Refresh = 0;
+
 async function refreshUt99(): Promise<void> {
+  const mine = ++ut99Refresh;
+  // The last manifest answer was worked out against the install as it was
+  // then. After an install, a go-back or an option change it is wrong
+  // ("Update available" for the build just installed), so it is never shown
+  // while a new one loads.
+  ut99.manifest = null;
+  ut99.manifestError = null;
+  ut99.manifestLoading = true;
   try {
-    keepRecovered(await invoke<Ut99Status>("ut99_status"));
+    const s = await invoke<Ut99Status>("ut99_status");
+    if (mine !== ut99Refresh) return;
+    keepRecovered(s);
   } catch (err) {
+    if (mine !== ut99Refresh) return;
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;
   }
-  // The last answer was worked out against the install as it was then. After
-  // an install, a go-back or an option change it is wrong ("Update available"
-  // for the build just installed), so it is never shown while a new one loads.
-  ut99.manifest = null;
-  ut99.manifestLoading = true;
   drawUt99();
+  let manifest: Ut99ManifestStatus | null = null;
+  let error: string | null = null;
   try {
-    ut99.manifest = await invoke<Ut99ManifestStatus>("ut99_manifest_status");
-    ut99.manifestError = null;
+    manifest = await invoke<Ut99ManifestStatus>("ut99_manifest_status");
   } catch (err) {
-    ut99.manifest = null;
-    ut99.manifestError = String(err);
+    error = String(err);
   }
+  if (mine !== ut99Refresh) return;
+  ut99.manifest = manifest;
+  ut99.manifestError = error;
   ut99.manifestLoading = false;
   drawUt99();
 }
