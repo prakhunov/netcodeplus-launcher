@@ -22,9 +22,14 @@
 //! independent of the UT4 manifest — its own URLs, key and replay floor — so a
 //! failure of one never affects the other.
 
+use std::path::Path;
+use std::sync::{Mutex, PoisonError};
+
+use chrono::{DateTime, Utc};
 use minisign_verify::PublicKey;
 use ncp_host::{LauncherState, Ut99State};
 use ncp_manifest::ut99::{Arch, Ut99Manifest};
+use semver::Version;
 use serde::Serialize;
 use tauri::AppHandle;
 
@@ -50,20 +55,23 @@ pub fn public_key() -> PublicKey {
         .expect("compiled-in UT99 public key must be valid base64 minisign key")
 }
 
+/// Serialises the UT99 module's read-modify-write of the launcher state file,
+/// so two overlapping UT99 manifest checks apply one after the other.
+///
+/// Only UT99 code takes it. The UT4 commands write the same file without it;
+/// against them the protection is that [`apply_manifest`] re-reads the file
+/// and writes it back straight away, with no await in between.
+static STATE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Fetch the UT99 manifest + signature, verify against the UT99 key, and
 /// advance the persisted UT99 replay floor.
 ///
 /// Returns the verified [`Ut99Manifest`] together with the persisted
 /// [`LauncherState`] (already reflecting the advanced floor). The state file is
-/// written only when the floor actually moved.
+/// written only when the floor actually moved. No state is held across the
+/// fetches; see [`apply_manifest`].
 pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, LauncherState), String> {
-    // Load persisted state for the replay floor. A missing state file is a
-    // legitimate first run (floor 0).
     let path = state_path(app)?;
-    let mut state = ncp_host::state::read(&path)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    let min_sequence = state.ut99.highest_manifest_sequence;
 
     // Fetch the manifest JSON and its detached signature. Both are small (the
     // SLH-DSA signature is about 10.6 KB, far under the 4 MiB cap); the bounded
@@ -81,18 +89,58 @@ pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, Launc
     .await
     .map_err(|e| e.to_string())?;
 
-    // Verify signature-first, then all invariants, against the UT99 key.
-    // `min_sequence` arms the replay/downgrade defense; the current launcher
-    // version arms the min-launcher gate.
-    let current_version = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+    // The current launcher version arms the min-launcher gate.
+    let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
         .map_err(|e| format!("launcher version is not valid semver: {e}"))?;
-    let manifest = Ut99Manifest::load_and_verify(
+    apply_manifest(
+        &path,
         json.as_bytes(),
         &sig,
         &public_key(),
-        chrono::Utc::now(),
+        Utc::now(),
         &current_version,
-        min_sequence,
+    )
+}
+
+/// Verify fetched UT99 manifest bytes against the replay floor in the state
+/// file at `path`, and advance that floor.
+///
+/// The state is read here, after the fetch, not before it. A copy read before
+/// the fetch would be written back over anything another command saved while
+/// the fetch ran, and a slow check finishing after a faster, newer one would
+/// lower the floor again. Reading the file, verifying against the floor just
+/// read and writing it back happen under [`STATE_LOCK`] with no await in
+/// between, and only the UT99 floor changes.
+///
+/// A manifest older than the floor is rejected with the manifest crate's
+/// `SequenceTooOld` error and nothing is written. One equal to the floor is
+/// accepted without a write.
+fn apply_manifest(
+    path: &Path,
+    json: &[u8],
+    sig: &str,
+    public_key: &PublicKey,
+    now: DateTime<Utc>,
+    launcher_version: &Version,
+) -> Result<(Ut99Manifest, LauncherState), String> {
+    // The lock guards no data, so a panic while it was held left nothing
+    // half-updated; the state file itself is replaced atomically.
+    let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // A missing state file is a legitimate first run (floor 0).
+    let mut state = ncp_host::state::read(path)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+
+    // Verify signature-first, then all invariants, against the UT99 key. The
+    // floor just read arms the replay/downgrade defense.
+    let manifest = Ut99Manifest::load_and_verify(
+        json,
+        sig,
+        public_key,
+        now,
+        launcher_version,
+        state.ut99.highest_manifest_sequence,
     )
     .map_err(|e| e.to_string())?;
 
@@ -100,7 +148,7 @@ pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, Launc
     // persist, so a later run rejects any lower-sequence replay. Persist only
     // when the floor actually moved — an idempotent re-fetch needs no write.
     if state.ut99.record_manifest_sequence(manifest.sequence) {
-        ncp_host::state::write(&path, &state).map_err(|e| e.to_string())?;
+        ncp_host::state::write(path, &state).map_err(|e| e.to_string())?;
     }
 
     Ok((manifest, state))
@@ -178,8 +226,12 @@ pub async fn ut99_manifest_status(app: AppHandle) -> Result<Ut99ManifestStatus, 
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::io::Cursor;
+
+    use minisign::{sign, KeyPair, PublicKeyBox, SignatureBox};
     use ncp_host::InstalledBuild;
+
+    use super::*;
 
     /// The compiled-in key must parse as a minisign public key, so a bad edit
     /// to the constant fails CI rather than the field.
@@ -315,5 +367,125 @@ mod tests {
         state.prefer_32bit = false;
         state.testing_channel = false;
         assert!(!status(&m, &state, true).up_to_date);
+    }
+
+    // ---------- applying a fetched manifest to the state file ----------
+
+    /// A throwaway signing key, made the way the manifest crate's tests make
+    /// theirs (Ed25519; the verifier also takes the SLH-DSA of the real key).
+    struct TestKeys {
+        keypair: KeyPair,
+        public: PublicKey,
+    }
+
+    fn fresh_keys() -> TestKeys {
+        let keypair = KeyPair::generate_unencrypted_keypair().expect("keypair generation");
+        let pk_box: PublicKeyBox = keypair.pk.to_box().expect("pk to box");
+        let public = PublicKey::decode(&pk_box.to_string()).expect("pubkey round trip");
+        TestKeys { keypair, public }
+    }
+
+    /// The test manifest at `sequence`, serialised and signed: what a fetch
+    /// returns.
+    fn fetched(keys: &TestKeys, sequence: u64) -> (Vec<u8>, String) {
+        let mut m = manifest();
+        m.sequence = sequence;
+        let json = serde_json::to_vec(&m).unwrap();
+        let sig: SignatureBox = sign(None, &keys.keypair.sk, Cursor::new(&json), None, None)
+            .expect("signing should not fail");
+        (json, sig.into_string())
+    }
+
+    fn apply(
+        path: &Path,
+        keys: &TestKeys,
+        (json, sig): &(Vec<u8>, String),
+    ) -> Result<(Ut99Manifest, LauncherState), String> {
+        // Inside the test manifest's validity window.
+        let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
+        apply_manifest(path, json, sig, &keys.public, now, &Version::new(1, 0, 0))
+    }
+
+    fn on_disk(path: &Path) -> LauncherState {
+        ncp_host::state::read(path)
+            .unwrap()
+            .expect("state file exists")
+    }
+
+    /// Two checks overlap and the newer one finishes first: the older one is
+    /// rejected instead of writing its lower floor back.
+    #[test]
+    fn an_older_check_finishing_last_does_not_lower_the_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let keys = fresh_keys();
+        // Both fetched before either is applied.
+        let (five, six) = (fetched(&keys, 5), fetched(&keys, 6));
+
+        let (_, state) = apply(&path, &keys, &six).unwrap();
+        assert_eq!(state.ut99.highest_manifest_sequence, 6);
+        let err = apply(&path, &keys, &five).unwrap_err();
+        let too_old = ncp_manifest::Error::SequenceTooOld { got: 5, minimum: 6 };
+        assert_eq!(err, too_old.to_string());
+        assert_eq!(on_disk(&path).ut99.highest_manifest_sequence, 6);
+    }
+
+    /// What other commands save while the fetch runs survives the apply; only
+    /// the UT99 floor changes.
+    #[test]
+    fn a_change_saved_during_the_fetch_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let keys = fresh_keys();
+        let mut before = LauncherState::default();
+        before.ut99.highest_manifest_sequence = 3;
+        ncp_host::state::write(&path, &before).unwrap();
+
+        // The fetch starts; meanwhile the player turns on the testing box and a
+        // UT4 check advances the UT4 floor.
+        let seven = fetched(&keys, 7);
+        let mut during = on_disk(&path);
+        during.ut99.testing_channel = true;
+        during.highest_manifest_sequence = 40;
+        ncp_host::state::write(&path, &during).unwrap();
+
+        // Then the fetch completes.
+        let (_, returned) = apply(&path, &keys, &seven).unwrap();
+        let mut expected = during;
+        expected.ut99.highest_manifest_sequence = 7;
+        assert_eq!(on_disk(&path), expected);
+        assert_eq!(returned, expected);
+    }
+
+    /// Re-fetching the manifest already accepted is fine and writes nothing.
+    #[test]
+    fn an_equal_sequence_is_accepted_without_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let keys = fresh_keys();
+        // Compact JSON, unlike the launcher's pretty-printed writes, so any
+        // rewrite would change the bytes.
+        let before = br#"{"ut99":{"highest_manifest_sequence":7}}"#;
+        std::fs::write(&path, before).unwrap();
+
+        let (m, state) = apply(&path, &keys, &fetched(&keys, 7)).unwrap();
+        assert_eq!(m.sequence, 7);
+        assert_eq!(state.ut99.highest_manifest_sequence, 7);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// The first check on a fresh machine creates the state file, and its
+    /// directory, with the floor set.
+    #[test]
+    fn a_first_run_creates_the_state_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-data").join("state.json");
+        let keys = fresh_keys();
+
+        let (_, returned) = apply(&path, &keys, &fetched(&keys, 3)).unwrap();
+        let mut expected = LauncherState::default();
+        expected.ut99.highest_manifest_sequence = 3;
+        assert_eq!(on_disk(&path), expected);
+        assert_eq!(returned, expected);
     }
 }

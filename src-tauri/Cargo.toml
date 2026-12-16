@@ -79,6 +79,12 @@ minisign-verify = { workspace = true }
 chrono = { workspace = true }
 semver = { workspace = true }
 
+# Test-only: sign throwaway UT99 manifests and give them a scratch state file
+# (src/ut99.rs tests). Versions come from the workspace table.
+[dev-dependencies]
+minisign = { workspace = true }
+tempfile = { workspace = true }
+
 # WebView2-runtime pre-flight (src/webview2.rs): a Tauri app's UI is rendered by
 # the Edge WebView2 runtime; debloated Windows images strip it, which makes the
 # launcher exit silently. We detect it via the registry and surface a native
