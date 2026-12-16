@@ -209,7 +209,7 @@ async function refreshUt99(): Promise<void> {
 
 // What the manifest offers, as one line ("v469e, 64-bit, 21.3 MB download").
 function selectedLine(): string {
-  if (ut99.manifestLoading && !ut99.manifest) return `<span class="src">Checking for the latest build…</span>`;
+  if (ut99.manifestLoading && !ut99.manifest) return `<span class="ut99-checking">Checking for the latest build…</span>`;
   if (ut99.manifestError !== null)
     return `<span class="warn">Couldn't check for builds: ${escape(ut99.manifestError)}</span>`;
   const sel = ut99.manifest?.selected;
@@ -294,7 +294,7 @@ function drawUt99(): void {
   if (ut99.manifestError !== null) {
     update = `<div class="warn">Couldn't check for updates: ${escape(ut99.manifestError)}</div>`;
   } else if (ut99.manifestLoading && !m) {
-    update = `<div class="src">Checking for updates…</div>`;
+    update = `<div class="ut99-checking">Checking for updates…</div>`;
   } else if (m && !m.selected) {
     update = `<div class="warn">No build fits this computer right now. Try the other options below.</div>`;
   } else if (m?.selected && !m.up_to_date) {
