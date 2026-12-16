@@ -141,8 +141,6 @@ fn sample_state() -> LauncherState {
                 arch: Arch::WindowsAmd64,
                 sha256: Sha256Digest::from_bytes([7u8; 32]),
             }),
-            installed_options: None,
-            previous_options: None,
             highest_manifest_sequence: 3,
         },
     }

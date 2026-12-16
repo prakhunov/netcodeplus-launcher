@@ -101,7 +101,7 @@ pub use crate::state::{
 };
 pub use crate::stray::{remove_stray, scan_strays, StrayKind, StrayPlugin, StrayRemoveError};
 pub use crate::swap::{apply_binary_swap, swap_paths, SwapError};
-pub use crate::ut99::{InstalledBuild, Ut99State};
+pub use crate::ut99::{BuildOptions, InstalledBuild, Ut99State};
 
 /// (Linux) Apply the default WebKitGTK DMABUF-renderer preference *before* the
 /// webview process forks. WebKitGTK >= 2.42's DMABUF renderer white-screens on some

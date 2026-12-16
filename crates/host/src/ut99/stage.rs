@@ -67,6 +67,7 @@ use zip::CompressionMethod;
 
 use super::iso::{IsoError, IsoImage};
 use super::record::{BuildRecord, RECORD_FILE};
+use super::state::BuildOptions;
 use crate::fs_util::rename_with_retry;
 use crate::zip_safety::{is_safe_entry, joined_is_within};
 
@@ -189,6 +190,8 @@ pub struct PatchArchive<'a> {
     pub arch: Arch,
     /// SHA-256 of the archive.
     pub sha256: Sha256Digest,
+    /// The boxes that selected this archive.
+    pub options: BuildOptions,
 }
 
 /// Runs `UCC.exe` for [`stage`].
@@ -348,6 +351,7 @@ pub fn stage(
         arch: patch.arch,
         sha256: patch.sha256,
         files,
+        options: Some(patch.options),
     };
     record
         .save(dest)
@@ -1058,6 +1062,7 @@ mod tests {
                 tag: "v469f-rc7",
                 arch: Arch::WindowsAmd64,
                 sha256: Sha256Digest::from_bytes([7; 32]),
+                options: BuildOptions::default(),
             }
         }
 
@@ -1485,6 +1490,7 @@ mod tests {
             tag: "v469f-rc7",
             arch: Arch::WindowsAmd64,
             sha256: Sha256Digest::from_bytes([0; 32]),
+            options: BuildOptions::default(),
         };
 
         let started = Instant::now();
