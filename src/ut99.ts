@@ -176,6 +176,10 @@ async function refreshUt99(): Promise<void> {
   } catch (err) {
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;
   }
+  // The last answer was worked out against the install as it was then. After
+  // an install, a go-back or an option change it is wrong ("Update available"
+  // for the build just installed), so it is never shown while a new one loads.
+  ut99.manifest = null;
   ut99.manifestLoading = true;
   drawUt99();
   try {
@@ -239,11 +243,10 @@ function drawUt99(): void {
   }
 
   if (!s.installed) {
-    const folder = s.install_path ?? ut99.pickedPath ?? s.default_install_path;
-    // A recorded root can't be moved from here; only a fresh one can be picked.
-    const change = s.install_path
-      ? ""
-      : ` <button type="button" class="link-btn" data-ut99="pick">Change</button>`;
+    // Until a build is installed, the folder can still be changed: a picked
+    // folder replaces one recorded by an install that never finished.
+    const folder = ut99.pickedPath ?? s.install_path ?? s.default_install_path;
+    const change = ` <button type="button" class="link-btn" data-ut99="pick">Change</button>`;
     const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
     panel.innerHTML = `
       <div class="game-install">
