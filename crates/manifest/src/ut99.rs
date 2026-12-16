@@ -1,0 +1,245 @@
+//! Signed manifest for the Unreal Tournament (1999) tab, published by PG
+//! (PassionateGaming).
+//!
+//! A **separate** manifest from the UT4 [`crate::Manifest`]: it is published at
+//! its own URL, signed with its own key and tracked with its own replay floor,
+//! so neither community's publishing can block or break the other's. It shares
+//! only the verification rules (signature first, then freshness, minimum
+//! launcher and sequence).
+//!
+//! What it describes is small. The base game never changes: one CD image,
+//! downloaded from OldUnreal's own mirrors. On top of it goes one OldUnreal
+//! patch build, chosen by channel ([`Ut99Manifest::stable`] or
+//! [`Ut99Manifest::testing`]) and by architecture ([`Arch`]). The manifest only
+//! *names* the patch archives; they are downloaded from OldUnreal's release
+//! page and checked against the digests signed here.
+
+use chrono::{DateTime, Utc};
+use minisign_verify::PublicKey;
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+use crate::schema::Sha256Digest;
+use crate::{verify_signature, Envelope};
+
+/// Schema version of [`Ut99Manifest`] this crate understands.
+pub const UT99_SCHEMA_VERSION: u32 = 1;
+
+/// Top-level signed UT99 manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ut99Manifest {
+    /// On-wire schema version. Currently fixed at [`UT99_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// When this manifest was generated. Informational only.
+    pub generated_at: DateTime<Utc>,
+    /// A manifest at or past this instant must not be acted upon.
+    pub expires_at: DateTime<Utc>,
+    /// Monotonic publish counter; the replay / downgrade floor is kept per
+    /// manifest source, apart from the UT4 manifest's.
+    pub sequence: u64,
+    /// Oldest launcher that may act on this manifest.
+    pub min_launcher_version: Version,
+    /// The unpatched game image every install starts from.
+    pub base_game: BaseGame,
+    /// The newest final OldUnreal release the community's servers accept.
+    pub stable: Build,
+    /// The newest release candidate the community's servers accept, offered to
+    /// players who ticked the testing box. `None` when no candidate is
+    /// approved; those players then get [`Self::stable`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub testing: Option<Build>,
+}
+
+/// The unpatched game image (the GOTY CD image OldUnreal's own installers use).
+///
+/// It never changes, so only where it can be fetched from does: `urls` are
+/// mirrors of the same bytes, tried in order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseGame {
+    /// HTTPS mirrors of the image, in the order to try them. **Untrusted** —
+    /// integrity comes from [`Self::sha256`].
+    pub urls: Vec<String>,
+    /// SHA-256 digest of the image.
+    pub sha256: Sha256Digest,
+    /// Size of the image in bytes; a download of another length is aborted.
+    pub size_bytes: u64,
+}
+
+/// One OldUnreal patch release, with the archive for each architecture it
+/// ships for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Build {
+    /// OldUnreal's release tag (e.g. `"v469e"`, `"v469f-rc7"`). Identifies the
+    /// build an install is on; compared for equality only.
+    pub tag: String,
+    /// 64-bit Windows archive, when the release has one (469f and later).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_amd64: Option<Artifact>,
+    /// 32-bit Windows archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_x86: Option<Artifact>,
+}
+
+/// One downloadable archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Artifact {
+    /// HTTPS URL to download from. **Untrusted** — integrity comes from
+    /// [`Self::sha256`].
+    pub url: String,
+    /// SHA-256 digest of the archive; a download that does not produce this
+    /// digest is rejected.
+    pub sha256: Sha256Digest,
+    /// Declared size in bytes; a download whose length differs is aborted.
+    pub size_bytes: u64,
+}
+
+/// Architecture of a game build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Arch {
+    /// 64-bit Windows.
+    WindowsAmd64,
+    /// 32-bit Windows.
+    WindowsX86,
+}
+
+/// The build [`Ut99Manifest::select_build`] chose for a player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedBuild<'a> {
+    /// The release it belongs to.
+    pub build: &'a Build,
+    /// Which architecture's archive was chosen.
+    pub arch: Arch,
+    /// The archive to download.
+    pub artifact: &'a Artifact,
+}
+
+impl Build {
+    fn artifact(&self, arch: Arch) -> Option<&Artifact> {
+        match arch {
+            Arch::WindowsAmd64 => self.windows_amd64.as_ref(),
+            Arch::WindowsX86 => self.windows_x86.as_ref(),
+        }
+    }
+}
+
+impl Ut99Manifest {
+    /// Choose the build to install.
+    ///
+    /// `testing` is the player's testing-channel choice; it selects
+    /// [`Self::testing`] when one is published and [`Self::stable`] otherwise.
+    /// `allow_64bit` is `true` when the machine can run 64-bit programs and the
+    /// player has not asked for the 32-bit build: the 64-bit archive is then
+    /// preferred, and the 32-bit one is the fallback when the release has no
+    /// 64-bit archive.
+    ///
+    /// Returns `None` when the release has no archive this machine can run
+    /// (a 64-bit-only release on a machine limited to 32-bit).
+    #[must_use]
+    pub fn select_build(&self, testing: bool, allow_64bit: bool) -> Option<SelectedBuild<'_>> {
+        let build = self
+            .testing
+            .as_ref()
+            .filter(|_| testing)
+            .unwrap_or(&self.stable);
+        let preference: &[Arch] = if allow_64bit {
+            &[Arch::WindowsAmd64, Arch::WindowsX86]
+        } else {
+            &[Arch::WindowsX86]
+        };
+        preference.iter().find_map(|&arch| {
+            build.artifact(arch).map(|artifact| SelectedBuild {
+                build,
+                arch,
+                artifact,
+            })
+        })
+    }
+
+    /// Verify a signed UT99 manifest and return the parsed value.
+    ///
+    /// Same contract and order as [`crate::Manifest::load_and_verify`]: the
+    /// signature is checked over the raw bytes before any JSON parsing, then
+    /// schema version, freshness, minimum launcher and replay sequence.
+    /// `min_sequence` is the highest sequence previously accepted **from this
+    /// manifest source**; pass `0` on first run.
+    ///
+    /// # Errors
+    ///
+    /// Every error of [`crate::Manifest::load_and_verify`] except
+    /// [`Error::UnsafePakFilename`], plus:
+    ///
+    /// - [`Error::InsecureUrl`] if any download URL is not `https://`.
+    /// - [`Error::NoArtifact`] if the base game has no mirror, or a build has
+    ///   no archive for any architecture.
+    pub fn load_and_verify(
+        json_bytes: &[u8],
+        signature_text: &str,
+        public_key: &PublicKey,
+        now: DateTime<Utc>,
+        current_launcher_version: &Version,
+        min_sequence: u64,
+    ) -> Result<Self> {
+        verify_signature(json_bytes, signature_text, public_key)?;
+        let manifest: Self = serde_json::from_slice(json_bytes)?;
+        Envelope {
+            schema_version: manifest.schema_version,
+            supported_schema_version: UT99_SCHEMA_VERSION,
+            expires_at: manifest.expires_at,
+            min_launcher_version: &manifest.min_launcher_version,
+            sequence: manifest.sequence,
+        }
+        .check(now, current_launcher_version, min_sequence)?;
+        manifest.check_downloads()?;
+        Ok(manifest)
+    }
+
+    /// Reject a manifest that names nothing to download, or names a download
+    /// over plain HTTP. Behind the signature, like the pak-filename guard: a
+    /// mistaken signing run must not leave players with an install that cannot
+    /// be built.
+    fn check_downloads(&self) -> Result<()> {
+        if self.base_game.urls.is_empty() {
+            return Err(Error::NoArtifact {
+                what: "base_game".to_string(),
+            });
+        }
+        for url in &self.base_game.urls {
+            require_https("base_game", url)?;
+        }
+        let builds = [
+            ("stable", Some(&self.stable)),
+            ("testing", self.testing.as_ref()),
+        ];
+        for (name, build) in builds {
+            let Some(build) = build else { continue };
+            let artifacts = [
+                ("windows_amd64", build.windows_amd64.as_ref()),
+                ("windows_x86", build.windows_x86.as_ref()),
+            ];
+            if artifacts.iter().all(|(_, artifact)| artifact.is_none()) {
+                return Err(Error::NoArtifact {
+                    what: name.to_string(),
+                });
+            }
+            for (arch, artifact) in artifacts {
+                if let Some(artifact) = artifact {
+                    require_https(&format!("{name}.{arch}"), &artifact.url)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn require_https(what: &str, url: &str) -> Result<()> {
+    if url.starts_with("https://") {
+        Ok(())
+    } else {
+        Err(Error::InsecureUrl {
+            what: what.to_string(),
+            url: url.to_string(),
+        })
+    }
+}
