@@ -1,0 +1,1042 @@
+//! UT99 tab: install, update, revert and launch of the game.
+//!
+//! The launcher owns one install root, laid out by
+//! [`ncp_host::ut99::switch`] (`game`, `game.new`, `game.old`, `kept`), plus a
+//! `downloads` folder of its own:
+//!
+//! - The CD image is downloaded once and kept there, because every build is
+//!   made from it again; before each reuse it is checked against the signed
+//!   size and SHA-256 again, so a file damaged on disk is never staged.
+//! - Patch archives are kept only for the build in use and the one kept to go
+//!   back to; any other is deleted after a successful install.
+//!
+//! An install or update downloads (resumable, cancellable, verified against
+//! the signed manifest like [`crate::installer`]'s downloads), builds the new
+//! tree in `game.new` and only then switches it in. Until that switch the game
+//! in use is not touched, so a cancel or a failure at any earlier point leaves
+//! the player on the build they had. The previous tree is kept until the new
+//! build has started once (see [`ut99_launch`]), so [`ut99_revert`] can go
+//! back to it.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::PoisonError;
+use std::time::Duration;
+
+use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
+use ncp_host::ut99::stage::{stage, PatchArchive, ProcessRunner, StagePhase, UccRunner};
+use ncp_host::ut99::switch::{
+    discard_old, game_dir, kept_dir, old_dir, recover, revert, staging_dir, switch, Operation,
+    Recovery,
+};
+use ncp_host::{InstalledBuild, LauncherState, Ut99State};
+use ncp_manifest::ut99::Arch;
+use ncp_manifest::Sha256Digest;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use super::{fetch_verify, STATE_LOCK};
+use crate::commands::state_path;
+
+/// Set by [`ut99_cancel`], polled by the downloads and between the steps of a
+/// build. One install runs at a time, so a single flag suffices.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Single-flight latch for everything that changes the install root
+/// ([`ut99_install`], [`ut99_revert`], and dropping the previous tree after a
+/// launch). Claimed by compare-exchange; released by [`InstallSlot`]'s `Drop`
+/// on every exit path.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// RAII release for [`ACTIVE`].
+struct InstallSlot;
+
+impl InstallSlot {
+    fn claim() -> Result<Self, String> {
+        if ACTIVE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("a UT99 install or update is already running".into());
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for InstallSlot {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Folder name suggested for a fresh install, beside the UT4 install.
+const ROOT_NAME: &str = "UnrealTournament99";
+
+/// Folder of the install root holding the downloaded image and patches.
+const DOWNLOADS: &str = "downloads";
+
+/// The game program, relative to a built tree. Both architectures put it in
+/// `System` (the 64-bit 469f archive replaces the 32-bit files there, as
+/// [`ncp_host::ut99::stage`] also expects of `System/UCC.exe`).
+const GAME_EXE: &str = "System/UnrealTournament.exe";
+
+/// Free space kept on top of every estimate.
+const HEADROOM: u64 = 512 * 1024 * 1024;
+
+/// How long a freshly started game must keep running (or how soon it must exit
+/// cleanly) before the previous build is dropped.
+const PROVEN_AFTER: Duration = Duration::from_secs(15);
+
+/// The installed build, as the tab shows it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Ut99Installed {
+    /// OldUnreal's release tag.
+    pub tag: String,
+    /// Which architecture's archive it was built from.
+    pub arch: Arch,
+}
+
+/// What the UT99 tab shows about the install. Built without any network.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Ut99Status {
+    /// Root of the install the launcher created, if any.
+    pub install_path: Option<String>,
+    /// Where a fresh install goes unless the player picks another folder.
+    pub default_install_path: String,
+    /// The build in use, if any.
+    pub installed: Option<Ut99Installed>,
+    /// The testing box.
+    pub testing_channel: bool,
+    /// The 32-bit box.
+    pub prefer_32bit: bool,
+    /// An install or update is running.
+    pub busy: bool,
+    /// The previous build is still kept, so [`ut99_revert`] can go back to it.
+    pub can_revert: bool,
+    /// How many of the player's files are set aside in `<root>/kept`.
+    pub kept_files: u64,
+    /// One sentence when this call finished or undid a switch that was
+    /// interrupted.
+    pub recovered: Option<String>,
+}
+
+/// `ut99-progress` event payload.
+#[derive(Clone, Serialize)]
+struct Progress {
+    phase: &'static str,
+    done: u64,
+    total: u64,
+}
+
+fn emit(app: &AppHandle, phase: &'static str, done: u64, total: u64) {
+    let _ = app.emit("ut99-progress", Progress { phase, done, total });
+}
+
+fn stage_phase_name(phase: StagePhase) -> &'static str {
+    match phase {
+        StagePhase::CopyImage => "copy_image",
+        StagePhase::UnpackPatch => "unpack_patch",
+        StagePhase::DecompressMaps => "decompress_maps",
+    }
+}
+
+// ---- pure helpers -----------------------------------------------------------
+
+/// Where a fresh install goes by default: a `UnrealTournament99` folder beside
+/// the UT4 install when one is recorded, otherwise in `base` (the folder UT4's
+/// own installer defaults to the root of).
+fn default_root(ut4_root: Option<&Path>, base: &Path) -> PathBuf {
+    ut4_root
+        .and_then(Path::parent)
+        .unwrap_or(base)
+        .join(ROOT_NAME)
+}
+
+/// The fallback base for [`default_root`]: the system drive on Windows, the
+/// home folder elsewhere.
+fn default_base() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+        PathBuf::from(format!("{drive}\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
+    }
+}
+
+/// Whether `name` is something an earlier, unfinished attempt of a fresh
+/// install leaves in the root (a partial download, a partial build).
+fn is_own_leftover(name: &std::ffi::OsStr) -> bool {
+    let staging = staging_dir(Path::new(""));
+    name == DOWNLOADS || Some(name) == staging.file_name()
+}
+
+/// Refuse a folder a fresh install must not go into: a relative path, a path
+/// inside a UT4 install, a file, or a folder that already holds anything other
+/// than what an earlier unfinished attempt left there.
+fn check_fresh_root(root: &Path) -> Result<(), String> {
+    if !root.is_absolute() {
+        return Err("pick a full folder path for UT99 (like C:\\UnrealTournament99)".into());
+    }
+    if ncp_host::check_install(root, PathBuf::new()).is_some() {
+        return Err(
+            "that folder is inside your UT4 install — pick a separate folder for UT99".into(),
+        );
+    }
+    match std::fs::read_dir(root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if !is_own_leftover(&entry.file_name()) {
+                    return Err(
+                        "that folder isn't empty — pick an empty folder (or a new one) for UT99"
+                            .into(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) if root.is_file() => Err(format!("that path is a file, not a folder ({e})")),
+        Err(e) => Err(format!("can't use that folder: {e}")),
+    }
+}
+
+/// The game program of the tree at `game`, checked against the tree's record so
+/// a tree the launcher did not build is never started.
+fn game_exe(game: &Path, record: &BuildRecord) -> Result<PathBuf, String> {
+    if !record.owns(GAME_EXE) {
+        return Err(format!(
+            "the installed build has no {GAME_EXE} — update or reinstall UT99"
+        ));
+    }
+    Ok(GAME_EXE
+        .split('/')
+        .fold(game.to_path_buf(), |p, c| p.join(c)))
+}
+
+fn arch_label(arch: Arch) -> &'static str {
+    match arch {
+        Arch::WindowsAmd64 => "windows-amd64",
+        Arch::WindowsX86 => "windows-x86",
+    }
+}
+
+/// File name the CD image with digest `sha256` is kept under.
+fn image_file_name(sha256: &Sha256Digest) -> String {
+    format!("UT_GOTY_CD1-{}.iso", &sha256.to_string()[..12])
+}
+
+/// File name the patch archive of a build is kept under.
+fn patch_file_name(tag: &str, arch: Arch, sha256: &Sha256Digest) -> String {
+    let tag: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(
+        "{tag}-{}-{}.zip",
+        arch_label(arch),
+        &sha256.to_string()[..12]
+    )
+}
+
+/// Which files of the downloads folder to delete: every patch archive (or
+/// partial one) not named in `keep`. The CD image is never pruned.
+fn patches_to_prune<'a>(names: impl IntoIterator<Item = &'a str>, keep: &[String]) -> Vec<String> {
+    names
+        .into_iter()
+        .filter(|name| {
+            let base = name.strip_suffix(".part").unwrap_or(name);
+            base.ends_with(".zip") && !keep.iter().any(|k| k == base)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Space a built tree takes: the image's game folders plus the unpacked patch
+/// and the decompressed maps, generously estimated from the download sizes.
+fn tree_estimate(image_size: u64, patch_size: u64) -> u64 {
+    image_size.saturating_add(patch_size.saturating_mul(3))
+}
+
+/// Space still needed before downloading: what is left to download of each
+/// file, the tree to build, and headroom.
+fn space_before_download(image_left: u64, patch_left: u64, tree: u64) -> u64 {
+    image_left
+        .saturating_add(patch_left)
+        .saturating_add(tree)
+        .saturating_add(HEADROOM)
+}
+
+/// Refuse when `free` (when readable) is below `needed`.
+fn check_space(free: Option<u64>, needed: u64, doing: &str) -> Result<(), String> {
+    match free {
+        Some(free) if free < needed => Err(format!(
+            "not enough free space on that drive — {doing} needs ~{:.1} GB, have {:.1} GB. Free up space and try again.",
+            needed as f64 / 1e9,
+            free as f64 / 1e9,
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// One plain sentence for what [`recover`] did, or `None` when it did nothing.
+fn recovery_sentence(recovery: Recovery) -> Option<String> {
+    let text = match recovery {
+        Recovery::Nothing => return None,
+        Recovery::Finished(Operation::Switch) => {
+            "An update that was interrupted has been finished; your files are all in the new build."
+        }
+        Recovery::Finished(Operation::Revert) => {
+            "Going back to the previous build was interrupted and has now been finished."
+        }
+        Recovery::RolledBack(Operation::Switch) => {
+            "An update that was interrupted has been undone; you are on the build you had before."
+        }
+        Recovery::RolledBack(Operation::Revert) => {
+            "Going back to the previous build was interrupted and has been undone; you are still on the newer build."
+        }
+    };
+    Some(text.to_string())
+}
+
+/// The installed build named by `record`.
+fn installed_from(record: &BuildRecord) -> InstalledBuild {
+    InstalledBuild {
+        tag: record.tag.clone(),
+        arch: record.arch,
+        sha256: record.sha256,
+    }
+}
+
+/// Build the tab's status from the UT99 state and what is on disk.
+fn build_status(
+    state: &Ut99State,
+    default_install_path: &Path,
+    busy: bool,
+    can_revert: bool,
+    kept_files: u64,
+    recovered: Option<String>,
+) -> Ut99Status {
+    Ut99Status {
+        install_path: state
+            .install_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        default_install_path: default_install_path.to_string_lossy().into_owned(),
+        installed: state.installed_build.as_ref().map(|b| Ut99Installed {
+            tag: b.tag.clone(),
+            arch: b.arch,
+        }),
+        testing_channel: state.testing_channel,
+        prefer_32bit: state.prefer_32bit,
+        busy,
+        can_revert,
+        kept_files,
+        recovered,
+    }
+}
+
+// ---- state and disk ---------------------------------------------------------
+
+/// Change only the UT99 part of the state file at `path`: lock, re-read, apply
+/// `change`, write, with no await in between (see [`STATE_LOCK`]). Writes only
+/// when something changed.
+fn update_ut99(path: &Path, change: impl FnOnce(&mut Ut99State)) -> Result<LauncherState, String> {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut state = ncp_host::state::read(path)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    let before = state.ut99.clone();
+    change(&mut state.ut99);
+    if state.ut99 != before {
+        ncp_host::state::write(path, &state).map_err(|e| e.to_string())?;
+    }
+    Ok(state)
+}
+
+fn read_state(path: &Path) -> Result<LauncherState, String> {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(ncp_host::state::read(path)
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default())
+}
+
+/// Files under `dir`, recursively; 0 when it does not exist.
+fn count_files(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(t) if t.is_dir() => count_files(&entry.path()),
+            Ok(_) => 1,
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Finish or undo an interrupted switch in `root`, then make the recorded build
+/// match the tree in use. Returns the sentence for the tab.
+fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
+    let recovery = recover(root).map_err(|e| e.to_string())?;
+    let live = BuildRecord::load(&game_dir(root))
+        .ok()
+        .map(|r| installed_from(&r));
+    if live.is_some() {
+        update_ut99(state_file, |s| {
+            if s.install_path.as_deref() == Some(root) {
+                s.installed_build.clone_from(&live);
+            }
+        })?;
+    }
+    Ok(recovery_sentence(recovery))
+}
+
+/// The status for the tab, reading the state file at `state_file`.
+fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99Status, String> {
+    let state = read_state(state_file)?;
+    let default = default_root(state.install_path.as_deref(), &default_base());
+    let root = state.ut99.install_path.as_deref();
+    let can_revert = root.is_some_and(|r| old_dir(r).join(RECORD_FILE).is_file());
+    let kept = root.map_or(0, |r| count_files(&kept_dir(r)));
+    Ok(build_status(
+        &state.ut99,
+        &default,
+        ACTIVE.load(Ordering::Acquire),
+        can_revert,
+        kept,
+        recovered,
+    ))
+}
+
+/// Delete the patch archives in `downloads` that belong to neither `current`
+/// nor the build kept in `<root>/game.old`. Best-effort.
+fn prune_downloads(root: &Path, downloads: &Path, current: String) {
+    let mut keep = vec![current];
+    if let Ok(old) = BuildRecord::load(&old_dir(root)) {
+        keep.push(patch_file_name(&old.tag, old.arch, &old.sha256));
+    }
+    let Ok(entries) = std::fs::read_dir(downloads) else {
+        return;
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    for name in patches_to_prune(names.iter().map(String::as_str), &keep) {
+        let _ = std::fs::remove_file(downloads.join(name));
+    }
+}
+
+/// Runs `UCC.exe` like [`ProcessRunner`] unless [`ut99_cancel`] was called,
+/// so a cancel stops a build at its next map instead of after all of them.
+struct CancellableRunner(ProcessRunner);
+
+impl UccRunner for CancellableRunner {
+    fn run(&mut self, program: &Path, args: &[OsString], cwd: &Path) -> io::Result<()> {
+        if CANCEL.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        self.0.run(program, args, cwd)
+    }
+}
+
+fn download_error(e: ncp_net::NetError) -> String {
+    match e {
+        ncp_net::NetError::Cancelled => "cancelled".to_string(),
+        ncp_net::NetError::Io(io)
+            if io.raw_os_error() == Some(5) || io.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            "couldn't write the download to the UT99 folder — it may be write-protected or blocked by antivirus.".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
+/// One file to have verified in the downloads folder.
+struct Download {
+    sha256: Sha256Digest,
+    size: u64,
+    path: PathBuf,
+    download_phase: &'static str,
+    verify_phase: &'static str,
+}
+
+impl Download {
+    fn part(&self) -> PathBuf {
+        PathBuf::from(format!("{}.part", self.path.to_string_lossy()))
+    }
+
+    /// Whether the kept file is still exactly the signed one. A file that is
+    /// not is deleted.
+    async fn kept_is_good(&self, app: &AppHandle) -> Result<bool, String> {
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return Ok(false);
+        };
+        if meta.len() == self.size {
+            let app_v = app.clone();
+            let phase = self.verify_phase;
+            let digest = ncp_net::hash_file(&self.path, move |d, t| emit(&app_v, phase, d, t))
+                .await
+                .map_err(|e| e.to_string())?;
+            if digest == self.sha256 {
+                return Ok(true);
+            }
+        }
+        std::fs::remove_file(&self.path).map_err(|e| e.to_string())?;
+        Ok(false)
+    }
+
+    /// Bytes still to download.
+    fn left(&self) -> u64 {
+        let have = std::fs::metadata(self.part()).map_or(0, |m| m.len());
+        self.size.saturating_sub(have.min(self.size))
+    }
+
+    /// Download (resuming any partial), verify, and rename into place.
+    async fn fetch(
+        &self,
+        url: &str,
+        app: &AppHandle,
+        client: &ncp_net::Client,
+    ) -> Result<(), String> {
+        let part = self.part();
+        let app_dl = app.clone();
+        let phase = self.download_phase;
+        ncp_net::download_resumable(client, url, self.size, &part, &CANCEL, move |d, t| {
+            emit(&app_dl, phase, d, t);
+        })
+        .await
+        .map_err(download_error)?;
+
+        let app_v = app.clone();
+        let phase = self.verify_phase;
+        let digest = ncp_net::hash_file(&part, move |d, t| emit(&app_v, phase, d, t))
+            .await
+            .map_err(|e| e.to_string())?;
+        if digest != self.sha256 {
+            let _ = std::fs::remove_file(&part);
+            return Err(
+                "the download failed verification (its contents don't match the signed manifest) — it was discarded. Try again."
+                    .into(),
+            );
+        }
+        std::fs::rename(&part, &self.path).map_err(|e| e.to_string())
+    }
+}
+
+// ---- commands ---------------------------------------------------------------
+
+/// The UT99 tab's install status. No network. When an install is recorded and
+/// none is running, first finishes or undoes a switch that was interrupted.
+#[tauri::command]
+pub fn ut99_status(app: AppHandle) -> Result<Ut99Status, String> {
+    let path = state_path(&app)?;
+    let root = read_state(&path)?.ut99.install_path;
+    let recovered = match root {
+        Some(root) if root.is_dir() => match InstallSlot::claim() {
+            Ok(_slot) => recover_and_sync(&path, &root)?,
+            Err(_) => None,
+        },
+        _ => None,
+    };
+    current_status(&path, recovered)
+}
+
+/// Save the testing and 32-bit boxes. Takes effect at the next install or
+/// update.
+#[tauri::command]
+pub fn ut99_set_options(
+    app: AppHandle,
+    testing_channel: bool,
+    prefer_32bit: bool,
+) -> Result<Ut99Status, String> {
+    let path = state_path(&app)?;
+    update_ut99(&path, |s| {
+        s.testing_channel = testing_channel;
+        s.prefer_32bit = prefer_32bit;
+    })?;
+    current_status(&path, None)
+}
+
+/// Cancel a running install or update. Partial downloads are kept so the next
+/// attempt resumes them; the game in use is not changed.
+#[tauri::command]
+pub fn ut99_cancel() {
+    CANCEL.store(true, Ordering::Relaxed);
+}
+
+/// Install UT99, or update the recorded install to the build the manifest
+/// selects for this player.
+///
+/// With no install recorded, `path` is the root to create (empty or not there
+/// yet; `None` takes the default). With one recorded, `path` is ignored.
+/// Emits `ut99-progress` events.
+#[tauri::command]
+pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99Status, String> {
+    let _slot = InstallSlot::claim()?;
+    CANCEL.store(false, Ordering::Relaxed);
+    let state_file = state_path(&app)?;
+    let (manifest, state) = fetch_verify(&app).await?;
+
+    let root = match &state.ut99.install_path {
+        Some(root) => {
+            if crate::commands::is_game_running("UnrealTournament.exe".to_string()) {
+                return Err("Close Unreal Tournament first — updating replaces its files.".into());
+            }
+            root.clone()
+        }
+        None => {
+            let root = path.map_or_else(
+                || default_root(state.install_path.as_deref(), &default_base()),
+                PathBuf::from,
+            );
+            check_fresh_root(&root)?;
+            root
+        }
+    };
+
+    let machine_64bit = cfg!(target_pointer_width = "64");
+    let allow_64bit = machine_64bit && !state.ut99.prefer_32bit;
+    let selected = manifest
+        .select_build(state.ut99.testing_channel, allow_64bit)
+        .ok_or("the current UT99 release has no build this PC can run")?;
+    let tag = selected.build.tag.clone();
+    let arch = selected.arch;
+    let artifact = selected.artifact.clone();
+
+    let downloads = root.join(DOWNLOADS);
+    std::fs::create_dir_all(&downloads)
+        .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+    if !ncp_host::dir_writable(&downloads) {
+        return Err(
+            "can't install there — that's a protected folder. Pick a normal folder you own, not Program Files or a drive root."
+                .into(),
+        );
+    }
+
+    let base = &manifest.base_game;
+    let image = Download {
+        sha256: base.sha256,
+        size: base.size_bytes,
+        path: downloads.join(image_file_name(&base.sha256)),
+        download_phase: "download_image",
+        verify_phase: "verify_image",
+    };
+    let patch_name = patch_file_name(&tag, arch, &artifact.sha256);
+    let patch = Download {
+        sha256: artifact.sha256,
+        size: artifact.size_bytes,
+        path: downloads.join(&patch_name),
+        download_phase: "download_patch",
+        verify_phase: "verify_patch",
+    };
+
+    let image_ok = image.kept_is_good(&app).await?;
+    let patch_ok = patch.kept_is_good(&app).await?;
+    let tree = tree_estimate(image.size, patch.size);
+    check_space(
+        ncp_host::disk::available_space(&downloads),
+        space_before_download(
+            if image_ok { 0 } else { image.left() },
+            if patch_ok { 0 } else { patch.left() },
+            tree,
+        ),
+        "downloading and building UT99",
+    )?;
+
+    let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+    if !image_ok {
+        // Mirrors carry the same bytes; try them in order.
+        let mut last = Err("the manifest names no download for the game image".to_string());
+        for url in &base.urls {
+            last = image.fetch(url, &app, &client).await;
+            if last.is_ok() || CANCEL.load(Ordering::Relaxed) {
+                break;
+            }
+            image_left_reset(&image);
+        }
+        last?;
+    }
+    if !patch_ok {
+        patch.fetch(&artifact.url, &app, &client).await?;
+    }
+    if CANCEL.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+
+    let image_path = image.path.clone();
+    let patch_path = patch.path.clone();
+    let app_bg = app.clone();
+    let root_bg = root.clone();
+    let handle = tauri::async_runtime::spawn_blocking(move || -> Result<BuildRecord, String> {
+        let root = root_bg;
+        recover(&root).map_err(|e| e.to_string())?;
+        let staging = staging_dir(&root);
+        if staging.exists() {
+            std::fs::remove_dir_all(&staging)
+                .map_err(|e| format!("couldn't clear the previous unfinished build: {e}"))?;
+        }
+        check_space(
+            ncp_host::disk::available_space(&root),
+            tree.saturating_add(HEADROOM),
+            "building UT99",
+        )?;
+        let mut runner = CancellableRunner(ProcessRunner::new());
+        let staged = stage(
+            &image_path,
+            &PatchArchive {
+                path: &patch_path,
+                tag: &tag,
+                arch,
+                sha256: artifact.sha256,
+            },
+            &staging,
+            &mut runner,
+            |phase, done, total| emit(&app_bg, stage_phase_name(phase), done, total),
+        );
+        // A cancelled build is left in `game.new`; the next attempt clears it.
+        if CANCEL.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let record = staged.map_err(|e| format!("couldn't build the game: {e}"))?;
+        emit(&app_bg, "switch", 0, 1);
+        switch(&root).map_err(|e| e.to_string())?;
+        emit(&app_bg, "switch", 1, 1);
+        Ok(record)
+    });
+    let record = match handle.await {
+        Ok(res) => res?,
+        Err(e) => return Err(format!("the install step failed to run: {e}")),
+    };
+
+    let installed = installed_from(&record);
+    update_ut99(&state_file, |s| {
+        s.install_path = Some(root.clone());
+        s.installed_build = Some(installed);
+    })?;
+    prune_downloads(&root, &downloads, patch_name);
+    current_status(&state_file, None)
+}
+
+/// A mirror that failed part-way leaves a partial that another mirror must not
+/// resume: its bytes may not be the same file.
+fn image_left_reset(download: &Download) {
+    let _ = std::fs::remove_file(download.part());
+}
+
+/// Go back to the build kept from before the last update.
+#[tauri::command]
+pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
+    let _slot = InstallSlot::claim()?;
+    let path = state_path(&app)?;
+    let root = read_state(&path)?
+        .ut99
+        .install_path
+        .ok_or("UT99 isn't installed")?;
+    if crate::commands::is_game_running("UnrealTournament.exe".to_string()) {
+        return Err("Close Unreal Tournament first — going back replaces its files.".into());
+    }
+    recover(&root).map_err(|e| e.to_string())?;
+    revert(&root).map_err(|e| e.to_string())?;
+    let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
+    let installed = installed_from(&record);
+    update_ut99(&path, |s| s.installed_build = Some(installed))?;
+    current_status(&path, None)
+}
+
+/// Start the installed game. Once it has proven itself (still running after
+/// [`PROVEN_AFTER`], or exited cleanly before), the previous build is dropped;
+/// otherwise it is kept so the player can go back to it.
+#[tauri::command]
+pub fn ut99_launch(app: AppHandle) -> Result<(), String> {
+    if ACTIVE.load(Ordering::Acquire) {
+        return Err("wait for the UT99 install or update to finish first".into());
+    }
+    let path = state_path(&app)?;
+    let root = read_state(&path)?
+        .ut99
+        .install_path
+        .ok_or("install UT99 first — there's nothing to launch")?;
+    let game = game_dir(&root);
+    let record = BuildRecord::load(&game)
+        .map_err(|_| "the UT99 game folder is missing or incomplete — update UT99 again")?;
+    let exe = game_exe(&game, &record)?;
+    if !exe.is_file() {
+        return Err("UnrealTournament.exe is missing — update UT99 again".into());
+    }
+    let work = exe
+        .parent()
+        .ok_or("the game exe has no containing folder")?
+        .to_path_buf();
+    let mut child = spawn_game(&exe, &work)?;
+
+    if old_dir(&root).exists() {
+        std::thread::spawn(move || {
+            let step = Duration::from_millis(500);
+            let mut waited = Duration::ZERO;
+            let proven = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) if waited >= PROVEN_AFTER => break true,
+                    Ok(None) => {}
+                    Err(_) => break false,
+                }
+                std::thread::sleep(step);
+                waited += step;
+            };
+            if proven {
+                if let Ok(_slot) = InstallSlot::claim() {
+                    let _ = discard_old(&root);
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Start the game detached from the launcher, without a console.
+#[cfg(windows)]
+fn spawn_game(exe: &Path, work: &Path) -> Result<std::process::Child, String> {
+    use std::os::windows::process::CommandExt;
+    /// `DETACHED_PROCESS` from the Win32 process creation flags.
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    std::process::Command::new(exe)
+        .current_dir(work)
+        .stdin(std::process::Stdio::null())
+        .creation_flags(DETACHED_PROCESS)
+        .spawn()
+        .map_err(|e| format!("couldn't start UT99: {e}"))
+}
+
+/// UT99 is only started on Windows for now.
+#[cfg(not(windows))]
+fn spawn_game(_exe: &Path, _work: &Path) -> Result<std::process::Child, String> {
+    Err("launching UT99 is only supported on Windows for now".into())
+}
+
+/// Open the UT99 install folder in the OS file manager.
+#[tauri::command]
+pub fn ut99_open_folder(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let path = state_path(&app)?;
+    let root = read_state(&path)?
+        .ut99
+        .install_path
+        .filter(|r| r.is_dir())
+        .ok_or("the UT99 folder isn't there to open")?;
+    app.opener()
+        .open_path(root.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    use super::*;
+
+    fn digest(byte: u8) -> Sha256Digest {
+        Sha256Digest::from_bytes([byte; 32])
+    }
+
+    fn record(files: &[&str]) -> BuildRecord {
+        BuildRecord {
+            tag: "v469f-rc7".to_string(),
+            arch: Arch::WindowsAmd64,
+            sha256: digest(1),
+            files: files
+                .iter()
+                .map(|f| (*f).to_string())
+                .collect::<BTreeSet<_>>(),
+        }
+    }
+
+    fn abs(dir: &tempfile::TempDir, rel: &str) -> PathBuf {
+        dir.path().join(rel)
+    }
+
+    #[test]
+    fn fresh_root_absent_or_empty_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_fresh_root(&abs(&dir, "new/UnrealTournament99")).is_ok());
+        assert!(check_fresh_root(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn fresh_root_with_only_an_earlier_attempts_leftovers_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(abs(&dir, DOWNLOADS)).unwrap();
+        fs::create_dir(staging_dir(dir.path())).unwrap();
+        assert!(check_fresh_root(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn fresh_root_refuses_non_empty_file_relative_and_ut4() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(abs(&dir, "notes.txt"), b"x").unwrap();
+        assert!(check_fresh_root(dir.path())
+            .unwrap_err()
+            .contains("isn't empty"));
+        assert!(check_fresh_root(&abs(&dir, "notes.txt")).is_err());
+        assert!(check_fresh_root(Path::new("UnrealTournament99")).is_err());
+
+        let ut4 = abs(&dir, "UnrealTournament");
+        let win64 = ut4.join("Engine").join("Binaries").join("Win64");
+        fs::create_dir_all(&win64).unwrap();
+        fs::write(win64.join("UE4-Win64-Shipping.exe"), b"fake").unwrap();
+        fs::create_dir_all(ut4.join("UnrealTournament").join("Content").join("Paks")).unwrap();
+        let err = check_fresh_root(&ut4.join("UT99")).unwrap_err();
+        assert!(err.contains("UT4 install"), "{err}");
+    }
+
+    #[test]
+    fn default_root_sits_beside_ut4_or_in_base() {
+        let base = Path::new("/base");
+        assert_eq!(
+            default_root(Some(Path::new("/games/UnrealTournament")), base),
+            Path::new("/games/UnrealTournament99")
+        );
+        assert_eq!(
+            default_root(None, base),
+            Path::new("/base/UnrealTournament99")
+        );
+    }
+
+    #[test]
+    fn exe_is_in_system_for_both_architectures() {
+        let game = Path::new("/root/game");
+        let mut rec = record(&["System/UnrealTournament.exe", "System/Core.dll"]);
+        for arch in [Arch::WindowsAmd64, Arch::WindowsX86] {
+            rec.arch = arch;
+            assert_eq!(
+                game_exe(game, &rec).unwrap(),
+                game.join("System").join("UnrealTournament.exe")
+            );
+        }
+        assert!(game_exe(game, &record(&["System/Core.dll"])).is_err());
+    }
+
+    #[test]
+    fn prune_keeps_current_previous_and_the_image() {
+        let keep = vec!["v469f-a.zip".to_string(), "v469e-b.zip".to_string()];
+        let names = [
+            "v469f-a.zip",
+            "v469e-b.zip",
+            "v469d-c.zip",
+            "v469d-d.zip.part",
+            "v469f-a.zip.part",
+            "UT_GOTY_CD1-e184984ca88f.iso",
+            "UT_GOTY_CD1-e184984ca88f.iso.part",
+        ];
+        assert_eq!(
+            patches_to_prune(names, &keep),
+            vec!["v469d-c.zip", "v469d-d.zip.part"]
+        );
+    }
+
+    #[test]
+    fn patch_names_differ_by_tag_arch_and_digest_and_are_safe() {
+        let a = patch_file_name("v469f/rc7", Arch::WindowsAmd64, &digest(1));
+        assert_eq!(a, "v469f_rc7-windows-amd64-010101010101.zip");
+        assert_ne!(
+            a,
+            patch_file_name("v469f/rc7", Arch::WindowsX86, &digest(1))
+        );
+        assert_ne!(
+            a,
+            patch_file_name("v469f/rc7", Arch::WindowsAmd64, &digest(2))
+        );
+    }
+
+    #[test]
+    fn space_arithmetic_and_refusal() {
+        let tree = tree_estimate(650, 100);
+        assert_eq!(tree, 950);
+        assert_eq!(space_before_download(10, 20, tree), 980 + HEADROOM);
+        assert!(check_space(None, u64::MAX, "x").is_ok());
+        assert!(check_space(Some(5), 5, "x").is_ok());
+        assert!(check_space(Some(4), 5, "building UT99")
+            .unwrap_err()
+            .contains("building UT99"));
+    }
+
+    #[test]
+    fn status_reflects_state_and_recovery() {
+        let state = Ut99State {
+            install_path: Some(PathBuf::from("/games/UnrealTournament99")),
+            installed_build: Some(installed_from(&record(&[]))),
+            testing_channel: true,
+            ..Ut99State::default()
+        };
+        let recovered = recovery_sentence(Recovery::Finished(Operation::Switch));
+        let s = build_status(&state, Path::new("/d"), false, true, 3, recovered);
+        assert_eq!(s.install_path.as_deref(), Some("/games/UnrealTournament99"));
+        assert_eq!(
+            s.installed,
+            Some(Ut99Installed {
+                tag: "v469f-rc7".to_string(),
+                arch: Arch::WindowsAmd64
+            })
+        );
+        assert!(s.testing_channel && s.can_revert && !s.prefer_32bit && !s.busy);
+        assert_eq!(s.kept_files, 3);
+        assert!(s.recovered.as_deref().unwrap().contains("finished"));
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["installed"]["arch"], "windows-amd64");
+        assert!(recovery_sentence(Recovery::Nothing).is_none());
+    }
+
+    #[test]
+    fn recover_with_nothing_pending_syncs_the_live_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        fs::create_dir_all(game_dir(&root)).unwrap();
+        record(&["System/UnrealTournament.exe"])
+            .save(&game_dir(&root))
+            .unwrap();
+        let state_file = abs(&dir, "state.json");
+        update_ut99(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
+
+        assert_eq!(recover_and_sync(&state_file, &root).unwrap(), None);
+        let state = read_state(&state_file).unwrap();
+        assert_eq!(state.ut99.installed_build.unwrap().tag, "v469f-rc7");
+    }
+
+    #[test]
+    fn options_write_leaves_other_state_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = abs(&dir, "state.json");
+        let mut before = LauncherState {
+            highest_manifest_sequence: 40,
+            ..LauncherState::default()
+        };
+        before.ut99.highest_manifest_sequence = 7;
+        before.ut99.install_path = Some(PathBuf::from("/games/UnrealTournament99"));
+        before.ut99.installed_build = Some(installed_from(&record(&[])));
+        ncp_host::state::write(&path, &before).unwrap();
+
+        update_ut99(&path, |s| {
+            s.testing_channel = true;
+            s.prefer_32bit = true;
+        })
+        .unwrap();
+        let mut expected = before;
+        expected.ut99.testing_channel = true;
+        expected.ut99.prefer_32bit = true;
+        assert_eq!(read_state(&path).unwrap(), expected);
+    }
+}
