@@ -58,9 +58,33 @@ pub fn public_key() -> PublicKey {
 /// Serialises the UT99 module's read-modify-write of the launcher state file,
 /// so two overlapping UT99 manifest checks apply one after the other.
 ///
-/// Only UT99 code takes it. The UT4 commands write the same file without it;
-/// against them the protection is that [`apply_manifest`] re-reads the file
-/// and writes it back straight away, with no await in between.
+/// # Review note: this lock covers only UT99 code
+///
+/// The state file has no lock shared by the whole app. Every command reads
+/// `state.json`, changes its copy and writes the whole copy back, and several
+/// of them do so across a network wait:
+///
+/// - `updates::fetch_verify` reads the state, awaits the manifest and
+///   signature fetches, then writes that earlier copy back when the UT4 replay
+///   floor moved. Two overlapping checks finishing out of order can lower
+///   `highest_manifest_sequence` again.
+/// - `updates::pak_status`, `set_pak_opt_out`, `install_plugin` and
+///   `verify_plugin`, and one path in `editor_commands`, save the copy
+///   `fetch_verify` returned, taken before the fetch (and, for
+///   `install_plugin`, before a download).
+///
+/// Any of those can therefore undo a change another command saved in the
+/// meantime. That includes everything under `ut99` in the same file: a UT99
+/// setting such as the testing box, the install path, or the UT99 replay
+/// floor. This lock cannot prevent it, because those writers do not take it.
+/// What the UT99 side does on its own is keep its window as small as it can:
+/// [`apply_manifest`] re-reads the file after the fetch and writes it back
+/// straight away, with no await in between, changing only the UT99 floor.
+///
+/// The UT4 code is left as it is here on purpose; it is not ours to
+/// restructure in this change. A proper fix would be one lock (or one
+/// `update_state(|state| ...)` helper that re-reads, applies and writes) used
+/// by every writer on both sides, with this static replaced by it.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Fetch the UT99 manifest + signature, verify against the UT99 key, and
