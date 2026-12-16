@@ -1,7 +1,7 @@
 //! Replacing the installed game tree with a newly built one.
 //!
 //! The launcher keeps up to three trees side by side under an install root it
-//! owns:
+//! owns, and a folder of the player's files it could not carry:
 //!
 //! - `<root>/game` ([`game_dir`]): the tree the game runs from.
 //! - `<root>/game.new` ([`staging_dir`]): a freshly built, complete tree
@@ -9,14 +9,21 @@
 //! - `<root>/game.old` ([`old_dir`]): the tree that was in use before the last
 //!   [`switch`], kept so the player can go back ([`revert`]) while the new
 //!   build is unproven, and deleted ([`discard_old`]) once it has run.
+//! - `<root>/kept` ([`kept_dir`]): the player's files that could not be
+//!   carried to their own path because the build moved into place has a file
+//!   there (or a file where they need a folder, or the reverse). Nothing in
+//!   this module ever deletes it; the player decides what to do with them.
 //!
 //! A switch moves the tree in use aside, moves the new one into place, then
 //! carries the player's files (everything the old tree's [`BuildRecord`] does
 //! not own) across by renaming them, so a multi-gigabyte `Cache` folder costs
-//! nothing to keep. It is all or nothing: when a step fails, every move made so
-//! far is undone and the trees are back where they were. Only when undoing
-//! fails too is the game left without a tree at `<root>/game`, and the error
-//! then says where everything is.
+//! nothing to keep. A file that can't go to its own path is moved into
+//! `kept` instead, so after a switch the tree moved aside holds only its
+//! build's files and the anti-cheat's (see [`is_anti_cheat`]), and deleting
+//! it loses nothing of the player's. It is all or nothing: when a step fails,
+//! every move made so far is undone and the trees are back where they were.
+//! Only when undoing fails too is the game left without a tree at
+//! `<root>/game`, and the error then says where everything is.
 //!
 //! Before the first tree moves, the whole plan (which way, and every file to
 //! carry) is written to a journal in the install root ([`journal_path`]), and
@@ -43,6 +50,8 @@ use crate::ut99::record::{BuildRecord, RECORD_FILE};
 const GAME: &str = "game";
 const STAGING: &str = "game.new";
 const OLD: &str = "game.old";
+/// Folder name of the player's files kept aside, under the install root.
+const KEPT: &str = "kept";
 
 /// File name of the journal in the install root.
 const JOURNAL_FILE: &str = "switch-journal.json";
@@ -63,6 +72,19 @@ pub fn staging_dir(root: &Path) -> PathBuf {
 #[must_use]
 pub fn old_dir(root: &Path) -> PathBuf {
     root.join(OLD)
+}
+
+/// Where the player's files that could not be carried to their own path are
+/// kept: `<root>/kept`. Each [`switch`] or [`revert`] that has such files
+/// puts them in a folder of its own inside, `<tag>-<n>/<original path>`,
+/// where `<tag>` is the patch tag of the tree it moves aside (any character
+/// other than an ASCII letter, digit, `.`, `-` or `_` replaced by `_`) and
+/// `<n>` the lowest number from 1 up whose folder is not there yet, so a
+/// file kept earlier is never overwritten. Nothing in this module deletes
+/// anything in it.
+#[must_use]
+pub fn kept_dir(root: &Path) -> PathBuf {
+    root.join(KEPT)
 }
 
 /// Where a [`switch`] or [`revert`] keeps its plan while it runs:
@@ -97,14 +119,18 @@ impl Operation {
     }
 }
 
-/// What a [`switch`] did.
+/// What a [`switch`] or [`revert`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchSummary {
     /// The player's files moved from the old tree into the new one.
     pub carried: usize,
-    /// The player's files left in the old tree because the new build has a
-    /// file at the same path.
+    /// How many of the player's files could not be carried to their own path
+    /// because the new build has a file there (or a file where they need a
+    /// folder, or the reverse); each is listed in [`Self::kept`].
     pub left_behind: usize,
+    /// Where each of the player's files that could not be carried was kept,
+    /// in [`kept_dir`].
+    pub kept: Vec<KeptFile>,
     /// Anti-cheat files left in the old tree; the server sends them again for
     /// the new build.
     pub anti_cheat_dropped: usize,
@@ -113,6 +139,16 @@ pub struct SwitchSummary {
     pub old_tag: Option<String>,
     /// The patch tag of the tree now in use.
     pub new_tag: String,
+}
+
+/// One of the player's files that a [`switch`] or [`revert`] moved into
+/// [`kept_dir`] instead of carrying it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptFile {
+    /// Its path in the game, relative to the game folder.
+    pub original: PathBuf,
+    /// Where it is now.
+    pub kept_at: PathBuf,
 }
 
 /// Why an operation of this module failed. [`Self::NotRestored`] and
@@ -157,7 +193,7 @@ pub enum SwitchError {
     #[error(
         "couldn't switch the game's files ({error}), and putting them back failed too \
          ({rollback}): the game that was in use is at {}, the other build is at {}, and {} of \
-         your files are still inside the other build",
+         your files are not back in the game that was in use yet",
         .previous.display(),
         .incoming.display(),
         .stranded.len()
@@ -171,8 +207,9 @@ pub enum SwitchError {
         previous: PathBuf,
         /// Where the tree that was to be moved into place is now.
         incoming: PathBuf,
-        /// The player's files that are still inside the tree at `incoming`
-        /// instead of back in the tree at `previous`, by their current path.
+        /// The player's files that are not back in the tree at `previous`
+        /// yet, by their current path: inside the tree at `incoming`, or in
+        /// [`kept_dir`].
         stranded: Vec<PathBuf>,
     },
     /// An earlier [`switch`] or [`revert`] was interrupted and its journal is
@@ -246,9 +283,12 @@ pub enum SwitchError {
 /// does not own, except the record itself and the anti-cheat's files (see
 /// [`is_anti_cheat`]), which the server sends again for the new build. A
 /// player's file never replaces a file of the new build: when the new tree
-/// already has the path (compared without regard to ASCII case) the old file
-/// stays in `game.old`. Folders are created as needed, spelled like the new
-/// tree's folders where it has them; empty folders are not carried.
+/// already has the path (compared without regard to ASCII case), or has a
+/// file where the path needs a folder or a folder where it needs a file, the
+/// player's file is moved into [`kept_dir`] instead (see there for the
+/// layout) and listed in [`SwitchSummary::kept`]. Folders are created as
+/// needed, spelled like the new tree's folders where it has them; empty
+/// folders are not carried.
 ///
 /// # Errors
 ///
@@ -272,7 +312,9 @@ pub fn switch(root: &Path) -> Result<SwitchSummary, SwitchError> {
 /// player's files are carried from `game.new` into `game` by the same rule,
 /// using the record of the tree being left. Settings changed and files
 /// downloaded while on the new build therefore come back, while the new
-/// build's own files and the anti-cheat files it was sent stay in `game.new`.
+/// build's own files and the anti-cheat files it was sent stay in `game.new`;
+/// a file of the player's that the old build has a file for is kept in
+/// [`kept_dir`], as by a switch. The summary describes it like a switch's.
 /// The new build is kept at `game.new`, so a later [`switch`] can try it again
 /// without rebuilding it. With no `game` at all, `game.old` is renamed into
 /// place.
@@ -281,8 +323,8 @@ pub fn switch(root: &Path) -> Result<SwitchSummary, SwitchError> {
 ///
 /// As [`switch`]; [`SwitchError::Incoming`] names `game.old` (also when there
 /// is none to go back to).
-pub fn revert(root: &Path) -> Result<(), SwitchError> {
-    replace(root, Operation::Revert, rename_with_retry).map(|_| ())
+pub fn revert(root: &Path) -> Result<SwitchSummary, SwitchError> {
+    replace(root, Operation::Revert, rename_with_retry)
 }
 
 /// Delete the tree at [`old_dir`] once the new build has run. A missing
@@ -344,15 +386,15 @@ pub enum Recovery {
 ///
 /// So it rolls forward exactly when the incoming tree already sits at
 /// `game`, and back otherwise: before that point a single rename puts things
-/// back, after it only carrying the player's files remains, and the journal
-/// lists every one of them. Any other layout is not one an interrupted
-/// operation leaves, and nothing is changed.
+/// back, after it only carrying the player's files (or moving them into
+/// [`kept_dir`]) remains, and the journal lists every one of them. Any other
+/// layout is not one an interrupted operation leaves, and nothing is changed.
 ///
 /// Before anything moves, the tree that is to be in use must have a valid
 /// record, and each file in the journal must be in exactly one of its two
-/// places: still in the tree that was in use, or already carried. Finishing
-/// carries the ones not carried yet, undoing puts the carried ones back, so a
-/// recovery that is itself interrupted resumes the same way.
+/// places: still in the tree that was in use, or already carried (or kept).
+/// Finishing moves the ones not moved yet, undoing puts the moved ones back,
+/// so a recovery that is itself interrupted resumes the same way.
 ///
 /// # Errors
 ///
@@ -441,6 +483,7 @@ where
             return Ok(SwitchSummary {
                 carried: 0,
                 left_behind: 0,
+                kept: Vec::new(),
                 anti_cheat_dropped: 0,
                 old_tag: None,
                 new_tag: new_record.tag,
@@ -458,7 +501,7 @@ where
         path: game.clone(),
         source,
     })?;
-    let plan = plan(&game, &old_record, incoming).map_err(SwitchError::NotStarted)?;
+    let plan = plan(root, &game, &old_record, incoming).map_err(SwitchError::NotStarted)?;
     let journal = Journal::new(operation, &plan.moves).map_err(SwitchError::NotStarted)?;
     remove_tree(outgoing).map_err(SwitchError::NotStarted)?;
     // From here until the trees are whole again, done or undone, the journal
@@ -481,14 +524,25 @@ where
         .map_err(|e| annotate(e, "move the new build into place", incoming))
         .and_then(|()| {
             done.moved_in = true;
-            carry(outgoing, &game, &plan.moves, &mut done, &mut rename)
+            carry(outgoing, &game, root, &plan.moves, &mut done, &mut rename)
         });
     match result {
         Ok(()) => {
             drop_journal(root);
+            let kept_root = kept_dir(root);
+            let kept: Vec<KeptFile> = plan
+                .moves
+                .into_iter()
+                .filter(|planned| planned.kept)
+                .map(|planned| KeptFile {
+                    original: planned.from,
+                    kept_at: kept_root.join(planned.to),
+                })
+                .collect();
             Ok(SwitchSummary {
-                carried: plan.moves.len(),
-                left_behind: plan.left_behind,
+                carried: plan.carried,
+                left_behind: kept.len(),
+                kept,
                 anti_cheat_dropped: plan.anti_cheat_dropped,
                 old_tag: Some(old_record.tag),
                 new_tag: new_record.tag,
@@ -506,18 +560,50 @@ where
     }
 }
 
-/// The player's files to carry and what was not carried.
+/// One of the player's files to move, by relative paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Move {
+    /// Where it is in the tree that was in use.
+    from: PathBuf,
+    /// Where it goes: in the tree moved into place, or, when `kept`, in
+    /// [`kept_dir`].
+    to: PathBuf,
+    /// Whether it is kept aside because it can't go to its own path.
+    kept: bool,
+}
+
+impl Move {
+    /// Where it goes, as the folder to create its parents from and the path
+    /// from there, when the tree moved into place is at `tree`.
+    fn target<'a>(&'a self, tree: &'a Path, root: &'a Path) -> (&'a Path, PathBuf) {
+        if self.kept {
+            (root, Path::new(KEPT).join(&self.to))
+        } else {
+            (tree, self.to.clone())
+        }
+    }
+
+    /// Where it goes, when the tree moved into place is at `tree`.
+    fn destination(&self, tree: &Path, root: &Path) -> PathBuf {
+        let (base, relative) = self.target(tree, root);
+        base.join(relative)
+    }
+}
+
+/// The player's files to move and what was dropped.
 #[derive(Debug, Default)]
 struct Plan {
-    /// `(path in the old tree, path in the new tree)`, both relative.
-    moves: Vec<(PathBuf, PathBuf)>,
-    left_behind: usize,
+    /// Every file to carry or keep, in the order they move.
+    moves: Vec<Move>,
+    /// How many of `moves` are carried rather than kept.
+    carried: usize,
     anti_cheat_dropped: usize,
 }
 
 /// Work out which files of the tree at `current` (owned per `record`) go into
-/// the tree at `incoming`, and where.
-fn plan(current: &Path, record: &BuildRecord, incoming: &Path) -> io::Result<Plan> {
+/// the tree at `incoming`, and where; the ones that can't go to their own
+/// path are kept in [`kept_dir`] under `root`.
+fn plan(root: &Path, current: &Path, record: &BuildRecord, incoming: &Path) -> io::Result<Plan> {
     let new = walk(incoming)?;
     let mut new_files: HashSet<String> = new
         .files
@@ -529,6 +615,7 @@ fn plan(current: &Path, record: &BuildRecord, incoming: &Path) -> io::Result<Pla
         .into_iter()
         .map(|d| (d.key.to_ascii_lowercase(), d.path))
         .collect();
+    let mut kept = KeptFolders::new(kept_dir(root), &record.tag);
     let mut plan = Plan::default();
     for file in walk(current)?.files {
         if file.key.eq_ignore_ascii_case(RECORD_FILE) || record.owns(&file.key) {
@@ -538,12 +625,87 @@ fn plan(current: &Path, record: &BuildRecord, incoming: &Path) -> io::Result<Pla
             plan.anti_cheat_dropped += 1;
             continue;
         }
-        match destination(&file.path, &mut new_files, &mut new_dirs) {
-            Some(to) => plan.moves.push((file.path, to)),
-            None => plan.left_behind += 1,
-        }
+        let planned = match destination(&file.path, &mut new_files, &mut new_dirs) {
+            Some(to) => {
+                plan.carried += 1;
+                Move {
+                    from: file.path,
+                    to,
+                    kept: false,
+                }
+            }
+            None => Move {
+                to: kept.place(&file.path, &file.key)?,
+                from: file.path,
+                kept: true,
+            },
+        };
+        plan.moves.push(planned);
     }
     Ok(plan)
+}
+
+/// The folders in [`kept_dir`] one operation keeps the player's files in, as
+/// described there. Usually one; a file whose path (compared without regard
+/// to ASCII case) is already taken in every folder so far opens the next, so
+/// two of the player's files that differ only in case never share a path.
+struct KeptFolders {
+    /// [`kept_dir`].
+    kept: PathBuf,
+    /// The folder names' part before the number.
+    stem: String,
+    /// Each folder handed out, with the lowercased paths placed in it.
+    folders: Vec<(String, HashSet<String>)>,
+    /// The number to try next.
+    next: u64,
+}
+
+impl KeptFolders {
+    /// The folders for keeping files of the tree whose patch tag is `tag`.
+    fn new(kept: PathBuf, tag: &str) -> Self {
+        let mut stem: String = tag
+            .chars()
+            .take(64)
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if stem.is_empty() {
+            stem.push_str("build");
+        }
+        Self {
+            kept,
+            stem,
+            folders: Vec::new(),
+            next: 1,
+        }
+    }
+
+    /// Where the file at `relative` (`key` as a `/`-separated string) goes,
+    /// relative to [`kept_dir`]: `<folder>/<relative>`.
+    fn place(&mut self, relative: &Path, key: &str) -> io::Result<PathBuf> {
+        let lower = key.to_ascii_lowercase();
+        for (name, taken) in &mut self.folders {
+            if !taken.contains(&lower) {
+                taken.insert(lower);
+                return Ok(Path::new(name).join(relative));
+            }
+        }
+        let name = loop {
+            let name = format!("{}-{}", self.stem, self.next);
+            self.next += 1;
+            if !exists(&self.kept.join(&name))? {
+                break name;
+            }
+        };
+        let to = Path::new(&name).join(relative);
+        self.folders.push((name, HashSet::from([lower])));
+        Ok(to)
+    }
 }
 
 /// Where the file at `relative` goes in the new tree, reusing the spelling of
@@ -594,26 +756,30 @@ fn destination(
 struct Done {
     /// The incoming tree has been renamed to `<root>/game`.
     moved_in: bool,
-    /// `(where it was, where it is)` of every carried file, in order.
+    /// `(where it was, where it is)` of every carried or kept file, in
+    /// order.
     carried: Vec<(PathBuf, PathBuf)>,
-    /// Folders created in the incoming tree, in order.
+    /// Folders created in the incoming tree or in [`kept_dir`], in order.
     created: Vec<PathBuf>,
 }
 
-/// Carry the planned files from the tree at `from_tree` into `to_tree`.
+/// Carry the planned files from the tree at `from_tree` into `to_tree`, or
+/// keep them in [`kept_dir`] under `root`.
 fn carry<F>(
     from_tree: &Path,
     to_tree: &Path,
-    moves: &[(PathBuf, PathBuf)],
+    root: &Path,
+    moves: &[Move],
     done: &mut Done,
     rename: &mut F,
 ) -> io::Result<()>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    for (from_rel, to_rel) in moves {
+    for planned in moves {
+        let (base, to_rel) = planned.target(to_tree, root);
         if let Some(parent) = to_rel.parent() {
-            let mut dir = to_tree.to_path_buf();
+            let mut dir = base.to_path_buf();
             for component in parent.components() {
                 dir.push(component);
                 match fs::symlink_metadata(&dir) {
@@ -626,9 +792,14 @@ where
                 }
             }
         }
-        let from = from_tree.join(from_rel);
-        let to = to_tree.join(to_rel);
-        rename(&from, &to).map_err(|e| annotate(e, "carry over your file", &from))?;
+        let from = from_tree.join(&planned.from);
+        let to = base.join(to_rel);
+        let step = if planned.kept {
+            "keep your file aside"
+        } else {
+            "carry over your file"
+        };
+        rename(&from, &to).map_err(|e| annotate(e, step, &from))?;
         done.carried.push((from, to));
     }
     Ok(())
@@ -758,11 +929,12 @@ where
     })?;
 
     // Where each planned file is, before anything moves: still in the tree
-    // that was in use, or already carried; never both, never neither.
+    // that was in use, or already carried (or kept); never both, never
+    // neither.
     let mut already_carried = Vec::with_capacity(moves.len());
-    for (from, to) in &moves {
-        let source = previous.join(from);
-        let dest = next.join(to);
+    for planned in &moves {
+        let source = previous.join(&planned.from);
+        let dest = planned.destination(next, root);
         match (
             exists(&source).map_err(failed)?,
             exists(&dest).map_err(failed)?,
@@ -787,22 +959,30 @@ where
     }
 
     if forward {
-        let pending: Vec<(PathBuf, PathBuf)> = moves
+        let pending: Vec<Move> = moves
             .into_iter()
             .zip(already_carried)
             .filter(|(_, carried)| !carried)
             .map(|(planned, _)| planned)
             .collect();
-        carry(previous, next, &pending, &mut Done::default(), &mut rename).map_err(failed)?;
+        carry(
+            previous,
+            next,
+            root,
+            &pending,
+            &mut Done::default(),
+            &mut rename,
+        )
+        .map_err(failed)?;
     } else {
-        for ((from, to), _) in moves
+        for (planned, _) in moves
             .iter()
             .zip(&already_carried)
             .rev()
             .filter(|(_, carried)| **carried)
         {
-            let dest = next.join(to);
-            rename(&dest, &previous.join(from))
+            let dest = planned.destination(next, root);
+            rename(&dest, &previous.join(&planned.from))
                 .map_err(|e| failed(annotate(e, "put your file back", &dest)))?;
         }
         if *previous != game {
@@ -903,30 +1083,35 @@ struct Journal {
     incoming: String,
     /// Folder name the tree in use is kept in.
     outgoing: String,
-    /// The player's files to carry, in the order they are carried.
+    /// The player's files to carry or keep, in the order they move.
     moves: Vec<PlannedMove>,
 }
 
-/// One of the player's files to carry, by `/`-separated relative paths.
+/// One of the player's files to carry or keep, by `/`-separated relative
+/// paths.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlannedMove {
     /// Where it is in the tree that was in use.
     from: String,
-    /// Where it goes in the tree moved into place.
+    /// Where it goes: in the tree moved into place, or, when `kept`, in
+    /// [`kept_dir`] (`<folder>/<path>`).
     to: String,
+    /// Whether it is kept aside rather than carried.
+    kept: bool,
 }
 
 impl Journal {
-    /// The journal of `operation` carrying `moves` (relative paths).
-    fn new(operation: Operation, moves: &[(PathBuf, PathBuf)]) -> io::Result<Self> {
+    /// The journal of `operation` making `moves`.
+    fn new(operation: Operation, moves: &[Move]) -> io::Result<Self> {
         let (incoming, outgoing) = operation.roles();
         let moves = moves
             .iter()
-            .map(|(from, to)| {
+            .map(|planned| {
                 Ok(PlannedMove {
-                    from: slash_path(from)?,
-                    to: slash_path(to)?,
+                    from: slash_path(&planned.from)?,
+                    to: slash_path(&planned.to)?,
+                    kept: planned.kept,
                 })
             })
             .collect::<io::Result<_>>()?;
@@ -973,10 +1158,10 @@ impl Journal {
         })
     }
 
-    /// The planned moves as relative paths, once the journal is known to
-    /// name the folders of its operation, every path to stay inside its tree,
-    /// and no file to be planned twice.
-    fn checked_moves(&self) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    /// The planned moves, once the journal is known to name the folders of
+    /// its operation, every path to stay inside its tree (a kept file's
+    /// inside a folder of [`kept_dir`]), and no file to be planned twice.
+    fn checked_moves(&self) -> io::Result<Vec<Move>> {
         let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
         if (self.incoming.as_str(), self.outgoing.as_str()) != self.operation.roles() {
             return Err(invalid(format!(
@@ -989,22 +1174,27 @@ impl Journal {
         self.moves
             .iter()
             .map(|planned| {
-                let (Some(from), Some(to)) = (inside_tree(&planned.from), inside_tree(&planned.to))
-                else {
+                let to = inside_tree(&planned.to)
+                    .filter(|to| !planned.kept || to.components().nth(1).is_some());
+                let (Some(from), Some(to)) = (inside_tree(&planned.from), to) else {
                     return Err(invalid(format!(
-                        "{:?} to {:?} is not a move inside the game folders",
+                        "{:?} to {:?} is not a move inside the game folders and {KEPT}",
                         planned.from, planned.to
                     )));
                 };
                 if !sources.insert(planned.from.as_str())
-                    || !destinations.insert(planned.to.to_ascii_lowercase())
+                    || !destinations.insert((planned.kept, planned.to.to_ascii_lowercase()))
                 {
                     return Err(invalid(format!(
                         "{:?} to {:?} is planned twice",
                         planned.from, planned.to
                     )));
                 }
-                Ok((from, to))
+                Ok(Move {
+                    from,
+                    to,
+                    kept: planned.kept,
+                })
             })
             .collect()
     }
@@ -1140,7 +1330,12 @@ mod tests {
         "System/Engine.u",
         "SystemLocalized/Old.int",
     ];
-    const NEW_OWNED: &[&str] = &["System/Core.dll", "System/Engine.u", "Textures/New.utx"];
+    const NEW_OWNED: &[&str] = &[
+        "System/Core.dll",
+        "System/Engine.u",
+        "Textures/New.utx",
+        "Textures/Custom.utx",
+    ];
     const PLAYER: &[&str] = &[
         "System/User.ini",
         "System/UnrealTournament.ini",
@@ -1153,6 +1348,34 @@ mod tests {
     fn installed(root: &Path) {
         build(&game_dir(root), "v469e", OLD_OWNED, PLAYER);
         build(&staging_dir(root), "v469f", NEW_OWNED, &[]);
+    }
+
+    /// The player's files of [`installed_with_collisions`] that the new build
+    /// has a file for: by the same name, and by a name that differs in case.
+    const COLLIDING: &[&str] = &["Textures/Custom.utx", "textures/NEW.UTX"];
+
+    /// [`installed`], with the player's [`COLLIDING`] files in the old tree
+    /// too.
+    fn installed_with_collisions(root: &Path) {
+        let others: Vec<&str> = PLAYER.iter().chain(COLLIDING).copied().collect();
+        build(&game_dir(root), "v469e", OLD_OWNED, &others);
+        build(&staging_dir(root), "v469f", NEW_OWNED, &[]);
+    }
+
+    /// After `operation` succeeded, the tree it moved aside holds nothing
+    /// but its record, the files the record owns and anti-cheat files, so
+    /// deleting it loses nothing of the player's.
+    fn assert_moved_aside_holds_only_its_build(root: &Path, operation: Operation) {
+        let tree = root.join(operation.roles().1);
+        let record = BuildRecord::load(&tree).unwrap();
+        for file in walk(&tree).unwrap().files {
+            assert!(
+                file.key == RECORD_FILE || record.owns(&file.key) || is_anti_cheat(&file.key),
+                "{} was left in {}",
+                file.key,
+                tree.display()
+            );
+        }
     }
 
     #[test]
@@ -1181,6 +1404,7 @@ mod tests {
             SwitchSummary {
                 carried: PLAYER.len(),
                 left_behind: 0,
+                kept: Vec::new(),
                 anti_cheat_dropped: 0,
                 old_tag: Some("v469e".to_string()),
                 new_tag: "v469f".to_string(),
@@ -1199,6 +1423,7 @@ mod tests {
         assert!(old.join("SystemLocalized/Old.int").is_file());
         assert!(!old.join("System/User.ini").exists());
         assert!(!staging_dir(root.path()).exists());
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
     }
 
     #[test]
@@ -1210,6 +1435,7 @@ mod tests {
         let old = old_dir(root.path());
         assert!(!old.join("stale.txt").exists());
         assert_eq!(BuildRecord::load(&old).unwrap().tag, "v469e");
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
     }
 
     #[test]
@@ -1246,6 +1472,7 @@ mod tests {
         for relative in kept {
             assert!(game.join(relative).is_file(), "{relative} was dropped");
         }
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
     }
 
     #[test]
@@ -1273,7 +1500,7 @@ mod tests {
     }
 
     #[test]
-    fn path_the_new_build_has_in_other_case_is_left_behind() {
+    fn path_the_new_build_has_in_other_case_is_kept() {
         let root = tempfile::tempdir().unwrap();
         build(
             &game_dir(root.path()),
@@ -1289,31 +1516,51 @@ mod tests {
         );
         let summary = switch(root.path()).unwrap();
         assert_eq!((summary.carried, summary.left_behind), (1, 1));
+        let kept_at = kept_dir(root.path()).join("v469e-1/Maps/CTF-Coret.unr");
+        assert_eq!(
+            summary.kept,
+            [KeptFile {
+                original: PathBuf::from("Maps/CTF-Coret.unr"),
+                kept_at: kept_at.clone(),
+            }]
+        );
+        assert_eq!(read(&kept_at), "v469e:Maps/CTF-Coret.unr");
         let game = game_dir(root.path());
         assert_eq!(
             read(&game.join("maps/ctf-coret.unr")),
             "v469f:maps/ctf-coret.unr"
         );
         assert!(!game.join("Maps").exists());
-        assert!(old_dir(root.path()).join("Maps/CTF-Coret.unr").is_file());
         // Carried into the new build's own spelling of the folder.
         assert!(game.join("Textures/Mine.utx").is_file());
         assert!(!game.join("textures").exists());
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
     }
 
     #[test]
-    fn player_file_where_the_new_build_has_a_file_for_its_folder_is_left_behind() {
+    fn player_file_where_the_new_build_has_a_file_for_its_folder_or_the_reverse_is_kept() {
         let root = tempfile::tempdir().unwrap();
         build(
             &game_dir(root.path()),
             "v469e",
             OLD_OWNED,
-            &["Help/ReadMe.txt"],
+            &["Help/ReadMe.txt", "Music"],
         );
-        build(&staging_dir(root.path()), "v469f", &["help"], &[]);
+        build(
+            &staging_dir(root.path()),
+            "v469f",
+            &["help", "music/Track.umx"],
+            &[],
+        );
         let summary = switch(root.path()).unwrap();
-        assert_eq!((summary.carried, summary.left_behind), (0, 1));
-        assert!(old_dir(root.path()).join("Help/ReadMe.txt").is_file());
+        assert_eq!((summary.carried, summary.left_behind), (0, 2));
+        let kept = kept_dir(root.path()).join("v469e-1");
+        assert_eq!(read(&kept.join("Help/ReadMe.txt")), "v469e:Help/ReadMe.txt");
+        assert_eq!(read(&kept.join("Music")), "v469e:Music");
+        let game = game_dir(root.path());
+        assert_eq!(read(&game.join("help")), "v469f:help");
+        assert_eq!(read(&game.join("music/Track.umx")), "v469f:music/Track.umx");
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
     }
 
     #[test]
@@ -1335,6 +1582,7 @@ mod tests {
         let summary = switch(root.path()).unwrap();
         assert_eq!((summary.carried, summary.left_behind), (0, 0));
         assert!(!game_dir(root.path()).join("System").exists());
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
     }
 
     #[test]
@@ -1442,6 +1690,7 @@ mod tests {
         assert_eq!(BuildRecord::load(&staged).unwrap().tag, "v469f");
         assert!(staged.join("Textures/New.utx").is_file());
         assert!(!old_dir(root.path()).exists());
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Revert);
     }
 
     #[test]
@@ -1551,48 +1800,97 @@ mod tests {
         fs::write(&journal, saved.unwrap()).unwrap();
     }
 
+    /// Each of `kept` (original path and content) is exactly once under
+    /// `root`: in [`kept_dir`] when `in_kept`, else in the game in use at its
+    /// original path.
+    fn assert_kept_once(root: &Path, kept: &[(String, String)], in_kept: bool, context: &str) {
+        let everything = snapshot(root);
+        for (relative, content) in kept {
+            let places: Vec<&String> = everything
+                .iter()
+                .filter(|(_, bytes)| bytes.as_deref() == Some(content.as_bytes()))
+                .map(|(path, _)| path)
+                .collect();
+            assert_eq!(places.len(), 1, "{context}: {relative} at {places:?}");
+            let place = Path::new(places[0]);
+            let wanted = if in_kept {
+                place.starts_with(KEPT) && place.ends_with(relative)
+            } else {
+                place == Path::new(GAME).join(relative)
+            };
+            assert!(wanted, "{context}: {relative} is at {}", place.display());
+        }
+    }
+
     /// Recover `root` after a crash and check it went the `expected` way, left
-    /// exactly `want` behind with every one of `files` in the game once, and
-    /// that the trees can move again (re-staging the new build if needed).
+    /// exactly `want` behind with every one of `files` in the game once and
+    /// each of `kept` once (back in the game when rolled back, in
+    /// [`kept_dir`] when finished), and that the trees can move again
+    /// (re-staging the new build if needed).
     fn check_recovery(
         root: &Path,
         context: &str,
         expected: Recovery,
         want: &Snapshot,
         files: &[(String, String)],
+        kept: &[(String, String)],
     ) {
         assert!(journal_path(root).is_file(), "{context}: no journal");
         assert_eq!(recover(root).unwrap(), expected, "{context}");
         assert!(!journal_path(root).exists(), "{context}");
         BuildRecord::load(&game_dir(root)).unwrap();
         assert_in_game_once(root, files, context);
+        let finished = matches!(expected, Recovery::Finished(_));
+        assert_kept_once(root, kept, finished, context);
+        if let Recovery::Finished(operation) = expected {
+            assert_moved_aside_holds_only_its_build(root, operation);
+        }
         assert_eq!(&snapshot(root), want, "{context}");
 
         if !staging_dir(root).exists() {
             build(&staging_dir(root), "v469f", NEW_OWNED, &[]);
         }
         switch(root).unwrap();
-        assert_in_game_once(root, files, &format!("{context}, then switch"));
+        let context = format!("{context}, then switch");
+        assert_in_game_once(root, files, &context);
+        let everything = snapshot(root);
+        for (relative, content) in kept {
+            let copies = everything
+                .values()
+                .filter(|bytes| bytes.as_deref() == Some(content.as_bytes()))
+                .count();
+            assert_eq!(copies, 1, "{context}: {relative}");
+        }
     }
 
     /// Kill `operation`, started from `setup`, at every point it can stop:
     /// before rename 1 (journal written, nothing moved), 2 (the game moved
     /// aside), 3 (the other tree moved in, nothing carried), every later one
-    /// (after that many carries), and after the last carry, before the
-    /// journal is removed; and check what [`recover`] makes of each.
-    fn kill_at_every_step(setup: fn(&Path), operation: Operation, files: &[(String, String)]) {
+    /// (after that many carried or kept files), and after the last of them,
+    /// before the journal is removed; and check what [`recover`] makes of
+    /// each. `files` are the player's files it carries, `kept` the ones it
+    /// keeps.
+    fn kill_at_every_step(
+        setup: fn(&Path),
+        operation: Operation,
+        files: &[(String, String)],
+        kept: &[(String, String)],
+    ) {
         let before = install_snapshot(setup);
         let finished = install_snapshot(|root| {
             setup(root);
             replace(root, operation, rename_with_retry).unwrap();
         });
-        for crash_at in 1..=files.len() + 2 {
+        let moves = files.len() + kept.len();
+        for crash_at in 1..=moves + 2 {
             let root = tempfile::tempdir().unwrap();
             setup(root.path());
             crash(root.path(), operation, crash_at);
             if crash_at == 1 {
                 let journal = Journal::load(&journal_path(root.path())).unwrap().unwrap();
-                assert_eq!(journal.moves.len(), files.len());
+                assert_eq!(journal.moves.len(), moves);
+                let kept_moves = journal.moves.iter().filter(|m| m.kept).count();
+                assert_eq!(kept_moves, kept.len());
             }
             let (expected, want) = if crash_at <= 2 {
                 (Recovery::RolledBack(operation), &before)
@@ -1600,24 +1898,29 @@ mod tests {
                 (Recovery::Finished(operation), &finished)
             };
             let context = format!("{operation:?} killed before rename #{crash_at}");
-            check_recovery(root.path(), &context, expected, want, files);
+            check_recovery(root.path(), &context, expected, want, files, kept);
         }
         let root = tempfile::tempdir().unwrap();
         setup(root.path());
         crash_before_removing_the_journal(root.path(), operation);
         let context = format!("{operation:?} killed after the last carry");
         let expected = Recovery::Finished(operation);
-        check_recovery(root.path(), &context, expected, &finished, files);
+        check_recovery(root.path(), &context, expected, &finished, files, kept);
     }
 
     #[test]
     fn switch_killed_at_any_step_is_put_in_order() {
-        kill_at_every_step(installed, Operation::Switch, &installed_players_files());
+        kill_at_every_step(
+            installed,
+            Operation::Switch,
+            &installed_players_files(),
+            &[],
+        );
     }
 
     #[test]
     fn revert_killed_at_any_step_is_put_in_order() {
-        kill_at_every_step(switched, Operation::Revert, &switched_players_files());
+        kill_at_every_step(switched, Operation::Revert, &switched_players_files(), &[]);
     }
 
     #[test]
@@ -1646,6 +1949,7 @@ mod tests {
                 expected,
                 want,
                 &installed_players_files(),
+                &[],
             );
         }
     }
@@ -1831,8 +2135,231 @@ mod tests {
             "v469e:Maps/X.unr"
         );
         assert_eq!(
-            read(&old_dir(root.path()).join("maps/X.unr")),
+            read(&kept_dir(root.path()).join("v469e-1/maps/X.unr")),
             "v469e:maps/X.unr"
         );
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
+    }
+
+    /// The player's [`COLLIDING`] files of [`installed_with_collisions`],
+    /// with their contents.
+    fn colliding_players_files() -> Vec<(String, String)> {
+        COLLIDING
+            .iter()
+            .map(|relative| (relative.to_string(), format!("v469e:{relative}")))
+            .collect()
+    }
+
+    #[test]
+    fn colliding_players_files_are_kept_and_outlive_the_old_tree() {
+        let root = tempfile::tempdir().unwrap();
+        installed_with_collisions(root.path());
+        let summary = switch(root.path()).unwrap();
+        let kept = kept_dir(root.path()).join("v469e-1");
+        assert_eq!(
+            (summary.carried, summary.left_behind),
+            (PLAYER.len(), COLLIDING.len())
+        );
+        let listed: Vec<KeptFile> = COLLIDING
+            .iter()
+            .map(|relative| KeptFile {
+                original: PathBuf::from(relative),
+                kept_at: kept.join(relative),
+            })
+            .collect();
+        assert_eq!(summary.kept, listed);
+        let game = game_dir(root.path());
+        assert_eq!(
+            read(&game.join("Textures/Custom.utx")),
+            "v469f:Textures/Custom.utx"
+        );
+        assert_eq!(
+            read(&game.join("Textures/New.utx")),
+            "v469f:Textures/New.utx"
+        );
+        assert!(!game.join("textures").exists());
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
+        let files = colliding_players_files();
+        assert_kept_once(root.path(), &files, true, "switched");
+
+        discard_old(root.path()).unwrap();
+        assert_kept_once(root.path(), &files, true, "old build discarded");
+
+        build(&staging_dir(root.path()), "v469g", NEW_OWNED, &[]);
+        let summary = switch(root.path()).unwrap();
+        assert!(summary.kept.is_empty());
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
+        discard_old(root.path()).unwrap();
+        assert_kept_once(root.path(), &files, true, "switched to a third build");
+        for relative in COLLIDING {
+            assert_eq!(read(&kept.join(relative)), format!("v469e:{relative}"));
+        }
+    }
+
+    #[test]
+    fn a_later_collision_of_the_same_path_does_not_overwrite_the_first_kept_copy() {
+        let root = tempfile::tempdir().unwrap();
+        build(
+            &game_dir(root.path()),
+            "v469e",
+            OLD_OWNED,
+            &["Textures/Custom.utx"],
+        );
+        build(&staging_dir(root.path()), "v469f", NEW_OWNED, &[]);
+        switch(root.path()).unwrap();
+        revert(root.path()).unwrap();
+        let game = game_dir(root.path());
+        put(&game, "Textures/Custom.utx", "second copy");
+
+        let summary = switch(root.path()).unwrap();
+        let kept = kept_dir(root.path());
+        assert_eq!(
+            summary.kept,
+            [KeptFile {
+                original: PathBuf::from("Textures/Custom.utx"),
+                kept_at: kept.join("v469e-2/Textures/Custom.utx"),
+            }]
+        );
+        assert_eq!(
+            read(&kept.join("v469e-1/Textures/Custom.utx")),
+            "v469e:Textures/Custom.utx"
+        );
+        assert_eq!(
+            read(&kept.join("v469e-2/Textures/Custom.utx")),
+            "second copy"
+        );
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
+    }
+
+    #[test]
+    fn revert_keeps_a_players_file_the_old_build_has_a_file_for() {
+        let root = tempfile::tempdir().unwrap();
+        installed(root.path());
+        switch(root.path()).unwrap();
+        let game = game_dir(root.path());
+        put(&game, "systemlocalized/OLD.INT", "made on v469f");
+
+        let summary = revert(root.path()).unwrap();
+        let kept_at = kept_dir(root.path()).join("v469f-1/systemlocalized/OLD.INT");
+        assert_eq!(
+            summary.kept,
+            [KeptFile {
+                original: PathBuf::from("systemlocalized/OLD.INT"),
+                kept_at: kept_at.clone(),
+            }]
+        );
+        assert_eq!(summary.carried, PLAYER.len());
+        assert_eq!(
+            read(&game.join("SystemLocalized/Old.int")),
+            "v469e:SystemLocalized/Old.int"
+        );
+        assert!(!game.join("systemlocalized").exists());
+        assert_eq!(read(&kept_at), "made on v469f");
+        assert_moved_aside_holds_only_its_build(root.path(), Operation::Revert);
+
+        // Switching to the new build again and discarding the old one leaves
+        // it alone.
+        switch(root.path()).unwrap();
+        discard_old(root.path()).unwrap();
+        assert_eq!(read(&kept_at), "made on v469f");
+    }
+
+    #[test]
+    fn switch_with_kept_files_killed_at_any_step_is_put_in_order() {
+        kill_at_every_step(
+            installed_with_collisions,
+            Operation::Switch,
+            &installed_players_files(),
+            &colliding_players_files(),
+        );
+    }
+
+    /// [`switched`], with a file of the player's that the old build has a
+    /// file for.
+    fn switched_with_collision(root: &Path) {
+        switched(root);
+        put(&game_dir(root), "SystemLocalized/Old.int", "made on v469f");
+    }
+
+    #[test]
+    fn revert_with_kept_files_killed_at_any_step_is_put_in_order() {
+        kill_at_every_step(
+            switched_with_collision,
+            Operation::Revert,
+            &switched_players_files(),
+            &[(
+                "SystemLocalized/Old.int".to_string(),
+                "made on v469f".to_string(),
+            )],
+        );
+    }
+
+    #[test]
+    fn failure_keeping_a_file_puts_everything_back() {
+        let root = tempfile::tempdir().unwrap();
+        installed_with_collisions(root.path());
+        let before = snapshot(root.path());
+        // Calls 1 and 2 move the trees, 3..=7 carry, 8 and 9 keep: fail the
+        // second kept file.
+        let err = replace(root.path(), Operation::Switch, failing_on(&[9])).unwrap_err();
+        assert!(matches!(err, SwitchError::RolledBack(_)), "{err}");
+        assert_eq!(snapshot(root.path()), before);
+    }
+
+    #[test]
+    fn kept_file_bound_outside_the_kept_folder_is_a_bad_journal() {
+        let root = tempfile::tempdir().unwrap();
+        installed_with_collisions(root.path());
+        // Killed before the first kept file moves.
+        crash(root.path(), Operation::Switch, 8);
+        let path = journal_path(root.path());
+        let original = fs::read(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let first_kept = PLAYER.len();
+        assert_eq!(value["moves"][first_kept]["kept"], true);
+        let edited = |pointer: &str, new: Option<serde_json::Value>| {
+            let mut value = value.clone();
+            match new {
+                Some(new) => *value.pointer_mut(pointer).unwrap() = new,
+                None => {
+                    let (parent, key) = pointer.rsplit_once('/').unwrap();
+                    value
+                        .pointer_mut(parent)
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key);
+                }
+            }
+            serde_json::to_vec(&value).unwrap()
+        };
+        let to = format!("/moves/{first_kept}/to");
+        let kept_flag = format!("/moves/{first_kept}/kept");
+        let damaged = [
+            edited(&to, Some("../game/System/Core.dll".into())),
+            edited(&to, Some("v469e-1/../../switch-journal.json".into())),
+            edited(&to, Some("/tmp/Custom.utx".into())),
+            edited(&to, Some("Custom.utx".into())),
+            edited(&to, Some("".into())),
+            edited(&kept_flag, Some("yes".into())),
+            edited(&kept_flag, None),
+            edited(
+                &format!("/moves/{}/to", first_kept + 1),
+                Some(value["moves"][first_kept]["to"].clone()),
+            ),
+        ];
+        for (i, bytes) in damaged.iter().enumerate() {
+            fs::write(&path, bytes).unwrap();
+            let before = snapshot(root.path());
+            let err = recover(root.path()).unwrap_err();
+            assert!(matches!(err, SwitchError::BadJournal { .. }), "#{i}: {err}");
+            assert_eq!(snapshot(root.path()), before, "#{i}");
+        }
+        fs::write(&path, &original).unwrap();
+        assert_eq!(
+            recover(root.path()).unwrap(),
+            Recovery::Finished(Operation::Switch)
+        );
+        assert_kept_once(root.path(), &colliding_players_files(), true, "recovered");
     }
 }
