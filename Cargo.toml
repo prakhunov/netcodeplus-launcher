@@ -48,6 +48,12 @@ tempfile = "3"
 # UT4 mod-paks dir).
 dirs = "6"
 
+# ISO 9660 / Joliet reading, for installing UT99 from the original GOTY CD
+# image (host crate, `ut99::iso`). Read side only: `alloc` is the reader that
+# lists directories, `sync` its blocking I/O; `std`, `write` and the rest stay
+# off, which keeps chrono, tracing and the image-writing code out of the build.
+hadris-iso = { version = "2.5", default-features = false, features = ["alloc", "sync"] }
+
 # Windows .lnk (shell link) parsing, for resolving desktop shortcuts to
 # the play install. Pure Rust — keeps the host crate `unsafe_code = deny`
 # (the alternative, the `windows` crate's IShellLink, needs unsafe COM).
