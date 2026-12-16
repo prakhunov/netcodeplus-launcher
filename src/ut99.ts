@@ -33,6 +33,7 @@ interface Ut99ManifestStatus {
   testing_tag: string | null;
   selected: { tag: string; arch: Ut99Arch; size_bytes: number } | null;
   up_to_date: boolean;
+  newer: boolean;
 }
 
 interface Ut99Progress {
@@ -217,14 +218,12 @@ function selectedLine(): string {
   return `${escape(sel.tag)}, ${archLabel(sel.arch)}, ${size(sel.size_bytes)} download`;
 }
 
-// Whether moving to the selected build is a switch and not an update: the
-// installed build is one the manifest still offers, so the difference comes
-// from the player's own options (the testing box, the 32-bit box), and the
-// selected build may well be the older one.
+// Whether moving to the selected build is said as a switch and not as an
+// update. Only a later OldUnreal release is an update; an older release, the
+// other architecture or a re-issued file is a switch. The tab does not guess
+// whether the player's boxes or a change on our side caused it.
 function isSwitch(): boolean {
-  const tag = ut99.status?.installed?.tag;
-  const m = ut99.manifest;
-  return !!tag && !!m && (tag === m.stable_tag || tag === m.testing_tag);
+  return !ut99.manifest?.newer;
 }
 
 function optionsHtml(s: Ut99Status, disabled: boolean): string {
@@ -301,7 +300,7 @@ function drawUt99(): void {
   } else if (m?.selected && !m.up_to_date) {
     const build = `${escape(m.selected.tag)}, ${archLabel(m.selected.arch)}, ${size(m.selected.size_bytes)} download`;
     update = isSwitch()
-      ? `<div class="warn">Your options select another build: ${build}.
+      ? `<div class="warn">Your install is on another build than the one selected: ${build}.
       <button type="button" data-ut99="update">Switch</button></div>`
       : `<div class="warn">Update available: ${build}.
       <button type="button" data-ut99="update">Update</button></div>`;
