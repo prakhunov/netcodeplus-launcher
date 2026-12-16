@@ -184,6 +184,9 @@ async function refreshUt99(): Promise<void> {
   ut99.manifest = null;
   ut99.manifestError = null;
   ut99.manifestLoading = true;
+  // Drawn before the first wait: reading the install state can itself take a
+  // while (it finishes an interrupted switch).
+  drawUt99();
   try {
     const s = await invoke<Ut99Status>("ut99_status");
     if (mine !== ut99Refresh) return;
@@ -245,7 +248,7 @@ function drawUt99(): void {
   if (!panel) return;
   const s = ut99.status;
   if (!s) {
-    panel.innerHTML = ut99.message || `<span class="src">Loading…</span>`;
+    panel.innerHTML = ut99.message || `<span class="ut99-checking">Loading…</span>`;
     return;
   }
   const msg = `<div id="ut99-msg" class="launch-status">${ut99.message}</div>`;
