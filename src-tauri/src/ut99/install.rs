@@ -1368,6 +1368,12 @@ pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
         .parent()
         .ok_or("the game exe has no containing folder")?
         .to_path_buf();
+    // PG's preset records demos into `..\Demos\` (IG+'s `DemoPath`), and the
+    // game does not create that folder: an install without it recorded none.
+    // A failure here only costs the demo, so it must not stop the game.
+    if let Err(e) = std::fs::create_dir_all(game.join("Demos")) {
+        tracing::warn!("could not create the UT99 Demos folder: {e}");
+    }
     spawn_game(&exe, &work)?;
     Ok(())
 }
