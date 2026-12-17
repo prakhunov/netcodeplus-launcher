@@ -25,6 +25,13 @@
 //! written, the install fails and nothing is switched in; the player tries
 //! again. Updates, switches and going back never write it: they carry the
 //! player's settings over.
+//!
+//! After every install, update or switch, and before every start, the 64-bit
+//! build's Visual C++ runtime is checked by reading the files
+//! ([`ncp_host::ut99::vcruntime`]). On Windows a missing or old runtime is
+//! installed system-wide with Microsoft's installer; where the system folder
+//! holds Wine's stand-ins, Microsoft's three files are put next to the game
+//! instead. Both come from downloads the launcher was built to trust.
 
 use std::ffi::OsString;
 use std::io;
@@ -39,9 +46,9 @@ use ncp_host::ut99::switch::{
     discard_old, game_dir, journal_path, kept_dir, old_dir, recover, revert, staging_dir, switch,
     Operation, Recovery,
 };
-use ncp_host::ut99::vcruntime;
+use ncp_host::ut99::vcruntime::{self, Remedy, RuntimeState};
 use ncp_host::{BuildOptions, InstalledBuild, LauncherState, Ut99State};
-use ncp_manifest::ut99::{Arch, Artifact};
+use ncp_manifest::ut99::{Arch, Artifact, Ut99Manifest};
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -124,9 +131,14 @@ pub struct Ut99Status {
     /// How many of the player's files are set aside in `<root>/kept`.
     pub kept_files: u64,
     /// The installed build is the 64-bit one and this PC lacks the Visual C++
-    /// runtime it needs, so it cannot start until
-    /// [`ut99_install_vc_runtime`] has run. Always `false` off Windows.
+    /// runtime it needs (or has an old one), so it cannot start until
+    /// [`ut99_install_vc_runtime`] has run. Always `false` off Windows, and
+    /// under Wine, where the runtime's files go next to the game instead.
     pub vc_runtime_missing: bool,
+    /// One sentence when the install just done could not put the Visual C++
+    /// runtime's files next to the game (only ever set by the call that
+    /// tried); the game tries again before it starts.
+    pub runtime_note: Option<String>,
     /// One sentence when this call finished or undid a switch that was
     /// interrupted.
     pub recovered: Option<String>,
@@ -395,21 +407,24 @@ fn installed_from(record: &BuildRecord) -> InstalledBuild {
     }
 }
 
-/// Whether this PC is known to lack the Visual C++ runtime. Only Windows can
-/// tell; elsewhere the answer is no.
-fn system_lacks_vc_runtime() -> bool {
-    vcruntime::system_dir().is_some_and(|dir| vcruntime::missing_in(&dir))
+/// What the system folder holds of the Visual C++ runtime, the worst of its
+/// three files. Only Windows (or Wine) has one; `None` elsewhere.
+fn system_runtime() -> Option<RuntimeState> {
+    vcruntime::system_dir().map(|dir| vcruntime::check(&dir).state())
 }
 
-/// Whether a build of `arch` cannot start for want of the runtime. Only the
-/// 64-bit build needs it.
-fn needs_vc_runtime(arch: Arch, system_lacks: bool) -> bool {
-    arch == Arch::WindowsAmd64 && system_lacks
+/// What the tree at `game`, a build of `arch`, needs before it can start, with
+/// `system` from [`system_runtime`] (passed in so tests do not depend on the
+/// machine they run on). Only the 64-bit build needs the runtime.
+fn runtime_remedy(game: &Path, arch: Arch, system: Option<RuntimeState>) -> Remedy {
+    if arch != Arch::WindowsAmd64 {
+        return Remedy::Nothing;
+    }
+    vcruntime::remedy(vcruntime::check(&game.join("System")), system)
 }
 
 /// Build the tab's status from the UT99 state and what is on disk.
-/// `lacks_vc_runtime` is [`system_lacks_vc_runtime`], passed in so tests do
-/// not depend on the machine they run on.
+/// `vc_runtime` is [`runtime_remedy`] for the tree in use.
 fn build_status(
     state: &Ut99State,
     default_install_path: &Path,
@@ -417,7 +432,7 @@ fn build_status(
     can_revert: bool,
     kept_files: u64,
     recovered: Option<String>,
-    lacks_vc_runtime: bool,
+    vc_runtime: Remedy,
 ) -> Ut99Status {
     Ut99Status {
         install_path: state
@@ -434,10 +449,8 @@ fn build_status(
         busy,
         can_revert,
         kept_files,
-        vc_runtime_missing: state
-            .installed_build
-            .as_ref()
-            .is_some_and(|b| needs_vc_runtime(b.arch, lacks_vc_runtime)),
+        vc_runtime_missing: state.installed_build.is_some() && vc_runtime == Remedy::Installer,
+        runtime_note: None,
         recovered,
     }
 }
@@ -551,6 +564,10 @@ fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99St
     let root = state.ut99.install_path.as_deref();
     let can_revert = root.is_some_and(|r| old_dir(r).join(RECORD_FILE).is_file());
     let kept = root.map_or(0, |r| count_files(&kept_dir(r)));
+    let vc_runtime = match (root, &state.ut99.installed_build) {
+        (Some(root), Some(build)) => runtime_remedy(&game_dir(root), build.arch, system_runtime()),
+        _ => Remedy::Nothing,
+    };
     Ok(build_status(
         &state.ut99,
         &default,
@@ -558,7 +575,7 @@ fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99St
         can_revert,
         kept,
         recovered,
-        system_lacks_vc_runtime(),
+        vc_runtime,
     ))
 }
 
@@ -928,19 +945,30 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     })?;
     prune_downloads(&root, &downloads, patch_name);
 
-    // The game is installed now. The runtime is a step of its own: when it
-    // fails or is declined, the tab says so next to Play instead of the
-    // install failing.
-    if let Some(redist) = manifest
-        .vc_redist_amd64
-        .as_ref()
-        .filter(|_| needs_vc_runtime(arch, system_lacks_vc_runtime()))
-    {
-        if !CANCEL.load(Ordering::Relaxed) {
-            let _ = install_vc_runtime(&app, redist, &downloads, &client).await;
+    // The game is installed now. The runtime is a step of its own, checked on
+    // the tree just switched in (its files may have been carried over): when
+    // it fails or is declined, the tab says so instead of the install
+    // failing.
+    let mut runtime_note = None;
+    if !CANCEL.load(Ordering::Relaxed) {
+        match runtime_remedy(&game_dir(&root), arch, system_runtime()) {
+            Remedy::Nothing => {}
+            Remedy::Installer => {
+                if let Some(redist) = &manifest.vc_redist_amd64 {
+                    let _ = install_vc_runtime(&app, redist, &downloads, &client).await;
+                }
+            }
+            Remedy::GameFiles => {
+                runtime_note =
+                    place_runtime_files(&app, &manifest, &downloads, &client, &game_dir(&root))
+                        .await
+                        .err();
+            }
         }
     }
-    current_status(&state_file, None)
+    let mut status = current_status(&state_file, None)?;
+    status.runtime_note = runtime_note;
+    Ok(status)
 }
 
 /// A mirror that failed part-way leaves a partial that another mirror must not
@@ -1001,6 +1029,61 @@ async fn install_vc_runtime(
     let _ = std::fs::remove_file(&file.path);
     let code = ran.map_err(|e| format!("the runtime install step failed to run: {e}"))??;
     vcruntime::outcome(code).map_err(|e| e.to_string())
+}
+
+/// What the tab says when the runtime's files are needed next to the game and
+/// the manifest offers none.
+const NO_RUNTIME_FILES: &str = "The game needs Microsoft's Visual C++ runtime files next to it, and the launcher can't offer them yet. Try again later.";
+
+/// File name the runtime files zip with digest `sha256` is downloaded under.
+fn runtime_files_name(sha256: &Sha256Digest) -> String {
+    format!("vc-runtime-{}.zip", &sha256.to_string()[..12])
+}
+
+/// Download the zip of Microsoft's runtime files the manifest names
+/// (resumable, cancellable, verified like the patch), put the three DLLs into
+/// the `System` folder of the tree at `game`, and delete the zip again.
+/// Refused, before anything is downloaded, when the manifest names none or
+/// one whose digest this launcher was not built to trust.
+async fn place_runtime_files(
+    app: &AppHandle,
+    manifest: &Ut99Manifest,
+    downloads: &Path,
+    client: &ncp_net::Client,
+    game: &Path,
+) -> Result<(), String> {
+    let files = manifest
+        .vc_runtime_files_amd64
+        .as_ref()
+        .ok_or(NO_RUNTIME_FILES)?;
+    if !vcruntime::approved_runtime_files(&files.sha256) {
+        return Err(vcruntime::RuntimeFilesError::Unapproved.to_string());
+    }
+    let file = Download {
+        sha256: files.sha256,
+        size: files.size_bytes,
+        path: downloads.join(runtime_files_name(&files.sha256)),
+        download_phase: "runtime_files",
+        verify_phase: "runtime_files",
+    };
+    if !file.kept_is_good(app).await? {
+        file.fetch(&files.url, app, client).await?;
+    }
+    if CANCEL.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    let archive = file.path.clone();
+    let sha256 = files.sha256;
+    let system = game.join("System");
+    let placed = tauri::async_runtime::spawn_blocking(move || {
+        vcruntime::place_files(&archive, &sha256, &system)
+    })
+    .await;
+    // Only needed once; should the files go missing again, it is fetched again.
+    let _ = std::fs::remove_file(&file.path);
+    placed
+        .map_err(|e| format!("the runtime files step failed to run: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 /// Run the runtime installer without any window of its own and wait for it.
@@ -1091,8 +1174,12 @@ pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
 
 /// Start the installed game. The previous build is left alone: a game that
 /// starts is not proof the player is happy with it.
+///
+/// The 64-bit build's runtime is checked first. A missing system-wide runtime
+/// stops the start (the tab offers the installer); where the runtime's files
+/// belong next to the game, they are downloaded and put there first.
 #[tauri::command]
-pub fn ut99_launch(app: AppHandle) -> Result<(), String> {
+pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
     if ACTIVE.load(Ordering::Acquire) {
         return Err("wait for the UT99 install or update to finish first".into());
     }
@@ -1104,10 +1191,23 @@ pub fn ut99_launch(app: AppHandle) -> Result<(), String> {
     let game = game_dir(&root);
     let record = BuildRecord::load(&game)
         .map_err(|_| "the UT99 game folder is missing or incomplete — update UT99 again")?;
-    if needs_vc_runtime(record.arch, system_lacks_vc_runtime()) {
-        return Err(
-            "The Visual C++ runtime is missing — install it from the UT99 tab first.".into(),
-        );
+    match runtime_remedy(&game, record.arch, system_runtime()) {
+        Remedy::Nothing => {}
+        Remedy::Installer => {
+            return Err(
+                "The Visual C++ runtime is missing — install it from the UT99 tab first.".into(),
+            );
+        }
+        Remedy::GameFiles => {
+            let _slot = InstallSlot::claim()?;
+            CANCEL.store(false, Ordering::Relaxed);
+            let (manifest, _) = fetch_verify(&app).await?;
+            let downloads = root.join(DOWNLOADS);
+            std::fs::create_dir_all(&downloads)
+                .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+            let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+            place_runtime_files(&app, &manifest, &downloads, &client, &game).await?;
+        }
     }
     let exe = game_exe(&game, &record)?;
     if !exe.is_file() {
@@ -1310,7 +1410,15 @@ mod tests {
             ..Ut99State::default()
         };
         let recovered = recovery_sentence(Recovery::Finished(Operation::Switch));
-        let s = build_status(&state, Path::new("/d"), false, true, 3, recovered, false);
+        let s = build_status(
+            &state,
+            Path::new("/d"),
+            false,
+            true,
+            3,
+            recovered,
+            Remedy::Nothing,
+        );
         assert_eq!(s.install_path.as_deref(), Some("/games/UnrealTournament99"));
         assert_eq!(
             s.installed,
@@ -1328,19 +1436,27 @@ mod tests {
     }
 
     #[test]
-    fn only_the_64bit_build_on_a_pc_without_the_runtime_is_flagged() {
-        let status = |arch, lacks| {
+    fn only_the_64bit_build_needing_the_installer_is_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir_all(game.join("System")).unwrap();
+        let status = |arch, system| {
             let mut built = record(&[]);
             built.arch = arch;
             let state = Ut99State {
                 installed_build: Some(installed_from(&built)),
                 ..Ut99State::default()
             };
-            build_status(&state, Path::new("/d"), false, false, 0, None, lacks)
+            let remedy = runtime_remedy(&game, arch, system);
+            build_status(&state, Path::new("/d"), false, false, 0, None, remedy)
         };
-        assert!(status(Arch::WindowsAmd64, true).vc_runtime_missing);
-        assert!(!status(Arch::WindowsAmd64, false).vc_runtime_missing);
-        assert!(!status(Arch::WindowsX86, true).vc_runtime_missing);
+        assert!(status(Arch::WindowsAmd64, Some(RuntimeState::Missing)).vc_runtime_missing);
+        assert!(status(Arch::WindowsAmd64, Some(RuntimeState::TooOld)).vc_runtime_missing);
+        assert!(!status(Arch::WindowsAmd64, Some(RuntimeState::Ok)).vc_runtime_missing);
+        assert!(!status(Arch::WindowsAmd64, None).vc_runtime_missing);
+        // Under Wine the files go next to the game; there is no installer.
+        assert!(!status(Arch::WindowsAmd64, Some(RuntimeState::WineBuiltin)).vc_runtime_missing);
+        assert!(!status(Arch::WindowsX86, Some(RuntimeState::Missing)).vc_runtime_missing);
         let none = build_status(
             &Ut99State::default(),
             Path::new("/d"),
@@ -1348,9 +1464,35 @@ mod tests {
             false,
             0,
             None,
-            true,
+            Remedy::Installer,
         );
         assert!(!none.vc_runtime_missing);
+    }
+
+    #[test]
+    fn runtime_remedy_for_each_build_and_system_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir_all(game.join("System")).unwrap();
+        let wine = Some(RuntimeState::WineBuiltin);
+        assert_eq!(
+            runtime_remedy(&game, Arch::WindowsAmd64, wine),
+            Remedy::GameFiles
+        );
+        assert_eq!(
+            runtime_remedy(&game, Arch::WindowsX86, wine),
+            Remedy::Nothing
+        );
+        // A copy next to the game that can't be read as a runtime is replaced.
+        fs::write(game.join("System").join("msvcp140.dll"), b"MZ").unwrap();
+        assert_eq!(
+            runtime_remedy(&game, Arch::WindowsAmd64, Some(RuntimeState::Ok)),
+            Remedy::GameFiles
+        );
+        assert_eq!(
+            runtime_files_name(&digest(0xab)),
+            "vc-runtime-abababababab.zip"
+        );
     }
 
     #[test]

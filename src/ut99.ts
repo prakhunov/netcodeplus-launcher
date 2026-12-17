@@ -23,6 +23,7 @@ interface Ut99Status {
   can_revert: boolean;
   kept_files: number;
   vc_runtime_missing: boolean;
+  runtime_note: string | null;
   recovered: string | null;
 }
 
@@ -116,6 +117,8 @@ function phaseLabel(phase: string): string {
       return "Finishing up";
     case "runtime":
       return "Downloading the Visual C++ runtime";
+    case "runtime_files":
+      return "Downloading the Visual C++ runtime files";
     default:
       return "Working";
   }
@@ -371,7 +374,7 @@ function drawUt99(): void {
         } moved to the <code>kept</code> folder.</div>`
       : "";
   const runtime = s.vc_runtime_missing
-    ? `<div class="warn">The game needs Microsoft's Visual C++ runtime, which this PC doesn't have.
+    ? `<div class="warn">The game needs Microsoft's Visual C++ runtime (version 14.44 or newer), which this PC doesn't have.
       <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install it</button></div>`
     : "";
   panel.innerHTML = `
@@ -437,6 +440,7 @@ async function installUt99(isUpdate: boolean): Promise<void> {
     const s = await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
     keepRecovered(s);
     ut99.message = `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
+    if (s.runtime_note) ut99.message += ` <span class="warn">${escape(s.runtime_note)}</span>`;
   } catch (err) {
     ut99.message = ut99.cancelRequested
       ? `<span class="warn">${what} cancelled. Nothing was changed.</span>`
