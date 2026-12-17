@@ -207,6 +207,10 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::install::ut99_install,
             #[cfg(feature = "ut99")]
+            ut99::install::ut99_reinstall,
+            #[cfg(feature = "ut99")]
+            ut99::install::ut99_reset_settings,
+            #[cfg(feature = "ut99")]
             ut99::install::ut99_cancel,
             #[cfg(feature = "ut99")]
             ut99::install::ut99_revert,

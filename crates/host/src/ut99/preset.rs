@@ -32,6 +32,10 @@
 //! written to a temporary file in its folder, flushed, and moved into place
 //! with a move that refuses to replace anything, so a crash leaves either no
 //! file or the whole file.
+//!
+//! The one exception is [`reset_file`], run only when the player asks to put
+//! one settings file back to PG's: it replaces that one file in an installed
+//! game, after keeping a dated copy of it.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -142,6 +146,13 @@ pub enum PresetError {
         /// The underlying error.
         #[source]
         source: io::Error,
+    },
+
+    /// The preset has no such settings file ([`reset_file`]).
+    #[error("the settings preset has no {file}")]
+    Missing {
+        /// The file, relative to the game folder.
+        file: String,
     },
 
     /// The resolution could not be written into [`GAME_INI`].
@@ -299,6 +310,164 @@ pub fn set_fullscreen_resolution(ini: &Path, width: u32, height: u32) -> Result<
         }
     }
     doc.save(ini).map_err(io_error("write", ini))
+}
+
+/// One of the three settings files a player can put back to PG's settings
+/// with [`reset_file`]. There is deliberately no "all of them".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFile {
+    /// `System/InstaGibPlus.ini`.
+    InstaGibPlus,
+    /// `System/UnrealTournament.ini` ([`GAME_INI`]).
+    UnrealTournament,
+    /// `System/User.ini`.
+    User,
+}
+
+impl SettingsFile {
+    /// Every settings file, in the order the tab lists them.
+    pub const ALL: [Self; 3] = [Self::InstaGibPlus, Self::UnrealTournament, Self::User];
+
+    /// Its file name in `System`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::InstaGibPlus => "InstaGibPlus.ini",
+            Self::UnrealTournament => "UnrealTournament.ini",
+            Self::User => "User.ini",
+        }
+    }
+
+    /// The settings file named `name` (exactly as [`Self::name`] spells it).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.name() == name)
+    }
+}
+
+/// Replace the one settings file `file` in the game tree at `tree` with the
+/// preset's, produced the way a first install writes it: the preset at
+/// `archive` (checked against `sha256` and every rule of [`apply`]) is
+/// unpacked into a scratch folder beside the tree, the fullscreen resolution
+/// is set to `resolution` in [`GAME_INI`], and only `file` is taken from
+/// there.
+///
+/// The file in use (found under any spelling) is first copied beside itself
+/// as `<name>.backup-<stamp>.ini`, or `<name>.backup-<stamp>-2.ini` and up
+/// when that is taken, so no backup is ever overwritten; the game reads no
+/// file of that name. Then the new file replaces it in one step. When the
+/// tree has no such file yet, it is written with no backup. `stamp` is the
+/// local time as `YYYYMMDD-HHMMSS`. Returns the backup's path.
+///
+/// # Errors
+///
+/// Every error of [`apply`] and [`set_fullscreen_resolution`], and
+/// [`PresetError::Missing`] when the preset has no such file, all before the
+/// tree is touched; [`PresetError::Io`] while writing.
+pub fn reset_file(
+    archive: &Path,
+    sha256: &Sha256Digest,
+    tree: &Path,
+    file: SettingsFile,
+    resolution: Option<(u32, u32)>,
+    stamp: &str,
+) -> Result<Option<PathBuf>, PresetError> {
+    let scratch_parent = tree.parent().unwrap_or(tree);
+    let scratch = tempfile::Builder::new()
+        .prefix(".preset-reset")
+        .tempdir_in(scratch_parent)
+        .map_err(io_error("create scratch folder", scratch_parent))?;
+    let applied = apply(archive, sha256, scratch.path())?;
+    let relative = format!("System/{}", file.name());
+    let Some(written) = applied
+        .written
+        .iter()
+        .find(|path| path.eq_ignore_ascii_case(&relative))
+    else {
+        return Err(PresetError::Missing { file: relative });
+    };
+    let source = on_disk(scratch.path(), written);
+    if let (SettingsFile::UnrealTournament, Some((width, height))) = (file, resolution) {
+        set_fullscreen_resolution(&source, width, height)?;
+    }
+
+    let system = Folder::open(tree, 0)?;
+    let existing = system
+        .files
+        .contains(&file.name().to_ascii_lowercase())
+        .then(|| spelled_in(&system.path, file.name()))
+        .transpose()?;
+    let mut tmp = NamedTempFile::new_in(&system.path)
+        .map_err(io_error("create temporary file", &system.path))?;
+    let mut from = File::open(&source).map_err(io_error("open", &source))?;
+    io::copy(&mut from, &mut tmp).map_err(io_error("write temporary file", tmp.path()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(io_error("sync temporary file", tmp.path()))?;
+    let tmp = tmp.into_temp_path();
+
+    let backup = match &existing {
+        Some(current) => Some(write_backup(current, &system.path, file, stamp)?),
+        None => None,
+    };
+    let target = existing.unwrap_or_else(|| system.path.join(file.name()));
+    persist_replace(tmp, &target).map_err(io_error("place file", &target))?;
+    Ok(backup)
+}
+
+/// The path of the file `name` in `dir` as spelled on disk; it is known to
+/// be there under some spelling.
+fn spelled_in(dir: &Path, name: &str) -> Result<PathBuf, PresetError> {
+    for entry in fs::read_dir(dir).map_err(io_error("read folder", dir))? {
+        let entry = entry.map_err(io_error("read folder", dir))?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+        {
+            return Ok(entry.path());
+        }
+    }
+    Err(io_error("find", &dir.join(name))(
+        io::ErrorKind::NotFound.into(),
+    ))
+}
+
+/// Copy `current` to a new file `<stem>.backup-<stamp>[-n].ini` in `dir`,
+/// never over an existing one, flushed to disk. Returns its path.
+fn write_backup(
+    current: &Path,
+    dir: &Path,
+    file: SettingsFile,
+    stamp: &str,
+) -> Result<PathBuf, PresetError> {
+    let stem = file.name().trim_end_matches(".ini");
+    let mut from = File::open(current).map_err(io_error("open", current))?;
+    for n in 1u32.. {
+        let name = if n == 1 {
+            format!("{stem}.backup-{stamp}.ini")
+        } else {
+            format!("{stem}.backup-{stamp}-{n}.ini")
+        };
+        let path = dir.join(name);
+        let mut out = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_error("create backup", &path)(e)),
+        };
+        let copied = io::copy(&mut from, &mut out).and_then(|_| out.sync_all());
+        if let Err(e) = copied {
+            drop(out);
+            let _ = fs::remove_file(&path);
+            return Err(io_error("write backup", &path)(e));
+        }
+        return Ok(path);
+    }
+    unreachable!("a u32's worth of backups in one second")
 }
 
 fn apply_with(
@@ -835,6 +1004,7 @@ mod tests {
             files: ["System/UnrealTournament.exe".to_string()].into(),
             options: None,
             preset: None,
+            clean_install: false,
         }
         .save(&staging)
         .unwrap();
@@ -944,5 +1114,162 @@ mod tests {
                 ("FullscreenViewportY=1080", "FullscreenViewportY=1440"),
             ]
         );
+    }
+
+    // ---- reset_file ----
+
+    const STAMP: &str = "20261217-153000";
+
+    /// An installed game at `<dir>/root/game` with the player's own three
+    /// settings files, and the standard preset. Returns (game, zip, digest).
+    fn installed_game(dir: &Path) -> (PathBuf, PathBuf, Sha256Digest) {
+        let game = dir.join("root").join("game");
+        fs::create_dir_all(game.join("System")).unwrap();
+        for name in ["User.ini", "UnrealTournament.ini", "InstaGibPlus.ini"] {
+            fs::write(game.join("System").join(name), format!("mine:{name}")).unwrap();
+        }
+        let (zip, sha) = preset_zip(dir, &standard_entries());
+        (game, zip, sha)
+    }
+
+    fn mine(game: &Path, name: &str) -> String {
+        fs::read_to_string(game.join("System").join(name)).unwrap()
+    }
+
+    #[test]
+    fn reset_replaces_only_that_file_and_keeps_a_dated_copy() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        let backup = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            Some((2560, 1440)),
+            STAMP,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(backup, game.join("System/User.backup-20261217-153000.ini"));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "mine:User.ini");
+        assert_eq!(
+            fs::read(game.join("System/User.ini")).unwrap(),
+            standard_entries()[1].1
+        );
+        assert_eq!(
+            mine(&game, "UnrealTournament.ini"),
+            "mine:UnrealTournament.ini"
+        );
+        assert_eq!(mine(&game, "InstaGibPlus.ini"), "mine:InstaGibPlus.ini");
+        // Nothing else appeared: no preset package, no temporary file, and
+        // the scratch folder beside the tree is gone.
+        assert_eq!(
+            files_under(&game),
+            [
+                "System/InstaGibPlus.ini",
+                "System/UnrealTournament.ini",
+                "System/User.backup-20261217-153000.ini",
+                "System/User.ini"
+            ]
+        );
+        assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_second_reset_in_the_same_second_keeps_the_first_backup() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        reset_file(&zip, &sha, &game, SettingsFile::InstaGibPlus, None, STAMP).unwrap();
+        fs::write(game.join("System/InstaGibPlus.ini"), "changed again").unwrap();
+        let second = reset_file(&zip, &sha, &game, SettingsFile::InstaGibPlus, None, STAMP)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            second,
+            game.join("System/InstaGibPlus.backup-20261217-153000-2.ini")
+        );
+        assert_eq!(fs::read_to_string(&second).unwrap(), "changed again");
+        assert_eq!(
+            fs::read_to_string(game.join("System/InstaGibPlus.backup-20261217-153000.ini"))
+                .unwrap(),
+            "mine:InstaGibPlus.ini"
+        );
+    }
+
+    #[test]
+    fn resetting_the_game_ini_writes_this_machines_resolution_as_an_install_does() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::UnrealTournament,
+            Some((3440, 1440)),
+            STAMP,
+        )
+        .unwrap();
+        let ini = fs::read_to_string(game.join("System/UnrealTournament.ini")).unwrap();
+        assert!(ini.contains("FullscreenViewportX=3440\r\nFullscreenViewportY=1440\r\n"));
+        assert!(!ini.contains("1920"));
+        assert_eq!(mine(&game, "User.ini"), "mine:User.ini");
+    }
+
+    #[test]
+    fn a_preset_that_does_not_verify_changes_nothing() {
+        let (dir, _) = setup();
+        let (game, zip, _) = installed_game(dir.path());
+        let before = files_under(&game);
+        let err = reset_file(
+            &zip,
+            &Sha256Digest::from_bytes([1; 32]),
+            &game,
+            SettingsFile::User,
+            None,
+            STAMP,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PresetError::Digest { .. }), "{err:?}");
+        let (bad, bad_sha) = preset_zip(dir.path(), &[("System/Core.dll", b"x")]);
+        let err = reset_file(&bad, &bad_sha, &game, SettingsFile::User, None, STAMP).unwrap_err();
+        assert!(matches!(err, PresetError::Refused { .. }), "{err:?}");
+        let (lacking, lacking_sha) =
+            preset_zip(dir.path(), &[("System/InstaGibPlus.ini", b"[x]\r\n")]);
+        let err = reset_file(
+            &lacking,
+            &lacking_sha,
+            &game,
+            SettingsFile::User,
+            None,
+            STAMP,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PresetError::Missing { .. }), "{err:?}");
+        assert_eq!(files_under(&game), before);
+        assert_eq!(mine(&game, "User.ini"), "mine:User.ini");
+        assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_missing_file_is_written_without_a_backup() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        fs::remove_file(game.join("System/User.ini")).unwrap();
+        let backup = reset_file(&zip, &sha, &game, SettingsFile::User, None, STAMP).unwrap();
+        assert_eq!(backup, None);
+        assert_eq!(
+            fs::read(game.join("System/User.ini")).unwrap(),
+            standard_entries()[1].1
+        );
+        assert_eq!(files_under(&game).len(), 3);
+    }
+
+    #[test]
+    fn settings_file_names_round_trip() {
+        for file in SettingsFile::ALL {
+            assert_eq!(SettingsFile::from_name(file.name()), Some(file));
+        }
+        assert_eq!(SettingsFile::from_name("Core.dll"), None);
+        assert_eq!(SettingsFile::from_name("user.ini"), None);
     }
 }

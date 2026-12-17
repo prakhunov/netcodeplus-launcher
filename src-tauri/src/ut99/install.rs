@@ -26,6 +26,13 @@
 //! again. Updates, switches and going back never write it: they carry the
 //! player's settings over.
 //!
+//! Two actions put PG's settings back on request. [`ut99_reset_settings`]
+//! replaces one settings file in the installed game with the preset's, after
+//! keeping a dated copy of it. [`ut99_reinstall`] builds a new tree with the
+//! preset as a first install does and switches it in clean: nothing of the
+//! player's is carried in, the tree in use is kept whole as the previous
+//! build, and going back to it carries nothing out of the clean tree.
+//!
 //! After every install, update or switch, and before every start, the 64-bit
 //! build's Visual C++ runtime is checked by reading the files
 //! ([`ncp_host::ut99::vcruntime`]). On Windows a missing or old runtime is
@@ -39,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::PoisonError;
 
-use ncp_host::ut99::preset::apply_to_staged;
+use ncp_host::ut99::preset::{apply_to_staged, reset_file, SettingsFile};
 use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
 use ncp_host::ut99::stage::{stage, PatchArchive, ProcessRunner, StagePhase, UccRunner};
 use ncp_host::ut99::switch::{
@@ -61,8 +68,9 @@ use crate::commands::state_path;
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
 /// Single-flight latch for everything that changes the install root
-/// ([`ut99_install`], [`ut99_install_vc_runtime`], [`ut99_revert`],
-/// [`ut99_discard_previous`]). Claimed by
+/// ([`ut99_install`], [`ut99_reinstall`], [`ut99_install_vc_runtime`],
+/// [`ut99_revert`], [`ut99_discard_previous`], [`ut99_reset_settings`], and
+/// [`ut99_launch`] while it puts the runtime files in place). Claimed by
 /// compare-exchange; released by [`InstallSlot`]'s `Drop`
 /// on every exit path.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -757,6 +765,27 @@ pub fn ut99_cancel() {
 /// Emits `ut99-progress` events.
 #[tauri::command]
 pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99Status, String> {
+    install(app, path, false).await
+}
+
+/// Reinstall the build the manifest selects for this player: a complete new
+/// tree with PG's settings preset, built exactly as a first install builds
+/// one, switched in with nothing carried over from the tree in use (no
+/// settings, cache, maps, demos or screenshots). That tree is kept as the
+/// previous build, as after an update, so [`ut99_revert`] goes back to it as
+/// it was and [`ut99_discard_previous`] deletes it. Emits `ut99-progress`
+/// events.
+#[tauri::command]
+pub async fn ut99_reinstall(app: AppHandle) -> Result<Ut99Status, String> {
+    install(app, None, true).await
+}
+
+/// [`ut99_install`], or with `reinstall` [`ut99_reinstall`].
+async fn install(
+    app: AppHandle,
+    path: Option<String>,
+    reinstall: bool,
+) -> Result<Ut99Status, String> {
     let _slot = InstallSlot::claim()?;
     CANCEL.store(false, Ordering::Relaxed);
     let state_file = state_path(&app)?;
@@ -776,6 +805,9 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
                 return Err("Close Unreal Tournament first — updating replaces its files.".into());
             }
             (root, false)
+        }
+        RootChoice::Fresh(_) if reinstall => {
+            return Err("UT99 isn't installed yet — install it first.".into());
         }
         RootChoice::Fresh(root) => {
             prepare_fresh_root(&state_file, &root)?;
@@ -797,9 +829,14 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     let tag = selected.build.tag.clone();
     let arch = selected.arch;
     let artifact = selected.artifact.clone();
-    // The settings preset goes only into a first install. An update, a switch
-    // and going back carry the player's own settings over instead.
-    let preset_artifact = selected.build.preset.clone().filter(|_| first_install);
+    // The settings preset goes only into a first install and a reinstall. An
+    // update, a switch and going back carry the player's own settings over
+    // instead.
+    let preset_artifact = selected
+        .build
+        .preset
+        .clone()
+        .filter(|_| first_install || reinstall);
 
     std::fs::create_dir_all(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
@@ -924,6 +961,17 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
                     format!("couldn't write PG's settings into the new install ({e}). Nothing was installed. Try again.")
                 })?
                 .0;
+        }
+        // A reinstall's tree is clean: the switch carries nothing into it,
+        // and going back from it carries nothing out (see
+        // `ncp_host::ut99::switch`). Recorded in the tree, so it holds across
+        // a crash at any point of the switch.
+        if reinstall {
+            record.clean_install = true;
+            record.save(&staging).map_err(|e| {
+                let _ = std::fs::remove_file(staging.join(RECORD_FILE));
+                format!("couldn't prepare the new install ({e}). Nothing was changed. Try again.")
+            })?;
         }
         emit(&app_bg, "switch", 0, 1);
         switch(&root).map_err(|e| e.to_string())?;
@@ -1172,6 +1220,109 @@ pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
     current_status(&path, None)
 }
 
+/// The settings preset of the installed build `tag`: the one named by the
+/// manifest's build of that tag (stable or testing), if it names one.
+fn preset_for<'a>(manifest: &'a Ut99Manifest, tag: &str) -> Option<&'a Artifact> {
+    [Some(&manifest.stable), manifest.testing.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter(|build| build.tag == tag)
+        .find_map(|build| build.preset.as_ref())
+}
+
+/// Claim the install slot for a settings reset. Refused while an install,
+/// update or switch runs, and while the game runs (`game_running`): it saves
+/// its settings when it closes and would undo the reset.
+fn claim_for_reset(game_running: bool) -> Result<InstallSlot, String> {
+    let slot = InstallSlot::claim()?;
+    if game_running {
+        return Err(
+            "Close Unreal Tournament first — it saves its settings when it closes and would undo the reset."
+                .into(),
+        );
+    }
+    Ok(slot)
+}
+
+/// What [`ut99_reset_settings`] did.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ut99Reset {
+    /// The tab's status afterwards.
+    pub status: Ut99Status,
+    /// File name of the dated copy of the file that was replaced, in the
+    /// game's `System` folder; `None` when there was no file to replace.
+    pub backup: Option<String>,
+}
+
+/// Put one settings file (`InstaGibPlus.ini`, `UnrealTournament.ini` or
+/// `User.ini`) of the installed game back to PG's settings: the preset the
+/// manifest names for the installed build, written as a first install writes
+/// it (this machine's resolution included), after a dated copy of the file is
+/// kept beside it ([`ncp_host::ut99::preset::reset_file`]). When the preset
+/// can't be downloaded or verified, nothing changes. Emits `ut99-progress`
+/// events.
+#[tauri::command]
+pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Reset, String> {
+    let file = SettingsFile::from_name(&file)
+        .ok_or_else(|| format!("{file} isn't a settings file the launcher can reset"))?;
+    let slot = claim_for_reset(crate::commands::is_game_running(
+        "UnrealTournament.exe".to_string(),
+    ))?;
+    CANCEL.store(false, Ordering::Relaxed);
+    let state_file = state_path(&app)?;
+    let (manifest, state) = fetch_verify(&app).await?;
+    let root = state.ut99.install_path.ok_or("UT99 isn't installed")?;
+    recover_and_sync(&state_file, &root)?;
+    let installed = read_state(&state_file)?
+        .ut99
+        .installed_build
+        .ok_or("UT99 isn't installed")?;
+    let preset = preset_for(&manifest, &installed.tag).ok_or_else(|| {
+        format!(
+            "PG has no settings on offer for {} right now. Nothing was changed.",
+            installed.tag
+        )
+    })?;
+    let downloads = root.join(DOWNLOADS);
+    std::fs::create_dir_all(&downloads)
+        .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+    let download = Download {
+        sha256: preset.sha256,
+        size: preset.size_bytes,
+        path: downloads.join(preset_file_name(&preset.sha256)),
+        download_phase: "download_preset",
+        verify_phase: "verify_preset",
+    };
+    if !download.kept_is_good(&app).await? {
+        let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+        download
+            .fetch(&preset.url, &app, &client)
+            .await
+            .map_err(|e| format!("couldn't download PG's settings ({e}). Nothing was changed."))?;
+    }
+    let resolution = primary_resolution(&app);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let archive = download.path.clone();
+    let sha256 = preset.sha256;
+    let game = game_dir(&root);
+    emit(&app, "preset", 0, 0);
+    let reset = tauri::async_runtime::spawn_blocking(move || {
+        reset_file(&archive, &sha256, &game, file, resolution, &stamp)
+    })
+    .await;
+    // Fetched again for the next reset; the install's own copy is pruned too.
+    let _ = std::fs::remove_file(&download.path);
+    let backup = reset
+        .map_err(|e| format!("the reset step failed to run: {e}"))?
+        .map_err(|e| format!("couldn't reset {}: {e}", file.name()))?;
+    // Released first: the status reports a held slot as "busy".
+    drop(slot);
+    Ok(Ut99Reset {
+        status: current_status(&state_file, None)?,
+        backup: backup.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+    })
+}
+
 /// Start the installed game. The previous build is left alone: a game that
 /// starts is not proof the player is happy with it.
 ///
@@ -1278,6 +1429,7 @@ mod tests {
                 .collect::<BTreeSet<_>>(),
             options: None,
             preset: None,
+            clean_install: false,
         }
     }
 
@@ -1467,6 +1619,48 @@ mod tests {
             Remedy::Installer,
         );
         assert!(!none.vc_runtime_missing);
+    }
+
+    #[test]
+    fn reset_is_refused_while_the_install_slot_is_taken_or_the_game_runs() {
+        let held = InstallSlot::claim().unwrap();
+        let err = claim_for_reset(false).err().unwrap();
+        assert!(err.contains("already running"), "{err}");
+        drop(held);
+        let err = claim_for_reset(true).err().unwrap();
+        assert!(err.contains("Close Unreal Tournament"), "{err}");
+        // A refusal leaves the slot free.
+        drop(claim_for_reset(false).unwrap());
+    }
+
+    #[test]
+    fn reset_uses_the_preset_of_the_installed_builds_tag() {
+        let artifact = |fill| Artifact {
+            url: format!("https://example.test/{fill}"),
+            sha256: digest(fill),
+            size_bytes: 1,
+        };
+        let build = |tag: &str, preset| ncp_manifest::ut99::Build {
+            tag: tag.to_string(),
+            windows_amd64: Some(artifact(1)),
+            windows_x86: None,
+            preset,
+        };
+        let manifest: Ut99Manifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-17T00:00:00Z",
+            "expires_at": "2027-03-17T00:00:00Z",
+            "sequence": 1,
+            "min_launcher_version": "1.0.0",
+            "base_game": { "urls": ["https://example.test/iso"], "sha256": digest(9).to_string(), "size_bytes": 1 },
+            "stable": build("v469f-rc7", Some(artifact(2))),
+            "testing": build("v469f-rc8", None),
+        }))
+        .unwrap();
+        assert_eq!(preset_for(&manifest, "v469f-rc7"), Some(&artifact(2)));
+        // The installed build has no preset, or is no longer offered.
+        assert_eq!(preset_for(&manifest, "v469f-rc8"), None);
+        assert_eq!(preset_for(&manifest, "v469e"), None);
     }
 
     #[test]

@@ -27,6 +27,16 @@ interface Ut99Status {
   recovered: string | null;
 }
 
+// Mirrors the `ut99_reset_settings` command's Ut99Reset.
+interface Ut99Reset {
+  status: Ut99Status;
+  backup: string | null;
+}
+
+// The settings files "Restore PG's settings" offers, one action each. There
+// is deliberately no "all of them": Reinstall is the clean start instead.
+const SETTINGS_FILES = ["InstaGibPlus.ini", "UnrealTournament.ini", "User.ini"];
+
 // Mirrors src-tauri ut99::Ut99ManifestStatus.
 interface Ut99ManifestStatus {
   sequence: number;
@@ -59,6 +69,10 @@ const ut99 = {
   pickedPath: null as string | null,
   // An install/update started from this window is running.
   installing: false,
+  // That install is a Reinstall.
+  reinstalling: false,
+  // A settings reset started from this window is running.
+  resetting: false,
   // The Visual C++ runtime install started from this window is running.
   installingRuntime: false,
   cancelRequested: false,
@@ -172,6 +186,8 @@ export async function initUt99(): Promise<void> {
     if (action === "revert") return void revertUt99();
     if (action === "discard") return void discardUt99Previous();
     if (action === "vcruntime") return void installUt99Runtime();
+    if (action === "reset") return void resetUt99Settings(btn.dataset.file ?? "");
+    if (action === "reinstall") return void reinstallUt99();
     if (action === "advanced") {
       ut99.advancedOpen = !ut99.advancedOpen;
       return drawUt99();
@@ -187,7 +203,7 @@ export async function initUt99(): Promise<void> {
 // network), then the manifest.
 export async function renderUt99(): Promise<void> {
   ut99.recovered = null;
-  if (!ut99.installing && !ut99.installingRuntime) ut99.message = "";
+  if (!ut99.installing && !ut99.installingRuntime && !ut99.resetting) ut99.message = "";
   await refreshUt99();
 }
 
@@ -268,6 +284,18 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
           <button type="button" class="link-btn" data-ut99="revert">Go back to it</button>
           <button type="button" class="link-btn" data-ut99="discard">Delete it</button></div>`
       : "";
+  // Only for an installed game, and not while something else runs.
+  const restore =
+    s.installed && !disabled
+      ? `<div class="ut99-advanced-row">Restore PG's settings: ${SETTINGS_FILES.map(
+          (f) =>
+            `<button type="button" class="link-btn" data-ut99="reset" data-file="${f}"${
+              ut99.resetting ? " disabled" : ""
+            }>${f}</button>`,
+        ).join(" ")}</div>
+        <div class="ut99-advanced-row">A clean install with PG's settings:
+          <button type="button" class="link-btn" data-ut99="reinstall"${ut99.resetting ? " disabled" : ""}>Reinstall</button></div>`
+      : "";
   return `
     <div class="ut99-advanced">
       ${toggle}
@@ -280,6 +308,7 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
         s.prefer_32bit ? " checked" : ""
       }${dis} /> Use the 32-bit build</label>
       ${previous}
+      ${restore}
     </div>`;
 }
 
@@ -314,7 +343,7 @@ function drawUt99(): void {
   if (ut99.installing || s.busy) {
     panel.innerHTML = `
       <div class="game-install">
-        <div><strong>${s.installed ? "Updating UT99" : "Installing UT99"}</strong></div>
+        <div><strong>${ut99.reinstalling ? "Reinstalling UT99" : s.installed ? "Updating UT99" : "Installing UT99"}</strong></div>
         <div class="game-progress"><div id="ut99-progress-bar" class="game-progress-bar" style="width:${progressPct(
           ut99.progress,
         )}%"></div></div>
@@ -418,10 +447,11 @@ async function pickUt99Folder(): Promise<void> {
   drawUt99();
 }
 
-// Fresh install (asks first) or update of the recorded install.
-async function installUt99(isUpdate: boolean): Promise<void> {
+// Fresh install (asks first), update of the recorded install, or a
+// Reinstall (asked for by reinstallUt99).
+async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> {
   if (ut99.installing) return;
-  if (!isUpdate) {
+  if (!isUpdate && !reinstall) {
     const ok = await confirm(
       `The game and OldUnreal's patch are downloaded from OldUnreal's servers.\n\nThe Epic Games Terms of Service apply to the use and distribution of the game:\n${EPIC_TOS_URL}`,
       { title: "Install UT99", kind: "info", okLabel: "Accept and install", cancelLabel: "Cancel" },
@@ -429,15 +459,18 @@ async function installUt99(isUpdate: boolean): Promise<void> {
     if (!ok) return;
   }
   // Worked out now: the manifest answer is cleared while the install runs.
-  const done = !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
-  const what = !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
+  const done = reinstall ? "Reinstalled" : !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
+  const what = reinstall ? "Reinstall" : !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
   ut99.installing = true;
+  ut99.reinstalling = reinstall;
   ut99.cancelRequested = false;
   ut99.progress = null;
   ut99.message = "";
   drawUt99();
   try {
-    const s = await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
+    const s = reinstall
+      ? await invoke<Ut99Status>("ut99_reinstall")
+      : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
     keepRecovered(s);
     ut99.message = `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
     if (s.runtime_note) ut99.message += ` <span class="warn">${escape(s.runtime_note)}</span>`;
@@ -447,8 +480,46 @@ async function installUt99(isUpdate: boolean): Promise<void> {
       : `<span class="warn">${escape(String(err))}</span>`;
   } finally {
     ut99.installing = false;
+    ut99.reinstalling = false;
     ut99.cancelRequested = false;
     ut99.progress = null;
+  }
+  await refreshUt99();
+}
+
+// A clean install of the selected build with PG's settings; the install in
+// use becomes the previous build.
+async function reinstallUt99(): Promise<void> {
+  const ok = await confirm(
+    "Reinstall UT99 from scratch with PG's settings?\n\nYour settings, downloaded maps, demos and screenshots are not carried over to the new install.\n\nYour current install is kept as the previous build, so you can go back to it, until you delete it or the next change replaces it.",
+    { title: "Reinstall UT99", kind: "warning", okLabel: "Reinstall", cancelLabel: "Cancel" },
+  );
+  if (!ok) return;
+  await installUt99(true, true);
+}
+
+// Puts one settings file back to PG's, keeping a dated copy of the old one.
+async function resetUt99Settings(file: string): Promise<void> {
+  if (ut99.resetting || !SETTINGS_FILES.includes(file)) return;
+  const stem = file.replace(/\.ini$/, "");
+  const ok = await confirm(
+    `Replace ${file} with PG's settings?\n\nYour current ${file} is kept next to it in the game's System folder as a dated copy (${stem}.backup-<date>-<time>.ini). Your other settings files are not changed.`,
+    { title: `Restore PG's ${file}`, kind: "warning", okLabel: "Replace", cancelLabel: "Cancel" },
+  );
+  if (!ok) return;
+  ut99.resetting = true;
+  ut99.message = `<span class="ut99-checking">Restoring PG's ${escape(file)}…</span>`;
+  drawUt99();
+  try {
+    const r = await invoke<Ut99Reset>("ut99_reset_settings", { file });
+    keepRecovered(r.status);
+    ut99.message = r.backup
+      ? `<span class="ok">✓ ${escape(file)} has PG's settings again; your old one is ${escape(r.backup)}.</span>`
+      : `<span class="ok">✓ ${escape(file)} written with PG's settings.</span>`;
+  } catch (err) {
+    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+  } finally {
+    ut99.resetting = false;
   }
   await refreshUt99();
 }
@@ -498,7 +569,7 @@ async function openUt99Folder(): Promise<void> {
 }
 
 async function revertUt99(): Promise<void> {
-  const ok = await confirm("Go back to the build you had before the last update?", {
+  const ok = await confirm("Go back to the build you had before the last change?", {
     title: "Go back to the previous build",
     kind: "warning",
     okLabel: "Go back",

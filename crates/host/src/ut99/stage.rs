@@ -353,6 +353,7 @@ pub fn stage(
         files,
         options: Some(patch.options),
         preset: None,
+        clean_install: false,
     };
     record
         .save(dest)
