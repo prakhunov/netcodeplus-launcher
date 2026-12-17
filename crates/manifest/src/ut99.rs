@@ -59,6 +59,15 @@ pub struct Ut99Manifest {
     /// `None` when none is published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vc_redist_amd64: Option<Artifact>,
+    /// A zip of Microsoft's three Visual C++ runtime DLLs for 64-bit Windows
+    /// (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`), put next
+    /// to the game when the system folder holds Wine's built-in stand-ins of
+    /// them, where the installer above would not help. Like the installer, the
+    /// launcher unpacks only a zip whose digest it was built with: this entry
+    /// says where to download it, never what to load. `None` when none is
+    /// published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vc_runtime_files_amd64: Option<Artifact>,
 }
 
 /// The unpatched game image (the GOTY CD image OldUnreal's own installers use).
@@ -252,6 +261,9 @@ impl Ut99Manifest {
         }
         if let Some(redist) = &self.vc_redist_amd64 {
             require_https("vc_redist_amd64", &redist.url)?;
+        }
+        if let Some(files) = &self.vc_runtime_files_amd64 {
+            require_https("vc_runtime_files_amd64", &files.url)?;
         }
         Ok(())
     }

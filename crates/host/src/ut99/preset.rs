@@ -554,6 +554,26 @@ fn persist_noclobber(mut tmp: TempPath, target: &Path) -> io::Result<()> {
     }
 }
 
+/// Move `tmp` to `target`, replacing any file there in one step, retried
+/// briefly on a transient lock like [`persist_noclobber`]. The temporary file
+/// is deleted when the move fails.
+pub(super) fn persist_replace(mut tmp: TempPath, target: &Path) -> io::Result<()> {
+    const BACKOFFS_MS: [u64; 5] = [50, 100, 200, 400, 800];
+    let mut delays = BACKOFFS_MS.iter();
+    loop {
+        match tmp.persist(target) {
+            Ok(()) => return Ok(()),
+            Err(e) => match delays.next() {
+                Some(&ms) if is_transient_lock(&e.error) => {
+                    tmp = e.path;
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                _ => return Err(e.error),
+            },
+        }
+    }
+}
+
 /// SHA-256 of the file at `path`.
 fn hash_file(path: &Path) -> Result<Sha256Digest, PresetError> {
     let mut file = File::open(path).map_err(io_error("open settings preset", path))?;

@@ -76,6 +76,7 @@ fn sample_manifest(now: DateTime<Utc>) -> Ut99Manifest {
             preset: None,
         }),
         vc_redist_amd64: None,
+        vc_runtime_files_amd64: None,
     }
 }
 
@@ -286,6 +287,63 @@ fn runtime_installer_over_plain_http_is_rejected() {
         matches!(&err, Error::InsecureUrl { what, .. } if what == "vc_redist_amd64"),
         "got {err:?}"
     );
+}
+
+#[test]
+fn runtime_files_zip_parses_and_its_absence_too() {
+    let now = Utc::now();
+    let json = serde_json::to_value(sample_manifest(now)).unwrap();
+    assert!(json.get("vc_runtime_files_amd64").is_none());
+    assert_eq!(
+        verify(&sample_manifest(now), now)
+            .unwrap()
+            .vc_runtime_files_amd64,
+        None
+    );
+
+    let mut manifest = sample_manifest(now);
+    manifest.vc_runtime_files_amd64 = Some(artifact("vc-runtime-14.44.35211-amd64.zip", 5));
+    let loaded = verify(&manifest, now).expect("should verify");
+    assert_eq!(
+        loaded.vc_runtime_files_amd64,
+        Some(artifact("vc-runtime-14.44.35211-amd64.zip", 5))
+    );
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(
+        json["vc_runtime_files_amd64"]["sha256"],
+        Sha256Digest::from_bytes([5; 32]).to_string()
+    );
+}
+
+#[test]
+fn runtime_files_zip_over_plain_http_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.vc_runtime_files_amd64 = Some(Artifact {
+        url: "http://example.test/vc-runtime.zip".to_string(),
+        ..artifact("x", 5)
+    });
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::InsecureUrl { what, .. } if what == "vc_runtime_files_amd64"),
+        "got {err:?}"
+    );
+}
+
+/// A field a launcher does not know yet is ignored, so a manifest that names
+/// something new still works for launchers released before it.
+#[test]
+fn a_field_this_launcher_does_not_know_is_ignored() {
+    let now = Utc::now();
+    let mut json = serde_json::to_value(sample_manifest(now)).unwrap();
+    json["something_added_later"] = serde_json::json!({ "url": "https://example.test/x" });
+    let bytes = serde_json::to_vec(&json).unwrap();
+    let keys = fresh_keys();
+    let sig = sign_blob(&bytes, &keys);
+    let loaded =
+        Ut99Manifest::load_and_verify(&bytes, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+            .expect("should verify");
+    assert_eq!(loaded, sample_manifest(now));
 }
 
 #[test]

@@ -14,7 +14,9 @@
 //! - [`preset`]: writing PG's settings preset into the tree of a first
 //!   install.
 //! - [`vcruntime`]: whether the Visual C++ runtime the 64-bit build needs is
-//!   there, and what its installer's exit code means.
+//!   usable (read from the files: Wine's stand-ins and old versions are not),
+//!   what to do about it, putting Microsoft's files next to the game, and what
+//!   its installer's exit code means.
 
 pub mod ini;
 #[cfg(feature = "ut99")]
