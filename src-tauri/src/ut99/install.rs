@@ -1230,18 +1230,26 @@ fn preset_for<'a>(manifest: &'a Ut99Manifest, tag: &str) -> Option<&'a Artifact>
         .find_map(|build| build.preset.as_ref())
 }
 
+/// The refusal a settings reset gives while the game runs.
+const GAME_RUNNING: &str =
+    "Close Unreal Tournament first — it saves its settings when it closes and would undo the reset.";
+
 /// Claim the install slot for a settings reset. Refused while an install,
-/// update or switch runs, and while the game runs (`game_running`): it saves
-/// its settings when it closes and would undo the reset.
-fn claim_for_reset(game_running: bool) -> Result<InstallSlot, String> {
+/// update, switch or Play runs, and while the game runs (`game_running`): it
+/// saves its settings when it closes and would undo the reset. The game is
+/// looked for only once the slot is held, so a Play (which holds the slot
+/// until the game has been started) can't slip in between the two.
+fn claim_for_reset(game_running: impl FnOnce() -> bool) -> Result<InstallSlot, String> {
     let slot = InstallSlot::claim()?;
-    if game_running {
-        return Err(
-            "Close Unreal Tournament first — it saves its settings when it closes and would undo the reset."
-                .into(),
-        );
+    if game_running() {
+        return Err(GAME_RUNNING.into());
     }
     Ok(slot)
+}
+
+/// Whether the game is running, started by the launcher or by hand.
+fn game_running() -> bool {
+    crate::commands::is_game_running("UnrealTournament.exe".to_string())
 }
 
 /// What [`ut99_reset_settings`] did.
@@ -1265,9 +1273,7 @@ pub struct Ut99Reset {
 pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Reset, String> {
     let file = SettingsFile::from_name(&file)
         .ok_or_else(|| format!("{file} isn't a settings file the launcher can reset"))?;
-    let slot = claim_for_reset(crate::commands::is_game_running(
-        "UnrealTournament.exe".to_string(),
-    ))?;
+    let slot = claim_for_reset(game_running)?;
     CANCEL.store(false, Ordering::Relaxed);
     let state_file = state_path(&app)?;
     let (manifest, state) = fetch_verify(&app).await?;
@@ -1305,6 +1311,12 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     let archive = download.path.clone();
     let sha256 = preset.sha256;
     let game = game_dir(&root);
+    // Looked for again: the download took time, and the game can also be
+    // started by hand, which the slot does not see.
+    if game_running() {
+        let _ = std::fs::remove_file(&download.path);
+        return Err(GAME_RUNNING.into());
+    }
     emit(&app, "preset", 0, 0);
     let reset = tauri::async_runtime::spawn_blocking(move || {
         reset_file(&archive, &sha256, &game, file, resolution, &stamp)
@@ -1331,9 +1343,10 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
 /// belong next to the game, they are downloaded and put there first.
 #[tauri::command]
 pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
-    if ACTIVE.load(Ordering::Acquire) {
-        return Err("wait for the UT99 install or update to finish first".into());
-    }
+    // Held until the game has been started, so a settings reset can't
+    // replace a file between this check and the start.
+    let _slot = InstallSlot::claim()
+        .map_err(|_| "wait for the UT99 install or update to finish first".to_string())?;
     let path = state_path(&app)?;
     let root = read_state(&path)?
         .ut99
@@ -1350,7 +1363,6 @@ pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
             );
         }
         Remedy::GameFiles => {
-            let _slot = InstallSlot::claim()?;
             CANCEL.store(false, Ordering::Relaxed);
             let (manifest, _) = fetch_verify(&app).await?;
             let downloads = root.join(DOWNLOADS);
@@ -1629,13 +1641,15 @@ mod tests {
     #[test]
     fn reset_is_refused_while_the_install_slot_is_taken_or_the_game_runs() {
         let held = InstallSlot::claim().unwrap();
-        let err = claim_for_reset(false).err().unwrap();
+        let err = claim_for_reset(|| false).err().unwrap();
         assert!(err.contains("already running"), "{err}");
+        // The game is not even looked for while the slot is taken.
+        assert!(claim_for_reset(|| panic!("looked for the game")).is_err());
         drop(held);
-        let err = claim_for_reset(true).err().unwrap();
+        let err = claim_for_reset(|| true).err().unwrap();
         assert!(err.contains("Close Unreal Tournament"), "{err}");
         // A refusal leaves the slot free.
-        drop(claim_for_reset(false).unwrap());
+        drop(claim_for_reset(|| false).unwrap());
     }
 
     #[test]
