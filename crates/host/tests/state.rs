@@ -141,6 +141,7 @@ fn sample_state() -> LauncherState {
                 arch: Arch::WindowsAmd64,
                 sha256: Sha256Digest::from_bytes([7u8; 32]),
             }),
+            preset_applied: Some(Sha256Digest::from_bytes([8u8; 32])),
             highest_manifest_sequence: 3,
         },
     }

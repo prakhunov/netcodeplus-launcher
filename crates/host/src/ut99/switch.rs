@@ -1294,6 +1294,7 @@ mod tests {
             sha256: Sha256Digest::from_bytes([7; 32]),
             files: owned.iter().map(|f| (*f).to_string()).collect(),
             options: None,
+            preset: None,
         }
         .save(tree)
         .unwrap();

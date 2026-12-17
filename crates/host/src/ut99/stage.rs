@@ -352,6 +352,7 @@ pub fn stage(
         sha256: patch.sha256,
         files,
         options: Some(patch.options),
+        preset: None,
     };
     record
         .save(dest)

@@ -100,12 +100,18 @@ function phaseLabel(phase: string): string {
       return "Downloading the patch";
     case "verify_patch":
       return "Checking the patch";
+    case "download_preset":
+      return "Downloading settings";
+    case "verify_preset":
+      return "Checking settings";
     case "copy_image":
       return "Copying the game files";
     case "unpack_patch":
       return "Unpacking the patch";
     case "decompress_maps":
       return "Unpacking the maps";
+    case "preset":
+      return "Writing settings";
     case "switch":
       return "Finishing up";
     case "runtime":

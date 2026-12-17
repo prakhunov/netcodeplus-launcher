@@ -67,11 +67,13 @@ fn sample_manifest(now: DateTime<Utc>) -> Ut99Manifest {
             tag: "v469e".to_string(),
             windows_amd64: None,
             windows_x86: Some(artifact("469e-x86.zip", 1)),
+            preset: None,
         },
         testing: Some(Build {
             tag: "v469f-rc7".to_string(),
             windows_amd64: Some(artifact("469f-amd64.zip", 2)),
             windows_x86: Some(artifact("469f-x86.zip", 3)),
+            preset: None,
         }),
         vc_redist_amd64: None,
     }
@@ -286,6 +288,79 @@ fn runtime_installer_over_plain_http_is_rejected() {
     );
 }
 
+#[test]
+fn manifest_without_a_preset_has_none() {
+    let now = Utc::now();
+    let json = serde_json::to_value(sample_manifest(now)).unwrap();
+    assert!(json["stable"].get("preset").is_none());
+    let loaded = verify(&sample_manifest(now), now).unwrap();
+    assert_eq!(loaded.stable.preset, None);
+    assert_eq!(loaded.testing.unwrap().preset, None);
+}
+
+#[test]
+fn manifest_with_a_preset_carries_it_per_build() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    let preset = Artifact {
+        url: "https://launcher.ut.banko.gg/ut99/preset/v469f-rc7/0505050505050505.zip".to_string(),
+        ..artifact("preset", 5)
+    };
+    manifest.testing.as_mut().unwrap().preset = Some(preset.clone());
+    let loaded = verify(&manifest, now).expect("should verify");
+    assert_eq!(loaded.stable.preset, None);
+    assert_eq!(
+        loaded.testing.as_ref().unwrap().preset,
+        Some(preset.clone())
+    );
+    // The same preset serves both architectures of the build.
+    for allow_64bit in [true, false] {
+        let chosen = loaded.select_build(true, allow_64bit).unwrap();
+        assert_eq!(chosen.build.preset.as_ref(), Some(&preset));
+    }
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(json["testing"]["preset"]["url"], preset.url.as_str());
+    assert_eq!(json["testing"]["preset"]["size_bytes"], 1_005);
+}
+
+#[test]
+fn preset_digest_in_upper_case_hex_is_accepted() {
+    let now = Utc::now();
+    let keys = fresh_keys();
+    let mut value = serde_json::to_value(sample_manifest(now)).unwrap();
+    value["stable"]["preset"] = serde_json::json!({
+        "url": "https://launcher.ut.banko.gg/ut99/preset/v469e/ABCDEF0123456789.zip",
+        "sha256": "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+        "size_bytes": 4096
+    });
+    let json = serde_json::to_vec(&value).unwrap();
+    let sig = sign_blob(&json, &keys);
+    let loaded =
+        Ut99Manifest::load_and_verify(&json, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+            .expect("should verify");
+    let preset = loaded.stable.preset.unwrap();
+    assert_eq!(
+        preset.sha256.to_string(),
+        "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    );
+    assert_eq!(preset.size_bytes, 4096);
+}
+
+#[test]
+fn preset_over_plain_http_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.stable.preset = Some(Artifact {
+        url: "http://launcher.ut.banko.gg/ut99/preset/v469e/x.zip".to_string(),
+        ..artifact("x", 5)
+    });
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::InsecureUrl { what, .. } if what == "stable.preset"),
+        "got {err:?}"
+    );
+}
+
 // ---------- build selection ------------------------------------------
 
 #[test]
@@ -350,7 +425,10 @@ mod slh_dsa_fixture {
 
     #[test]
     fn cli_signed_slh_dsa_manifest_verifies() {
-        assert_eq!(load(MANIFEST).expect("should verify").stable.tag, "v469e");
+        // Signed before builds could name a settings preset: still verifies.
+        let manifest = load(MANIFEST).expect("should verify");
+        assert_eq!(manifest.stable.tag, "v469e");
+        assert_eq!(manifest.stable.preset, None);
     }
 
     #[test]
