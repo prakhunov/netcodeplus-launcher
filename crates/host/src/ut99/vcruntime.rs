@@ -346,13 +346,11 @@ fn place_files_with(
     let mut found: [Option<(usize, u64)>; 3] = [None; 3];
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).map_err(zip_error)?;
-        if entry.is_dir() || !is_safe_entry(entry.name()) {
+        let name = entry.name().map_err(zip_error)?;
+        if entry.is_dir() || !is_safe_entry(&name) {
             continue;
         }
-        let Some(k) = DLLS
-            .iter()
-            .position(|d| d.eq_ignore_ascii_case(entry.name()))
-        else {
+        let Some(k) = DLLS.iter().position(|d| d.eq_ignore_ascii_case(&name)) else {
             continue;
         };
         if found[k].is_some() {

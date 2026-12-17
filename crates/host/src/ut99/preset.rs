@@ -550,7 +550,7 @@ fn check<R: Read + io::Seek>(
     let mut total = 0u64;
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).map_err(Checked::Zip)?;
-        let name = entry.name().to_owned();
+        let name = entry.name().map_err(Checked::Zip)?.to_string();
         let refuse = |reason| PresetError::Refused {
             entry: name.clone(),
             reason,

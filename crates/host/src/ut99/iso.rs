@@ -510,7 +510,7 @@ impl Walk<'_, '_> {
 /// failing, which would let two different names decode to the same path.
 fn decode_name(raw: &[u8], joliet: bool, is_dir: bool) -> Option<String> {
     let name: String = if joliet {
-        if raw.len() % 2 != 0 {
+        if !raw.len().is_multiple_of(2) {
             return None;
         }
         let units = raw

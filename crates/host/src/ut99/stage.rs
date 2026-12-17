@@ -395,9 +395,9 @@ fn unpack_patch(
     let mut total = 0u64;
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i).map_err(zip_error)?;
-        let name = entry.name();
-        if !is_safe_entry(name) || joined_is_within(&tree.root, name).is_none() {
-            return Err(StageError::UnsafeEntry(name.to_owned()));
+        let name = entry.name().map_err(zip_error)?;
+        if !is_safe_entry(&name) || joined_is_within(&tree.root, &name).is_none() {
+            return Err(StageError::UnsafeEntry(name.to_string()));
         }
         let method = entry.compression();
         if !matches!(
@@ -405,7 +405,7 @@ fn unpack_patch(
             CompressionMethod::Stored | CompressionMethod::Deflated
         ) {
             return Err(StageError::UnsupportedCompression {
-                entry: name.to_owned(),
+                entry: name.to_string(),
                 method: format!("{method:?}"),
             });
         }
@@ -417,7 +417,7 @@ fn unpack_patch(
     on_progress(StagePhase::UnpackPatch, 0, total);
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(zip_error)?;
-        let name = entry.name().to_owned();
+        let name = entry.name().map_err(zip_error)?.to_string();
         let components: Vec<&str> = name.split(['/', '\\']).filter(|c| !c.is_empty()).collect();
         if entry.is_dir() || name.ends_with(['/', '\\']) {
             tree.dir(&components, &name)?;
