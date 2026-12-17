@@ -56,6 +56,13 @@ pub struct Ut99State {
     #[serde(default)]
     pub installed_build: Option<InstalledBuild>,
 
+    /// SHA-256 of the settings preset written into this install when it was
+    /// first built. `None` when no preset was written (no install yet, or the
+    /// manifest named none then). Kept through updates, which carry the
+    /// preset's files over as the player's.
+    #[serde(default)]
+    pub preset_applied: Option<Sha256Digest>,
+
     /// Replay floor of the UT99 manifest: the highest sequence accepted from
     /// it. Kept apart from [`crate::LauncherState::highest_manifest_sequence`]
     /// because the two manifests are published independently, each with its

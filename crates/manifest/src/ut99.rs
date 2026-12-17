@@ -89,6 +89,13 @@ pub struct Build {
     /// 32-bit Windows archive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_x86: Option<Artifact>,
+    /// PG's settings preset for this build: a zip of the game's settings
+    /// files (and any texture or sound package they name that the game does
+    /// not ship), written into a new install before its first start. One
+    /// preset serves both architectures. `None` when there is none; a new
+    /// install then starts with the game's own settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<Artifact>,
 }
 
 /// One downloadable archive.
@@ -180,7 +187,8 @@ impl Ut99Manifest {
     /// Every error of [`crate::Manifest::load_and_verify`] except
     /// [`Error::UnsafePakFilename`], plus:
     ///
-    /// - [`Error::InsecureUrl`] if any download URL is not `https://`.
+    /// - [`Error::InsecureUrl`] if any download URL (a settings preset's
+    ///   included) is not `https://`.
     /// - [`Error::NoArtifact`] if the base game has no mirror, or a build has
     ///   no archive for any architecture.
     pub fn load_and_verify(
@@ -237,6 +245,9 @@ impl Ut99Manifest {
                 if let Some(artifact) = artifact {
                     require_https(&format!("{name}.{arch}"), &artifact.url)?;
                 }
+            }
+            if let Some(preset) = &build.preset {
+                require_https(&format!("{name}.preset"), &preset.url)?;
             }
         }
         if let Some(redist) = &self.vc_redist_amd64 {

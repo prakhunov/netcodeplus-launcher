@@ -17,6 +17,14 @@
 //! the player on the build they had. The previous tree is kept until the next
 //! switch replaces it or the player deletes it ([`ut99_discard_previous`]), so
 //! [`ut99_revert`] can go back to it.
+//!
+//! A first install also writes PG's settings preset (named by the build in
+//! the signed manifest, see [`ncp_host::ut99::preset`]) into `game.new` after
+//! it is built and before it is switched in, and sets the fullscreen
+//! resolution to the main monitor's. When the preset can't be downloaded or
+//! written, the install fails and nothing is switched in; the player tries
+//! again. Updates, switches and going back never write it: they carry the
+//! player's settings over.
 
 use std::ffi::OsString;
 use std::io;
@@ -24,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::PoisonError;
 
+use ncp_host::ut99::preset::apply_to_staged;
 use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
 use ncp_host::ut99::stage::{stage, PatchArchive, ProcessRunner, StagePhase, UccRunner};
 use ncp_host::ut99::switch::{
@@ -261,6 +270,7 @@ fn prepare_fresh_root(state_file: &Path, root: &Path) -> Result<(), String> {
     update_ut99(state_file, |s| {
         s.install_path = Some(root.to_path_buf());
         s.installed_build = None;
+        s.preset_applied = None;
     })?;
     Ok(())
 }
@@ -290,6 +300,12 @@ fn image_file_name(sha256: &Sha256Digest) -> String {
     format!("UT_GOTY_CD1-{}.iso", &sha256.to_string()[..12])
 }
 
+/// File name the settings preset with digest `sha256` is downloaded under.
+/// Deleted with the patch archives no longer needed once the install is done.
+fn preset_file_name(sha256: &Sha256Digest) -> String {
+    format!("preset-{}.zip", &sha256.to_string()[..16])
+}
+
 /// File name the patch archive of a build is kept under.
 fn patch_file_name(tag: &str, arch: Arch, sha256: &Sha256Digest) -> String {
     let tag: String = tag
@@ -309,8 +325,9 @@ fn patch_file_name(tag: &str, arch: Arch, sha256: &Sha256Digest) -> String {
     )
 }
 
-/// Which files of the downloads folder to delete: every patch archive (or
-/// partial one) not named in `keep`. The CD image is never pruned.
+/// Which files of the downloads folder to delete: every patch archive and
+/// settings preset (or partial one) not named in `keep`. The CD image is never
+/// pruned.
 fn patches_to_prune<'a>(names: impl IntoIterator<Item = &'a str>, keep: &[String]) -> Vec<String> {
     names
         .into_iter()
@@ -502,6 +519,11 @@ fn sync_to(
         went_back_to(s, live);
     } else {
         s.installed_build = Some(installed_from(live));
+    }
+    // The record of a first install's tree names its preset; any later tree's
+    // names none, which says nothing about the install.
+    if live.preset.is_some() {
+        s.preset_applied = live.preset;
     }
 }
 
@@ -708,6 +730,10 @@ pub fn ut99_cancel() {
 /// unfinished records the new one instead; the old folder is left on disk as it
 /// is (it may hold a download that can still be resumed). With a build
 /// installed, `path` is ignored and the install is updated in place.
+/// On a first install, when the manifest names a settings preset for the
+/// build, it is downloaded and verified with the rest and written into the
+/// new tree before the switch, with the main monitor's resolution; when that
+/// fails the install fails and no game is put in place.
 /// When the build is the 64-bit one and this PC lacks the Visual C++ runtime,
 /// the runtime is installed afterwards; if that fails, the install still
 /// stands and the status says the runtime is missing.
@@ -727,16 +753,16 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     }
 
     let default = default_root(state.install_path.as_deref(), &default_base());
-    let root = match choose_root(&state.ut99, path.map(PathBuf::from), default)? {
+    let (root, first_install) = match choose_root(&state.ut99, path.map(PathBuf::from), default)? {
         RootChoice::Update(root) => {
             if crate::commands::is_game_running("UnrealTournament.exe".to_string()) {
                 return Err("Close Unreal Tournament first — updating replaces its files.".into());
             }
-            root
+            (root, false)
         }
         RootChoice::Fresh(root) => {
             prepare_fresh_root(&state_file, &root)?;
-            root
+            (root, true)
         }
     };
     let downloads = root.join(DOWNLOADS);
@@ -754,6 +780,9 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     let tag = selected.build.tag.clone();
     let arch = selected.arch;
     let artifact = selected.artifact.clone();
+    // The settings preset goes only into a first install. An update, a switch
+    // and going back carry the player's own settings over instead.
+    let preset_artifact = selected.build.preset.clone().filter(|_| first_install);
 
     std::fs::create_dir_all(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
@@ -774,15 +803,31 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
         download_phase: "download_patch",
         verify_phase: "verify_patch",
     };
+    let preset = preset_artifact.as_ref().map(|p| Download {
+        sha256: p.sha256,
+        size: p.size_bytes,
+        path: downloads.join(preset_file_name(&p.sha256)),
+        download_phase: "download_preset",
+        verify_phase: "verify_preset",
+    });
 
     let image_ok = image.kept_is_good(&app).await?;
     let patch_ok = patch.kept_is_good(&app).await?;
+    let preset_ok = match &preset {
+        Some(preset) => preset.kept_is_good(&app).await?,
+        None => true,
+    };
     let tree = tree_estimate(image.size, patch.size);
     check_space(
         ncp_host::disk::available_space(&downloads),
         space_before_download(
             if image_ok { 0 } else { image.left() },
-            if patch_ok { 0 } else { patch.left() },
+            (if patch_ok { 0 } else { patch.left() }).saturating_add(
+                preset
+                    .as_ref()
+                    .filter(|_| !preset_ok)
+                    .map_or(0, Download::left),
+            ),
             tree,
         ),
         "downloading and building UT99",
@@ -804,12 +849,20 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     if !patch_ok {
         patch.fetch(&artifact.url, &app, &client).await?;
     }
+    if let (Some(preset), Some(artifact)) = (&preset, &preset_artifact) {
+        if !preset_ok {
+            preset.fetch(&artifact.url, &app, &client).await?;
+        }
+    }
     if CANCEL.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
 
     let image_path = image.path.clone();
     let patch_path = patch.path.clone();
+    let preset_bg = preset.as_ref().map(|p| (p.path.clone(), p.sha256));
+    // Read here, on the async side; the blocking step only writes it.
+    let resolution = preset_bg.as_ref().and_then(|_| primary_resolution(&app));
     let app_bg = app.clone();
     let root_bg = root.clone();
     let handle = tauri::async_runtime::spawn_blocking(move || -> Result<BuildRecord, String> {
@@ -843,7 +896,18 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
         if CANCEL.load(Ordering::Relaxed) {
             return Err("cancelled".into());
         }
-        let record = staged.map_err(|e| format!("couldn't build the game: {e}"))?;
+        let mut record = staged.map_err(|e| format!("couldn't build the game: {e}"))?;
+        // Before the switch, so a preset that can't be written never leaves a
+        // game in place without it: the tree's record is removed with the
+        // error, the tree stays unpublished and the next attempt builds anew.
+        if let Some((preset_path, preset_sha)) = &preset_bg {
+            emit(&app_bg, "preset", 0, 0);
+            record = apply_to_staged(&staging, preset_path, preset_sha, resolution)
+                .map_err(|e| {
+                    format!("couldn't write PG's settings into the new install ({e}). Nothing was installed. Try again.")
+                })?
+                .0;
+        }
         emit(&app_bg, "switch", 0, 1);
         switch(&root).map_err(|e| e.to_string())?;
         emit(&app_bg, "switch", 1, 1);
@@ -858,6 +922,9 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
     update_ut99(&state_file, |s| {
         s.install_path = Some(root.clone());
         s.installed_build = Some(installed);
+        if record.preset.is_some() {
+            s.preset_applied = record.preset;
+        }
     })?;
     prune_downloads(&root, &downloads, patch_name);
 
@@ -880,6 +947,14 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
 /// resume: its bytes may not be the same file.
 fn image_left_reset(download: &Download) {
     let _ = std::fs::remove_file(download.part());
+}
+
+/// The main monitor's size in pixels, or `None` when it can't be read. Physical
+/// pixels, which is what the game's fullscreen resolution counts in.
+fn primary_resolution(app: &AppHandle) -> Option<(u32, u32)> {
+    let monitor = app.primary_monitor().ok().flatten()?;
+    let size = monitor.size();
+    (size.width > 0 && size.height > 0).then_some((size.width, size.height))
 }
 
 /// File name the Visual C++ runtime installer is downloaded under.
@@ -1102,6 +1177,7 @@ mod tests {
                 .map(|f| (*f).to_string())
                 .collect::<BTreeSet<_>>(),
             options: None,
+            preset: None,
         }
     }
 
@@ -1181,10 +1257,21 @@ mod tests {
             "v469f-a.zip.part",
             "UT_GOTY_CD1-e184984ca88f.iso",
             "UT_GOTY_CD1-e184984ca88f.iso.part",
+            "preset-0123456789abcdef.zip",
+            "preset-fedcba9876543210.zip.part",
         ];
         assert_eq!(
             patches_to_prune(names, &keep),
-            vec!["v469d-c.zip", "v469d-d.zip.part"]
+            vec![
+                "v469d-c.zip",
+                "v469d-d.zip.part",
+                "preset-0123456789abcdef.zip",
+                "preset-fedcba9876543210.zip.part"
+            ]
+        );
+        assert_eq!(
+            preset_file_name(&digest(0xab)),
+            "preset-abababababababab.zip"
         );
     }
 
@@ -1471,6 +1558,28 @@ mod tests {
         let mut s = stale;
         sync_to(&mut s, &Recovery::Nothing, &plain_record(), None);
         assert!(s.prefer_32bit);
+    }
+
+    /// A first install that crashed after its switch but before the state
+    /// write still records the preset its tree names, and a later build's
+    /// tree (which names none) does not clear it.
+    #[test]
+    fn recovery_records_the_preset_of_a_first_install() {
+        let first = BuildRecord {
+            preset: Some(digest(9)),
+            ..plain_record()
+        };
+        let mut s = Ut99State::default();
+        sync_to(&mut s, &Recovery::Nothing, &first, None);
+        assert_eq!(s.preset_applied, Some(digest(9)));
+        assert_eq!(s.installed_build, Some(installed_from(&first)));
+
+        let update = BuildRecord {
+            sha256: digest(3),
+            ..plain_record()
+        };
+        sync_to(&mut s, &Recovery::Nothing, &update, None);
+        assert_eq!(s.preset_applied, Some(digest(9)));
     }
 
     #[test]

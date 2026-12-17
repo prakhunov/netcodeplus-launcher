@@ -39,6 +39,13 @@ pub struct BuildRecord {
     /// `None` for a tree built before this was recorded.
     #[serde(default)]
     pub options: Option<BuildOptions>,
+    /// SHA-256 of the settings preset written into this tree when it was
+    /// built (see [`super::preset`]). `None` for a tree built without one,
+    /// which is every tree but a first install's: an update carries the
+    /// player's settings over instead. The preset's files are not in
+    /// [`Self::files`]; they are the player's from the start.
+    #[serde(default)]
+    pub preset: Option<Sha256Digest>,
 }
 
 impl BuildRecord {
@@ -99,6 +106,7 @@ mod tests {
                 testing_channel: true,
                 prefer_32bit: false,
             }),
+            preset: Some(Sha256Digest::from_bytes([5; 32])),
         }
     }
 
@@ -128,10 +136,13 @@ mod tests {
     fn record_written_before_the_boxes_were_kept_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let mut old = serde_json::to_value(record()).unwrap();
-        old.as_object_mut().unwrap().remove("options");
+        let object = old.as_object_mut().unwrap();
+        object.remove("options");
+        object.remove("preset");
         std::fs::write(dir.path().join(RECORD_FILE), old.to_string()).unwrap();
         let loaded = BuildRecord::load(dir.path()).unwrap();
         assert_eq!(loaded.options, None);
+        assert_eq!(loaded.preset, None);
         assert_eq!(loaded.files, record().files);
     }
 
