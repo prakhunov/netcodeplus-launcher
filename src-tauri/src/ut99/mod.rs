@@ -97,8 +97,11 @@ static STATE_LOCK: Mutex<()> = Mutex::new(());
 /// written only when the floor actually moved. No state is held across the
 /// fetches; see [`apply_manifest`].
 pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, LauncherState), String> {
-    let path = state_path(app)?;
+    fetch_verify_at(&state_path(app)?).await
+}
 
+/// [`fetch_verify`] against the state file at `path`.
+async fn fetch_verify_at(path: &Path) -> Result<(Ut99Manifest, LauncherState), String> {
     // Fetch the manifest JSON and its detached signature. Both are small (the
     // SLH-DSA signature is about 10.6 KB, far under the 4 MiB cap); the bounded
     // fetch caps the body so a hostile host cannot stream us gigabytes. The
@@ -119,7 +122,7 @@ pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, Launc
     let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
         .map_err(|e| format!("launcher version is not valid semver: {e}"))?;
     apply_manifest(
-        &path,
+        path,
         json.as_bytes(),
         &sig,
         &public_key(),
@@ -607,5 +610,31 @@ mod tests {
         expected.ut99.highest_manifest_sequence = 3;
         assert_eq!(on_disk(&path), expected);
         assert_eq!(returned, expected);
+    }
+}
+
+/// Checks against the real, published UT99 manifest, through the launcher's
+/// own client and fetch-and-verify code. Ignored by default so CI never
+/// depends on it. Run after publishing a manifest, after a change to
+/// `ncp_net`'s client, and before releasing a launcher:
+///
+/// ```text
+/// cargo test -p netcodeplus-launcher --features ut99 --lib ut99::live_manifest -- --ignored --nocapture
+/// ```
+#[cfg(test)]
+mod live_manifest {
+    use super::fetch_verify_at;
+
+    #[test]
+    #[ignore = "needs the network and the published UT99 manifest"]
+    fn the_published_ut99_manifest_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let (manifest, state) = tauri::async_runtime::block_on(fetch_verify_at(&path)).unwrap();
+        println!(
+            "live UT99 manifest seq {} verified; expires {}",
+            manifest.sequence, manifest.expires_at
+        );
+        assert_eq!(state.ut99.highest_manifest_sequence, manifest.sequence);
     }
 }
