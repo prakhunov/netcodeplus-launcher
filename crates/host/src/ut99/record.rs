@@ -46,6 +46,13 @@ pub struct BuildRecord {
     /// [`Self::files`]; they are the player's from the start.
     #[serde(default)]
     pub preset: Option<Sha256Digest>,
+    /// This tree was switched in by a reinstall: a clean tree into which
+    /// nothing of the player's was carried. Going back from it carries
+    /// nothing out of it either, so the tree gone back to is exactly as it
+    /// was (see [`super::switch::switch`]). `false` for every other tree, and
+    /// for a record written before this was recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean_install: bool,
 }
 
 impl BuildRecord {
@@ -107,6 +114,7 @@ mod tests {
                 prefer_32bit: false,
             }),
             preset: Some(Sha256Digest::from_bytes([5; 32])),
+            clean_install: false,
         }
     }
 

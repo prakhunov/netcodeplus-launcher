@@ -33,6 +33,12 @@
 //! from it. Until it has, [`switch`], [`revert`] and [`discard_old`] refuse to
 //! run, so a tree that still holds some of the player's files is never
 //! deleted.
+//!
+//! A reinstall switches in a clean tree (its record says
+//! [`BuildRecord::clean_install`]): nothing is carried into it, so the tree
+//! moved aside keeps every file of the player's, and going back from the
+//! clean tree carries nothing out of it either. The plan is then empty, with
+//! the same journal and recovery.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -290,6 +296,10 @@ pub enum SwitchError {
 /// needed, spelled like the new tree's folders where it has them; empty
 /// folders are not carried.
 ///
+/// A staged tree whose record says [`BuildRecord::clean_install`] (a
+/// reinstall) gets none of them: the old tree is moved aside whole, with
+/// every file of the player's still in it, and the journal plans no move.
+///
 /// # Errors
 ///
 /// [`SwitchError::Interrupted`] when an earlier switch or revert was
@@ -315,6 +325,10 @@ pub fn switch(root: &Path) -> Result<SwitchSummary, SwitchError> {
 /// build's own files and the anti-cheat files it was sent stay in `game.new`;
 /// a file of the player's that the old build has a file for is kept in
 /// [`kept_dir`], as by a switch. The summary describes it like a switch's.
+/// Going back from a tree whose record says [`BuildRecord::clean_install`]
+/// carries nothing, the inverse of the switch that brought it in: the tree
+/// gone back to is exactly as it was before the reinstall, and the clean tree
+/// is kept at `game.new` as it is.
 /// The new build is kept at `game.new`, so a later [`switch`] can try it again
 /// without rebuilding it. With no `game` at all, `game.old` is renamed into
 /// place.
@@ -501,7 +515,17 @@ where
         path: game.clone(),
         source,
     })?;
-    let plan = plan(root, &game, &old_record, incoming).map_err(SwitchError::NotStarted)?;
+    // A clean tree is never mixed with the player's files, on its way in or
+    // out; the empty plan goes into the journal like any other.
+    let clean = match operation {
+        Operation::Switch => new_record.clean_install,
+        Operation::Revert => old_record.clean_install,
+    };
+    let plan = if clean {
+        Plan::default()
+    } else {
+        plan(root, &game, &old_record, incoming).map_err(SwitchError::NotStarted)?
+    };
     let journal = Journal::new(operation, &plan.moves).map_err(SwitchError::NotStarted)?;
     remove_tree(outgoing).map_err(SwitchError::NotStarted)?;
     // From here until the trees are whole again, done or undone, the journal
@@ -1295,6 +1319,7 @@ mod tests {
             files: owned.iter().map(|f| (*f).to_string()).collect(),
             options: None,
             preset: None,
+            clean_install: false,
         }
         .save(tree)
         .unwrap();
@@ -2363,5 +2388,201 @@ mod tests {
             Recovery::Finished(Operation::Switch)
         );
         assert_kept_once(root.path(), &colliding_players_files(), true, "recovered");
+    }
+
+    // ---- clean trees (reinstall) ----
+
+    /// A player's file that sits in `System` among the build's own files.
+    const PLAYER_MOD: &str = "System/MyMod.u";
+    /// A file only the reinstalled tree has.
+    const FRESH_ONLY: &str = "System/Fresh.ini";
+
+    fn mark_clean(tree: &Path) {
+        let mut record = BuildRecord::load(tree).unwrap();
+        record.clean_install = true;
+        record.save(tree).unwrap();
+    }
+
+    /// The installed old build with the player's files (settings, cache,
+    /// maps, screenshots and a mod in `System`), and a clean tree staged by a
+    /// reinstall, with its own fresh `User.ini` and a file only it has.
+    fn reinstall_staged(root: &Path) {
+        build(&game_dir(root), "v469e", OLD_OWNED, PLAYER);
+        put(&game_dir(root), PLAYER_MOD, "the player's mod");
+        build(
+            &staging_dir(root),
+            "v469f",
+            NEW_OWNED,
+            &["System/User.ini", FRESH_ONLY],
+        );
+        mark_clean(&staging_dir(root));
+    }
+
+    /// After the reinstall, played on: a map downloaded and `User.ini`
+    /// changed in the clean tree. Where going back starts.
+    fn reinstalled(root: &Path) {
+        reinstall_staged(root);
+        switch(root).unwrap();
+        put(
+            &game_dir(root),
+            "Maps/NewOnly.unr",
+            "downloaded after the reinstall",
+        );
+        put(
+            &game_dir(root),
+            "System/User.ini",
+            "changed after the reinstall",
+        );
+    }
+
+    #[test]
+    fn reinstall_carries_nothing_and_going_back_restores_the_old_tree_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstall_staged(root);
+        let old_tree = snapshot(&game_dir(root));
+        let clean_tree = snapshot(&staging_dir(root));
+
+        let summary = switch(root).unwrap();
+        assert_eq!(
+            (
+                summary.carried,
+                summary.left_behind,
+                summary.anti_cheat_dropped
+            ),
+            (0, 0, 0)
+        );
+        // Nothing of the old tree is in the new one; the old one is whole.
+        assert_eq!(snapshot(&game_dir(root)), clean_tree);
+        assert_eq!(snapshot(&old_dir(root)), old_tree);
+        for marker in [PLAYER_MOD, "Cache/abc.uxx", "Maps/MyMap.unr"] {
+            assert!(!game_dir(root).join(marker).exists(), "{marker}");
+        }
+        assert_eq!(
+            read(&game_dir(root).join("System/User.ini")),
+            "v469f:System/User.ini"
+        );
+        assert!(!kept_dir(root).exists());
+
+        put(
+            &game_dir(root),
+            "Maps/NewOnly.unr",
+            "downloaded after the reinstall",
+        );
+        put(
+            &game_dir(root),
+            "System/User.ini",
+            "changed after the reinstall",
+        );
+        let played = snapshot(&game_dir(root));
+        let summary = revert(root).unwrap();
+        assert_eq!((summary.carried, summary.left_behind), (0, 0));
+        // The old tree is back exactly as it was: its own User.ini, no file
+        // of the clean tree's.
+        assert_eq!(snapshot(&game_dir(root)), old_tree);
+        assert_eq!(
+            read(&game_dir(root).join("System/User.ini")),
+            "v469e:System/User.ini"
+        );
+        assert!(!game_dir(root).join("Maps/NewOnly.unr").exists());
+        assert!(!game_dir(root).join(FRESH_ONLY).exists());
+        // The clean tree waits at game.new as it was left.
+        assert_eq!(snapshot(&staging_dir(root)), played);
+        assert!(!kept_dir(root).exists());
+    }
+
+    #[test]
+    fn deleting_the_previous_build_after_a_reinstall_leaves_the_game_alone() {
+        let root = tempfile::tempdir().unwrap();
+        reinstalled(root.path());
+        let game = snapshot(&game_dir(root.path()));
+        discard_old(root.path()).unwrap();
+        assert!(!old_dir(root.path()).exists());
+        assert_eq!(snapshot(&game_dir(root.path())), game);
+    }
+
+    #[test]
+    fn an_update_after_a_reinstall_carries_as_before() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstalled(root);
+        build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
+        let summary = switch(root).unwrap();
+        // The files made on the clean tree are the player's now: carried.
+        assert_eq!(summary.carried, 3);
+        assert_eq!(
+            read(&game_dir(root).join("System/User.ini")),
+            "changed after the reinstall"
+        );
+        assert!(game_dir(root).join("Maps/NewOnly.unr").is_file());
+        assert!(game_dir(root).join(FRESH_ONLY).is_file());
+        // The clean tree is the previous build now; the tree from before the
+        // reinstall is gone, as after any second update.
+        assert_moved_aside_holds_only_its_build(root, Operation::Switch);
+        assert!(BuildRecord::load(&old_dir(root)).unwrap().clean_install);
+        assert!(!snapshot(root)
+            .values()
+            .any(|b| b.as_deref() == Some(b"the player's mod")));
+
+        // Going back from the ordinary tree into the clean one carries.
+        let summary = revert(root).unwrap();
+        assert_eq!(summary.carried, 3);
+        assert_eq!(
+            read(&game_dir(root).join("System/User.ini")),
+            "changed after the reinstall"
+        );
+        assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469f");
+    }
+
+    /// Kill a clean `operation`, started from `setup`, before each of its two
+    /// renames and before its journal is removed: [`recover`] gives back the
+    /// whole layout from before or the whole one after, nothing deleted.
+    fn kill_clean_at_every_step(setup: fn(&Path), operation: Operation) {
+        let before = install_snapshot(setup);
+        let finished = install_snapshot(|root| {
+            setup(root);
+            replace(root, operation, rename_with_retry).unwrap();
+        });
+        for crash_at in 1..=2 {
+            let root = tempfile::tempdir().unwrap();
+            setup(root.path());
+            crash(root.path(), operation, crash_at);
+            let context = format!("clean {operation:?} killed before rename #{crash_at}");
+            let journal = Journal::load(&journal_path(root.path())).unwrap().unwrap();
+            assert!(journal.moves.is_empty(), "{context}");
+            assert_eq!(
+                recover(root.path()).unwrap(),
+                Recovery::RolledBack(operation),
+                "{context}"
+            );
+            assert!(!journal_path(root.path()).exists(), "{context}");
+            assert_eq!(snapshot(root.path()), before, "{context}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        setup(root.path());
+        crash_before_removing_the_journal(root.path(), operation);
+        assert_eq!(recover(root.path()).unwrap(), Recovery::Finished(operation));
+        assert_eq!(snapshot(root.path()), finished);
+    }
+
+    #[test]
+    fn reinstall_killed_at_any_step_is_put_in_order() {
+        kill_clean_at_every_step(reinstall_staged, Operation::Switch);
+    }
+
+    #[test]
+    fn going_back_from_a_reinstall_killed_at_any_step_is_put_in_order() {
+        kill_clean_at_every_step(reinstalled, Operation::Revert);
+    }
+
+    #[test]
+    fn clean_flag_survives_in_the_record_and_old_records_lack_it() {
+        let dir = tempfile::tempdir().unwrap();
+        build(dir.path(), "v469f", NEW_OWNED, &[]);
+        let plain = fs::read_to_string(dir.path().join(RECORD_FILE)).unwrap();
+        assert!(!plain.contains("clean_install"));
+        assert!(!BuildRecord::load(dir.path()).unwrap().clean_install);
+        mark_clean(dir.path());
+        assert!(BuildRecord::load(dir.path()).unwrap().clean_install);
     }
 }
