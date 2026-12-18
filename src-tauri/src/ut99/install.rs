@@ -1528,7 +1528,12 @@ pub fn ut99_set_hrtf(app: AppHandle, enabled: bool) -> Result<Ut99Status, String
 /// belong next to the game, they are downloaded and put there first.
 #[tauri::command]
 pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
-    start_game(&app, &[], |_| Ok(())).await
+    start_game(&app, &[], |game| {
+        // Only a normal Play: the aim trainer's start keeps its own game type.
+        super::check::reset_practice_session(game, game_running);
+        Ok(())
+    })
+    .await
 }
 
 /// What Play does, with `args` for the game. `ready` is asked last, with

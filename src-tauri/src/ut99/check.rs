@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ncp_host::ut99::check::{self, Client, Flag, Index, IndexError, PlayerFiles};
 use ncp_host::ut99::force::{self, Fix};
+use ncp_host::ut99::practice;
 use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::record::RECORD_FILE;
 use ncp_host::ut99::switch::game_dir;
@@ -181,6 +182,29 @@ pub(super) fn enforce_installed(
             note(&fixes);
         }
         Err(e) => tracing::warn!(when, error = %e, "couldn't set the required settings"),
+    }
+}
+
+/// Right before a normal Play (never before the aim trainer's own start):
+/// put the game type the game's Practice Session window opens on back to
+/// PG's when the aim trainer left its own there
+/// ([`ncp_host::ut99::practice`]). The caller holds the install slot. Never
+/// fails: with the game running nothing is written, and an error is only
+/// logged.
+pub(super) fn reset_practice_session(game: &Path, game_running: impl FnOnce() -> bool) {
+    if game_running() {
+        tracing::info!("practice session not checked: the game is running");
+        return;
+    }
+    match practice::reset(&game.join("System")) {
+        Ok(None) => tracing::info!("practice session: nothing to change"),
+        Ok(Some(saved)) => tracing::info!(
+            saved = ?saved,
+            game_type = practice::GAME_TYPE,
+            map = practice::MAP,
+            "practice session game type put back"
+        ),
+        Err(e) => tracing::warn!(error = %e, "couldn't put the practice session game type back"),
     }
 }
 
@@ -785,6 +809,21 @@ mod tests {
         assert_eq!(shown.count, 3);
         assert_eq!(shown.reasons.len(), 2);
         assert_eq!(take_notice(), None);
+    }
+
+    #[test]
+    fn the_practice_session_is_put_back_only_with_the_game_closed() {
+        let game = format!("{GAME}\r\n[UTMenu.UTMenuBotmatchCW]\r\nGameType=AimTrainer.ATGame\r\nMap=DM-Agony.unr\r\n");
+        let (_dir, _state_file, root) = installed_game(&game, USER, None);
+        let path = game_dir(&root).join("System/UnrealTournament.ini");
+        reset_practice_session(&game_dir(&root), || true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), game);
+        reset_practice_session(&game_dir(&root), || false);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            game.replace("AimTrainer.ATGame", "Botpack.DeathMatchPlus")
+                .replace("DM-Agony.unr", "DM-Deck16][.unr")
+        );
     }
 
     #[test]

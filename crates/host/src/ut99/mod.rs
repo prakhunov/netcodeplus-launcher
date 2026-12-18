@@ -36,6 +36,8 @@
 //!   from PG's preset, from the preset's signed settings index.
 //! - `force` (only with the `ut99` feature): the settings PG's servers
 //!   require, built into the launcher and kept by it with the game closed.
+//! - `practice` (only with the `ut99` feature): the game type the game's
+//!   Practice Session window opens on, put back after the aim trainer.
 
 #[cfg(feature = "ut99")]
 pub mod aimtrainer;
@@ -43,6 +45,8 @@ pub mod aimtrainer;
 pub mod check;
 #[cfg(feature = "ut99")]
 pub mod force;
+#[cfg(feature = "ut99")]
+pub mod practice;
 
 #[cfg(feature = "ut99")]
 pub mod content;
