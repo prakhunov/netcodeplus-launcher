@@ -1317,6 +1317,9 @@ pub struct Ut99Reset {
     /// File name of the dated copy of the file that was replaced, in the
     /// game's `System` folder; `None` when there was no file to replace.
     pub backup: Option<String>,
+    /// File names of PG's packages the game already has with other bytes:
+    /// the player's own files were kept, PG's were not placed.
+    pub kept: Vec<String>,
 }
 
 /// Put one settings file (`InstaGibPlus.ini`, `UnrealTournament.ini` or
@@ -1386,14 +1389,17 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     .await;
     // Fetched again for the next reset; the install's own copy is pruned too.
     let _ = std::fs::remove_file(&download.path);
-    let backup = reset
+    let reset = reset
         .map_err(|e| format!("the reset step failed to run: {e}"))?
         .map_err(|e| format!("couldn't reset {}: {e}", file.name()))?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     Ok(Ut99Reset {
         status: current_status(&state_file, None)?,
-        backup: backup.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        backup: reset
+            .backup
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        kept: reset.kept,
     })
 }
 

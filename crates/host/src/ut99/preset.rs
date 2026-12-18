@@ -35,7 +35,9 @@
 //!
 //! The one exception is [`reset_file`], run only when the player asks to put
 //! one settings file back to PG's: it replaces that one file in an installed
-//! game, after keeping a dated copy of it.
+//! game, after keeping a dated copy of it. First it places every package of
+//! the preset the game does not have yet, so the new file never names a
+//! package that is missing; a package already there is never replaced.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -308,25 +310,46 @@ impl SettingsFile {
     }
 }
 
+/// What [`reset_file`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reset {
+    /// The dated copy of the file that was replaced; `None` when the game
+    /// had no such file.
+    pub backup: Option<PathBuf>,
+    /// Packages of the preset the game did not have and now has, as
+    /// `/`-separated paths relative to the game folder (`Textures/X.utx`).
+    pub placed: Vec<String>,
+    /// File names of packages of the preset the game already has with other
+    /// bytes: the player's own file was kept, PG's was not placed.
+    pub kept: Vec<String>,
+}
+
 /// Replace the one settings file `file` in the game tree at `tree` with the
 /// preset's, produced the way a first install writes it: the preset at
 /// `archive` (checked against `sha256` and every rule of [`apply`]) is
 /// unpacked into a scratch folder beside the tree, this PC's values `pc` are
-/// written into [`GAME_INI`] ([`tune::pc_edits`]), and only `file` is taken
-/// from there.
+/// written into [`GAME_INI`] ([`tune::pc_edits`]), and only `file` and the
+/// preset's packages are taken from there.
 ///
-/// The file in use (found under any spelling) is first copied beside itself
+/// Every package (`Textures/*.utx`, `Sounds/*.uax`) of the preset the tree
+/// lacks is placed first, the way [`apply`] places it, so the new file never
+/// names a package that is missing. A package of that name already there is
+/// never replaced: with the same bytes it is left alone, with other bytes it
+/// is reported in [`Reset::kept`]. Packages the preset no longer has stay.
+///
+/// The file in use (found under any spelling) is then copied beside itself
 /// as `<name>.backup-<stamp>.ini`, or `<name>.backup-<stamp>-2.ini` and up
 /// when that is taken, so no backup is ever overwritten; the game reads no
 /// file of that name. Then the new file replaces it in one step. When the
 /// tree has no such file yet, it is written with no backup. `stamp` is the
-/// local time as `YYYYMMDD-HHMMSS`. Returns the backup's path.
+/// local time as `YYYYMMDD-HHMMSS`.
 ///
 /// # Errors
 ///
 /// Every error of [`apply`], [`PresetError::Tune`], and
 /// [`PresetError::Missing`] when the preset has no such file, all before the
-/// tree is touched; [`PresetError::Io`] while writing.
+/// tree is touched; [`PresetError::Io`] while writing. A failure while
+/// placing a package leaves the settings file as it was.
 pub fn reset_file(
     archive: &Path,
     sha256: &Sha256Digest,
@@ -334,7 +357,7 @@ pub fn reset_file(
     file: SettingsFile,
     pc: &PcSettings,
     stamp: &str,
-) -> Result<Option<PathBuf>, PresetError> {
+) -> Result<Reset, PresetError> {
     let scratch_parent = tree.parent().unwrap_or(tree);
     let scratch = tempfile::Builder::new()
         .prefix(".preset-reset")
@@ -354,28 +377,113 @@ pub fn reset_file(
         write_pc_settings(&source, pc)?;
     }
 
+    let (placed, kept) = place_packages(scratch.path(), &applied.written, tree)?;
+
     let system = Folder::open(tree, 0)?;
     let existing = system
         .files
         .contains(&file.name().to_ascii_lowercase())
         .then(|| spelled_in(&system.path, file.name()))
         .transpose()?;
-    let mut tmp = NamedTempFile::new_in(&system.path)
-        .map_err(io_error("create temporary file", &system.path))?;
-    let mut from = File::open(&source).map_err(io_error("open", &source))?;
-    io::copy(&mut from, &mut tmp).map_err(io_error("write temporary file", tmp.path()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(io_error("sync temporary file", tmp.path()))?;
-    let tmp = tmp.into_temp_path();
-
+    let tmp = copy_to_temp(&source, &system.path)?;
     let backup = match &existing {
         Some(current) => Some(write_backup(current, &system.path, file, stamp)?),
         None => None,
     };
     let target = existing.unwrap_or_else(|| system.path.join(file.name()));
     persist_replace(tmp, &target).map_err(io_error("place file", &target))?;
-    Ok(backup)
+    Ok(Reset {
+        backup,
+        placed,
+        kept,
+    })
+}
+
+/// Copy every package among `written` (paths [`apply`] wrote into `scratch`)
+/// that `tree` lacks into `tree`, each through a temporary file moved into
+/// place without replacing anything. Returns the packages placed (relative
+/// paths) and the file names of those the tree has with other bytes.
+fn place_packages(
+    scratch: &Path,
+    written: &[String],
+    tree: &Path,
+) -> Result<(Vec<String>, Vec<String>), PresetError> {
+    let mut placed = Vec::new();
+    let mut kept = Vec::new();
+    let mut folders: HashMap<usize, Folder> = HashMap::new();
+    for relative in written {
+        let Some((folder_name, name)) = relative.split_once('/') else {
+            continue;
+        };
+        let Some(index) = FOLDERS
+            .iter()
+            .position(|(f, _)| f.eq_ignore_ascii_case(folder_name))
+            .filter(|&i| i != 0)
+        else {
+            continue;
+        };
+        let folder = match folders.entry(index) {
+            std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => v.insert(Folder::open(tree, index)?),
+        };
+        let source = on_disk(scratch, relative);
+        let key = name.to_ascii_lowercase();
+        if !folder.files.contains(&key) {
+            let target = folder.path.join(name);
+            let tmp = copy_to_temp(&source, &folder.path)?;
+            match persist_noclobber(tmp, &target) {
+                Ok(()) => {
+                    placed.push(format!("{}/{name}", folder.name));
+                    folder.files.insert(key);
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    folder.files.insert(key);
+                }
+                Err(e) => return Err(io_error("place file", &target)(e)),
+            }
+        }
+        let current = spelled_in(&folder.path, name)?;
+        if !same_bytes(&current, &source)? {
+            kept.push(
+                current
+                    .file_name()
+                    .map_or_else(|| name.to_owned(), |n| n.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    Ok((placed, kept))
+}
+
+/// Whether the files at `a` and `b` hold the same bytes.
+fn same_bytes(a: &Path, b: &Path) -> Result<bool, PresetError> {
+    let len = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.len())
+            .map_err(io_error("read", p))
+    };
+    if len(a)? != len(b)? {
+        return Ok(false);
+    }
+    let digest = |p: &Path| -> Result<[u8; 32], PresetError> {
+        let mut file = File::open(p).map_err(io_error("open", p))?;
+        let mut hasher = Sha256::new();
+        io::copy(&mut file, &mut hasher).map_err(io_error("read", p))?;
+        Ok(hasher.finalize().into())
+    };
+    Ok(digest(a)? == digest(b)?)
+}
+
+/// Copy `source` into a temporary file in `dir`, flushed to disk and closed.
+fn copy_to_temp(source: &Path, dir: &Path) -> Result<TempPath, PresetError> {
+    let mut tmp = NamedTempFile::new_in(dir).map_err(io_error("create temporary file", dir))?;
+    let mut from = File::open(source).map_err(io_error("open", source))?;
+    io::copy(&mut from, &mut tmp).map_err(io_error("write temporary file", tmp.path()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(io_error("sync temporary file", tmp.path()))?;
+    // Closed before the move; Windows refuses to move an open file.
+    Ok(tmp.into_temp_path())
 }
 
 /// The path of the file `name` in `dir` as spelled on disk; it is known to
@@ -1116,10 +1224,10 @@ mod tests {
     }
 
     #[test]
-    fn reset_replaces_only_that_file_and_keeps_a_dated_copy() {
+    fn reset_places_missing_packages_replaces_that_file_and_keeps_a_dated_copy() {
         let (dir, _) = setup();
         let (game, zip, sha) = installed_game(dir.path());
-        let backup = reset_file(
+        let reset = reset_file(
             &zip,
             &sha,
             &game,
@@ -1127,28 +1235,154 @@ mod tests {
             &pc(2560, 1440),
             STAMP,
         )
-        .unwrap()
         .unwrap();
+        let backup = reset.backup.unwrap();
         assert_eq!(backup, game.join("System/User.backup-20261217-153000.ini"));
         assert_eq!(fs::read_to_string(&backup).unwrap(), "mine:User.ini");
         assert_eq!(
             fs::read(game.join("System/User.ini")).unwrap(),
             standard_entries()[1].1
         );
+        assert_eq!(reset.placed, ["Textures/PGCross.utx", "Sounds/PGHit.uax"]);
+        assert!(reset.kept.is_empty());
+        assert_eq!(
+            fs::read(game.join("Textures/PGCross.utx")).unwrap(),
+            b"utx bytes"
+        );
+        assert_eq!(
+            fs::read(game.join("Sounds/PGHit.uax")).unwrap(),
+            b"uax bytes"
+        );
         assert_eq!(
             mine(&game, "UnrealTournament.ini"),
             "mine:UnrealTournament.ini"
         );
         assert_eq!(mine(&game, "InstaGibPlus.ini"), "mine:InstaGibPlus.ini");
-        // Nothing else appeared: no preset package, no temporary file, and
-        // the scratch folder beside the tree is gone.
+        // Nothing else appeared: no temporary file, and the scratch folder
+        // beside the tree is gone.
+        assert_eq!(
+            files_under(&game),
+            [
+                "Sounds/PGHit.uax",
+                "System/InstaGibPlus.ini",
+                "System/UnrealTournament.ini",
+                "System/User.backup-20261217-153000.ini",
+                "System/User.ini",
+                "Textures/PGCross.utx"
+            ]
+        );
+        assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_package_already_there_with_the_same_bytes_is_not_written() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        fs::create_dir(game.join("textures")).unwrap();
+        let pack = game.join("textures/pgcross.UTX");
+        fs::write(&pack, b"utx bytes").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        File::options()
+            .write(true)
+            .open(&pack)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let reset = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap();
+        assert_eq!(reset.placed, ["Sounds/PGHit.uax"]);
+        assert!(reset.kept.is_empty());
+        assert_eq!(fs::metadata(&pack).unwrap().modified().unwrap(), old);
+        assert_eq!(files_under(&game.join("textures")), ["pgcross.UTX"]);
+        assert!(!game.join("Textures").exists());
+    }
+
+    #[test]
+    fn a_package_of_the_same_name_with_other_bytes_is_kept_and_reported() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        fs::create_dir(game.join("Textures")).unwrap();
+        fs::write(game.join("Textures/PGCross.utx"), b"my own crosshairs").unwrap();
+        let reset = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap();
+        assert_eq!(reset.kept, ["PGCross.utx"]);
+        assert_eq!(reset.placed, ["Sounds/PGHit.uax"]);
+        assert_eq!(
+            fs::read(game.join("Textures/PGCross.utx")).unwrap(),
+            b"my own crosshairs"
+        );
+        assert_eq!(
+            fs::read(game.join("System/User.ini")).unwrap(),
+            standard_entries()[1].1
+        );
+    }
+
+    #[test]
+    fn resetting_the_game_ini_places_missing_packages_too() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        // A package an older preset carried stays.
+        fs::create_dir(game.join("Textures")).unwrap();
+        fs::write(game.join("Textures/OldCross.utx"), b"old").unwrap();
+        let reset = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::UnrealTournament,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap();
+        assert_eq!(reset.placed, ["Textures/PGCross.utx", "Sounds/PGHit.uax"]);
+        assert_eq!(
+            fs::read(game.join("Textures/PGCross.utx")).unwrap(),
+            b"utx bytes"
+        );
+        assert_eq!(
+            fs::read(game.join("Textures/OldCross.utx")).unwrap(),
+            b"old"
+        );
+        assert!(reset.backup.is_some());
+    }
+
+    #[test]
+    fn a_package_that_cannot_be_placed_leaves_the_settings_file_alone() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        // A file where the Textures folder should be.
+        fs::write(game.join("Textures"), b"in the way").unwrap();
+        let err = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PresetError::Io { .. }), "{err:?}");
+        assert_eq!(mine(&game, "User.ini"), "mine:User.ini");
         assert_eq!(
             files_under(&game),
             [
                 "System/InstaGibPlus.ini",
                 "System/UnrealTournament.ini",
-                "System/User.backup-20261217-153000.ini",
-                "System/User.ini"
+                "System/User.ini",
+                "Textures"
             ]
         );
         assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 1);
@@ -1177,6 +1411,7 @@ mod tests {
             STAMP,
         )
         .unwrap()
+        .backup
         .unwrap();
         assert_eq!(
             second,
@@ -1257,7 +1492,7 @@ mod tests {
         let (dir, _) = setup();
         let (game, zip, sha) = installed_game(dir.path());
         fs::remove_file(game.join("System/User.ini")).unwrap();
-        let backup = reset_file(
+        let reset = reset_file(
             &zip,
             &sha,
             &game,
@@ -1266,12 +1501,12 @@ mod tests {
             STAMP,
         )
         .unwrap();
-        assert_eq!(backup, None);
+        assert_eq!(reset.backup, None);
         assert_eq!(
             fs::read(game.join("System/User.ini")).unwrap(),
             standard_entries()[1].1
         );
-        assert_eq!(files_under(&game).len(), 3);
+        assert_eq!(files_under(&game).len(), 5);
     }
 
     #[test]
