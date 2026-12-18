@@ -697,7 +697,7 @@ fn classify(name: &str) -> Result<(usize, &str), &'static str> {
 }
 
 /// Whether `stem` is a Windows device name (`CON`, `COM1`, `LPT9`, ...).
-fn is_device_name(stem: &str) -> bool {
+pub(super) fn is_device_name(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
     if DEVICE_NAMES.contains(&lower.as_str()) {
         return true;
@@ -777,7 +777,7 @@ fn write_temp(mut entry: impl Read, p: &Planned, dir: &Path) -> Result<TempPath,
 /// kind [`io::ErrorKind::AlreadyExists`] then), retried briefly on a
 /// transient lock like [`crate::fs_util::rename_with_retry`]. The temporary
 /// file is deleted when the move fails.
-fn persist_noclobber(mut tmp: TempPath, target: &Path) -> io::Result<()> {
+pub(super) fn persist_noclobber(mut tmp: TempPath, target: &Path) -> io::Result<()> {
     const BACKOFFS_MS: [u64; 5] = [50, 100, 200, 400, 800];
     let mut delays = BACKOFFS_MS.iter();
     loop {

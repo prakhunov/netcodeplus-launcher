@@ -9,6 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { initUt99Help } from "./ut99-help";
+import { contentHtml, initUt99Content, syncUt99Content } from "./ut99-content";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse } from "./ut99-sens";
 
 // Mirrors ncp_manifest::ut99::Arch (kebab-case).
@@ -192,6 +193,7 @@ export async function initUt99(): Promise<void> {
   const nav = document.getElementById("nav-ut99");
   if (nav) nav.style.display = "";
   initUt99Help();
+  void initUt99Content();
   // The bar and label are re-created on every render, so the listener stays
   // attached and only touches them when they exist.
   await listen<Ut99Progress>("ut99-progress", (e) => {
@@ -263,6 +265,7 @@ async function refreshUt99(): Promise<void> {
     if (mine !== ut99Refresh) return;
     keepRecovered(s);
     void refreshUt99Mouse();
+    if (s.installed) syncUt99Content();
   } catch (err) {
     if (mine !== ut99Refresh) return;
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;
@@ -446,6 +449,7 @@ function drawUt99(): void {
         <button type="button" class="link-btn" data-ut99="folder">Open folder</button>
       </div>
       ${runtime}
+      ${contentHtml()}
       ${update}
       ${kept}
       ${recovered}

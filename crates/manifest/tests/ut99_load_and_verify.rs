@@ -78,6 +78,7 @@ fn sample_manifest(now: DateTime<Utc>) -> Ut99Manifest {
         vc_redist_amd64: None,
         vc_runtime_files_amd64: None,
         help: None,
+        content: None,
     }
 }
 
@@ -455,6 +456,40 @@ fn help_over_plain_http_is_rejected() {
     );
 }
 
+#[test]
+fn content_parses_and_its_absence_too() {
+    let now = Utc::now();
+    let json = serde_json::to_value(sample_manifest(now)).unwrap();
+    assert!(json.get("content").is_none());
+    assert_eq!(verify(&sample_manifest(now), now).unwrap().content, None);
+
+    let mut manifest = sample_manifest(now);
+    let content = Artifact {
+        url: "https://launcher.ut.banko.gg/ut99/content/index/0707070707070707.json".to_string(),
+        ..artifact("content", 7)
+    };
+    manifest.content = Some(content.clone());
+    let loaded = verify(&manifest, now).expect("should verify");
+    assert_eq!(loaded.content, Some(content.clone()));
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(json["content"]["url"], content.url.as_str());
+}
+
+#[test]
+fn content_over_plain_http_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.content = Some(Artifact {
+        url: "http://launcher.ut.banko.gg/ut99/content/index/x.json".to_string(),
+        ..artifact("x", 7)
+    });
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::InsecureUrl { what, .. } if what == "content"),
+        "got {err:?}"
+    );
+}
+
 // ---------- build selection ------------------------------------------
 
 #[test]
@@ -523,8 +558,9 @@ mod slh_dsa_fixture {
         let manifest = load(MANIFEST).expect("should verify");
         assert_eq!(manifest.stable.tag, "v469e");
         assert_eq!(manifest.stable.preset, None);
-        // ...and before it could name the help.
+        // ...and before it could name the help or the content index.
         assert_eq!(manifest.help, None);
+        assert_eq!(manifest.content, None);
     }
 
     #[test]

@@ -1476,7 +1476,7 @@ pub fn ut99_set_hrtf(app: AppHandle, enabled: bool) -> Result<Ut99Status, String
 pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
     // Held until the game has been started, so a settings reset can't
     // replace a file between this check and the start.
-    let _slot = InstallSlot::claim()
+    let slot = InstallSlot::claim()
         .map_err(|_| "wait for the UT99 install or update to finish first".to_string())?;
     let path = state_path(&app)?;
     let root = read_state(&path)?
@@ -1516,6 +1516,7 @@ pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
     // A failure here only costs the demo, so it is ignored: it must not stop
     // the game.
     std::fs::create_dir_all(game.join("Demos")).ok();
+    super::content::place_before_play(&app, &root, &slot);
     spawn_game(&exe, &work)?;
     Ok(())
 }
