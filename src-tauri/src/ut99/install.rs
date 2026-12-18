@@ -1474,11 +1474,22 @@ pub fn ut99_set_hrtf(app: AppHandle, enabled: bool) -> Result<Ut99Status, String
 /// belong next to the game, they are downloaded and put there first.
 #[tauri::command]
 pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
+    start_game(&app, &[], |_| Ok(())).await
+}
+
+/// What Play does, with `args` for the game. `ready` is asked last, with
+/// the game folder, after the files are placed and right before the start;
+/// an error from it stops the start.
+pub(super) async fn start_game(
+    app: &AppHandle,
+    args: &[&str],
+    ready: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     // Held until the game has been started, so a settings reset can't
     // replace a file between this check and the start.
     let slot = InstallSlot::claim()
         .map_err(|_| "wait for the UT99 install or update to finish first".to_string())?;
-    let path = state_path(&app)?;
+    let path = state_path(app)?;
     let root = read_state(&path)?
         .ut99
         .install_path
@@ -1495,12 +1506,12 @@ pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
         }
         Remedy::GameFiles => {
             CANCEL.store(false, Ordering::Relaxed);
-            let (manifest, _) = fetch_verify(&app).await?;
+            let (manifest, _) = fetch_verify(app).await?;
             let downloads = root.join(DOWNLOADS);
             std::fs::create_dir_all(&downloads)
                 .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
             let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
-            place_runtime_files(&app, &manifest, &downloads, &client, &game).await?;
+            place_runtime_files(app, &manifest, &downloads, &client, &game).await?;
         }
     }
     let exe = game_exe(&game, &record)?;
@@ -1516,20 +1527,30 @@ pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
     // A failure here only costs the demo, so it is ignored: it must not stop
     // the game.
     std::fs::create_dir_all(game.join("Demos")).ok();
-    super::content::place_before_play(&app, &root, &slot);
-    spawn_game(&exe, &work)?;
+    super::content::place_before_play(app, &root, &slot);
+    ready(&game)?;
+    spawn_game(&exe, &work, args)?;
     Ok(())
+}
+
+/// The command that starts the game `exe` in `work` with `args`.
+#[cfg(any(windows, test))]
+pub(super) fn game_command(exe: &Path, work: &Path, args: &[&str]) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(args)
+        .current_dir(work)
+        .stdin(std::process::Stdio::null());
+    command
 }
 
 /// Start the game detached from the launcher, without a console.
 #[cfg(windows)]
-fn spawn_game(exe: &Path, work: &Path) -> Result<std::process::Child, String> {
+fn spawn_game(exe: &Path, work: &Path, args: &[&str]) -> Result<std::process::Child, String> {
     use std::os::windows::process::CommandExt;
     /// `DETACHED_PROCESS` from the Win32 process creation flags.
     const DETACHED_PROCESS: u32 = 0x0000_0008;
-    std::process::Command::new(exe)
-        .current_dir(work)
-        .stdin(std::process::Stdio::null())
+    game_command(exe, work, args)
         .creation_flags(DETACHED_PROCESS)
         .spawn()
         .map_err(|e| format!("couldn't start UT99: {e}"))
@@ -1537,7 +1558,7 @@ fn spawn_game(exe: &Path, work: &Path) -> Result<std::process::Child, String> {
 
 /// UT99 is only started on Windows for now.
 #[cfg(not(windows))]
-fn spawn_game(_exe: &Path, _work: &Path) -> Result<std::process::Child, String> {
+fn spawn_game(_exe: &Path, _work: &Path, _args: &[&str]) -> Result<std::process::Child, String> {
     Err("launching UT99 is only supported on Windows for now".into())
 }
 

@@ -244,6 +244,10 @@ pub fn run() {
             ut99::content::ut99_content_sync,
             #[cfg(feature = "ut99")]
             ut99::content::ut99_content_start,
+            #[cfg(feature = "ut99")]
+            ut99::aimtrainer::ut99_aimtrainer_status,
+            #[cfg(feature = "ut99")]
+            ut99::aimtrainer::ut99_aimtrainer_launch,
             commands::detect_installs,
             commands::check_install,
             commands::affinity_presets,

@@ -28,6 +28,12 @@
 //!   background and placed into the game's normal folders while it is closed.
 //! - [`mouse`]: the mouse values of `User.ini` that decide how far the view
 //!   turns, and the edit that sets the sensitivity.
+//! - `aimtrainer` (only with the `ut99` feature): whether RT's aim trainer
+//!   is in the game with the bytes the content index names, and how it is
+//!   started.
+
+#[cfg(feature = "ut99")]
+pub mod aimtrainer;
 
 #[cfg(feature = "ut99")]
 pub mod content;

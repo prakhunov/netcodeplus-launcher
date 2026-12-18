@@ -74,6 +74,32 @@ pub const FOLDERS: [(&str, &str); 5] = [
     ("System", "u"),
 ];
 
+/// Text files a package brings into `System`: its localisation (`.int`) and
+/// its own settings (`.ini`). Allowed only under a name a `System/*.u` entry
+/// of the same group justifies ([`justifies`]); they carry no GUID.
+pub const TEXT_EXTENSIONS: [&str; 2] = ["int", "ini"];
+
+/// The game's own settings files, never placed whatever an index says: the
+/// `System` `.ini` names of a stock 469f RC7 install after a game start,
+/// PG's preset and its anticheat (launcher-made install, 2026-12-18).
+const SETTINGS_FILES: [&str; 15] = [
+    "unrealtournament.ini",
+    "user.ini",
+    "default.ini",
+    "defuser.ini",
+    "manifest.ini",
+    "unrealed.ini",
+    "opengldrv.ini",
+    "mplaynow.ini",
+    "udemo.ini",
+    "instagibplus.ini",
+    "newctf.ini",
+    "ace.ini",
+    "acenew.ini",
+    "acetemp.ini",
+    "nploader.ini",
+];
+
 /// Name prefixes of the anticheat's packages: the servers send them and a
 /// build switch drops them, so they are never placed.
 const ANTICHEAT_PREFIXES: [&str; 3] = ["ace", "iace", "nploader"];
@@ -121,8 +147,11 @@ pub struct Group {
 pub struct ContentFile {
     /// `<Folder>/<File>`, relative to the game folder.
     pub path: String,
-    /// The package header's GUID, 32 hex digits.
-    pub guid: String,
+    /// The package header's GUID, 32 hex digits. Required for a package
+    /// (`.unr`, `.utx`, `.uax`, `.umx`, `.u`); absent for a text file
+    /// ([`TEXT_EXTENSIONS`]), which has no header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guid: Option<String>,
     /// SHA-256 of the plain file.
     pub sha256: Sha256Digest,
     /// Size of the plain file.
@@ -324,13 +353,17 @@ fn refuse(what: impl Into<String>, rule: &'static str) -> ContentError {
 ///   entries; group ids are not empty and appear once;
 /// - each path is `<Folder>/<File>`, one folder level, the folder one of
 ///   [`FOLDERS`] with its extension (`Maps/*.unr`, `Textures/*.utx`,
-///   `Sounds/*.uax`, `Music/*.umx`, `System/*.u`);
+///   `Sounds/*.uax`, `Music/*.umx`, `System/*.u`), or a text file
+///   `System/*.int` / `System/*.ini` whose base name is the base name of a
+///   `System/*.u` entry sharing a group, alone or followed by letters
+///   (`AimTrainer.int`, `AimTrainerMoves.ini` beside `AimTrainer.u`), and
+///   never one of the game's settings files;
 /// - the file name is valid on Windows: no control character, none of
 ///   `<>:"/\|?*`, no leading or trailing dot or space, not a device name, at
 ///   most [`MAX_NAME_LEN`] characters (`[`, `]`, `(`, `)` are allowed);
 /// - not the name of a file the game ships (`stock`), and not an anticheat
 ///   package (`ACE*`, `IACE*`, `NPLoader*`);
-/// - `guid` is 32 hex digits;
+/// - `guid` is 32 hex digits for a package and absent for a text file;
 /// - no path twice (ASCII case ignored);
 /// - each file and its zip at most [`MAX_FILE_BYTES`], all files together at
 ///   most [`MAX_TOTAL_BYTES`];
@@ -365,9 +398,10 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
         .collect();
     let mut seen = HashSet::new();
     let mut total = 0u64;
+    let mut texts = Vec::new();
     for file in &index.files {
         let what = || file.path.clone();
-        let name = check_path(&file.path).map_err(|rule| refuse(what(), rule))?;
+        let (name, package) = check_path(&file.path).map_err(|rule| refuse(what(), rule))?;
         let lower = name.to_ascii_lowercase();
         if stock_names.contains(&lower) {
             return Err(refuse(what(), "the game ships a file of this name"));
@@ -375,8 +409,25 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
         if ANTICHEAT_PREFIXES.iter().any(|p| lower.starts_with(p)) {
             return Err(refuse(what(), "anticheat packages are never placed"));
         }
-        if file.guid.len() != 32 || !file.guid.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(refuse(what(), "the GUID is not 32 hex digits"));
+        if package {
+            if !file
+                .guid
+                .as_ref()
+                .is_some_and(|g| g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(refuse(what(), "the GUID is not 32 hex digits"));
+            }
+        } else {
+            if SETTINGS_FILES.contains(&lower.as_str()) {
+                return Err(refuse(
+                    what(),
+                    "the game's own settings files are never placed",
+                ));
+            }
+            if file.guid.is_some() {
+                return Err(refuse(what(), "a text file has no GUID"));
+            }
+            texts.push(file);
         }
         if !seen.insert(file.path.to_ascii_lowercase()) {
             return Err(refuse(what(), "the path appears twice"));
@@ -401,16 +452,54 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
             ));
         }
     }
+    for text in texts {
+        let base = base_name(&text.path);
+        let justified = index.files.iter().any(|u| {
+            u.groups.iter().any(|g| text.groups.contains(g))
+                && u.path.to_ascii_lowercase().ends_with(".u")
+                && u.path
+                    .get(..7)
+                    .is_some_and(|f| f.eq_ignore_ascii_case("System/"))
+                && justifies(base_name(&u.path), base)
+        });
+        if !justified {
+            return Err(refuse(
+                text.path.clone(),
+                "no package of its group has this base name",
+            ));
+        }
+    }
     Ok(())
 }
 
-/// The file name of `path`, or the rule it breaks.
-fn check_path(path: &str) -> Result<&str, &'static str> {
+/// The file name of `path` without its extension.
+fn base_name(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
+/// Whether a package of base name `package` brings the text file of base
+/// name `text`: the same name, or it followed by letters (ASCII case
+/// ignored).
+fn justifies(package: &str, text: &str) -> bool {
+    text.len() >= package.len()
+        && text.is_char_boundary(package.len())
+        && text[..package.len()].eq_ignore_ascii_case(package)
+        && text[package.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic())
+}
+
+/// The file name of `path` and whether it is a package (else a text file),
+/// or the rule it breaks.
+fn check_path(path: &str) -> Result<(&str, bool), &'static str> {
     let mut parts = path.split('/');
     let (Some(folder), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err("the path must be one folder and a file name");
     };
-    let Some(&(_, extension)) = FOLDERS.iter().find(|(f, _)| f.eq_ignore_ascii_case(folder)) else {
+    let Some(&(canonical, extension)) =
+        FOLDERS.iter().find(|(f, _)| f.eq_ignore_ascii_case(folder))
+    else {
         return Err("the folder must be Maps, Textures, Sounds, Music or System");
     };
     if name.chars().count() > MAX_NAME_LEN {
@@ -431,7 +520,16 @@ fn check_path(path: &str) -> Result<&str, &'static str> {
         return Err("the file name is reserved by Windows");
     }
     match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case(extension) => Ok(name),
+        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case(extension) => {
+            Ok((name, true))
+        }
+        Some((stem, ext))
+            if !stem.is_empty()
+                && canonical == "System"
+                && TEXT_EXTENSIONS.iter().any(|t| ext.eq_ignore_ascii_case(t)) =>
+        {
+            Ok((name, false))
+        }
         _ => Err("the extension does not belong in that folder"),
     }
 }
@@ -602,6 +700,16 @@ impl Listing {
             .folder(tree, folder)?
             .and_then(|(_, files)| files.get(&name.to_ascii_lowercase()).cloned()))
     }
+}
+
+/// The file `path` (`Folder/Name`) of the game folder `game` under any
+/// spelling of the folder and the name.
+///
+/// # Errors
+///
+/// [`ContentError::Io`] when a folder can't be read.
+pub fn find_file(game: &Path, path: &str) -> Result<Option<PathBuf>, ContentError> {
+    Listing::default().file(game, path)
 }
 
 /// The child folder `name` of `tree` under any spelling of it.
@@ -1222,9 +1330,11 @@ fn place_one(
     if sha256_of(&tmp)? != file.sha256 {
         return Ok(Err("the file does not match the signed list".into()));
     }
-    let guid = package_guid(&tmp).map_err(io_error("read", &tmp))?;
-    if !guid.is_some_and(|g| g.eq_ignore_ascii_case(&file.guid)) {
-        return Ok(Err("the package is not the build the list names".into()));
+    if let Some(want) = &file.guid {
+        let guid = package_guid(&tmp).map_err(io_error("read", &tmp))?;
+        if !guid.is_some_and(|g| g.eq_ignore_ascii_case(want)) {
+            return Ok(Err("the package is not the build the list names".into()));
+        }
     }
     let target = folder.join(name);
     match persist_noclobber(tmp, &target) {
@@ -1378,7 +1488,7 @@ mod tests {
         let zip = zip_of(name, &plain);
         let entry = ContentFile {
             path: path.to_string(),
-            guid: guid_hex(guid),
+            guid: Some(guid_hex(guid)),
             sha256: sha(&plain),
             size_bytes: plain.len() as u64,
             download: Artifact {
@@ -1670,7 +1780,7 @@ mod tests {
 
     #[test]
     fn a_package_of_another_guid_is_refused() {
-        let (_, _, p) = refused(|i| i.entry.guid = "0".repeat(32));
+        let (_, _, p) = refused(|i| i.entry.guid = Some("0".repeat(32)));
         assert_eq!(p.failed[0].1, "the package is not the build the list names");
     }
 
@@ -2410,7 +2520,7 @@ mod tests {
             "the extension does not belong in that folder"
         );
         assert_eq!(
-            with_path("System/X.int"),
+            with_path("Maps/X.int"),
             "the extension does not belong in that folder"
         );
         assert_eq!(
@@ -2529,7 +2639,7 @@ mod tests {
     fn rule_guid_is_32_hex() {
         for bad in ["", "0123", &"g".repeat(32), &"0".repeat(33)] {
             let mut index = good_index();
-            index.files[0].guid = bad.to_string();
+            index.files[0].guid = Some(bad.to_string());
             assert_eq!(rule_of(&index), "the GUID is not 32 hex digits");
         }
     }
@@ -2595,5 +2705,147 @@ mod tests {
         let mut index = good_index();
         index.groups[0].id.clear();
         assert_eq!(rule_of(&index), "a group has no id");
+    }
+
+    // ---- text files ----------------------------------------------------------
+
+    /// A text file of the group `aimtrainer` (no GUID).
+    fn text(path: &str, body: &[u8]) -> Item {
+        let name = path.split_once('/').unwrap().1;
+        let zip = zip_of(name, body);
+        let entry = ContentFile {
+            path: path.to_string(),
+            guid: None,
+            sha256: sha(body),
+            size_bytes: body.len() as u64,
+            download: Artifact {
+                url: format!("https://launcher.test/ut99/content/files/t/{name}.zip"),
+                sha256: sha(&zip),
+                size_bytes: zip.len() as u64,
+            },
+            groups: vec!["aimtrainer".into()],
+            needed_by: vec!["mod:aimtrainer".into()],
+        };
+        Item {
+            entry,
+            zip,
+            plain: body.to_vec(),
+        }
+    }
+
+    fn trainer_items() -> Vec<Item> {
+        let mut u = item("System/AimTrainer.u", 40);
+        u.entry.groups = vec!["aimtrainer".into()];
+        vec![
+            u,
+            text("System/AimTrainer.int", b"[Public]\r\n"),
+            text("System/AimTrainerMoves.ini", b"[AimTrainer.ATMoves]\r\n"),
+        ]
+    }
+
+    fn trainer_index(items: &[Item]) -> ContentIndex {
+        let mut index = index_of(&items.iter().collect::<Vec<_>>());
+        index.groups.push(Group {
+            id: "aimtrainer".into(),
+            label: "Aim trainer by RT".into(),
+            always: false,
+            queues: vec![],
+            leagues: vec![],
+        });
+        index
+    }
+
+    #[test]
+    fn text_files_go_into_system_under_a_name_a_package_of_their_group_justifies() {
+        let items = trainer_items();
+        let good = trainer_index(&items);
+        check_rules(&good, &stock()).unwrap();
+        let json = serde_json::to_value(&good).unwrap();
+        assert!(json["files"][1].get("guid").is_none(), "no guid written");
+        for ok in ["System/AimTrainer.ini", "system/aimtrainerHighScores.INI"] {
+            let mut index = good.clone();
+            index.files[2].path = ok.into();
+            assert!(check_rules(&index, &stock()).is_ok(), "{ok}");
+        }
+        let with = |change: &dyn Fn(&mut ContentIndex)| {
+            let mut index = good.clone();
+            change(&mut index);
+            rule_of(&index)
+        };
+        let no_package = "no package of its group has this base name";
+        for bad in [
+            "System/Other.ini",
+            "System/AimTrainer2.ini",
+            "System/Aim.ini",
+        ] {
+            assert_eq!(with(&|i| i.files[2].path = bad.into()), no_package, "{bad}");
+        }
+        assert_eq!(
+            with(&|i| i.files[0].groups = vec!["ictf".into()]),
+            no_package
+        );
+        assert_eq!(
+            with(&|i| i.files[2].path = "Maps/AimTrainerMoves.ini".into()),
+            "the extension does not belong in that folder"
+        );
+        assert_eq!(
+            with(&|i| i.files[2].guid = Some("0".repeat(32))),
+            "a text file has no GUID"
+        );
+        assert_eq!(
+            with(&|i| i.files[0].guid = None),
+            "the GUID is not 32 hex digits"
+        );
+        // Never the game's own settings, even with a package to justify them.
+        for settings in [
+            "System/User.ini",
+            "System/InstaGibPlus.ini",
+            "System/UnrealTournament.ini",
+        ] {
+            let base = base_name(settings).to_string();
+            assert_eq!(
+                with(&|i| {
+                    i.files[0].path = format!("System/{base}.u");
+                    i.files[2].path = settings.into();
+                }),
+                "the game's own settings files are never placed",
+                "{settings}"
+            );
+        }
+        let mut stock_int = stock();
+        stock_int.insert("System/AimTrainer.int".into());
+        assert!(matches!(
+            check_rules(&good, &stock_int),
+            Err(ContentError::Refused {
+                rule: "the game ships a file of this name",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_text_file_is_placed_without_a_guid_and_another_copy_is_left_alone() {
+        let items = trainer_items();
+        let index = trainer_index(&items);
+        let refs: Vec<&Item> = items.iter().collect();
+        let s = Setup::new();
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainerMoves.ini")).unwrap(),
+            items[2].plain
+        );
+        // The player's copy (the trainer saved into it): never overwritten.
+        let s = Setup::new();
+        fs::write(s.game().join("System/AimTrainerMoves.ini"), b"theirs").unwrap();
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert_eq!(
+            p.totals.other,
+            vec!["System/AimTrainerMoves.ini".to_string()]
+        );
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainerMoves.ini")).unwrap(),
+            b"theirs"
+        );
     }
 }

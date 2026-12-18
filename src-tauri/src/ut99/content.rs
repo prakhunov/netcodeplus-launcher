@@ -654,6 +654,17 @@ pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot
     }
 }
 
+/// `read` with the last verified index (`None` before one is loaded).
+pub(super) fn with_index<T>(read: impl FnOnce(Option<&ContentIndex>) -> T) -> T {
+    read(
+        INDEX
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(_, i)| i),
+    )
+}
+
 /// Where PG's maps stand, as last worked out. No network, no disk.
 #[tauri::command]
 pub fn ut99_content_status() -> Ut99ContentView {
