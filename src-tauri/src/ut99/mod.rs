@@ -39,6 +39,7 @@ pub mod aimtrainer;
 pub mod content;
 pub mod help;
 pub mod install;
+pub mod log;
 pub mod mouse;
 
 /// The UT99 manifest signing public key (minisign 2 / SLH-DSA, base64).
@@ -101,7 +102,7 @@ static STATE_LOCK: Mutex<()> = Mutex::new(());
 /// written only when the floor actually moved. No state is held across the
 /// fetches; see [`apply_manifest`].
 pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, LauncherState), String> {
-    let verified = fetch_verify_at(&state_path(app)?).await?;
+    let verified = log::scope(fetch_verify_at(&state_path(app)?)).await?;
     content::note_manifest(verified.0.content.as_ref());
     Ok(verified)
 }

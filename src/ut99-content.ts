@@ -6,7 +6,7 @@
 // launcher start; this file starts it, asks for a round when the tab shows an
 // installed game, and shows what it reports.
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./ut99-log";
 import { listen } from "@tauri-apps/api/event";
 
 // Mirrors src-tauri ut99::content::Ut99ContentView.

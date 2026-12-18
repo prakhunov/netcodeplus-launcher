@@ -5,7 +5,7 @@
 // renders its state. The base game image and the OldUnreal patch both come
 // from OldUnreal's servers and are checked against PG's signed UT99 manifest.
 
-import { invoke } from "@tauri-apps/api/core";
+import { initUt99Log, invoke, logHtml } from "./ut99-log";
 import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { initUt99Help } from "./ut99-help";
@@ -192,6 +192,7 @@ export async function initUt99(): Promise<void> {
   ut99Wired = true;
   initUt99Mouse();
   initUt99AimTrainer();
+  initUt99Log();
   const nav = document.getElementById("nav-ut99");
   if (nav) nav.style.display = "";
   initUt99Help();
@@ -357,6 +358,7 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
       }${dis} /> Use the 32-bit build</label>
       ${previous}
       ${restore}
+      ${logHtml()}
     </div>`;
 }
 

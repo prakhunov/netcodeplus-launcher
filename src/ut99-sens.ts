@@ -8,7 +8,7 @@
 // "After" line shows what the button would write, asked from the same
 // backend code (a preview that writes nothing).
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./ut99-log";
 
 // Mirrors src-tauri ut99::mouse::Ut99MouseLook: up and down, when MouseY's
 // mouse speed differs from MouseX's.
