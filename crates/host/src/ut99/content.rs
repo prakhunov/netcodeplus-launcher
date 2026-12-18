@@ -15,8 +15,9 @@
 //!   makes sure of that). Each file is unpacked into a temporary name in its
 //!   destination folder, checked (plain SHA-256 and the GUID in the package
 //!   header) and moved to its real name with a move that refuses to replace.
-//!   A crash at any point leaves at most a temporary file, which the next run
-//!   removes; never a partial file under a real name.
+//!   A crash at any point leaves at most files under names of the launcher's
+//!   own exact shape, which the next run settles; never a partial file under
+//!   a real name.
 //!
 //! Nothing of the player's is ever replaced or deleted. A path that holds the
 //! same bytes counts as done; a path that holds other bytes is left as it is
@@ -41,7 +42,8 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
-use super::preset::{is_device_name, persist_noclobber, persist_replace};
+use super::preset::{is_device_name, persist_noclobber};
+use crate::fs_util::rename_with_retry;
 
 /// Schema version of [`ContentIndex`] this launcher understands.
 pub const INDEX_SCHEMA_VERSION: u32 = 1;
@@ -110,8 +112,19 @@ const ANTICHEAT_PREFIXES: [&str; 3] = ["ace", "iace", "nploader"];
 /// install does (0.5 GB).
 pub const SPACE_RESERVE: u64 = 512 * 1024 * 1024;
 
-/// What a temporary file of ours is called after the file's own name.
-const TEMP_MARK: &str = ".tmp-";
+/// What a file of ours being placed is called after the file's own name,
+/// before its random part ([`OWN_RAND_LEN`]).
+const TEMP_MARK: &str = ".ncp-new-";
+
+/// What an earlier copy a mod's update moved aside is called after the
+/// file's own name, before its random part ([`OWN_RAND_LEN`]). It stays only
+/// until the whole update is in.
+const ASIDE_MARK: &str = ".ncp-old-";
+
+/// Length of the random part of [`TEMP_MARK`] and [`ASIDE_MARK`] names: ASCII
+/// letters and digits, as `tempfile` makes them. Only a name of exactly this
+/// shape is taken for one of ours ([`own_file`]).
+const OWN_RAND_LEN: usize = 16;
 
 /// The content index: every file PG's pools or a join need.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +298,11 @@ pub enum ContentError {
     /// placed by it; a new round starts for the new folder.
     #[error("the game folder was replaced meanwhile")]
     TreeChanged,
+    /// An update or going back of the game was interrupted and is not
+    /// finished yet: nothing goes into the game and nothing is taken from the
+    /// build kept aside until it is.
+    #[error("PG maps wait until the interrupted game update is finished.")]
+    SwitchPending,
     /// A file operation failed.
     #[error("couldn't {action} {}: {source}", path.display())]
     Io {
@@ -1399,8 +1417,9 @@ pub struct Placed {
 /// the cache once the file is placed, so the cache never doubles what the
 /// maps take on disk. A file there already
 /// (under any letter case) is never replaced, except a mod's update
-/// ([`place_set`]), which goes in first and whole. Temporary files a
-/// crashed earlier run left beside an index file are deleted first.
+/// ([`place_set`]), which goes in first and whole. What a crashed earlier
+/// run left beside an index file under a name of ours is settled first
+/// ([`remove_stale_temps`]).
 ///
 /// # Errors
 ///
@@ -1463,26 +1482,121 @@ pub fn place(
     Ok(out)
 }
 
-/// Delete `<Name>.tmp-*` files beside index files: what a crashed earlier
-/// run left. Nothing else is touched.
+/// Which file of ours a name in an index file's folder is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Own {
+    /// A file being placed ([`TEMP_MARK`]).
+    Temp,
+    /// An earlier copy moved aside by a mod's update ([`ASIDE_MARK`]).
+    Aside,
+}
+
+/// Whether `entry` is a file of ours beside the index file named `name`:
+/// exactly `<name><mark>` and [`OWN_RAND_LEN`] ASCII letters or digits,
+/// compared without regard to ASCII case. Any other name, however alike
+/// (`AimTrainerMoves.ini.tmp-backup`, a longer or shorter random part, an
+/// extension after it), is not ours. An index file's own name always ends in
+/// a dot and an extension, so it never has this shape.
+fn own_file(entry: &str, name: &str) -> Option<Own> {
+    let rest = entry
+        .get(..name.len())
+        .filter(|head| head.eq_ignore_ascii_case(name))
+        .and_then(|_| entry.get(name.len()..))?;
+    [(TEMP_MARK, Own::Temp), (ASIDE_MARK, Own::Aside)]
+        .into_iter()
+        .find_map(|(mark, own)| {
+            let random = rest
+                .get(..mark.len())
+                .filter(|m| m.eq_ignore_ascii_case(mark))
+                .and_then(|_| rest.get(mark.len()..))?;
+            (random.len() == OWN_RAND_LEN && random.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .then_some(own)
+        })
+}
+
+/// A new empty file of ours beside `name` in `folder`, named
+/// `<name><mark><random>`; the name is free when it is made.
+fn own_temp(folder: &Path, name: &str, mark: &str) -> Result<NamedTempFile, ContentError> {
+    tempfile::Builder::new()
+        .prefix(&format!("{name}{mark}"))
+        .rand_bytes(OWN_RAND_LEN)
+        .tempfile_in(folder)
+        .map_err(io_error("create temporary file", folder))
+}
+
+/// Move `from` to `to` only while `to` is free (under any letter case the
+/// drive ignores): `Ok(false)`, and nothing moved, when it is taken.
+fn move_to_free_name(from: &Path, to: &Path) -> io::Result<bool> {
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from).map(|()| true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        // A drive without hard links (FAT32, exFAT): look, then move.
+        Err(_) if fs::symlink_metadata(to).is_ok() => Ok(false),
+        Err(_) => fs::rename(from, to).map(|()| true),
+    }
+}
+
+/// Settle an earlier copy a crashed mod update left moved aside at `aside`:
+/// back to its own name when that is free (the update had not put the new
+/// file there yet); deleted when the name is taken and it holds PG's bytes
+/// (the new or an earlier copy); otherwise left as it is.
+fn settle_aside(
+    aside: &Path,
+    game: &Path,
+    folder: &Path,
+    file: &ContentFile,
+) -> Result<(), ContentError> {
+    let (_, name) = file.folder_and_name();
+    if find_file(game, &file.path)?.is_none()
+        && move_to_free_name(aside, &folder.join(name)).map_err(io_error("put back", aside))?
+    {
+        return Ok(());
+    }
+    let digest = sha256_of(aside)?;
+    if digest == file.sha256 || file.is_earlier(&digest) {
+        fs::remove_file(aside).map_err(io_error("delete", aside))?;
+    }
+    Ok(())
+}
+
+/// Clean up what a crashed earlier run left beside index files: delete its
+/// files being placed, and settle the earlier copies a mod's update had
+/// moved aside ([`settle_aside`]). Only names of exactly our shape
+/// ([`own_file`]) are looked at; nothing else is touched.
 fn remove_stale_temps(index: &ContentIndex, game: &Path) -> Result<(), ContentError> {
-    let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_folder: HashMap<String, Vec<&ContentFile>> = HashMap::new();
     for file in &index.files {
-        let (folder, name) = file.folder_and_name();
+        let (folder, _) = file.folder_and_name();
         by_folder
             .entry(folder.to_ascii_lowercase())
             .or_default()
-            .push(format!("{}{TEMP_MARK}", name.to_ascii_lowercase()));
+            .push(file);
     }
-    for (folder, prefixes) in by_folder {
+    for (folder, files) in by_folder {
         let Some(path) = find_folder(game, &folder)? else {
             continue;
         };
+        // Listed first: putting a file back changes the folder.
+        let mut found = Vec::new();
         for entry in fs::read_dir(&path).map_err(io_error("read folder", &path))? {
             let entry = entry.map_err(io_error("read folder", &path))?;
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if prefixes.iter().any(|p| name.starts_with(p)) && entry.path().is_file() {
-                fs::remove_file(entry.path()).map_err(io_error("delete", &entry.path()))?;
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let Ok(entry_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if let Some((file, own)) = files
+                .iter()
+                .find_map(|f| own_file(&entry_name, f.folder_and_name().1).map(|o| (*f, o)))
+            {
+                found.push((entry.path(), file, own));
+            }
+        }
+        for (at, file, own) in found {
+            match own {
+                Own::Temp => fs::remove_file(&at).map_err(io_error("delete", &at))?,
+                Own::Aside => settle_aside(&at, game, &path, file)?,
             }
         }
     }
@@ -1517,11 +1631,7 @@ fn stage_one(
             path
         }
     };
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&format!("{name}{TEMP_MARK}"))
-        .suffix("")
-        .tempfile_in(&folder)
-        .map_err(io_error("create temporary file", &folder))?;
+    let mut tmp = own_temp(&folder, name, TEMP_MARK)?;
     let written = match source {
         Source::Zip(zip) => unpack(zip, file, &mut tmp)?,
         Source::Previous(path) => copy_limited(path, file, &mut tmp)?,
@@ -1566,10 +1676,18 @@ fn place_one(
 }
 
 #[cfg(test)]
+type MoveHook = Box<dyn FnMut(usize, &Path) -> io::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
     /// Tests: stop a set's moves after this many, as a crash would.
     static CRASH_AFTER_RENAMES: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    /// Tests: run right before move `k` of a set with the path it moves: the
+    /// earlier copy it moves aside, or the free name it moves the new file
+    /// to. An error stands for that move failing, as on a locked file.
+    static BEFORE_MOVE: std::cell::RefCell<Option<MoveHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Tests stop a set here after `done` moves ([`CRASH_AFTER_RENAMES`]).
@@ -1588,16 +1706,243 @@ fn crash_point(_done: usize) -> Result<(), ContentError> {
     Ok(())
 }
 
+/// Tests change the disk or fail a move here ([`BEFORE_MOVE`]).
+#[cfg(test)]
+fn before_move(k: usize, path: &Path) -> io::Result<()> {
+    BEFORE_MOVE.with(|hook| hook.borrow_mut().as_mut().map_or(Ok(()), |f| f(k, path)))
+}
+
+/// Tests change the disk or fail a move here; nothing happens outside them.
+#[cfg(not(test))]
+#[inline]
+fn before_move(_k: usize, _path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Where one file of a mod's update goes, as found right before the moves.
+enum Slot {
+    /// The name is free: the new file goes there.
+    Free(PathBuf),
+    /// PG's earlier copy is there: it is moved aside and the new file takes
+    /// its name.
+    Earlier(PathBuf),
+    /// The new bytes are there already.
+    Done,
+}
+
+/// A move of a set that went in, kept so it can be undone until the whole
+/// set is in.
+struct Moved<'a> {
+    file: &'a ContentFile,
+    /// Where the new file is now.
+    at: PathBuf,
+    /// The earlier copy it replaced, moved aside under a name of ours.
+    aside: Option<PathBuf>,
+}
+
+/// Why a set's moves stopped. The move that stopped changed nothing.
+enum Stopped {
+    /// A destination no longer holds what was found before the moves: the
+    /// player saved a file there. The old release stays.
+    Changed,
+    /// A move failed (a locked file, say).
+    Failed(ContentError),
+}
+
+/// Delete a file of ours that is no longer needed. A failure only leaves it
+/// for the next run's [`remove_stale_temps`].
+fn remove_own(path: &Path) {
+    if let Err(e) = fs::remove_file(path) {
+        tracing::warn!(path = %path.display(), error = %e, "PG content: couldn't delete a file of ours");
+    }
+}
+
+/// Where `file` goes in `game`, `free` being its name when none is there.
+/// `None` when another file is there: one PG never published at this path.
+fn slot_of(game: &Path, file: &ContentFile, free: &Path) -> Result<Option<Slot>, ContentError> {
+    let Some(path) = find_file(game, &file.path)? else {
+        return Ok(Some(Slot::Free(free.to_path_buf())));
+    };
+    let digest = sha256_of(&path)?;
+    Ok(if digest == file.sha256 {
+        Some(Slot::Done)
+    } else if file.is_earlier(&digest) {
+        Some(Slot::Earlier(path))
+    } else {
+        None
+    })
+}
+
+/// Move PG's earlier copy of `file` at `old` aside, under a name of ours
+/// beside it, and check it there: under that name nothing saves into it, so
+/// what is checked is what gets replaced. A file that is no longer PG's
+/// earlier copy (the player saved over it since it was looked at) goes back
+/// under its own name and the set stops ([`Stopped::Changed`]).
+fn move_aside(k: usize, old: &Path, file: &ContentFile) -> Result<PathBuf, Stopped> {
+    let folder = old.parent().unwrap_or(old);
+    let (_, name) = file.folder_and_name();
+    let reserved = own_temp(folder, name, ASIDE_MARK).map_err(Stopped::Failed)?;
+    let aside = reserved
+        .into_temp_path()
+        .keep()
+        .map_err(|e| Stopped::Failed(io_error("create temporary file", folder)(e.error)))?;
+    // Replaces the empty file just made under that name.
+    if let Err(e) = before_move(k, old).and_then(|()| rename_with_retry(old, &aside)) {
+        remove_own(&aside);
+        return Err(Stopped::Failed(io_error("move aside", old)(e)));
+    }
+    let still = sha256_of(&aside).map(|d| file.is_earlier(&d));
+    if matches!(still, Ok(true)) {
+        return Ok(aside);
+    }
+    match move_to_free_name(&aside, old) {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!(
+            path = %aside.display(),
+            "PG content: a changed file stays under this name, its own is taken"
+        ),
+        Err(e) => tracing::warn!(
+            path = %aside.display(),
+            error = %e,
+            "PG content: couldn't put a changed file back; the next run does"
+        ),
+    }
+    match still {
+        Ok(_) => Err(Stopped::Changed),
+        Err(e) => Err(Stopped::Failed(e)),
+    }
+}
+
+/// Move member `k` of a set (`file`, staged as `staged`) to its `slot`,
+/// never over anything but the earlier copy checked by [`move_aside`].
+/// When it stops, this member changed nothing: its earlier copy is back
+/// under its name, or, when the player saved a new file there meanwhile,
+/// deleted (it is PG's superseded copy and the player's file stays).
+fn move_in<'a>(
+    k: usize,
+    staged: Staged,
+    slot: Slot,
+    file: &'a ContentFile,
+) -> Result<Option<Moved<'a>>, Stopped> {
+    let (target, aside) = match slot {
+        Slot::Done => return Ok(None),
+        Slot::Free(target) => {
+            before_move(k, &target)
+                .map_err(|e| Stopped::Failed(io_error("place file", &target)(e)))?;
+            (target, None)
+        }
+        Slot::Earlier(old) => {
+            let aside = move_aside(k, &old, file)?;
+            (old, Some(aside))
+        }
+    };
+    match persist_noclobber(staged.tmp, &target) {
+        Ok(()) => Ok(Some(Moved {
+            file,
+            at: target,
+            aside,
+        })),
+        Err(e) => {
+            let taken = e.kind() == io::ErrorKind::AlreadyExists;
+            if let Some(aside) = &aside {
+                let back = if taken {
+                    Ok(false)
+                } else {
+                    move_to_free_name(aside, &target)
+                };
+                match back {
+                    Ok(true) => {}
+                    // The player's new file holds the name: it stays, and
+                    // PG's superseded copy goes.
+                    Ok(false) => remove_own(aside),
+                    Err(why) => tracing::warn!(
+                        path = %aside.display(),
+                        error = %why,
+                        "PG content: couldn't put an earlier copy back; the next run does"
+                    ),
+                }
+            }
+            if taken {
+                Err(Stopped::Changed)
+            } else {
+                Err(Stopped::Failed(io_error("place file", &target)(e)))
+            }
+        }
+    }
+}
+
+/// Undo the moves of a set that did not complete, last first: each new
+/// file is taken out again and the earlier copy it replaced goes back under
+/// its name in the same move. A new file that no longer holds our bytes
+/// (the player saved over it) stays; its earlier copy, PG's, is deleted.
+/// What can't be undone now is left for the next run: [`remove_stale_temps`]
+/// puts an earlier copy back when its name is free and deletes it when the
+/// new file holds the name, and that round then finishes the set.
+fn undo(moved: Vec<Moved<'_>>) {
+    for m in moved.into_iter().rev() {
+        let ours = holds(&m.at, m.file).unwrap_or(false);
+        let result = match (&m.aside, ours) {
+            (Some(aside), true) => rename_with_retry(aside, &m.at),
+            (None, true) => fs::remove_file(&m.at),
+            (Some(aside), false) => fs::remove_file(aside),
+            (None, false) => Ok(()),
+        };
+        if let Err(e) = result {
+            tracing::warn!(path = %m.at.display(), error = %e, "PG content: couldn't undo a mod file's update");
+        }
+    }
+}
+
+/// A file of the set is the player's now (found before the moves, or while
+/// they ran): as the survey does, the whole old release stays. Each file of
+/// the set whose name is taken counts as the player's from now on; the zips
+/// stay until the next round's survey drops them.
+fn keep_old_release(
+    index: &ContentIndex,
+    set: &[usize],
+    standings: &mut [Standing],
+    game: &Path,
+) -> Result<(), ContentError> {
+    tracing::warn!(
+        "PG content: a mod's file changed before its update went in; the old release stays"
+    );
+    for &i in set {
+        if find_file(game, &index.files[i].path)?.is_some() {
+            standings[i] = Standing::Other;
+        }
+    }
+    Ok(())
+}
+
 /// Put a mod's update ([`UpdateSet`]) into the game, all files or none.
 ///
 /// Only when every file of the set is here (its zip checked, or the same
 /// file in the previous build) are they all written under temporary names
-/// and checked (with room for all of them at once). Then they are moved to
-/// their real names back to back: over PG's earlier copy in one step, or
-/// to a free name. Anything missing, cancelled or failing before that
-/// changes nothing in the game; a file that fails its checks loses its zip
-/// and is fetched again. Only a crash between the moves leaves a mix, which
-/// the next round finishes first.
+/// and checked (with room for all of them at once). Then every destination
+/// is looked at again: a file there that is neither PG's earlier copy nor
+/// the new one (the player's) keeps the whole old release
+/// ([`keep_old_release`]). Then the files go in back to back
+/// ([`move_in`]): an earlier copy is moved aside and checked again before
+/// the new file takes its name; a free name only takes the new file while
+/// it is still free. The earlier copies stay aside until every file is in.
+///
+/// On disk when it stops:
+///
+/// - a file missing, failing its checks or cancelled before the moves: the
+///   old release as it was; a file that failed its checks loses its zip and
+///   is fetched again, the other zips stay;
+/// - a destination taken by the player's file, before or during the moves:
+///   the moves done are undone ([`undo`]), so the old release as it was
+///   plus the player's file; the zips stay until the next survey;
+/// - a move failing (a locked file): the moves done are undone, so the old
+///   release as it was, with every zip kept for the next round; the error
+///   stops the round;
+/// - only a crash between the moves leaves a mix (and earlier copies aside
+///   under names of ours), which the next round settles
+///   ([`remove_stale_temps`]) and finishes first.
+///
+/// Only when every file is in are the earlier copies and the zips deleted
+/// and the files recorded as placed.
 fn place_set(
     index: &ContentIndex,
     set: &[usize],
@@ -1640,24 +1985,31 @@ fn place_set(
             }
         }
     }
-    // The old copies, found again right before the moves.
-    let mut targets = Vec::with_capacity(set.len());
-    for &i in set {
-        targets.push(find_file(layout.game, &index.files[i].path)?);
-    }
-    for (k, ((s, old), &i)) in staged.into_iter().zip(targets).zip(set).enumerate() {
-        crash_point(k)?;
-        let file = &index.files[i];
-        match old {
-            Some(old) if is_earlier_copy(&old, file)? => {
-                persist_replace(s.tmp, &old).map_err(io_error("replace file", &old))?;
-            }
-            _ => match persist_noclobber(s.tmp, &s.target) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(io_error("place file", &s.target)(e)),
-            },
+    // Every destination, looked at again right before the moves.
+    let mut slots = Vec::with_capacity(set.len());
+    for (&i, s) in set.iter().zip(&staged) {
+        match slot_of(layout.game, &index.files[i], &s.target)? {
+            Some(slot) => slots.push(slot),
+            None => return keep_old_release(index, set, standings, layout.game),
         }
+    }
+    let mut moved = Vec::with_capacity(set.len());
+    for (k, ((s, slot), &i)) in staged.into_iter().zip(slots).zip(set).enumerate() {
+        crash_point(k)?;
+        match move_in(k, s, slot, &index.files[i]) {
+            Ok(Some(m)) => moved.push(m),
+            Ok(None) => {}
+            Err(stopped) => {
+                undo(moved);
+                return match stopped {
+                    Stopped::Changed => keep_old_release(index, set, standings, layout.game),
+                    Stopped::Failed(e) => Err(e),
+                };
+            }
+        }
+    }
+    for aside in moved.iter().filter_map(|m| m.aside.as_deref()) {
+        remove_own(aside);
     }
     for (&i, source) in set.iter().zip(&sources) {
         if let Source::Zip(zip) = source {
@@ -1990,6 +2342,20 @@ mod tests {
         }
         out.sort();
         out
+    }
+
+    /// Whether no file under `dir` has a name of ours ([`TEMP_MARK`],
+    /// [`ASIDE_MARK`]).
+    fn none_of_ours(dir: &Path) -> bool {
+        tree(dir)
+            .iter()
+            .all(|f| !f.contains(TEMP_MARK) && !f.contains(ASIDE_MARK))
+    }
+
+    /// A name of ours beside `name`: `<name><mark>` and a random part of
+    /// the launcher's shape.
+    fn own_name(name: &str, mark: &str) -> String {
+        format!("{name}{mark}{}", "a1B2".repeat(OWN_RAND_LEN / 4))
     }
 
     // ---- sync ---------------------------------------------------------------
@@ -2355,7 +2721,9 @@ mod tests {
         // the bytes, and a partial download.
         fs::create_dir(s.game().join("Maps")).unwrap();
         fs::write(
-            s.game().join("Maps/CTF-Iztac-PG2.unr.tmp-a1b2c3"),
+            s.game()
+                .join("Maps")
+                .join(own_name("CTF-Iztac-PG2.unr", TEMP_MARK)),
             &map.plain[..100],
         )
         .unwrap();
@@ -2379,6 +2747,103 @@ mod tests {
         assert_eq!(
             fs::read(s.game().join("Maps/CTF-Iztac-PG2.unr")).unwrap(),
             map.plain
+        );
+    }
+
+    #[test]
+    fn only_names_of_exactly_our_shape_count_as_ours() {
+        let name = "AimTrainerMoves.ini";
+        assert_eq!(own_file(&own_name(name, TEMP_MARK), name), Some(Own::Temp));
+        assert_eq!(own_file(&own_name(name, ASIDE_MARK), name), Some(Own::Aside));
+        // Under any letter case, as Windows lists it.
+        assert_eq!(
+            own_file(&own_name(name, TEMP_MARK).to_ascii_uppercase(), name),
+            Some(Own::Temp)
+        );
+        let random = "a1B2".repeat(OWN_RAND_LEN / 4);
+        for theirs in [
+            format!("{name}.tmp-backup"),
+            format!("{name}.tmp-{random}"),
+            format!("{name}.ncp-new-backup"),
+            format!("{name}{TEMP_MARK}{random}x"),
+            format!("{name}{TEMP_MARK}{}", &random[1..]),
+            format!("{name}{TEMP_MARK}{}-", &random[1..]),
+            format!("{name}{TEMP_MARK}{random}.bak"),
+            format!("{name}{ASIDE_MARK}{random} (2)"),
+            format!("Other.ini{TEMP_MARK}{random}"),
+            format!("{name}{TEMP_MARK}"),
+            name.to_string(),
+        ] {
+            assert_eq!(own_file(&theirs, name), None, "{theirs}");
+        }
+        // The names the launcher makes have that shape.
+        let dir = TempDir::new().unwrap();
+        for (mark, own) in [(TEMP_MARK, Own::Temp), (ASIDE_MARK, Own::Aside)] {
+            let made = own_temp(dir.path(), name, mark).unwrap();
+            let made_name = made.path().file_name().unwrap().to_str().unwrap().to_string();
+            assert_eq!(own_file(&made_name, name), Some(own), "{made_name}");
+        }
+    }
+
+    #[test]
+    fn a_players_file_named_like_a_temporary_one_is_never_deleted() {
+        let items = trainer_items();
+        let index = trainer_index(&items);
+        let refs: Vec<&Item> = items.iter().collect();
+        let s = Setup::new();
+        let system = s.game().join("System");
+        let random = "a1B2".repeat(OWN_RAND_LEN / 4);
+        let theirs = [
+            "AimTrainerMoves.ini.tmp-backup".to_string(),
+            "AimTrainerMoves.ini.ncp-new-backup".to_string(),
+            format!("AimTrainerMoves.ini{TEMP_MARK}{random}.bak"),
+            format!("AimTrainer.u{ASIDE_MARK}{random}x"),
+        ];
+        for name in &theirs {
+            fs::write(system.join(name), b"the player's").unwrap();
+        }
+        // What a crashed run of ours left: a half file being placed.
+        let ours = system.join(own_name("AimTrainerMoves.ini", TEMP_MARK));
+        fs::write(&ours, b"half").unwrap();
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert!(!ours.exists());
+        for name in &theirs {
+            assert_eq!(fs::read(system.join(name)).unwrap(), b"the player's", "{name}");
+        }
+        assert_eq!(
+            fs::read(system.join("AimTrainerMoves.ini")).unwrap(),
+            items[2].plain
+        );
+    }
+
+    #[test]
+    fn an_earlier_copy_a_crash_left_aside_goes_back_or_goes_only_when_it_is_pgs() {
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let system = s.game().join("System");
+        // Moved aside, the new file not in yet: back under its own name.
+        let u = system.join("AimTrainer.u");
+        let u_aside = system.join(own_name("AimTrainer.u", ASIDE_MARK));
+        fs::rename(&u, &u_aside).unwrap();
+        // Moved aside, the new file in: PG's earlier copy goes.
+        fs::write(system.join("AimTrainer.int"), &new[1].plain).unwrap();
+        let int_aside = system.join(own_name("AimTrainer.int", ASIDE_MARK));
+        fs::write(&int_aside, &old[1].plain).unwrap();
+        // Bytes that are not PG's while the name is taken: left as they are.
+        let moves_aside = system.join(own_name("AimTrainerMoves.ini", ASIDE_MARK));
+        fs::write(&moves_aside, b"my moves").unwrap();
+        remove_stale_temps(&index, &s.game()).unwrap();
+        assert_eq!(fs::read(&u).unwrap(), old[0].plain);
+        assert!(!u_aside.exists());
+        assert!(!int_aside.exists());
+        assert_eq!(fs::read(system.join("AimTrainer.int")).unwrap(), new[1].plain);
+        assert_eq!(fs::read(&moves_aside).unwrap(), b"my moves");
+        assert_eq!(
+            fs::read(system.join("AimTrainerMoves.ini")).unwrap(),
+            old[2].plain
         );
     }
 
@@ -3469,7 +3934,7 @@ mod tests {
         }
         assert_eq!(trainer(&index, &s), Trainer::Ready);
         assert_eq!(version(&index).as_deref(), Some("v1.4.0"));
-        assert!(tree(&s.game()).iter().all(|f| !f.contains(TEMP_MARK)));
+        assert!(none_of_ours(&s.game()));
     }
 
     #[test]
@@ -3690,7 +4155,7 @@ mod tests {
         // the real name still holds the old copy.
         let half = s
             .game()
-            .join(format!("System/AimTrainer.u{TEMP_MARK}crash"));
+            .join(format!("System/{}", own_name("AimTrainer.u", TEMP_MARK)));
         fs::write(&half, &new[0].plain[..10]).unwrap();
         assert_eq!(
             fs::read(s.game().join("System/AimTrainer.u")).unwrap(),
@@ -3715,7 +4180,7 @@ mod tests {
             fs::read(s.game().join("System/AimTrainer.u")).unwrap(),
             new[0].plain
         );
-        assert!(tree(&s.game()).iter().all(|f| !f.contains(TEMP_MARK)));
+        assert!(none_of_ours(&s.game()));
         assert_eq!(trainer(&index, &s), Trainer::Ready);
     }
 
@@ -3747,7 +4212,7 @@ mod tests {
                 i.entry.path
             );
         }
-        assert!(tree(&s.game()).iter().all(|f| !f.contains(TEMP_MARK)));
+        assert!(none_of_ours(&s.game()));
     }
 
     #[test]
@@ -3851,6 +4316,235 @@ mod tests {
         let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
         assert!(host.requests.borrow().is_empty());
         assert_eq!(d.placed.len(), new.len() - 1);
+        assert_release(&s, &new);
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
+    }
+
+    /// `run` with `hook` called right before each move of a set
+    /// ([`BEFORE_MOVE`]).
+    fn with_move_hook<T>(
+        hook: impl FnMut(usize, &Path) -> io::Result<()> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        BEFORE_MOVE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let out = run();
+        BEFORE_MOVE.with(|h| *h.borrow_mut() = None);
+        out
+    }
+
+    #[test]
+    fn a_locked_file_mid_update_puts_back_the_files_already_replaced() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let refs: Vec<&Item> = new.iter().collect();
+        // The second file can't be moved: the first is already replaced.
+        let locked = with_move_hook(
+            |k, _| {
+                if k == 1 {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                round(
+                    &s,
+                    &index,
+                    &mut FakeHost::serving(&refs),
+                    &AtomicBool::new(false),
+                )
+            },
+        );
+        assert!(
+            matches!(
+                locked,
+                Err(ContentError::Io {
+                    action: "move aside",
+                    ..
+                })
+            ),
+            "{locked:?}"
+        );
+        // The first file is the old one again; no file of ours is left.
+        assert_release(&s, &old);
+        assert_eq!(trainer(&index, &s), Trainer::Older("v1.3.0".into()));
+        assert_eq!(tree(&s.cache()).len(), new.len(), "every zip is kept");
+        // Once the file can be moved, the next round needs no download and
+        // puts the whole set in.
+        let mut host = FakeHost::serving(&refs);
+        let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
+        assert!(host.requests.borrow().is_empty());
+        assert_eq!(d.placed.len(), new.len());
+        assert_release(&s, &new);
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
+        assert!(tree(&s.cache()).is_empty());
+    }
+
+    #[test]
+    fn a_file_saved_after_it_was_hashed_is_never_replaced_and_the_old_release_stays() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let refs: Vec<&Item> = new.iter().collect();
+        // The moves file was PG's earlier copy when it was looked at; the
+        // player saves into it right before it would be replaced.
+        let d = with_move_hook(
+            |k, path| {
+                if k == 2 {
+                    assert!(path.ends_with("AimTrainerMoves.ini"), "{}", path.display());
+                    fs::write(path, b"my moves")?;
+                }
+                Ok(())
+            },
+            || {
+                round(
+                    &s,
+                    &index,
+                    &mut FakeHost::serving(&refs),
+                    &AtomicBool::new(false),
+                )
+            },
+        )
+        .unwrap();
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainerMoves.ini")).unwrap(),
+            b"my moves"
+        );
+        let rest: Vec<&Item> = old
+            .iter()
+            .filter(|i| i.entry.path != "System/AimTrainerMoves.ini")
+            .collect();
+        let check_rest = || {
+            for i in &rest {
+                assert_eq!(
+                    fs::read(s.game().join(&i.entry.path)).unwrap(),
+                    i.plain,
+                    "{}",
+                    i.entry.path
+                );
+            }
+            assert!(none_of_ours(&s.game()));
+        };
+        check_rest();
+        assert_eq!(trainer(&index, &s), Trainer::Differs);
+        // The next round sees the player's file and leaves the old release.
+        let d = round(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        check_rest();
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainerMoves.ini")).unwrap(),
+            b"my moves"
+        );
+    }
+
+    #[test]
+    fn a_destination_that_appears_meanwhile_is_kept_and_the_update_undone() {
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        // The old release had no licence: the update puts it at a free name.
+        let licence = s.game().join("Help/AimTrainer-LICENSE.txt");
+        fs::remove_file(&licence).unwrap();
+        let refs: Vec<&Item> = new.iter().collect();
+        let d = with_move_hook(
+            |k, path| {
+                if k == 3 {
+                    assert!(path.ends_with("AimTrainer-LICENSE.txt"), "{}", path.display());
+                    fs::write(path, b"my notes")?;
+                }
+                Ok(())
+            },
+            || {
+                round(
+                    &s,
+                    &index,
+                    &mut FakeHost::serving(&refs),
+                    &AtomicBool::new(false),
+                )
+            },
+        )
+        .unwrap();
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        assert_eq!(fs::read(&licence).unwrap(), b"my notes");
+        let without_licence = || {
+            for i in old.iter().filter(|i| !i.entry.path.starts_with("Help/")) {
+                assert_eq!(
+                    fs::read(s.game().join(&i.entry.path)).unwrap(),
+                    i.plain,
+                    "{}",
+                    i.entry.path
+                );
+            }
+            assert!(none_of_ours(&s.game()));
+        };
+        without_licence();
+        // The next round leaves the old release and the player's file.
+        let d = round(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        without_licence();
+        assert_eq!(fs::read(&licence).unwrap(), b"my notes");
+    }
+
+    #[test]
+    fn an_earlier_copy_left_aside_by_a_stopped_update_is_put_back_by_the_next_round() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let refs: Vec<&Item> = new.iter().collect();
+        // The second earlier copy ends up aside under a name of ours and the
+        // round stops before the new file takes its name, as after a crash
+        // at that point.
+        let stopped = with_move_hook(
+            |k, path| {
+                if k == 1 {
+                    let aside = path.with_file_name(own_name("AimTrainer.int", ASIDE_MARK));
+                    fs::rename(path, aside)?;
+                    return Err(io::Error::other("stopped"));
+                }
+                Ok(())
+            },
+            || {
+                round(
+                    &s,
+                    &index,
+                    &mut FakeHost::serving(&refs),
+                    &AtomicBool::new(false),
+                )
+            },
+        );
+        assert!(stopped.is_err());
+        // The first file is the old one again; the second waits aside.
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainer.u")).unwrap(),
+            old[0].plain
+        );
+        assert!(!s.game().join("System/AimTrainer.int").exists());
+        assert!(!none_of_ours(&s.game()));
+        let mut host = FakeHost::serving(&refs);
+        let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
+        assert!(host.requests.borrow().is_empty());
+        assert_eq!(d.placed.len(), new.len());
         assert_release(&s, &new);
         assert_eq!(trainer(&index, &s), Trainer::Ready);
     }

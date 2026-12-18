@@ -38,7 +38,7 @@ use ncp_host::ut99::content::{
     self, ContentError, ContentIndex, FetchError, Layout, Progress, Totals,
 };
 use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
-use ncp_host::ut99::switch::{game_dir, old_dir};
+use ncp_host::ut99::switch::{game_dir, journal_path, old_dir};
 use ncp_manifest::ut99::Artifact;
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
@@ -306,7 +306,10 @@ fn outcome_of(digest: Sha256Digest, t: &Totals) -> Outcome {
 /// (the player may free some) or a file that couldn't be read or written.
 fn soon_after(e: &ContentError) -> bool {
     match e {
-        ContentError::NoSpace { .. } | ContentError::Io { .. } | ContentError::TreeChanged => true,
+        ContentError::NoSpace { .. }
+        | ContentError::Io { .. }
+        | ContentError::TreeChanged
+        | ContentError::SwitchPending => true,
         ContentError::IndexTooLarge { .. }
         | ContentError::IndexSizeMismatch { .. }
         | ContentError::IndexDigestMismatch
@@ -502,7 +505,9 @@ fn settled_line(t: &Totals) -> (String, bool) {
 
 fn error_line(e: &ContentError) -> String {
     match e {
-        ContentError::NoSpace { .. } => format!("{e} {}", retry_words(true)),
+        ContentError::NoSpace { .. } | ContentError::SwitchPending => {
+            format!("{e} {}", retry_words(true))
+        }
         other => format!(
             "Couldn't get PG maps: {other}. {}",
             retry_words(soon_after(other))
@@ -566,14 +571,33 @@ fn free_space(dir: &Path) -> Option<u64> {
     ncp_host::disk::available_space(dir)
 }
 
+/// Whether a switch or going back at `root` was interrupted and is not
+/// finished yet: its journal is there, or can't be looked at. Until recovery
+/// finishes it, no content goes into `game` and none is taken from
+/// `game.old`: recovery expects every file it carries in exactly one of the
+/// two trees, and gives up when it finds one in both.
+fn switch_pending(root: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(journal_path(root)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// The previous build files may be taken from: `game.old` when it is there
+/// and no switch is pending ([`switch_pending`]).
+fn previous_tree(root: &Path) -> Option<PathBuf> {
+    let old = old_dir(root);
+    (old.is_dir() && !switch_pending(root)).then_some(old)
+}
+
 /// Run `work` with the layout of `root`.
 fn with_layout<T>(root: &Path, work: impl FnOnce(Layout<'_>) -> T) -> T {
     let game = game_dir(root);
-    let old = old_dir(root);
+    let old = previous_tree(root);
     let cache = cache_dir(root);
     work(Layout {
         game: &game,
-        previous: old.is_dir().then_some(old.as_path()),
+        previous: old.as_deref(),
         cache: &cache,
         free_space: &free_space,
         shared_drive: content::same_volume(&game, &cache),
@@ -611,19 +635,24 @@ impl content::Fetch for NetFetch {
 }
 
 /// Whether a round started on `started` may place now, with `current`
-/// installed: refused for good when the tree is another one, not now while
-/// the game runs.
+/// installed: refused for good when the tree is another one, refused while
+/// an interrupted switch of its root is not finished ([`switch_pending`]),
+/// not now while the game runs.
 fn may_place(started: &Tree, current: &Tree, running: bool) -> Result<bool, ContentError> {
     if started != current {
         return Err(ContentError::TreeChanged);
+    }
+    if started.as_ref().is_some_and(|t| switch_pending(&t.root)) {
+        return Err(ContentError::SwitchPending);
     }
     Ok(!running)
 }
 
 /// The gate of a round started on `started`: the install slot while the
-/// game is closed and the same tree is installed, taken per file so Play
-/// never waits on a download. The tree is compared under the slot, which
-/// every switch, Reinstall and going back also holds.
+/// game is closed, the same tree is installed and no switch is pending,
+/// taken per file so Play never waits on a download. The tree and the
+/// journal are looked at under the slot, which every switch, Reinstall,
+/// going back and recovery also holds.
 fn place_gate(
     app: AppHandle,
     started: Tree,
@@ -838,6 +867,10 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
     let key = tree.as_ref().ok_or_else(none)?;
     let root = key.root.clone();
     BuildRecord::load(&game_dir(&root)).map_err(|_| none())?;
+    // Checked again under the install slot before anything is placed.
+    if switch_pending(&root) {
+        return Err(Stop::from_error(&ContentError::SwitchPending));
+    }
     let Some(entry) = content_entry(app).await.map_err(Stop::offline)? else {
         return Ok((Outcome::NoContent, Ut99ContentView::default()));
     };
@@ -931,7 +964,7 @@ pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot
         return;
     }
     let _held = slot;
-    if game_running() {
+    if game_running() || switch_pending(root) {
         return;
     }
     match with_layout(root, |layout| {
@@ -1321,6 +1354,44 @@ mod tests {
             Stop::from_error(&ContentError::TreeChanged).outcome,
             Outcome::Failed { soon: true }
         );
+    }
+
+    #[test]
+    fn nothing_is_placed_or_taken_from_the_old_build_while_a_switch_is_pending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        std::fs::create_dir_all(old_dir(&root)).unwrap();
+        stamp(&root, 1_000);
+        let started = Some(tree_key(&root, 0));
+        let previous = |root: &Path| with_layout(root, |l| l.previous.map(Path::to_path_buf));
+        assert!(!switch_pending(&root));
+        assert_eq!(previous(&root), Some(old_dir(&root)));
+        assert!(may_place(&started, &started, false).unwrap());
+        // A switch stopped after the new build became `game` and before the
+        // player's files were carried over from `game.old`: its journal is
+        // still there. Placing a file from `game.old` now would leave it in
+        // both trees, which recovery refuses to sort out.
+        std::fs::write(journal_path(&root), b"{}").unwrap();
+        assert!(switch_pending(&root));
+        assert_eq!(previous(&root), None, "game.old is not a source");
+        for running in [false, true] {
+            assert!(matches!(
+                may_place(&started, &started, running),
+                Err(ContentError::SwitchPending)
+            ));
+        }
+        assert_eq!(
+            Stop::from_error(&ContentError::SwitchPending).outcome,
+            Outcome::Failed { soon: true }
+        );
+        assert_eq!(
+            error_line(&ContentError::SwitchPending),
+            "PG maps wait until the interrupted game update is finished. Trying again in a minute."
+        );
+        // Recovery finished and removed the journal: placing goes on.
+        std::fs::remove_file(journal_path(&root)).unwrap();
+        assert!(may_place(&started, &started, false).unwrap());
+        assert_eq!(previous(&root), Some(old_dir(&root)));
     }
 
     // ---- texts ----
