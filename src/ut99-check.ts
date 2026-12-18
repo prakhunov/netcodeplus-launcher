@@ -43,6 +43,10 @@ interface Ut99SettingsCheck {
   flags: Flag[];
   unavailable: string | null;
   enforced: { count: number; reasons: string[] } | null;
+  // What the flags were worked out for; sent back with "Use PG's value".
+  basis: string | null;
+  // Why a "Use PG's value" wrote nothing.
+  note: string | null;
 }
 
 const check = {
@@ -147,6 +151,7 @@ function redraw(): void {
 function take(r: Ut99SettingsCheck): void {
   check.result = r;
   check.error = null;
+  check.message = r.note ?? "";
   const e = r.enforced;
   check.notice = e
     ? `The launcher set ${e.count} setting${e.count === 1 ? "" : "s"} our servers require: ${e.reasons.join(" ")}`
@@ -200,19 +205,21 @@ async function usePg(command: string, args?: Record<string, string>): Promise<vo
 
 async function useOne(i: number): Promise<void> {
   const f = check.result?.flags[i];
-  if (!f || f.kind === "renderer") return;
-  await usePg("ut99_settings_use_pg", { file: f.file, section: f.section, key: f.key });
+  const basis = check.result?.basis;
+  if (!f || f.kind === "renderer" || !basis) return;
+  await usePg("ut99_settings_use_pg", { basis, file: f.file, section: f.section, key: f.key });
 }
 
 async function useAll(): Promise<void> {
   const r = check.result;
-  if (!r) return;
+  if (!r?.basis) return;
+  const basis = r.basis;
   const n = fixable(r);
   const ok = await confirm(`Set all ${n} settings to PG's values? The game must be closed.`, {
     title: "PG's settings",
     kind: "warning",
   });
-  if (ok) await usePg("ut99_settings_use_pg_all");
+  if (ok) await usePg("ut99_settings_use_pg_all", { basis });
 }
 
 // The note about old ini files, with a link into the Help view.

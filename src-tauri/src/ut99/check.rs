@@ -8,19 +8,24 @@
 //!   every call. Nothing changes unless the player asks: "Use PG's value" on
 //!   one setting, or on all of them ([`ut99_settings_use_pg`],
 //!   [`ut99_settings_use_pg_all`]), written like a renderer change: install
-//!   slot held, game closed.
+//!   slot held, game closed. Everything a write depends on (which tree and
+//!   build are installed, their index, the ini files) is read under the
+//!   slot; when the tree, build or index is not the one the tab's flags came
+//!   from ([`Ut99SettingsCheck::basis`]), nothing is written.
 //! - The required settings ([`ncp_host::ut99::force`]): kept by the launcher
 //!   itself, with the game closed, right before Play starts the game
 //!   ([`enforce_installed`], called by Play) and whenever the tab checks the
 //!   settings. Built into the launcher; no network and no index needed. What
 //!   it changed is logged and shown once in the tab.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ncp_host::ut99::check::{self, Client, Flag, Index, IndexError, PlayerFiles};
 use ncp_host::ut99::force::{self, Fix};
 use ncp_host::ut99::preset::SettingsFile;
+use ncp_host::ut99::record::RECORD_FILE;
 use ncp_host::ut99::switch::game_dir;
 use ncp_host::ut99::tune::{Edit, When};
 use ncp_manifest::Sha256Digest;
@@ -28,7 +33,7 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use super::fetch_verify;
-use super::install::{game_running, read_state, write_installed, InstallSlot};
+use super::install::{game_running, read_state, recover_and_sync, write_installed, InstallSlot};
 use crate::commands::state_path;
 
 /// What the tab's "Settings check" shows.
@@ -42,6 +47,14 @@ pub struct Ut99SettingsCheck {
     /// What the launcher set since the tab last asked, to keep the settings
     /// PG's servers require; `None` when it set nothing.
     pub enforced: Option<Ut99Enforced>,
+    /// What the flags were worked out for: the installed tree, its build
+    /// and the index. The tab sends it back with "Use PG's value", which
+    /// writes nothing when it no longer matches. `None` when nothing was
+    /// checked.
+    pub basis: Option<String>,
+    /// A short note for the player about a "Use PG's value" that wrote
+    /// nothing.
+    pub note: Option<String>,
 }
 
 /// What the launcher set to keep the settings PG's servers require.
@@ -59,9 +72,14 @@ impl Ut99SettingsCheck {
             flags: Vec::new(),
             unavailable: Some(why.into()),
             enforced: None,
+            basis: None,
+            note: None,
         }
     }
 }
+
+/// The note when the install changed between the flags and "Use PG's value".
+const INSTALL_CHANGED: &str = "Your install changed. Check again.";
 
 /// The last index read this session: its digest, its build tag and what the
 /// launcher reads from it.
@@ -77,12 +95,13 @@ impl IndexCache {
             .map(|(_, _, index)| Arc::clone(index))
     }
 
-    /// The index kept for the build `tag`, whatever its digest.
-    fn for_tag(&self, tag: &str) -> Option<Arc<Index>> {
+    /// The index kept for the build `tag`, whatever its digest, with its
+    /// digest.
+    fn for_tag(&self, tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
         self.0
             .as_ref()
             .filter(|(_, kept, _)| kept == tag)
-            .map(|(_, _, index)| Arc::clone(index))
+            .map(|(digest, _, index)| (*digest, Arc::clone(index)))
     }
 
     /// Keep `index`, read from the index with `digest` for the build `tag`,
@@ -174,8 +193,33 @@ fn installed(state_file: &Path) -> Result<Option<(PathBuf, String)>, String> {
         .zip(ut99.installed_build.map(|b| b.tag)))
 }
 
-/// The check of the game in `root` against `index`, files read now.
-fn check_now(root: &Path, index: &Index) -> Result<Ut99SettingsCheck, String> {
+/// What a check of the tree at `root`, on build `tag`, against the index
+/// with `digest` is about ([`Ut99SettingsCheck::basis`]): the root, the
+/// tree's build record as it is on disk (every tree the launcher builds or
+/// switches in has its own, as `content` keys its trees), the tag and the
+/// index.
+fn basis(root: &Path, tag: &str, digest: &Sha256Digest) -> String {
+    let record = std::fs::metadata(game_dir(root).join(RECORD_FILE)).ok();
+    let stamp = record.map(|m| (m.len(), m.modified().ok(), file_id(&m)));
+    let mut hasher = DefaultHasher::new();
+    (root, stamp, tag, digest.to_string()).hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> u64 {
+    0
+}
+
+/// The check of the game in `root` against `index`, files read now; `basis`
+/// is what it is about.
+fn check_now(root: &Path, index: &Index, basis: String) -> Result<Ut99SettingsCheck, String> {
     // An index published before settings were marked for checking names
     // none: saying "your settings match" would be wrong.
     if index.checked.is_empty() {
@@ -195,6 +239,8 @@ fn check_now(root: &Path, index: &Index) -> Result<Ut99SettingsCheck, String> {
         flags,
         unavailable: None,
         enforced: None,
+        basis: Some(basis),
+        note: None,
     })
 }
 
@@ -212,15 +258,21 @@ pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, St
 
 async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
     let state_file = state_path(app)?;
-    let Some((root, tag)) = installed(&state_file)? else {
-        return Ok(Ut99SettingsCheck::unavailable("UT99 isn't installed."));
-    };
+    // The install is read under the slot, so the tree written to is the one
+    // installed while the slot is held.
     match InstallSlot::claim() {
-        Ok(_slot) => enforce_installed(&game_dir(&root), "settings check", game_running),
+        Ok(_slot) => {
+            if let Some((root, _)) = installed(&state_file)? {
+                enforce_installed(&game_dir(&root), "settings check", game_running);
+            }
+        }
         Err(_) => {
             tracing::info!("required settings not checked: an install, update or Play is running")
         }
     }
+    let Some((root, tag)) = installed(&state_file)? else {
+        return Ok(Ut99SettingsCheck::unavailable("UT99 isn't installed."));
+    };
     let (manifest, _) = fetch_verify(app).await?;
     let build = manifest.build_by_tag(&tag);
     let (entry, limit) = match check::download_limit(build.and_then(|b| b.preset_settings.as_ref()))
@@ -258,7 +310,7 @@ async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
                 .put(entry.sha256, &tag, index)
         }
     };
-    check_now(&root, &index)
+    check_now(&root, &index, basis(&root, &tag, &entry.sha256))
 }
 
 /// One setting to set to PG's value.
@@ -298,18 +350,74 @@ fn fixable(flags: &[Flag]) -> Vec<UsePg<'_>> {
         .collect()
 }
 
-/// Set `settings` in the installed game in `root` (state file `state_file`),
-/// the game closed (the caller holds the install slot), logging each write; then
-/// the check again, files read now. A setting the file lacks is added to its
-/// section, and a section the file lacks is added too.
+/// Which settings "Use PG's value" sets.
+enum Pick<'a> {
+    /// The one setting the index names in this file, section and key.
+    One {
+        file: &'a str,
+        section: &'a str,
+        key: &'a str,
+    },
+    /// Every setting the check lists now.
+    All,
+}
+
+/// "Use PG's value" for `pick`, all of it under the install slot the caller
+/// holds: finish an interrupted switch, read which tree and build are
+/// installed, take the index this session read for that build (`index_for`),
+/// and compare with `asked`, the basis of the flags the tab showed. When the
+/// tree, the build or the index is another one now, nothing is written: the
+/// answer is a fresh check with [`INSTALL_CHANGED`]. Otherwise the ini files
+/// are read now, the settings worked out from them, written with the game
+/// closed (a key the file lacks is added to its section, a section it lacks
+/// too) and each write logged; the answer is the check after it.
 fn use_pg_held(
     state_file: &Path,
-    root: &Path,
-    index: &Index,
-    settings: &[UsePg<'_>],
+    asked: &str,
+    pick: &Pick<'_>,
+    index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     game_running: impl FnOnce() -> bool,
 ) -> Result<Ut99SettingsCheck, String> {
-    let system = game_dir(root).join("System");
+    if let Some(root) = read_state(state_file)?.ut99.install_path {
+        recover_and_sync(state_file, &root)?;
+    }
+    let (root, tag) = installed(state_file)?.ok_or("UT99 isn't installed")?;
+    let (digest, index) = index_for(&tag).ok_or("Check your settings again first.")?;
+    let now = basis(&root, &tag, &digest);
+    let check = check_now(&root, &index, now.clone())?;
+    if now != asked {
+        tracing::info!("settings check: install changed since the flags; nothing written");
+        return Ok(Ut99SettingsCheck {
+            note: Some(INSTALL_CHANGED.to_string()),
+            ..check
+        });
+    }
+    let settings: Vec<UsePg<'_>> = match pick {
+        Pick::All => fixable(&check.flags),
+        Pick::One { file, section, key } => {
+            let checked = index
+                .checked
+                .iter()
+                .find(|c| {
+                    c.file.name() == *file
+                        && c.section.eq_ignore_ascii_case(section)
+                        && c.key.eq_ignore_ascii_case(key)
+                })
+                .ok_or("That setting isn't one PG checks.")?;
+            vec![UsePg {
+                file: checked.file,
+                section: &checked.section,
+                key: &checked.key,
+                value: &checked.value,
+            }]
+        }
+    };
+    if settings.is_empty() {
+        return Ok(check);
+    }
+    let system = game_dir(&root).join("System");
+    let before = PlayerFiles::load(&system)
+        .map_err(|e| format!("couldn't read your settings files ({e})"))?;
     let edits: Vec<Edit<'_>> = settings
         .iter()
         .map(|s| Edit {
@@ -320,10 +428,8 @@ fn use_pg_held(
             value: s.value.to_string(),
         })
         .collect();
-    let before = PlayerFiles::load(&system)
-        .map_err(|e| format!("couldn't read your settings files ({e})"))?;
     write_installed(state_file, &edits, game_running)?;
-    for s in settings {
+    for s in &settings {
         let old = before
             .doc(s.file)
             .map(|doc| doc.get_all(s.section, s.key))
@@ -337,73 +443,60 @@ fn use_pg_held(
             "settings check: PG's value set"
         );
     }
-    check_now(root, index)
+    check_now(&root, &index, now)
 }
 
-/// The installed game and the index the tab's flags came from.
-fn installed_with_index(app: &AppHandle) -> Result<(PathBuf, PathBuf, Arc<Index>), String> {
-    let state_file = state_path(app)?;
-    let (root, tag) = installed(&state_file)?.ok_or("UT99 isn't installed")?;
-    let index = INDEX
+/// The index this session read for the build `tag`, with its digest.
+fn session_index(tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
+    INDEX
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .for_tag(&tag)
-        .ok_or("Check your settings again first.")?;
-    Ok((state_file, root, index))
+        .for_tag(tag)
 }
 
 /// Set one setting PG checks to PG's value: the one the index names in
 /// `file`, `section` and `key` (the value comes from the index, never from
-/// the tab). Refused while the game runs.
+/// the tab). `basis` is the one of the flags the tab showed. Refused while
+/// the game runs.
 #[tauri::command]
 pub fn ut99_settings_use_pg(
     app: AppHandle,
+    basis: String,
     file: String,
     section: String,
     key: String,
 ) -> Result<Ut99SettingsCheck, String> {
-    let (state_file, root, index) = installed_with_index(&app)?;
-    let checked = index
-        .checked
-        .iter()
-        .find(|c| {
-            c.file.name() == file
-                && c.section.eq_ignore_ascii_case(&section)
-                && c.key.eq_ignore_ascii_case(&key)
-        })
-        .ok_or("That setting isn't one PG checks.")?;
-    let setting = UsePg {
-        file: checked.file,
-        section: &checked.section,
-        key: &checked.key,
-        value: &checked.value,
-    };
+    let state_file = state_path(&app)?;
     let _slot = InstallSlot::claim()?;
+    let pick = Pick::One {
+        file: &file,
+        section: &section,
+        key: &key,
+    };
     with_notice(use_pg_held(
         &state_file,
-        &root,
-        &index,
-        &[setting],
+        &basis,
+        &pick,
+        session_index,
         game_running,
     ))
 }
 
 /// Set every setting the check lists now to PG's value (the renderer lines
-/// are the renderer picker's). Refused while the game runs.
+/// are the renderer picker's). `basis` is the one of the flags the tab
+/// showed. Refused while the game runs.
 #[tauri::command]
-pub fn ut99_settings_use_pg_all(app: AppHandle) -> Result<Ut99SettingsCheck, String> {
-    let (state_file, root, index) = installed_with_index(&app)?;
-    let now = check_now(&root, &index)?;
-    let settings = fixable(&now.flags);
-    if settings.is_empty() {
-        return with_notice(Ok(now));
-    }
+pub fn ut99_settings_use_pg_all(
+    app: AppHandle,
+    basis: String,
+) -> Result<Ut99SettingsCheck, String> {
+    let state_file = state_path(&app)?;
     let _slot = InstallSlot::claim()?;
     with_notice(use_pg_held(
         &state_file,
-        &root,
-        &index,
-        &settings,
+        &basis,
+        &Pick::All,
+        session_index,
         game_running,
     ))
 }
@@ -443,7 +536,7 @@ mod tests {
         cache.put(a, "v469f-rc7", index("bNoMouseSmoothing"));
         assert_eq!(cache.get(&a).unwrap().checked[0].key, "bNoMouseSmoothing");
         assert!(cache.get(&b).is_none());
-        assert!(cache.for_tag("v469f-rc7").is_some());
+        assert_eq!(cache.for_tag("v469f-rc7").unwrap().0, a);
         assert!(cache.for_tag("v469e").is_none());
         // A new index replaces the old one.
         cache.put(b, "v469f-rc7", index("bAlwaysMouseLook"));
@@ -509,20 +602,100 @@ mod tests {
         index
     }
 
+    const TAG: &str = "v469f-rc7";
+    const DIGEST: [u8; 32] = [7; 32];
+
+    /// This session's index for [`TAG`], as the commands look it up.
+    fn session(index: &Index) -> impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)> + '_ {
+        move |tag| (tag == TAG).then(|| (Sha256Digest::from_bytes(DIGEST), Arc::new(index.clone())))
+    }
+
+    /// The flags the tab shows, with their basis.
+    fn shown(root: &Path, index: &Index) -> Ut99SettingsCheck {
+        check_now(
+            root,
+            index,
+            basis(root, TAG, &Sha256Digest::from_bytes(DIGEST)),
+        )
+        .unwrap()
+    }
+
+    fn user_ini(root: &Path) -> String {
+        fs::read_to_string(game_dir(root).join("System/User.ini")).unwrap()
+    }
+
     #[test]
     fn use_pg_changes_exactly_one_line() {
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = two_flags();
-        let before = check_now(&root, &index).unwrap();
+        let before = shown(&root, &index);
         assert_eq!(before.flags.len(), 2);
-        let settings = fixable(&before.flags);
-        let after = use_pg_held(&state_file, &root, &index, &settings[..1], || false).unwrap();
+        let pick = Pick::One {
+            file: "User.ini",
+            section: "engine.playerpawn",
+            key: "bNoMouseSmoothing",
+        };
+        let asked = before.basis.unwrap();
+        let after = use_pg_held(&state_file, &asked, &pick, session(&index), || false).unwrap();
         assert_eq!(after.flags.len(), 1);
-        let user = fs::read_to_string(game_dir(&root).join("System/User.ini")).unwrap();
+        assert_eq!(after.note, None);
         assert_eq!(
-            user,
+            user_ini(&root),
             USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True")
         );
+    }
+
+    /// A switch (or Reinstall, or going back) that finished between the
+    /// flags and the click: the new tree gets no write, the tab a fresh
+    /// check and a note.
+    #[test]
+    fn a_tree_changed_since_the_flags_gets_no_write() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        // The switch: the game folder now holds another tree, with its own
+        // build record and its own files.
+        let record = BuildRecord::load(&game_dir(&root)).unwrap();
+        BuildRecord {
+            files: [
+                "System/UnrealTournament.exe".to_string(),
+                "System/Core.dll".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..record
+        }
+        .save(&game_dir(&root))
+        .unwrap();
+        let theirs = USER.replace("Bob=0", "Bob=1");
+        fs::write(game_dir(&root).join("System/User.ini"), &theirs).unwrap();
+        for pick in [
+            Pick::All,
+            Pick::One {
+                file: "User.ini",
+                section: "Engine.PlayerPawn",
+                key: "bNoMouseSmoothing",
+            },
+        ] {
+            let answer =
+                use_pg_held(&state_file, &asked, &pick, session(&index), || false).unwrap();
+            assert_eq!(answer.note.as_deref(), Some(INSTALL_CHANGED));
+            assert_eq!(answer.flags.len(), 2);
+            assert_ne!(answer.basis.as_deref(), Some(asked.as_str()));
+            assert_eq!(user_ini(&root), theirs);
+        }
+        // Another build installed: this session has no index for it.
+        let record = BuildRecord::load(&game_dir(&root)).unwrap();
+        BuildRecord {
+            tag: "v469f-rc8".into(),
+            ..record
+        }
+        .save(&game_dir(&root))
+        .unwrap();
+        let err =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap_err();
+        assert_eq!(err, "Check your settings again first.");
+        assert_eq!(user_ini(&root), theirs);
     }
 
     #[test]
@@ -537,47 +710,36 @@ mod tests {
         // And a setting in a section the file lacks.
         index.checked.push(Checked {
             file: SettingsFile::UnrealTournament,
-            section: "WinDrv.WindowsClient".into(),
-            key: "UseRawHIDInput".into(),
-            value: "True".into(),
+            section: "Engine.Player".into(),
+            key: "ConfiguredInternetSpeed".into(),
+            value: "100000".into(),
             comment: vec![],
-            game_default: Some("False".into()),
+            game_default: Some("10000".into()),
         });
-        let before = check_now(&root, &index).unwrap();
-        let mut settings = fixable(&before.flags);
-        // The client section is checked only on Windows; added by hand here
-        // so the test runs the same everywhere.
-        if !cfg!(windows) {
-            settings.push(UsePg {
-                file: SettingsFile::UnrealTournament,
-                section: "WinDrv.WindowsClient",
-                key: "UseRawHIDInput",
-                value: "True",
-            });
-        }
-        let after = use_pg_held(&state_file, &root, &index, &settings, || false).unwrap();
+        let asked = shown(&root, &index).basis.unwrap();
+        let after =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap();
         assert_eq!(after.flags, []);
-        let system = game_dir(&root).join("System");
         assert_eq!(
-            fs::read_to_string(system.join("User.ini")).unwrap(),
+            user_ini(&root),
             "[Engine.PlayerPawn]\r\nbMaxMouseSmoothing=False\r\nbNoMouseSmoothing=True\r\n"
         );
-        assert!(fs::read_to_string(system.join("UnrealTournament.ini"))
-            .unwrap()
-            .ends_with("[WinDrv.WindowsClient]\r\nUseRawHIDInput=True\r\n"));
+        assert!(
+            fs::read_to_string(game_dir(&root).join("System/UnrealTournament.ini"))
+                .unwrap()
+                .ends_with("[Engine.Player]\r\nConfiguredInternetSpeed=100000\r\n")
+        );
     }
 
     #[test]
     fn use_pg_writes_nothing_while_the_game_runs() {
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = two_flags();
-        let flags = check_now(&root, &index).unwrap().flags;
-        let err = use_pg_held(&state_file, &root, &index, &fixable(&flags), || true).unwrap_err();
+        let asked = shown(&root, &index).basis.unwrap();
+        let err =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || true).unwrap_err();
         assert_eq!(err, super::super::install::GAME_RUNNING_CHANGE);
-        assert_eq!(
-            fs::read_to_string(game_dir(&root).join("System/User.ini")).unwrap(),
-            USER
-        );
+        assert_eq!(user_ini(&root), USER);
     }
 
     #[test]
@@ -616,7 +778,7 @@ mod tests {
             fs::read_to_string(system.join("InstaGibPlus.ini")).unwrap(),
             "[ClientSettings]\r\nbUseOldMouseInput=False\r\n"
         );
-        let shown = with_notice(check_now(&root, &index("bNoMouseSmoothing")))
+        let shown = with_notice(Ok(shown(&root, &index("bNoMouseSmoothing"))))
             .unwrap()
             .enforced
             .unwrap();
