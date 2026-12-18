@@ -72,7 +72,10 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// The last verified index with its digest, so Play can place without the
 /// network.
-static INDEX: Mutex<Option<(Sha256Digest, ContentIndex)>> = Mutex::new(None);
+///
+/// Kept with the tree it was checked against (its stock names are that
+/// build's) and its digest; used only while that tree is installed.
+static INDEX: Mutex<Option<(TreeKey, Sha256Digest, ContentIndex)>> = Mutex::new(None);
 
 /// The content entry of the last verified manifest and when it was verified.
 static MANIFEST: Mutex<Option<(Instant, Option<Artifact>)>> = Mutex::new(None);
@@ -293,7 +296,7 @@ fn outcome_of(digest: Sha256Digest, t: &Totals) -> Outcome {
 /// (the player may free some) or a file that couldn't be read or written.
 fn soon_after(e: &ContentError) -> bool {
     match e {
-        ContentError::NoSpace { .. } | ContentError::Io { .. } => true,
+        ContentError::NoSpace { .. } | ContentError::Io { .. } | ContentError::TreeChanged => true,
         ContentError::IndexTooLarge { .. }
         | ContentError::IndexSizeMismatch { .. }
         | ContentError::IndexDigestMismatch
@@ -592,14 +595,34 @@ impl content::Fetch for NetFetch {
     }
 }
 
-/// The install slot, while the game is closed: what lets files go into the
-/// game. Taken per file, so Play never waits on a download.
-fn place_gate() -> Option<content::PlaceGuard> {
-    let slot = InstallSlot::claim().ok()?;
-    if game_running() {
-        return None;
+/// Whether a round started on `started` may place now, with `current`
+/// installed: refused for good when the tree is another one, not now while
+/// the game runs.
+fn may_place(started: &Tree, current: &Tree, running: bool) -> Result<bool, ContentError> {
+    if started != current {
+        return Err(ContentError::TreeChanged);
     }
-    Some(Box::new(slot))
+    Ok(!running)
+}
+
+/// The gate of a round started on `started`: the install slot while the
+/// game is closed and the same tree is installed, taken per file so Play
+/// never waits on a download. The tree is compared under the slot, which
+/// every switch, Reinstall and going back also holds.
+fn place_gate(
+    app: AppHandle,
+    started: Tree,
+) -> impl FnMut() -> Result<Option<content::PlaceGuard>, ContentError> {
+    move || {
+        let Ok(slot) = InstallSlot::claim() else {
+            return Ok(None);
+        };
+        if may_place(&started, &current_tree(&app), game_running())? {
+            Ok(Some(Box::new(slot)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 /// Why a round ended early, and when to try again.
@@ -636,28 +659,44 @@ impl Stop {
     }
 }
 
-/// The verified index of `entry`, downloaded only when its digest is new.
-async fn load_index(root: &Path, entry: &Artifact) -> Result<ContentIndex, Stop> {
-    if let Some((digest, index)) = INDEX
+/// The index cached for `tree` with `digest`, if any.
+fn cached_index(tree: &TreeKey, digest: &Sha256Digest) -> Option<ContentIndex> {
+    INDEX
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-    {
-        if *digest == entry.sha256 {
-            return Ok(index.clone());
-        }
+        .filter(|(t, d, _)| t == tree && d == digest)
+        .map(|(_, _, i)| i.clone())
+}
+
+/// The verified index of `entry` for `tree`, downloaded (through `fetch`)
+/// only when it is not cached for this tree and digest. It is checked
+/// against `tree`'s build and kept only when `tree` is still the one
+/// installed once it arrived (`current`); a result that comes back after a
+/// switch is dropped and the round stops.
+async fn load_index<F, Fut>(
+    tree: &TreeKey,
+    entry: &Artifact,
+    fetch: F,
+    current: impl Fn() -> Tree,
+) -> Result<ContentIndex, Stop>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    if let Some(index) = cached_index(tree, &entry.sha256) {
+        return Ok(index);
     }
     let (entry, limit) = match content::index_download_limit(Some(entry)) {
         Ok(Some(found)) => found,
         Ok(None) => unreachable!("an entry was passed"),
         Err(e) => return Err(Stop::from_error(&e)),
     };
-    let record = BuildRecord::load(&game_dir(root)).map_err(|_| Stop {
+    let record = BuildRecord::load(&game_dir(&tree.root)).map_err(|_| Stop {
         view: Ut99ContentView::default(),
         outcome: Outcome::NoInstall,
     })?;
-    let client = ncp_net::Client::new().map_err(|e| Stop::offline(e.to_string()))?;
-    let bytes = match ncp_net::fetch_bytes(&client, &entry.url, limit).await {
+    let bytes = match fetch(entry.url.clone(), limit).await {
         Ok(bytes) => bytes,
         Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
             return Err(Stop::from_error(&ContentError::IndexTooLarge {
@@ -668,8 +707,18 @@ async fn load_index(root: &Path, entry: &Artifact) -> Result<ContentIndex, Stop>
     };
     let index =
         content::verify_index(entry, &bytes, &record.files).map_err(|e| Stop::from_error(&e))?;
-    *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = Some((entry.sha256, index.clone()));
+    let mut cached = INDEX.lock().unwrap_or_else(PoisonError::into_inner);
+    if current().as_ref() != Some(tree) {
+        return Err(Stop::from_error(&ContentError::TreeChanged));
+    }
+    *cached = Some((tree.clone(), entry.sha256, index.clone()));
     Ok(index)
+}
+
+/// Fetch the index over the network.
+async fn fetch_index(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::NetError> {
+    let client = ncp_net::Client::new()?;
+    ncp_net::fetch_bytes(&client, &url, limit).await
 }
 
 /// One round: index, downloads, then placing if the game is closed.
@@ -678,12 +727,13 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
         view: Ut99ContentView::default(),
         outcome: Outcome::NoInstall,
     };
-    let root = tree.as_ref().map(|t| t.root.clone()).ok_or_else(none)?;
+    let key = tree.as_ref().ok_or_else(none)?;
+    let root = key.root.clone();
     BuildRecord::load(&game_dir(&root)).map_err(|_| none())?;
     let Some(entry) = content_entry(app).await.map_err(Stop::offline)? else {
         return Ok((Outcome::NoContent, Ut99ContentView::default()));
     };
-    let index = load_index(&root, &entry).await?;
+    let index = load_index(key, &entry, fetch_index, || current_tree(app)).await?;
     let digest = entry.sha256;
     let client = ncp_net::Client::new().map_err(|e| Stop::offline(e.to_string()))?;
     let app_p = app.clone();
@@ -705,7 +755,7 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
                 );
             }
         };
-        let mut gate = place_gate;
+        let mut gate = place_gate(app_p.clone(), tree_p.clone());
         with_layout(&root, |layout| {
             content::download(
                 &index,
@@ -741,7 +791,10 @@ async fn run_round(app: AppHandle, tree: Tree) {
         Ok(done) => done,
         Err(stop) => (stop.outcome, stop.view),
     };
-    if outcome != Outcome::Cancelled {
+    // A round whose tree was replaced meanwhile says nothing: its line would
+    // be about the old tree. The new tree has no round yet, so the next
+    // tick starts one at once.
+    if outcome != Outcome::Cancelled && current_tree(&app) == tree {
         set_view(&app, &tree, view);
     }
     set_last(&tree, outcome);
@@ -752,7 +805,15 @@ async fn run_round(app: AppHandle, tree: Tree) {
 /// holds the install slot. Never fails the start: a problem only shows in
 /// the status line.
 pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot) {
-    let Some((digest, index)) = INDEX.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+    let tree = Some(tree_key(root, GENERATION.load(Ordering::Acquire)));
+    // Only an index checked against the tree installed now (compared under
+    // the slot the caller holds).
+    let Some((_, digest, index)) = INDEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .filter(|(t, _, _)| Some(t) == tree.as_ref())
+    else {
         return;
     };
     if RUNNING.load(Ordering::Acquire) {
@@ -763,7 +824,6 @@ pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot
     if game_running() {
         return;
     }
-    let tree = Some(tree_key(root, GENERATION.load(Ordering::Acquire)));
     match with_layout(root, |layout| content::place(&index, layout, &CANCEL)) {
         Ok(placed) => {
             set_last(&tree, outcome_of(digest, &placed.totals));
@@ -776,14 +836,17 @@ pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot
     }
 }
 
-/// `read` with the last verified index (`None` before one is loaded).
-pub(super) fn with_index<T>(read: impl FnOnce(Option<&ContentIndex>) -> T) -> T {
+/// `read` with the last verified index of the tree whose game folder is
+/// `game` (`None` before one is loaded for it).
+pub(super) fn with_index<T>(game: &Path, read: impl FnOnce(Option<&ContentIndex>) -> T) -> T {
+    let tree = tree_of_game(game);
     read(
         INDEX
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|(_, i)| i),
+            .filter(|(t, _, _)| *t == tree)
+            .map(|(_, _, i)| i),
     )
 }
 
@@ -1007,6 +1070,7 @@ mod tests {
 
     #[test]
     fn a_tree_change_makes_the_next_tick_a_full_round_with_the_same_index() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = tempfile::TempDir::new().unwrap();
         let root = tree_at(dir.path());
         stamp(&root, 1_000);
@@ -1028,6 +1092,123 @@ mod tests {
             Tick::Round
         );
         assert!(!current_view(&now).known);
+    }
+
+    /// Serialises the tests that use the module's statics.
+    static GLOBALS: Mutex<()> = Mutex::new(());
+
+    /// SHA-256 of `bytes`, through the downloader's own hasher.
+    fn digest_of(dir: &Path, bytes: &[u8]) -> Sha256Digest {
+        let path = dir.join("index.json");
+        std::fs::write(&path, bytes).unwrap();
+        tauri::async_runtime::block_on(ncp_net::hash_file(&path, |_, _| {})).unwrap()
+    }
+
+    /// A tree with a real build record, and an index for it with its entry.
+    fn tree_with_index(dir: &Path) -> (TreeKey, Artifact, Vec<u8>) {
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(game_dir(&root)).unwrap();
+        BuildRecord {
+            tag: "v469f-rc7".into(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: digest(9),
+            files: ["System/Botpack.u".to_string()].into_iter().collect(),
+            options: None,
+            preset: None,
+            clean_install: false,
+        }
+        .save(&game_dir(&root))
+        .unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-18T09:00:00Z",
+            "groups": [],
+            "files": []
+        }))
+        .unwrap();
+        let entry = Artifact {
+            url: "https://launcher.test/ut99/content/index/0.json".into(),
+            sha256: digest_of(dir, &bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        (tree_key(&root, 0), entry, bytes)
+    }
+
+    #[test]
+    fn an_index_that_arrives_after_a_tree_change_is_dropped() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tree, entry, bytes) = tree_with_index(dir.path());
+        *INDEX.lock().unwrap() = None;
+
+        // The fetch is slow; the tree is replaced while it runs.
+        let changed = AtomicBool::new(false);
+        let replaced = tree_key(&tree.root, 1);
+        let current = || {
+            Some(if changed.load(Ordering::Acquire) {
+                replaced.clone()
+            } else {
+                tree.clone()
+            })
+        };
+        let slow = |_url: String, _limit: u64| {
+            let body = bytes.clone();
+            let changed = &changed;
+            async move {
+                changed.store(true, Ordering::Release);
+                Ok(body)
+            }
+        };
+        let late = tauri::async_runtime::block_on(load_index(&tree, &entry, slow, current));
+        let Err(stop) = late else {
+            panic!("the late index is not used");
+        };
+        assert_eq!(stop.outcome, Outcome::Failed { soon: true });
+        assert!(
+            INDEX.lock().unwrap().is_none(),
+            "the late index is not kept"
+        );
+        assert!(cached_index(&tree, &entry.sha256).is_none());
+        assert!(cached_index(&replaced, &entry.sha256).is_none());
+
+        // The same fetch without a change is kept, for that tree only.
+        let quick = |_url: String, _limit: u64| {
+            let body = bytes.clone();
+            async move { Ok(body) }
+        };
+        let kept =
+            tauri::async_runtime::block_on(load_index(&tree, &entry, quick, || Some(tree.clone())));
+        assert!(kept.is_ok());
+        assert!(cached_index(&tree, &entry.sha256).is_some());
+        assert!(cached_index(&replaced, &entry.sha256).is_none());
+        *INDEX.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn placing_stops_for_good_once_the_tree_is_another_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        stamp(&root, 1_000);
+        let started = Some(tree_key(&root, 0));
+        assert!(may_place(&started, &started, false).unwrap());
+        assert!(!may_place(&started, &started, true).unwrap());
+        // A Reinstall wrote a new record; or the tab said the tree changed.
+        stamp(&root, 2_000);
+        let now = Some(tree_key(&root, 0));
+        for current in [
+            now,
+            Some(tree_key(&root, 0)).map(|t| TreeKey { generation: 5, ..t }),
+            None,
+        ] {
+            assert!(matches!(
+                may_place(&started, &current, false),
+                Err(ContentError::TreeChanged)
+            ));
+        }
+        assert_eq!(
+            Stop::from_error(&ContentError::TreeChanged).outcome,
+            Outcome::Failed { soon: true }
+        );
     }
 
     // ---- texts ----

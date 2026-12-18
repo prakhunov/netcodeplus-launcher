@@ -280,6 +280,11 @@ pub enum ContentError {
     /// The work was cancelled.
     #[error("cancelled")]
     Cancelled,
+    /// The installed game folder was replaced while the round ran (an
+    /// install, update or switch, a Reinstall, going back): nothing more is
+    /// placed by it; a new round starts for the new folder.
+    #[error("the game folder was replaced meanwhile")]
+    TreeChanged,
     /// A file operation failed.
     #[error("couldn't {action} {}: {source}", path.display())]
     Io {
@@ -1067,7 +1072,9 @@ pub type PlaceGuard = Box<dyn std::any::Any>;
 ///
 /// `gate` is asked before anything goes into the game: it returns a guard
 /// while the game is closed and nothing else changes the game folder, `None`
-/// otherwise. While it opens, what is here is placed first and each
+/// otherwise, and [`ContentError::TreeChanged`] when the game folder is no
+/// longer the one the round started on: the round then stops without
+/// writing anything more (zips already downloaded stay in the cache). While it opens, what is here is placed first and each
 /// downloaded file is placed (and its zip deleted) right after it is
 /// checked, so the round needs room for one zip and one file at a time.
 /// While it does not, zips pile up in the cache for a later [`place`]; the
@@ -1097,7 +1104,7 @@ pub fn download(
     fetch: &mut dyn Fetch,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&Progress),
-    gate: &mut dyn FnMut() -> Option<PlaceGuard>,
+    gate: &mut dyn FnMut() -> Result<Option<PlaceGuard>, ContentError>,
 ) -> Result<Downloaded, ContentError> {
     fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
     let (mut standings, sets) = survey(index, layout)?;
@@ -1107,7 +1114,7 @@ pub fn download(
 
     // While the game is closed, what is here goes in first: it frees zips.
     let mut interleave = false;
-    if let Some(guard) = gate() {
+    if let Some(guard) = gate()? {
         interleave = true;
         remove_stale_temps(index, layout.game)?;
         for set in &sets {
@@ -1205,7 +1212,7 @@ pub fn download(
         done.fetched.push(file.path.clone());
         standings[i] = Standing::Ready(Source::Zip(zip.clone()));
         if interleave && !in_set.contains(&i) {
-            match gate() {
+            match gate()? {
                 Some(guard) => {
                     standings[i] = place_ready(file, &Source::Zip(zip), layout.game, &mut done)?;
                     drop(guard);
@@ -1220,7 +1227,7 @@ pub fn download(
     }
     // A mod's update goes in once all of it is here.
     if interleave && !sets.is_empty() {
-        if let Some(guard) = gate() {
+        if let Some(guard) = gate()? {
             for set in &sets {
                 place_set(index, set, &mut standings, layout, cancel, &mut done)?;
             }
@@ -1943,8 +1950,12 @@ mod tests {
         (d, p)
     }
 
-    fn open_gate() -> Option<PlaceGuard> {
-        Some(Box::new(()))
+    fn open_gate() -> Result<Option<PlaceGuard>, ContentError> {
+        Ok(Some(Box::new(())))
+    }
+
+    fn closed_gate() -> Result<Option<PlaceGuard>, ContentError> {
+        Ok(None)
     }
 
     /// Bytes of every file under `dir`.
@@ -2138,7 +2149,7 @@ mod tests {
             &mut FakeHost::serving(&[&map]),
             &never,
             &mut |_| {},
-            &mut || None,
+            &mut closed_gate,
         )
         .unwrap();
         assert_eq!(d.fetched.len(), 1);
@@ -2179,6 +2190,43 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_change_between_download_and_placement_writes_nothing() {
+        let s = Setup::new();
+        let a = item("Maps/CTF-A.unr", 1);
+        let b = item("Maps/CTF-B.unr", 2);
+        let index = index_of(&[&a, &b]);
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: true,
+        };
+        let never = AtomicBool::new(false);
+        // Open at the start of the round; the folder is replaced while the
+        // first file downloads.
+        let mut asked = 0;
+        let mut gate = || {
+            asked += 1;
+            if asked == 1 {
+                open_gate()
+            } else {
+                Err(ContentError::TreeChanged)
+            }
+        };
+        let mut host = FakeHost::serving(&[&a, &b]);
+        let err = download(&index, layout, &mut host, &never, &mut |_| {}, &mut gate).unwrap_err();
+        assert!(matches!(err, ContentError::TreeChanged));
+        // Nothing went into the game; the checked zip is kept (keyed by its
+        // digest) and the second file was never fetched.
+        assert!(tree(&s.game()).is_empty(), "{:?}", tree(&s.game()));
+        assert_eq!(tree(&s.cache()), vec![a.entry.zip_name()]);
+        assert_eq!(host.requests.borrow().len(), 1);
+    }
+
+    #[test]
     fn a_reinstall_fills_the_new_tree_from_the_kept_one_without_downloading() {
         // After a Reinstall the game folder is a clean tree and the tree
         // before it is game.old, holding every file PG placed there.
@@ -2212,7 +2260,15 @@ mod tests {
             shared_drive: true,
         };
         let never = AtomicBool::new(false);
-        download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap();
+        download(
+            &index,
+            layout,
+            &mut host,
+            &never,
+            &mut |_| {},
+            &mut closed_gate,
+        )
+        .unwrap();
         assert!(host.requests.borrow().is_empty());
         assert_eq!(totals(&index, layout).unwrap().files_ready, 3);
 
@@ -2272,9 +2328,14 @@ mod tests {
         };
         let cancel = AtomicBool::new(true);
         assert!(matches!(
-            download(&index, layout, &mut host, &cancel, &mut |_| {}, &mut || {
-                None
-            }),
+            download(
+                &index,
+                layout,
+                &mut host,
+                &cancel,
+                &mut |_| {},
+                &mut closed_gate
+            ),
             Err(ContentError::Cancelled)
         ));
         assert_eq!(tree(&s.cache()).len(), 1, "the partial download is kept");
@@ -2367,8 +2428,15 @@ mod tests {
         };
         let mut host = FakeHost::serving(&[&map]);
         let never = AtomicBool::new(false);
-        let err =
-            download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap_err();
+        let err = download(
+            &index,
+            layout,
+            &mut host,
+            &never,
+            &mut |_| {},
+            &mut closed_gate,
+        )
+        .unwrap_err();
         assert!(matches!(err, ContentError::NoSpace { free, .. } if free == SPACE_RESERVE));
         assert_eq!(
             err.to_string(),
@@ -2382,13 +2450,29 @@ mod tests {
             free_space: &unknown,
             ..layout
         };
-        download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap();
+        download(
+            &index,
+            layout,
+            &mut host,
+            &never,
+            &mut |_| {},
+            &mut closed_gate,
+        )
+        .unwrap();
         place(&index, layout, &never).unwrap();
         let layout = Layout {
             free_space: &tight,
             ..layout
         };
-        download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap();
+        download(
+            &index,
+            layout,
+            &mut host,
+            &never,
+            &mut |_| {},
+            &mut closed_gate,
+        )
+        .unwrap();
         assert_eq!(
             place(&index, layout, &never).unwrap().totals.files_in_game,
             1
@@ -2418,7 +2502,7 @@ mod tests {
             &mut FakeHost::serving(&[&a, &b, &c]),
             &never,
             &mut |_| {},
-            &mut || None,
+            &mut closed_gate,
         )
         .unwrap();
         // Room for the round's check and the first file, then the drive fills.
@@ -2475,7 +2559,14 @@ mod tests {
         let never = AtomicBool::new(false);
         host.drop_after = None;
         assert!(matches!(
-            download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None),
+            download(
+                &index,
+                layout,
+                &mut host,
+                &never,
+                &mut |_| {},
+                &mut closed_gate
+            ),
             Err(ContentError::NoSpace { .. })
         ));
         assert_eq!(
@@ -2532,7 +2623,7 @@ mod tests {
             &mut FakeHost::serving(&[&a, &b]),
             &never,
             &mut |_| {},
-            &mut || None,
+            &mut closed_gate,
         )
         .unwrap();
         assert_eq!(tree(&s.cache()).len(), 2);
@@ -2722,8 +2813,15 @@ mod tests {
         let never = AtomicBool::new(false);
         let refs: Vec<&Item> = items.iter().collect();
         let mut host = FakeHost::serving(&refs);
-        let err =
-            download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap_err();
+        let err = download(
+            &index,
+            layout,
+            &mut host,
+            &never,
+            &mut |_| {},
+            &mut closed_gate,
+        )
+        .unwrap_err();
         assert!(matches!(err, ContentError::NoSpace { .. }));
         assert!(err
             .to_string()
@@ -2738,7 +2836,15 @@ mod tests {
             shared_drive: false,
             ..layout
         };
-        download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap();
+        download(
+            &index,
+            layout,
+            &mut host,
+            &never,
+            &mut |_| {},
+            &mut closed_gate,
+        )
+        .unwrap();
         assert_eq!(tree(&s.cache()).len(), 3);
     }
 
