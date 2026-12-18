@@ -935,8 +935,20 @@ mod tests {
             fs::read(tree.join("SYSTEM/user.ini")).unwrap(),
             b"the player's own"
         );
-        assert!(!tree.join("SYSTEM/User.ini").exists() || cfg!(windows));
-        assert!(!tree.join("System").exists() || cfg!(windows));
+        // One folder and one `User.ini`, each in the player's spelling, read
+        // from the directory so any file system tests the same thing.
+        assert_eq!(spellings(&tree, "system"), ["SYSTEM"]);
+        assert_eq!(spellings(&tree.join("SYSTEM"), "user.ini"), ["user.ini"]);
+    }
+
+    /// The names in `dir` equal to `name` with ASCII case ignored, as the
+    /// directory spells them.
+    fn spellings(dir: &Path, name: &str) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.eq_ignore_ascii_case(name))
+            .collect()
     }
 
     /// Each archive is refused as a whole, and the tree stays empty.
@@ -1301,7 +1313,8 @@ mod tests {
         assert!(reset.kept.is_empty());
         assert_eq!(fs::metadata(&pack).unwrap().modified().unwrap(), old);
         assert_eq!(files_under(&game.join("textures")), ["pgcross.UTX"]);
-        assert!(!game.join("Textures").exists());
+        // The folder keeps its own spelling and no second one appeared.
+        assert_eq!(spellings(&game, "textures"), ["textures"]);
     }
 
     #[test]
