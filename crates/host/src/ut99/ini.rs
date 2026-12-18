@@ -8,18 +8,30 @@
 //! [`crate::config`] normalises all of those, so this module keeps the file as
 //! a list of raw lines and only ever rewrites the lines an edit is about.
 //!
-//! The format as the engine reads it:
+//! The format as the game reads it, which reads and edits here follow:
 //!
-//! - A `[Section.Name]` line starts a section; section names are
-//!   case-insensitive.
+//! - A line ends at a CR, an LF or a CRLF. A file may mix them; each line
+//!   keeps its own ending when the file is written back.
+//! - A line that starts with `[` and ends with `]` is a section header. The
+//!   name is everything between the brackets, spaces included, and names
+//!   compare with ASCII case ignored. A line with anything before the `[` or
+//!   after the `]` is not a header, so it does not end the section above it.
+//! - A name that heads two sections is one section: the game adds the later
+//!   section's entries to the earlier one's. Reads and edits here act on
+//!   every section of that name.
 //! - `Key=Value` splits at the first `=`, so a value may itself contain `=`.
-//!   Keys are case-insensitive, and an index is part of the key:
+//!   The key is everything before the `=`, spaces included: `Key =1` is not
+//!   the key `Key`, so such a line is never read or changed as `Key`. Keys
+//!   compare with ASCII case ignored, and an index is part of the key:
 //!   `CrosshairLayers[3]` and `CrosshairLayers[13]` are different keys.
-//! - A key may repeat; each occurrence is one more value.
+//! - A value that starts and ends with `"` is read without those two quotes.
+//! - A key may repeat. A list such as `Paths` reads every occurrence; a
+//!   single setting takes the value of the last one.
 //! - A line starting with `;` is a comment.
 //!
-//! A file can name the same section twice. Every read and edit here acts on
-//! the first header of that name only; the second is carried through as is.
+//! A file that starts with a byte order mark but does not decode in that
+//! encoding is kept as it is: it reads as having no sections, and every edit
+//! is refused ([`IniError::Undecodable`]).
 
 use std::io::{self, Write};
 use std::ops::Range;
@@ -76,6 +88,12 @@ pub enum IniError {
         /// The first character above U+00FF in it.
         ch: char,
     },
+
+    /// The file starts with a byte order mark but its text is not valid in
+    /// that encoding. How the game reads such a file is not known, so the
+    /// launcher does not change it.
+    #[error("the file's text encoding is damaged, so it was left unchanged")]
+    Undecodable,
 }
 
 /// An ini file held as its raw lines, so it writes back byte for byte except
@@ -85,8 +103,9 @@ pub enum IniError {
 /// without a BOM, and otherwise a single-byte Windows code page whose bytes
 /// are kept as the characters U+0000..U+00FF, so they round-trip without the
 /// code page being known. A file of plain ASCII reads as UTF-8, so text added
-/// to it is written as UTF-8. [`IniDoc::to_bytes`] writes back in the
-/// encoding that was read.
+/// to it is written as UTF-8. A file with a BOM whose text does not decode
+/// is kept as one opaque block that cannot be edited. [`IniDoc::to_bytes`]
+/// writes back in the encoding that was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IniDoc {
     encoding: Encoding,
@@ -95,9 +114,16 @@ pub struct IniDoc {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Encoding {
-    Utf8 { bom: bool },
+    Utf8 {
+        bom: bool,
+    },
     Utf16Le,
     SingleByte,
+    /// A UTF-16 LE or UTF-8 BOM followed by text that does not decode in
+    /// that encoding. The whole file, BOM included, is one line of
+    /// single-byte characters with no ending, so it reads as no sections and
+    /// writes back unchanged.
+    Broken,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +138,7 @@ struct Line {
 enum Eol {
     Lf,
     CrLf,
+    Cr,
 }
 
 impl Eol {
@@ -119,6 +146,7 @@ impl Eol {
         match self {
             Eol::Lf => "\n",
             Eol::CrLf => "\r\n",
+            Eol::Cr => "\r",
         }
     }
 }
@@ -129,29 +157,15 @@ impl IniDoc {
     /// is not a header or a `Key=Value` is kept as an opaque line.
     pub fn parse(bytes: &[u8]) -> Self {
         let (encoding, text) = decode(bytes);
-        let mut lines = Vec::new();
-        let mut rest = text.as_str();
-        while !rest.is_empty() {
-            let Some(end) = rest.find('\n') else {
-                lines.push(Line {
-                    text: rest.to_owned(),
-                    eol: None,
-                });
-                break;
-            };
-            let line = &rest[..end];
-            rest = &rest[end + 1..];
-            lines.push(match line.strip_suffix('\r') {
-                Some(text) => Line {
-                    text: text.to_owned(),
-                    eol: Some(Eol::CrLf),
-                },
-                None => Line {
-                    text: line.to_owned(),
-                    eol: Some(Eol::Lf),
-                },
-            });
-        }
+        let lines = if encoding == Encoding::Broken {
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![Line { text, eol: None }]
+            }
+        } else {
+            split_lines(&text)
+        };
         Self { encoding, lines }
     }
 
@@ -163,7 +177,7 @@ impl IniDoc {
         match self.encoding {
             Encoding::Utf8 { bom: true } => out.extend_from_slice(UTF8_BOM),
             Encoding::Utf16Le => out.extend_from_slice(UTF16_LE_BOM),
-            Encoding::Utf8 { bom: false } | Encoding::SingleByte => {}
+            Encoding::Utf8 { bom: false } | Encoding::SingleByte | Encoding::Broken => {}
         }
         for line in &self.lines {
             self.encoding.encode(&line.text, &mut out);
@@ -218,69 +232,80 @@ impl IniDoc {
         Ok(())
     }
 
-    /// The names of the file's section headers in file order, trimmed. A name
-    /// that appears twice in the file is yielded twice.
+    /// The names of the file's section headers in file order, as written
+    /// between the brackets. A name that heads two sections is yielded twice.
     pub fn section_names(&self) -> impl Iterator<Item = &str> + '_ {
         self.lines.iter().filter_map(|l| header_name(&l.text))
     }
 
-    /// Every `Key=Value` line of `section` in file order as `(key, value)`,
-    /// the key trimmed and the value exactly as written after the first `=`.
-    /// Comments, blank lines and other lines are skipped. Empty when the file
-    /// has no such section.
+    /// Every `Key=Value` line of every `section` header in file order as
+    /// `(key, value)`, both exactly as written: the key is everything before
+    /// the first `=`, the value everything after it. Comments, blank lines
+    /// and other lines are skipped. Empty when the file has no such section.
     pub fn entries(&self, section: &str) -> impl Iterator<Item = (&str, &str)> + '_ {
-        let body = self.section_body(section).unwrap_or(0..0);
-        self.lines[body].iter().filter_map(|l| {
-            let (key, eq) = split_entry(&l.text)?;
-            Some((key, &l.text[eq + 1..]))
-        })
+        self.section_bodies(section)
+            .into_iter()
+            .flat_map(move |body| self.lines[body].iter())
+            .filter_map(|l| {
+                let (key, eq) = split_entry(&l.text)?;
+                Some((key, &l.text[eq + 1..]))
+            })
     }
 
-    /// The value of the first `key` line in `section`.
+    /// The value the game uses for `key` in `section`: that of the last
+    /// `key` line across every `section` header, without the quotes around
+    /// it when it has them (see the module docs).
     #[must_use]
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
         let key = key.trim_ascii();
         self.entries(section)
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v)
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .last()
+            .map(|(_, v)| as_game_reads(v))
     }
 
-    /// The values of every `key` line in `section`, in file order. This is
-    /// how a repeated key such as `Paths` or `ServerPackages` is read.
+    /// The values of every `key` line across every `section` header, in file
+    /// order, each without the quotes around it when it has them. This is how
+    /// a repeated key such as `Paths` or `ServerPackages` is read.
     #[must_use]
     pub fn get_all(&self, section: &str, key: &str) -> Vec<&str> {
         let key = key.trim_ascii();
         self.entries(section)
             .filter(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v)
+            .map(|(_, v)| as_game_reads(v))
             .collect()
     }
 
     /// Set a single-valued key: the first `key` line of `section` gets
-    /// `value` in place, keeping how the key was spelled there, and any later
-    /// `key` lines in the section are removed. When the key is absent its line
-    /// is added after the section's last non-blank line; when the section is
+    /// `value` in place, keeping how the key was spelled there, and every
+    /// later `key` line of the section, under a repeated header too, is
+    /// removed. When the key is absent its line is added after the last
+    /// non-blank line of the first `section` header; when the section is
     /// absent it is added at the end of the file, after one blank line.
     ///
     /// # Errors
     ///
     /// [`IniError`] when the section name, key or value would write something
-    /// other than that one setting (see the variants), or holds a character
-    /// the file's encoding cannot. The document is unchanged on error.
+    /// other than that one setting (see the variants), holds a character the
+    /// file's encoding cannot, or the file is [`IniError::Undecodable`]. The
+    /// document is unchanged on error.
     pub fn set(&mut self, section: &str, key: &str, value: &str) -> Result<(), IniError> {
         self.set_all(section, key, &[value])
     }
 
-    /// Set a repeated key: every `key` line of `section` is replaced by one
-    /// line per entry of `values`, placed where the first of them was and
-    /// spelled the way it was. When the key is absent the lines are added as
-    /// [`IniDoc::set`] adds one. Empty `values` removes the key and creates
-    /// nothing.
+    /// Set a repeated key: every `key` line of `section`, under a repeated
+    /// header too, is replaced by one line per entry of `values`, placed where
+    /// the first of them was and spelled the way it was. When the key is
+    /// absent the lines are added as [`IniDoc::set`] adds one. Empty `values`
+    /// removes the key and creates nothing.
     ///
     /// # Errors
     ///
     /// As [`IniDoc::set`], for the section name, the key and each value.
     pub fn set_all(&mut self, section: &str, key: &str, values: &[&str]) -> Result<(), IniError> {
+        if self.encoding == Encoding::Broken {
+            return Err(IniError::Undecodable);
+        }
         let section = valid_section(section)?;
         let key = valid_key(key)?;
         for value in values {
@@ -290,19 +315,20 @@ impl IniDoc {
             self.encoding.check(text)?;
         }
 
-        let Some(body) = self.section_body(section) else {
+        let bodies = self.section_bodies(section);
+        let Some(first_body) = bodies.first().cloned() else {
             if !values.is_empty() {
                 self.append_section(section, key, values);
             }
             return Ok(());
         };
-        let hits: Vec<usize> = body.clone().filter(|&i| self.is_key_line(i, key)).collect();
+        let hits = self.key_lines(&bodies, key);
         let Some((&first, later)) = hits.split_first() else {
-            let at = body
+            let at = first_body
                 .clone()
                 .rev()
                 .find(|&i| !self.lines[i].text.trim_ascii().is_empty())
-                .map_or(body.start, |i| i + 1);
+                .map_or(first_body.start, |i| i + 1);
             let lines = values.iter().map(|v| format!("{key}={v}")).collect();
             self.splice(at..at, lines);
             return Ok(());
@@ -319,41 +345,58 @@ impl IniDoc {
         Ok(())
     }
 
-    /// Remove every `key` line of `section`, returning how many there were.
+    /// Remove every `key` line of `section`, under a repeated header too,
+    /// returning how many there were. An [`IniError::Undecodable`] file has
+    /// no sections, so nothing is removed from it.
     pub fn remove(&mut self, section: &str, key: &str) -> usize {
         let key = key.trim_ascii();
-        let Some(body) = self.section_body(section) else {
-            return 0;
-        };
-        let hits: Vec<usize> = body.filter(|&i| self.is_key_line(i, key)).collect();
+        let bodies = self.section_bodies(section);
+        let hits = self.key_lines(&bodies, key);
         for &i in hits.iter().rev() {
             self.splice(i..i + 1, Vec::new());
         }
         hits.len()
     }
 
-    /// The line indices of the body of the first `section` header: from the
-    /// line after it up to the next header or the end of the file.
-    fn section_body(&self, section: &str) -> Option<Range<usize>> {
+    /// The line indices of the body of every `section` header in file order:
+    /// each from the line after the header up to the next header or the end
+    /// of the file.
+    fn section_bodies(&self, section: &str) -> Vec<Range<usize>> {
         let section = section.trim_ascii();
-        let start =
-            self.lines.iter().position(|l| {
-                header_name(&l.text).is_some_and(|n| n.eq_ignore_ascii_case(section))
-            })? + 1;
-        let end = self.lines[start..]
+        let headers: Vec<(usize, &str)> = self
+            .lines
             .iter()
-            .position(|l| header_name(&l.text).is_some())
-            .map_or(self.lines.len(), |n| start + n);
-        Some(start..end)
+            .enumerate()
+            .filter_map(|(i, l)| header_name(&l.text).map(|name| (i, name)))
+            .collect();
+        headers
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, name))| name.eq_ignore_ascii_case(section))
+            .map(|(n, &(at, _))| {
+                let end = headers.get(n + 1).map_or(self.lines.len(), |&(i, _)| i);
+                at + 1..end
+            })
+            .collect()
+    }
+
+    /// The indices of the `key` lines in `bodies`, in file order.
+    fn key_lines(&self, bodies: &[Range<usize>], key: &str) -> Vec<usize> {
+        bodies
+            .iter()
+            .flat_map(Range::clone)
+            .filter(|&i| self.is_key_line(i, key))
+            .collect()
     }
 
     fn is_key_line(&self, i: usize, key: &str) -> bool {
         split_entry(&self.lines[i].text).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key))
     }
 
-    /// The line ending for lines the launcher adds: that of the first line
-    /// that has one, or CRLF for a file without any, as the game writes its
-    /// ini files on Windows (it reads LF too).
+    /// The line ending for lines the launcher adds where no neighbour gives
+    /// one: that of the first line that has one, or CRLF for a file without
+    /// any, as the game writes its ini files on Windows (it reads LF and CR
+    /// too).
     fn eol(&self) -> Eol {
         self.lines.iter().find_map(|l| l.eol).unwrap_or(Eol::CrLf)
     }
@@ -376,17 +419,22 @@ impl IniDoc {
     }
 
     /// Replace the lines in `range` with `texts`. New lines end the way the
-    /// replaced span did (the file's ending for a pure insertion), so a
-    /// one-line edit keeps its terminator, and a file without a final newline
-    /// still has none afterwards.
+    /// replaced span did; a pure insertion ends the way the line before it
+    /// does, or with the file's ending when that line has none. So a one-line
+    /// edit keeps its terminator, and a file without a final newline still
+    /// has none afterwards.
     fn splice(&mut self, range: Range<usize>, texts: Vec<String>) {
         let eol = self.eol();
         let unterminated_end =
             range.end == self.lines.len() && self.lines.last().is_some_and(|l| l.eol.is_none());
-        let fill = self.lines[range.clone()]
-            .last()
-            .and_then(|l| l.eol)
-            .unwrap_or(eol);
+        let fill = match self.lines[range.clone()].last() {
+            Some(replaced) => replaced.eol.unwrap_or(eol),
+            None => range
+                .start
+                .checked_sub(1)
+                .and_then(|i| self.lines[i].eol)
+                .unwrap_or(eol),
+        };
         let start = range.start;
         self.lines.splice(
             range,
@@ -410,15 +458,16 @@ impl IniDoc {
 impl Encoding {
     /// Fail when `text` holds a character this encoding cannot write.
     fn check(self, text: &str) -> Result<(), IniError> {
-        if self != Encoding::SingleByte {
-            return Ok(());
-        }
-        match text.chars().find(|&c| u32::from(c) > 0xFF) {
-            Some(ch) => Err(IniError::Unrepresentable {
-                text: text.to_owned(),
-                ch,
-            }),
-            None => Ok(()),
+        match self {
+            Encoding::Utf8 { .. } | Encoding::Utf16Le => Ok(()),
+            Encoding::Broken => Err(IniError::Undecodable),
+            Encoding::SingleByte => match text.chars().find(|&c| u32::from(c) > 0xFF) {
+                Some(ch) => Err(IniError::Unrepresentable {
+                    text: text.to_owned(),
+                    ch,
+                }),
+                None => Ok(()),
+            },
         }
     }
 
@@ -432,28 +481,34 @@ impl Encoding {
             }
             // Every char is at most U+00FF: parsing made them from single
             // bytes and `check` keeps the setters from adding higher ones.
-            Encoding::SingleByte => out.extend(text.chars().map(|c| c as u8)),
+            Encoding::SingleByte | Encoding::Broken => {
+                out.extend(text.chars().map(|c| c as u8));
+            }
         }
     }
 }
 
-/// Detect the encoding of `bytes` and decode them. UTF-16 needs its BOM and
-/// must decode cleanly; anything that is not UTF-16 or UTF-8 reads one char
-/// per byte, which also covers a broken UTF-16 or UTF-8 file losslessly.
+/// Detect the encoding of `bytes` and decode them. A UTF-16 LE BOM means
+/// UTF-16, a UTF-8 BOM means UTF-8; when the text after either does not
+/// decode, the file is [`Encoding::Broken`]. Without a BOM, valid UTF-8
+/// reads as UTF-8 and anything else one char per byte.
 fn decode(bytes: &[u8]) -> (Encoding, String) {
-    if let Some(text) = bytes.strip_prefix(UTF16_LE_BOM).and_then(decode_utf16_le) {
-        return (Encoding::Utf16Le, text);
+    let single_byte = || -> String { bytes.iter().copied().map(char::from).collect() };
+    if let Some(body) = bytes.strip_prefix(UTF16_LE_BOM) {
+        return match decode_utf16_le(body) {
+            Some(text) => (Encoding::Utf16Le, text),
+            None => (Encoding::Broken, single_byte()),
+        };
     }
-    let (bom, body) = match bytes.strip_prefix(UTF8_BOM) {
-        Some(body) => (true, body),
-        None => (false, bytes),
-    };
-    match std::str::from_utf8(body) {
-        Ok(text) => (Encoding::Utf8 { bom }, text.to_owned()),
-        Err(_) => (
-            Encoding::SingleByte,
-            bytes.iter().copied().map(char::from).collect(),
-        ),
+    if let Some(body) = bytes.strip_prefix(UTF8_BOM) {
+        return match std::str::from_utf8(body) {
+            Ok(text) => (Encoding::Utf8 { bom: true }, text.to_owned()),
+            Err(_) => (Encoding::Broken, single_byte()),
+        };
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (Encoding::Utf8 { bom: false }, text.to_owned()),
+        Err(_) => (Encoding::SingleByte, single_byte()),
     }
 }
 
@@ -467,21 +522,58 @@ fn decode_utf16_le(body: &[u8]) -> Option<String> {
         .ok()
 }
 
-/// The trimmed name of a `[Section]` header line, `None` for any other line.
-fn header_name(line: &str) -> Option<&str> {
-    let inner = line.trim_ascii().strip_prefix('[')?.strip_suffix(']')?;
-    Some(inner.trim_ascii())
+/// Split `text` into lines, each ending at a CRLF, a lone CR or a lone LF,
+/// and remember which one ended it.
+fn split_lines(text: &str) -> Vec<Line> {
+    let mut lines = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let Some(end) = rest.find(['\r', '\n']) else {
+            lines.push(Line {
+                text: rest.to_owned(),
+                eol: None,
+            });
+            break;
+        };
+        let (eol, len) = match rest.as_bytes()[end..] {
+            [b'\r', b'\n', ..] => (Eol::CrLf, 2),
+            [b'\r', ..] => (Eol::Cr, 1),
+            _ => (Eol::Lf, 1),
+        };
+        lines.push(Line {
+            text: rest[..end].to_owned(),
+            eol: Some(eol),
+        });
+        rest = &rest[end + len..];
+    }
+    lines
 }
 
-/// The trimmed key of a `Key=Value` line and the index of its first `=`.
-/// `None` for comments, lines without `=`, and lines with an empty key.
+/// The name of a `[Section]` header line as written between the brackets,
+/// `None` for any other line. The line must start with `[` and end with `]`.
+fn header_name(line: &str) -> Option<&str> {
+    line.strip_prefix('[')?.strip_suffix(']')
+}
+
+/// The key of a `Key=Value` line as written before its first `=`, and the
+/// index of that `=`. `None` for comments, lines without `=`, and lines with
+/// nothing before the `=` but spaces.
 fn split_entry(line: &str) -> Option<(&str, usize)> {
     if line.trim_ascii_start().starts_with(';') {
         return None;
     }
     let eq = line.find('=')?;
-    let key = line[..eq].trim_ascii();
-    (!key.is_empty()).then_some((key, eq))
+    let key = &line[..eq];
+    (!key.trim_ascii().is_empty()).then_some((key, eq))
+}
+
+/// `value` as the game reads it: without the outer `"` pair when it starts
+/// and ends with one.
+fn as_game_reads(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(value)
 }
 
 fn valid_section(name: &str) -> Result<&str, IniError> {
@@ -575,8 +667,49 @@ mod tests {
     fn mixed_endings_without_final_newline_and_preamble_round_trip() {
         round_trips(b"stray preamble\n; comment\r\n[A]\r\nX=1\nno equals here\r\n\r\nY=2");
         round_trips(b"lone\rcarriage return\n");
+        round_trips(b"A\rB\nC\r\nD\n\rE\r\r\nF\r");
+        round_trips(b"\r\r\n\n\r");
         round_trips(b"");
         round_trips(b"\n\r\n\n");
+    }
+
+    #[test]
+    fn a_bare_cr_ends_a_line_and_an_edit_before_it_keeps_what_follows() {
+        let bytes = b"[D3D11Drv.D3D11RenderDevice]\r\nLODBias=1\rUseVSync=False\r\n\
+            [Engine.Input]\rW=MoveForward\r\n";
+        let doc = IniDoc::parse(bytes);
+        assert_eq!(doc.get("D3D11Drv.D3D11RenderDevice", "LODBias"), Some("1"));
+        assert_eq!(
+            doc.get("D3D11Drv.D3D11RenderDevice", "UseVSync"),
+            Some("False")
+        );
+        assert_eq!(doc.get("Engine.Input", "W"), Some("MoveForward"));
+        assert_eq!(
+            set(bytes, "D3D11Drv.D3D11RenderDevice", "LODBias", "0"),
+            b"[D3D11Drv.D3D11RenderDevice]\r\nLODBias=0\rUseVSync=False\r\n\
+            [Engine.Input]\rW=MoveForward\r\n"
+        );
+    }
+
+    #[test]
+    fn a_header_after_a_bare_cr_starts_a_new_section() {
+        let bytes = b"[A]\nX=1\r[B]\rX=2\n";
+        assert_eq!(IniDoc::parse(bytes).get("B", "X"), Some("2"));
+        assert_eq!(set(bytes, "A", "X", "9"), b"[A]\nX=9\r[B]\rX=2\n");
+        assert_eq!(set(bytes, "B", "X", "8"), b"[A]\nX=1\r[B]\rX=8\n");
+    }
+
+    #[test]
+    fn every_line_keeps_its_own_ending_and_an_added_line_takes_the_one_before_it() {
+        let bytes = b"[A]\rX=1\nY=2\r\n\n[B]\r\nZ=3";
+        assert_eq!(set(bytes, "A", "X", "5"), b"[A]\rX=5\nY=2\r\n\n[B]\r\nZ=3");
+        assert_eq!(
+            set(bytes, "A", "W", "4"),
+            b"[A]\rX=1\nY=2\r\nW=4\r\n\n[B]\r\nZ=3"
+        );
+        assert_eq!(set(bytes, "B", "Z", "6"), b"[A]\rX=1\nY=2\r\n\n[B]\r\nZ=6");
+        // A file whose first ending is a bare CR gets CR for a new section.
+        assert_eq!(set(b"[A]\rX=1", "B", "Y", "2"), b"[A]\rX=1\r\r[B]\rY=2");
     }
 
     #[test]
@@ -585,6 +718,20 @@ mod tests {
         round_trips(&bytes);
         let doc = IniDoc::parse(&bytes);
         assert_eq!(doc.get("Engine.Engine", "Name"), Some("Jürgen\u{20AC}"));
+    }
+
+    #[test]
+    fn utf16_le_file_with_bom_edits_only_the_line_and_keeps_bare_cr() {
+        let bytes = utf16("[A]\r\nX=1\rY=2\r\n[A]\nX=3\n");
+        assert_eq!(IniDoc::parse(&bytes).get("A", "X"), Some("3"));
+        assert_eq!(
+            set(&bytes, "A", "X", "9"),
+            utf16("[A]\r\nX=9\rY=2\r\n[A]\n")
+        );
+        assert_eq!(
+            set(&bytes, "A", "Y", "\u{20AC}"),
+            utf16("[A]\r\nX=1\rY=\u{20AC}\r\n[A]\nX=3\n")
+        );
     }
 
     #[test]
@@ -609,20 +756,45 @@ mod tests {
     }
 
     #[test]
-    fn broken_utf16_and_utf8_fall_back_to_single_byte_losslessly() {
-        // Odd length after the BOM, and an unpaired surrogate.
-        round_trips(b"\xFF\xFE[\x00A\x00]");
-        round_trips(b"\xFF\xFE\x00\xD8\n\x00");
-        // UTF-8 BOM followed by invalid UTF-8.
-        round_trips(b"\xEF\xBB\xBF[A]\nX=\xC3\n");
+    fn a_file_with_a_bom_that_does_not_decode_reads_empty_and_refuses_every_edit() {
+        let broken: [&[u8]; 4] = [
+            // UTF-16 LE: an unpaired surrogate in `X=`'s value.
+            b"\xFF\xFE[\x00A\x00]\x00\r\x00\n\x00X\x00=\x00\x00\xD8\r\x00\n\x00",
+            // UTF-16 LE: odd length after the BOM.
+            b"\xFF\xFE[\x00A\x00]\x00\n",
+            // UTF-8 BOM followed by invalid UTF-8.
+            b"\xEF\xBB\xBF[A]\nX=\xC3\n",
+            // A BOM and nothing after a broken unit.
+            b"\xFF\xFE\x00",
+        ];
+        for bytes in broken {
+            round_trips(bytes);
+            let mut doc = IniDoc::parse(bytes);
+            assert_eq!(doc.section_names().count(), 0, "{bytes:?}");
+            assert_eq!(doc.get("A", "X"), None);
+            assert!(doc.get_all("A", "X").is_empty());
+            assert_eq!(doc.entries("A").count(), 0);
+            // An existing key, a new key in an existing section, and a new
+            // section (how a missing section is put back) are all refused.
+            for (section, key) in [("A", "X"), ("A", "Z"), ("New.Section", "Key")] {
+                assert_eq!(
+                    doc.set(section, key, "1"),
+                    Err(IniError::Undecodable),
+                    "{bytes:?}"
+                );
+            }
+            assert_eq!(doc.set_all("A", "X", &[]), Err(IniError::Undecodable));
+            assert_eq!(doc.remove("A", "X"), 0);
+            assert_eq!(doc.to_bytes(), bytes);
+        }
     }
 
     #[test]
     fn set_of_an_existing_key_rewrites_only_that_line() {
-        let bytes = b"; keep me\r\n[Engine.Engine]\r\n  GameRenderDevice = D3DDrv\r\nAudio=Galaxy\r\n\r\n[B]\nX=1\n";
+        let bytes = b"; keep me\r\n[Engine.Engine]\r\ngameRenderDevice= D3DDrv\r\nAudio=Galaxy\r\n\r\n[B]\nX=1\n";
         assert_eq!(
             set(bytes, "engine.engine", "gamerenderdevice", "OpenGLDrv.OpenGLRenderDevice"),
-            b"; keep me\r\n[Engine.Engine]\r\n  GameRenderDevice =OpenGLDrv.OpenGLRenderDevice\r\nAudio=Galaxy\r\n\r\n[B]\nX=1\n"
+            b"; keep me\r\n[Engine.Engine]\r\ngameRenderDevice=OpenGLDrv.OpenGLRenderDevice\r\nAudio=Galaxy\r\n\r\n[B]\nX=1\n"
         );
     }
 
@@ -657,6 +829,25 @@ mod tests {
         assert_eq!(
             IniDoc::parse(&out).get_all("Core.System", "Paths"),
             ["../System/*.u", "../Maps/*.unr", "../Textures/*.utx"]
+        );
+    }
+
+    #[test]
+    fn a_repeated_key_reads_as_its_last_value_and_set_leaves_one_line() {
+        let bytes =
+            b"[ALAudio.ALAudioSubsystem]\r\nUseHRTF=Enable\r\nVolume=1\r\nuseHRTF=Disable\r\n";
+        let doc = IniDoc::parse(bytes);
+        assert_eq!(
+            doc.get("ALAudio.ALAudioSubsystem", "UseHRTF"),
+            Some("Disable")
+        );
+        assert_eq!(
+            doc.get_all("ALAudio.ALAudioSubsystem", "UseHRTF"),
+            ["Enable", "Disable"]
+        );
+        assert_eq!(
+            set(bytes, "ALAudio.ALAudioSubsystem", "UseHRTF", "Enable"),
+            b"[ALAudio.ALAudioSubsystem]\r\nUseHRTF=Enable\r\nVolume=1\r\n"
         );
     }
 
@@ -729,11 +920,87 @@ mod tests {
     }
 
     #[test]
-    fn lookup_ignores_case_and_surrounding_whitespace() {
-        let doc = IniDoc::parse(b" [ WinDrv.WindowsClient ] \n  StartupFullscreen = True\n");
+    fn a_quoted_value_reads_without_its_outer_quotes() {
+        let bytes =
+            b"[A]\nH=\"Enable\"\nS=\" a \"\nE=\"\"\nL=\"\nP= \"x\"\nM=\"a\"b\"\nR=(X=\"y\")\n";
+        let doc = IniDoc::parse(bytes);
+        assert_eq!(doc.get("A", "H"), Some("Enable"));
+        assert_eq!(doc.get("A", "S"), Some(" a "));
+        assert_eq!(doc.get("A", "E"), Some(""));
+        // A lone quote is not a pair.
+        assert_eq!(doc.get("A", "L"), Some("\""));
+        // The game strips quotes only when the value starts with one.
+        assert_eq!(doc.get("A", "P"), Some(" \"x\""));
+        assert_eq!(doc.get("A", "M"), Some("a\"b"));
+        assert_eq!(doc.get("A", "R"), Some("(X=\"y\")"));
+        assert_eq!(doc.get_all("A", "H"), ["Enable"]);
+        // `entries` gives the raw text, and an edit elsewhere keeps it.
+        assert_eq!(doc.entries("A").next(), Some(("H", "\"Enable\"")));
+        assert_eq!(
+            set(bytes, "A", "R", "1"),
+            b"[A]\nH=\"Enable\"\nS=\" a \"\nE=\"\"\nL=\"\nP= \"x\"\nM=\"a\"b\"\nR=1\n"
+        );
+    }
+
+    #[test]
+    fn a_key_with_spaces_around_it_is_another_key_and_is_left_alone() {
+        let bytes = b"[Engine.Engine]\r\nGameRenderDevice =D3D9Drv.D3D9RenderDevice\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n";
+        let doc = IniDoc::parse(bytes);
+        assert_eq!(
+            doc.get("Engine.Engine", "GameRenderDevice"),
+            Some("D3D11Drv.D3D11RenderDevice")
+        );
+        assert_eq!(
+            doc.entries("Engine.Engine").collect::<Vec<_>>(),
+            [
+                ("GameRenderDevice ", "D3D9Drv.D3D9RenderDevice"),
+                ("GameRenderDevice", "D3D11Drv.D3D11RenderDevice")
+            ]
+        );
+        assert_eq!(
+            set(bytes, "Engine.Engine", "GameRenderDevice", "VulkanDrv.VulkanRenderDevice"),
+            b"[Engine.Engine]\r\nGameRenderDevice =D3D9Drv.D3D9RenderDevice\r\nGameRenderDevice=VulkanDrv.VulkanRenderDevice\r\n"
+        );
+
+        let spaced = b"[A]\r\n  X = 1\r\n";
+        let mut doc = IniDoc::parse(spaced);
+        assert_eq!(doc.get("A", "X"), None);
+        assert_eq!(doc.remove("A", "X"), 0);
+        assert_eq!(doc.to_bytes(), spaced);
+        assert_eq!(set(spaced, "A", " X ", "2"), b"[A]\r\n  X = 1\r\nX=2\r\n");
+    }
+
+    #[test]
+    fn a_header_with_spaces_is_named_with_them_and_one_with_text_outside_is_no_header() {
+        let bytes = b"[A]\nX=1\n [B]\nY=2\n[ C ]\nZ=3\n[D] ;x\nW=4\n";
+        let doc = IniDoc::parse(bytes);
+        assert_eq!(doc.section_names().collect::<Vec<_>>(), ["A", " C "]);
+        // ` [B]` and `[D] ;x` are not headers, so what follows them stays in
+        // the section above. `[ C ]` is not the section `C`.
+        assert_eq!(doc.get("A", "Y"), Some("2"));
+        assert_eq!(doc.get("B", "Y"), None);
+        assert_eq!(doc.get("C", "Z"), None);
+        assert_eq!(doc.get("D", "W"), None);
+        assert_eq!(
+            set(bytes, "B", "Y", "5"),
+            b"[A]\nX=1\n [B]\nY=2\n[ C ]\nZ=3\n[D] ;x\nW=4\n\n[B]\nY=5\n"
+        );
+        assert_eq!(
+            set(bytes, "C", "Z", "5"),
+            b"[A]\nX=1\n [B]\nY=2\n[ C ]\nZ=3\n[D] ;x\nW=4\n\n[C]\nZ=5\n"
+        );
+        assert_eq!(
+            set(bytes, "A", "Y", "6"),
+            b"[A]\nX=1\n [B]\nY=6\n[ C ]\nZ=3\n[D] ;x\nW=4\n"
+        );
+    }
+
+    #[test]
+    fn lookup_ignores_ascii_case_of_section_and_key() {
+        let doc = IniDoc::parse(b"[WinDrv.WindowsClient]\nStartupFullscreen=True\n");
         assert_eq!(
             doc.get("windrv.windowsclient", " startupfullscreen "),
-            Some(" True")
+            Some("True")
         );
         assert_eq!(
             doc.section_names().collect::<Vec<_>>(),
@@ -772,6 +1039,7 @@ mod tests {
             ("A", "", "1"),
             ("A", "X=Y", "1"),
             ("A", "X\nY", "1"),
+            ("A", "X\rY", "1"),
             ("A", ";X", "1"),
             ("A", "[B", "]"),
             ("A", "X", "1\r\n[B]"),
@@ -811,16 +1079,59 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_section_header_reads_the_first_and_keeps_both() {
-        let bytes = b"[A]\nX=1\n[B]\nY=2\n[a]\nX=3\nZ=4\n";
+    fn a_repeated_section_is_read_and_edited_as_one() {
+        let bytes = b"[D3D11Drv.D3D11RenderDevice]\nLODBias=0\n[B]\nY=2\n[d3d11drv.d3d11renderdevice]\nLODBias=2\nZ=4\n";
         round_trips(bytes);
         let doc = IniDoc::parse(bytes);
-        assert_eq!(doc.get("A", "X"), Some("1"));
-        assert_eq!(doc.get("A", "Z"), None);
-        assert_eq!(doc.section_names().collect::<Vec<_>>(), ["A", "B", "a"]);
+        let section = "D3D11Drv.D3D11RenderDevice";
         assert_eq!(
-            set(bytes, "A", "X", "9"),
-            b"[A]\nX=9\n[B]\nY=2\n[a]\nX=3\nZ=4\n"
+            doc.section_names().collect::<Vec<_>>(),
+            [section, "B", "d3d11drv.d3d11renderdevice"]
+        );
+        assert_eq!(doc.get(section, "LODBias"), Some("2"));
+        assert_eq!(doc.get_all(section, "LODBias"), ["0", "2"]);
+        assert_eq!(doc.get(section, "Z"), Some("4"));
+        assert_eq!(
+            doc.entries(section).collect::<Vec<_>>(),
+            [("LODBias", "0"), ("LODBias", "2"), ("Z", "4")]
+        );
+        // The first occurrence takes the value; the later one goes, and both
+        // headers and the other lines stay.
+        assert_eq!(
+            set(bytes, section, "LODBias", "0"),
+            b"[D3D11Drv.D3D11RenderDevice]\nLODBias=0\n[B]\nY=2\n[d3d11drv.d3d11renderdevice]\nZ=4\n"
+        );
+        // A key only the later occurrence has is edited there.
+        assert_eq!(
+            set(bytes, section, "Z", "5"),
+            b"[D3D11Drv.D3D11RenderDevice]\nLODBias=0\n[B]\nY=2\n[d3d11drv.d3d11renderdevice]\nLODBias=2\nZ=5\n"
+        );
+        // A key neither has is added to the first.
+        assert_eq!(
+            set(bytes, section, "Q", "1"),
+            b"[D3D11Drv.D3D11RenderDevice]\nLODBias=0\nQ=1\n[B]\nY=2\n[d3d11drv.d3d11renderdevice]\nLODBias=2\nZ=4\n"
+        );
+        let mut doc = IniDoc::parse(bytes);
+        assert_eq!(doc.remove(section, "lodbias"), 2);
+        assert_eq!(
+            doc.to_bytes(),
+            b"[D3D11Drv.D3D11RenderDevice]\n[B]\nY=2\n[d3d11drv.d3d11renderdevice]\nZ=4\n"
+        );
+    }
+
+    #[test]
+    fn set_all_over_a_repeated_section_keeps_the_list_where_it_started() {
+        let bytes = b"[Core.System]\r\nPaths=../System/*.u\r\n[Other]\r\nX=1\r\n[Core.System]\r\nPaths=../Maps/*.unr\r\nCachePath=../Cache\r\n";
+        let mut doc = IniDoc::parse(bytes);
+        assert_eq!(
+            doc.get_all("Core.System", "Paths"),
+            ["../System/*.u", "../Maps/*.unr"]
+        );
+        doc.set_all("Core.System", "Paths", &["../A/*.u", "../B/*.u"])
+            .unwrap();
+        assert_eq!(
+            doc.to_bytes(),
+            b"[Core.System]\r\nPaths=../A/*.u\r\nPaths=../B/*.u\r\n[Other]\r\nX=1\r\n[Core.System]\r\nCachePath=../Cache\r\n"
         );
     }
 
