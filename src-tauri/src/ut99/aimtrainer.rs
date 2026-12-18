@@ -51,8 +51,9 @@ pub struct Ut99AimTrainer {
 /// Where the trainer stands in the game folder `game`, and the release the
 /// last verified index names.
 fn trainer_state(game: &Path) -> (Trainer, Option<String>) {
-    let found =
-        with_index(|index| index.map(|i| (aimtrainer::group_files(i), aimtrainer::version(i))));
+    let found = with_index(game, |index| {
+        index.map(|i| (aimtrainer::group_files(i), aimtrainer::version(i)))
+    });
     let Some((files, version)) = found else {
         return (Trainer::Absent, None);
     };
