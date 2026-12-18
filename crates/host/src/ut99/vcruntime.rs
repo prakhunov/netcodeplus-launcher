@@ -15,11 +15,15 @@
 //!   program's folder first. They come from a zip the launcher was built to
 //!   trust ([`APPROVED_RUNTIME_FILES`], [`place_files`]).
 //! - On real Windows a Microsoft runtime older than the patch needs
-//!   ([`MIN_VERSION`]) counts as missing too, and Microsoft's installer
 //!   ([`APPROVED_INSTALLERS`]) brings it up to date.
 //!
 //! Files next to the game come first: when the game's `System` folder holds
 //! all three and they are good, nothing else matters ([`remedy`]).
+//!
+//! The runtime is needed before the game is ever started, too: building the
+//! 64-bit tree runs the patch's `System/UCC.exe` to unpack the maps, and that
+//! program and its `Core.dll` import the same DLLs. [`needed_before_build`]
+//! says when Microsoft's installer has to run before that build.
 
 use std::fmt;
 use std::fs::{self, File};
@@ -225,6 +229,22 @@ pub fn remedy(game_system: FolderCheck, system: Option<RuntimeState>) -> Remedy 
         Some(RuntimeState::WineBuiltin) => Remedy::GameFiles,
         Some(RuntimeState::Missing | RuntimeState::TooOld) => Remedy::Installer,
     }
+}
+
+/// Whether Microsoft's installer must run before a 64-bit tree is built, with
+/// `system` the worst of [`DLLS`] in the system folder (`None` where there is
+/// none to check, off Windows).
+///
+/// A tree being built has none of [`DLLS`] in its `System` folder (the patch
+/// does not carry them), and the build runs that folder's `UCC.exe`, which
+/// imports `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll` (its `Core.dll` also
+/// `MSVCP140.dll`). So the system folder decides, as [`remedy`] decides for
+/// a tree without the files: a missing or old runtime needs the installer
+/// first. Wine's stand-ins are enough for `UCC.exe`, which only unpacks maps;
+/// the game's own files are put next to it after the build ([`place_files`]).
+#[must_use]
+pub fn needed_before_build(system: Option<RuntimeState>) -> bool {
+    remedy(FolderCheck([RuntimeState::Missing; 3]), system) == Remedy::Installer
 }
 
 /// The folder the 64-bit runtime is installed into: `%SystemRoot%\System32`
@@ -662,6 +682,17 @@ mod tests {
         assert_eq!(remedy(stale, Some(RuntimeState::Ok)), Remedy::GameFiles);
         let copied_wine = FolderCheck([WineBuiltin, Missing, Missing]);
         assert_eq!(remedy(copied_wine, None), Remedy::GameFiles);
+    }
+
+    #[test]
+    fn installer_runs_before_the_build_only_without_a_usable_system_runtime() {
+        assert!(needed_before_build(Some(Missing)));
+        assert!(needed_before_build(Some(TooOld)));
+        assert!(!needed_before_build(Some(RuntimeState::Ok)));
+        // Wine's stand-ins run the build's UCC.exe; no installer under Wine.
+        assert!(!needed_before_build(Some(WineBuiltin)));
+        // No system folder to check: off Windows.
+        assert!(!needed_before_build(None));
     }
 
     // ---- the runtime-files zip ----
