@@ -20,11 +20,18 @@
 //!
 //! A first install also writes PG's settings preset (named by the build in
 //! the signed manifest, see [`ncp_host::ut99::preset`]) into `game.new` after
-//! it is built and before it is switched in, and sets the fullscreen
-//! resolution to the main monitor's. When the preset can't be downloaded or
-//! written, the install fails and nothing is switched in; the player tries
-//! again. Updates, switches and going back never write it: they carry the
-//! player's settings over.
+//! it is built and before it is switched in, and then this PC's values
+//! ([`ncp_host::ut99::tune::pc_edits`]: the desktop resolution and the
+//! refresh rate; read on Windows only, a value that can't be
+//! read keeps the preset's). When the preset can't be downloaded or written,
+//! the install fails and nothing is switched in; the player tries again.
+//! Updates, switches and going back never write it: they carry the player's
+//! settings over.
+//!
+//! The renderer and the 3D headphone audio box are read from the installed
+//! `UnrealTournament.ini` for every status, never remembered, and written
+//! into it on request ([`ut99_set_renderer`], [`ut99_set_hrtf`]), through the
+//! same writer.
 //!
 //! Two actions put PG's settings back on request. [`ut99_reset_settings`]
 //! replaces one settings file in the installed game with the preset's, after
@@ -46,6 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::PoisonError;
 
+use ncp_host::ut99::pc::{self, Display};
 use ncp_host::ut99::preset::{apply_to_staged, reset_file, SettingsFile};
 use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
 use ncp_host::ut99::stage::{stage, PatchArchive, ProcessRunner, StagePhase, UccRunner};
@@ -53,6 +61,7 @@ use ncp_host::ut99::switch::{
     discard_old, game_dir, journal_path, kept_dir, old_dir, recover, revert, staging_dir, switch,
     Operation, Recovery,
 };
+use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
 use ncp_host::ut99::vcruntime::{self, Remedy, RuntimeState};
 use ncp_host::{BuildOptions, InstalledBuild, LauncherState, Ut99State};
 use ncp_manifest::ut99::{Arch, Artifact, Ut99Manifest};
@@ -150,6 +159,46 @@ pub struct Ut99Status {
     /// One sentence when this call finished or undid a switch that was
     /// interrupted.
     pub recovered: Option<String>,
+    /// The renderer and 3D headphone audio state of the installed game, read
+    /// from its `UnrealTournament.ini`; `None` with no build installed or no
+    /// such file to read.
+    pub settings: Option<Ut99Settings>,
+    /// The primary display, when a build is installed and it can be read
+    /// (Windows only).
+    pub display: Option<Display>,
+}
+
+/// The settings the tab shows outside the advanced options, as the installed
+/// `UnrealTournament.ini` has them.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Ut99Settings {
+    /// The renderer all three renderer keys of `[Engine.Engine]` name, spelled
+    /// as in `renderers` when it is one of them; `None` when a key is missing
+    /// or the three disagree (no one key is taken for the renderer).
+    pub renderer: Option<String>,
+    /// `renderer` is one of `renderers`. When it is not, the tab shows the
+    /// state as the player's own and leaves it until they pick one, which
+    /// then sets all three keys.
+    pub renderer_offered: bool,
+    /// The renderers the tab offers, in its order.
+    pub renderers: &'static [Renderer],
+    /// The 3D headphone audio box is ticked: `UseHRTF=Enable`, nothing else.
+    pub headphone_audio: bool,
+}
+
+impl Ut99Settings {
+    fn from_game(game: &GameSettings) -> Self {
+        let offered = game.offered_renderer();
+        Self {
+            renderer: offered
+                .map(|r| r.id)
+                .or_else(|| game.renderer())
+                .map(str::to_string),
+            renderer_offered: offered.is_some(),
+            renderers: &tune::RENDERERS,
+            headphone_audio: game.headphone_audio(),
+        }
+    }
 }
 
 /// `ut99-progress` event payload.
@@ -460,6 +509,8 @@ fn build_status(
         vc_runtime_missing: state.installed_build.is_some() && vc_runtime == Remedy::Installer,
         runtime_note: None,
         recovered,
+        settings: None,
+        display: None,
     }
 }
 
@@ -576,7 +627,7 @@ fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99St
         (Some(root), Some(build)) => runtime_remedy(&game_dir(root), build.arch, system_runtime()),
         _ => Remedy::Nothing,
     };
-    Ok(build_status(
+    let mut status = build_status(
         &state.ut99,
         &default,
         ACTIVE.load(Ordering::Acquire),
@@ -584,7 +635,20 @@ fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99St
         kept,
         recovered,
         vc_runtime,
-    ))
+    );
+    if let Some(root) = root.filter(|_| state.ut99.installed_build.is_some()) {
+        status.settings = installed_settings(&game_dir(root));
+        status.display = pc::display();
+    }
+    Ok(status)
+}
+
+/// The renderer and 3D headphone audio state of the game tree at `game`, read
+/// from its `UnrealTournament.ini`; `None` when that can't be read.
+fn installed_settings(game: &Path) -> Option<Ut99Settings> {
+    GameSettings::load(&game.join("System"))
+        .ok()
+        .map(|s| Ut99Settings::from_game(&s))
 }
 
 /// Delete the patch archives in `downloads` that belong to neither `current`
@@ -757,8 +821,8 @@ pub fn ut99_cancel() {
 /// installed, `path` is ignored and the install is updated in place.
 /// On a first install, when the manifest names a settings preset for the
 /// build, it is downloaded and verified with the rest and written into the
-/// new tree before the switch, with the main monitor's resolution; when that
-/// fails the install fails and no game is put in place.
+/// new tree before the switch, followed by this PC's values; when that fails
+/// the install fails and no game is put in place.
 /// When the build is the 64-bit one and this PC lacks the Visual C++ runtime,
 /// the runtime is installed afterwards; if that fails, the install still
 /// stands and the status says the runtime is missing.
@@ -915,8 +979,6 @@ async fn install(
     let image_path = image.path.clone();
     let patch_path = patch.path.clone();
     let preset_bg = preset.as_ref().map(|p| (p.path.clone(), p.sha256));
-    // Read here, on the async side; the blocking step only writes it.
-    let resolution = preset_bg.as_ref().and_then(|_| primary_resolution(&app));
     let app_bg = app.clone();
     let root_bg = root.clone();
     let handle = tauri::async_runtime::spawn_blocking(move || -> Result<BuildRecord, String> {
@@ -956,7 +1018,10 @@ async fn install(
         // error, the tree stays unpublished and the next attempt builds anew.
         if let Some((preset_path, preset_sha)) = &preset_bg {
             emit(&app_bg, "preset", 0, 0);
-            record = apply_to_staged(&staging, preset_path, preset_sha, resolution)
+            // Right after the preset lands, before the game ever starts.
+            // What can't be read keeps the preset's value; never an error.
+            let pc = PcSettings::detect();
+            record = apply_to_staged(&staging, preset_path, preset_sha, &pc)
                 .map_err(|e| {
                     format!("couldn't write PG's settings into the new install ({e}). Nothing was installed. Try again.")
                 })?
@@ -1023,14 +1088,6 @@ async fn install(
 /// resume: its bytes may not be the same file.
 fn image_left_reset(download: &Download) {
     let _ = std::fs::remove_file(download.part());
-}
-
-/// The main monitor's size in pixels, or `None` when it can't be read. Physical
-/// pixels, which is what the game's fullscreen resolution counts in.
-fn primary_resolution(app: &AppHandle) -> Option<(u32, u32)> {
-    let monitor = app.primary_monitor().ok().flatten()?;
-    let size = monitor.size();
-    (size.width > 0 && size.height > 0).then_some((size.width, size.height))
 }
 
 /// File name the Visual C++ runtime installer is downloaded under.
@@ -1265,7 +1322,7 @@ pub struct Ut99Reset {
 /// Put one settings file (`InstaGibPlus.ini`, `UnrealTournament.ini` or
 /// `User.ini`) of the installed game back to PG's settings: the preset the
 /// manifest names for the installed build, written as a first install writes
-/// it (this machine's resolution included), after a dated copy of the file is
+/// it (this PC's values included), after a dated copy of the file is
 /// kept beside it ([`ncp_host::ut99::preset::reset_file`]). When the preset
 /// can't be downloaded or verified, nothing changes. Emits `ut99-progress`
 /// events.
@@ -1306,7 +1363,6 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
             .await
             .map_err(|e| format!("couldn't download PG's settings ({e}). Nothing was changed."))?;
     }
-    let resolution = primary_resolution(&app);
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let archive = download.path.clone();
     let sha256 = preset.sha256;
@@ -1319,7 +1375,13 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     }
     emit(&app, "preset", 0, 0);
     let reset = tauri::async_runtime::spawn_blocking(move || {
-        reset_file(&archive, &sha256, &game, file, resolution, &stamp)
+        // Only the game's own file holds this PC's values.
+        let pc = if file == SettingsFile::UnrealTournament {
+            PcSettings::detect()
+        } else {
+            PcSettings::default()
+        };
+        reset_file(&archive, &sha256, &game, file, &pc, &stamp)
     })
     .await;
     // Fetched again for the next reset; the install's own copy is pruned too.
@@ -1333,6 +1395,66 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
         status: current_status(&state_file, None)?,
         backup: backup.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
     })
+}
+
+/// The refusal a renderer or 3D headphone audio change gives while the game
+/// runs.
+const GAME_RUNNING_CHANGE: &str =
+    "Close Unreal Tournament first — it saves its settings when it closes and would undo the change.";
+
+/// Write `edits` into the installed game's ini files ([`tune::apply`]). The
+/// caller holds the install slot, so no install, update, switch, reset or
+/// Play runs meanwhile. Refused while the game runs (`game_running`), which
+/// is looked for right before the write: the game saves its settings when it
+/// closes and would undo the change, and it can be started by hand, which
+/// the slot does not see.
+fn write_installed(
+    state_file: &Path,
+    edits: &[Edit],
+    game_running: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let root = read_state(state_file)?
+        .ut99
+        .install_path
+        .filter(|root| root.is_dir())
+        .ok_or("UT99 isn't installed")?;
+    recover_and_sync(state_file, &root)?;
+    if read_state(state_file)?.ut99.installed_build.is_none() {
+        return Err("UT99 isn't installed".into());
+    }
+    if game_running() {
+        return Err(GAME_RUNNING_CHANGE.into());
+    }
+    tune::apply(&game_dir(&root).join("System"), edits)
+        .map_err(|e| format!("couldn't change the setting: {e}"))
+}
+
+/// [`write_installed`] with the install slot held, then the tab's status.
+fn edit_installed(app: &AppHandle, edits: &[Edit]) -> Result<Ut99Status, String> {
+    let slot = InstallSlot::claim()?;
+    let path = state_path(app)?;
+    let written = write_installed(&path, edits, game_running);
+    // Released first: the status reports a held slot as "busy".
+    drop(slot);
+    written?;
+    current_status(&path, None)
+}
+
+/// Make the installed game use the renderer `id`, one of
+/// [`tune::RENDERERS`]: its `GameRenderDevice`, `WindowedRenderDevice` and
+/// `RenderDevice` in `UnrealTournament.ini`. Any other value is refused.
+#[tauri::command]
+pub fn ut99_set_renderer(app: AppHandle, id: String) -> Result<Ut99Status, String> {
+    let edits = tune::renderer_edits(&id)
+        .ok_or_else(|| format!("{id} isn't a renderer the launcher offers"))?;
+    edit_installed(&app, &edits)
+}
+
+/// Tick or untick the 3D headphone audio box: `UseHRTF=Enable` or
+/// `UseHRTF=Disable` in the installed game's `UnrealTournament.ini`.
+#[tauri::command]
+pub fn ut99_set_hrtf(app: AppHandle, enabled: bool) -> Result<Ut99Status, String> {
+    edit_installed(&app, &[tune::hrtf_edit(enabled)])
 }
 
 /// Start the installed game. The previous build is left alone: a game that
@@ -2009,5 +2131,98 @@ mod tests {
             0,
             "nothing downloaded"
         );
+    }
+
+    const GAME_INI: &str = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\nWindowedRenderDevice=D3D11Drv.D3D11RenderDevice\r\nRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\r\n[ALAudio.ALAudioSubsystem]\r\nUseHRTF=Enable\r\n";
+
+    /// An installed game with `game_ini` as its `UnrealTournament.ini`.
+    /// Returns (dir, state file, the ini's path).
+    fn installed_with(game_ini: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let system = game_dir(&root).join("System");
+        fs::create_dir_all(&system).unwrap();
+        record(&["System/UnrealTournament.exe"])
+            .save(&game_dir(&root))
+            .unwrap();
+        let ini = system.join("UnrealTournament.ini");
+        fs::write(&ini, game_ini).unwrap();
+        let state_file = abs(&dir, "state.json");
+        update_ut99(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
+        (dir, state_file, ini)
+    }
+
+    #[test]
+    fn a_setting_change_is_refused_while_the_game_runs() {
+        let (_dir, state_file, ini) = installed_with(GAME_INI);
+        let edits = tune::renderer_edits("VulkanDrv.VulkanRenderDevice").unwrap();
+        let err = write_installed(&state_file, &edits, || true).unwrap_err();
+        assert!(err.contains("Close Unreal Tournament"), "{err}");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
+
+        write_installed(&state_file, &edits, || false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&ini).unwrap(),
+            GAME_INI.replace("D3D11Drv.D3D11RenderDevice", "VulkanDrv.VulkanRenderDevice")
+        );
+        write_installed(&state_file, &[tune::hrtf_edit(false)], || false).unwrap();
+        let settings = installed_settings(ini.parent().unwrap().parent().unwrap()).unwrap();
+        assert_eq!(
+            settings.renderer.as_deref(),
+            Some("VulkanDrv.VulkanRenderDevice")
+        );
+        assert!(settings.renderer_offered && !settings.headphone_audio);
+    }
+
+    #[test]
+    fn a_setting_change_without_an_install_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = abs(&dir, "state.json");
+        let err = write_installed(&state_file, &[tune::hrtf_edit(true)], || {
+            panic!("looked for the game")
+        })
+        .unwrap_err();
+        assert!(err.contains("isn't installed"), "{err}");
+    }
+
+    #[test]
+    fn status_reads_a_custom_renderer_and_autodetect_from_the_ini() {
+        let custom = GAME_INI
+            .replace("D3D11Drv.D3D11RenderDevice", "SoftDrv.SoftwareRenderDevice")
+            .replace("UseHRTF=Enable", "UseHRTF=Autodetect");
+        let (_dir, state_file, _) = installed_with(&custom);
+        recover_and_sync(
+            &state_file,
+            &read_state(&state_file).unwrap().ut99.install_path.unwrap(),
+        )
+        .unwrap();
+        let s = current_status(&state_file, None).unwrap();
+        let settings = s.settings.unwrap();
+        assert_eq!(
+            settings.renderer.as_deref(),
+            Some("SoftDrv.SoftwareRenderDevice")
+        );
+        assert!(!settings.renderer_offered);
+        assert!(!settings.headphone_audio);
+        assert_eq!(settings.renderers.len(), 6);
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["renderers"][0]["id"], "D3D11Drv.D3D11RenderDevice");
+        assert_eq!(
+            json["renderers"][5]["label"],
+            "Direct3D 9 (not recommended)"
+        );
+
+        // Keys that disagree name no renderer at all.
+        let mixed = GAME_INI.replacen(
+            "D3D11Drv.D3D11RenderDevice",
+            "VulkanDrv.VulkanRenderDevice",
+            1,
+        );
+        let (_dir, state_file, _) = installed_with(&mixed);
+        let game = game_dir(&read_state(&state_file).unwrap().ut99.install_path.unwrap());
+        let settings = installed_settings(&game).unwrap();
+        assert_eq!(settings.renderer, None);
+        assert!(!settings.renderer_offered);
+        assert!(settings.headphone_audio);
     }
 }

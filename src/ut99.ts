@@ -25,6 +25,27 @@ interface Ut99Status {
   vc_runtime_missing: boolean;
   runtime_note: string | null;
   recovered: string | null;
+  settings: Ut99Settings | null;
+  display: Ut99Display | null;
+}
+
+// Mirrors src-tauri ut99::install::Ut99Settings: read from the installed
+// UnrealTournament.ini on every status, never remembered.
+interface Ut99Settings {
+  // The renderer all three renderer keys name; null when they disagree or
+  // one is missing.
+  renderer: string | null;
+  renderer_offered: boolean;
+  renderers: { id: string; label: string }[];
+  headphone_audio: boolean;
+}
+
+// Mirrors ncp_host::ut99::pc::Display. Rates are 0 when Windows doesn't say.
+interface Ut99Display {
+  width: number;
+  height: number;
+  current_hz: number;
+  max_hz: number;
 }
 
 // Mirrors the `ut99_reset_settings` command's Ut99Reset.
@@ -75,6 +96,8 @@ const ut99 = {
   resetting: false,
   // The Visual C++ runtime install started from this window is running.
   installingRuntime: false,
+  // A renderer or 3D headphone audio change from this window is running.
+  changingSetting: false,
   cancelRequested: false,
   progress: null as Ut99Progress | null,
   // The rarely needed choices (testing, 32-bit, previous build) are shown.
@@ -196,6 +219,8 @@ export async function initUt99(): Promise<void> {
   document.getElementById("view-ut99")?.addEventListener("change", (ev) => {
     const t = ev.target as HTMLElement | null;
     if (t?.id === "ut99-testing" || t?.id === "ut99-32bit") void setUt99Options();
+    if (t?.id === "ut99-renderer") void setUt99Renderer((t as HTMLSelectElement).value);
+    if (t?.id === "ut99-hrtf") void setUt99Hrtf((t as HTMLInputElement).checked);
   });
 }
 
@@ -203,7 +228,7 @@ export async function initUt99(): Promise<void> {
 // network), then the manifest.
 export async function renderUt99(): Promise<void> {
   ut99.recovered = null;
-  if (!ut99.installing && !ut99.installingRuntime && !ut99.resetting) ut99.message = "";
+  if (!ut99.installing && !ut99.installingRuntime && !ut99.resetting && !ut99.changingSetting) ut99.message = "";
   await refreshUt99();
 }
 
@@ -418,9 +443,47 @@ function drawUt99(): void {
       ${update}
       ${kept}
       ${recovered}
+      ${settingsHtml(s)}
     </div>
     ${msg}
     ${optionsHtml(s, false)}`;
+}
+
+// The renderer and 3D headphone audio, shown with the installed game, plus a
+// notice when the desktop runs below what the monitor can do. Both controls
+// show what the game's ini holds; a value of the player's own is shown as
+// "Custom" and left until they pick an entry.
+function settingsHtml(s: Ut99Status): string {
+  const d = s.display;
+  const notice =
+    d && d.current_hz > 0 && d.current_hz < d.max_hz
+      ? `<div class="warn">Your desktop runs at ${d.current_hz} Hz, but your monitor can do ${d.max_hz} Hz at this resolution. Change it in Windows display settings.</div>`
+      : "";
+  const set = s.settings;
+  if (!set) return notice;
+  const dis =
+    s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting ? " disabled" : "";
+  const custom = set.renderer_offered
+    ? ""
+    : `<option value="" selected disabled>${set.renderer ? `Custom (${escape(set.renderer)})` : "Custom"}</option>`;
+  const options = set.renderers
+    .map(
+      (r) =>
+        `<option value="${escape(r.id)}"${set.renderer_offered && r.id === set.renderer ? " selected" : ""}>${escape(
+          r.label,
+        )}</option>`,
+    )
+    .join("");
+  return `
+    <div class="ut99-settings">
+      <div class="controls"><label>Renderer<select id="ut99-renderer"${dis}>${custom}${options}</select></label></div>
+      <div class="src">Every renderer is set up by us for low input lag and the same look. Direct3D 11 is the default.</div>
+      <label class="discord-rpc-toggle ut99-advanced-row"><input id="ut99-hrtf" type="checkbox"${
+        set.headphone_audio ? " checked" : ""
+      }${dis} /> 3D headphone audio</label>
+      <div class="src">For headphones. Turn off other surround software such as Windows Sonic.</div>
+      ${notice}
+    </div>`;
 }
 
 function setMessage(html: string): void {
@@ -595,4 +658,39 @@ async function setUt99Options(): Promise<void> {
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;
   }
   await refreshUt99();
+}
+
+// Writes one setting into the installed game's UnrealTournament.ini. The
+// answer is drawn only when no refresh started meanwhile; when one did, its
+// status may have been read before the write, so another refresh follows. A
+// refused write (the game is running) redraws the controls from the status,
+// which still holds the ini's value.
+async function changeUt99Setting(command: string, args: Record<string, unknown>): Promise<void> {
+  if (ut99.changingSetting) return;
+  ut99.changingSetting = true;
+  const mine = ut99Refresh;
+  drawUt99();
+  let overtaken = false;
+  try {
+    const s = await invoke<Ut99Status>(command, args);
+    overtaken = mine !== ut99Refresh;
+    if (!overtaken) {
+      keepRecovered(s);
+      ut99.message = "";
+    }
+  } catch (err) {
+    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+  } finally {
+    ut99.changingSetting = false;
+  }
+  if (overtaken) await refreshUt99();
+  else drawUt99();
+}
+
+async function setUt99Renderer(id: string): Promise<void> {
+  await changeUt99Setting("ut99_set_renderer", { id });
+}
+
+async function setUt99Hrtf(enabled: boolean): Promise<void> {
+  await changeUt99Setting("ut99_set_hrtf", { enabled });
 }

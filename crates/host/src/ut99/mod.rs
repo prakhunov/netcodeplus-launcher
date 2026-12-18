@@ -17,16 +17,22 @@
 //!   usable (read from the files: Wine's stand-ins and old versions are not),
 //!   what to do about it, putting Microsoft's files next to the game, and what
 //!   its installer's exit code means.
+//! - [`tune`]: the one writer for every value the launcher puts into an
+//!   installed game's ini files (this PC's values after the preset lands, the
+//!   renderer, the 3D headphone audio box), and reading them back.
+//! - [`pc`]: what this PC's display and playback devices run at.
 
 pub mod ini;
 #[cfg(feature = "ut99")]
 pub mod iso;
+pub mod pc;
 pub mod preset;
 pub mod record;
 #[cfg(feature = "ut99")]
 pub mod stage;
 pub mod state;
 pub mod switch;
+pub mod tune;
 pub mod vcruntime;
 
 pub use self::state::{BuildOptions, InstalledBuild, Ut99State};

@@ -49,8 +49,8 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
-use super::ini::{IniDoc, IniError};
 use super::record::{BuildRecord, RECORD_FILE};
+use super::tune::{self, PcSettings, TuneError};
 use crate::fs_util::is_transient_lock;
 use crate::zip_safety::{is_safe_entry, joined_is_within};
 
@@ -69,10 +69,6 @@ const FOLDERS: [(&str, &str); 3] = [("System", "ini"), ("Textures", "utx"), ("So
 
 /// The game's main settings file, relative to the tree's root.
 pub const GAME_INI: &str = "System/UnrealTournament.ini";
-
-/// The sections of [`GAME_INI`] that hold the fullscreen resolution: the
-/// Windows game's, and the Linux and macOS game's.
-const RESOLUTION_SECTIONS: [&str; 2] = ["WinDrv.WindowsClient", "SDLDrv.SDLClient"];
 
 /// Windows device names, which can't be used as a file name with any
 /// extension.
@@ -155,15 +151,10 @@ pub enum PresetError {
         file: String,
     },
 
-    /// The resolution could not be written into [`GAME_INI`].
-    #[error("could not set the resolution in {}: {source}", path.display())]
-    Ini {
-        /// The ini file.
-        path: PathBuf,
-        /// Why the edit was refused.
-        #[source]
-        source: IniError,
-    },
+    /// This PC's values could not be written into [`GAME_INI`]
+    /// ([`tune::pc_edits`]).
+    #[error("could not write this PC's settings: {0}")]
+    Tune(#[from] TuneError),
 }
 
 /// What [`apply`] did, by `/`-separated paths relative to the tree's root,
@@ -215,26 +206,26 @@ pub fn apply(archive: &Path, sha256: &Sha256Digest, tree: &Path) -> Result<Appli
 }
 
 /// Write the preset into the complete, not yet switched in tree at `staging`
-/// (see [`super::switch::staging_dir`]), set the fullscreen resolution to
-/// `resolution` (width, height in pixels) when given and the preset wrote
-/// [`GAME_INI`], and record the preset's digest in the tree's
-/// [`BuildRecord::preset`]. Returns the record as saved and what was written.
+/// (see [`super::switch::staging_dir`]), write this PC's values `pc` into
+/// [`GAME_INI`] when the preset wrote it ([`tune::pc_edits`]), and record the
+/// preset's digest in the tree's [`BuildRecord::preset`]. Returns the record
+/// as saved and what was written.
 ///
 /// On any error the tree's record is removed, so the tree no longer counts as
 /// complete and can never be switched in; the next install builds a new one.
 ///
 /// # Errors
 ///
-/// Every error of [`apply`], [`PresetError::Ini`] when the resolution can't
-/// be written, and [`PresetError::Io`] when the tree's record can't be read
-/// or written.
+/// Every error of [`apply`], [`PresetError::Tune`] when this PC's values
+/// can't be written, and [`PresetError::Io`] when the tree's record can't be
+/// read or written.
 pub fn apply_to_staged(
     staging: &Path,
     archive: &Path,
     sha256: &Sha256Digest,
-    resolution: Option<(u32, u32)>,
+    pc: &PcSettings,
 ) -> Result<(BuildRecord, Applied), PresetError> {
-    let result = apply_to_staged_inner(staging, archive, sha256, resolution);
+    let result = apply_to_staged_inner(staging, archive, sha256, pc);
     if result.is_err() {
         if let Err(e) = fs::remove_file(staging.join(RECORD_FILE)) {
             if e.kind() != io::ErrorKind::NotFound {
@@ -252,7 +243,7 @@ fn apply_to_staged_inner(
     staging: &Path,
     archive: &Path,
     sha256: &Sha256Digest,
-    resolution: Option<(u32, u32)>,
+    pc: &PcSettings,
 ) -> Result<(BuildRecord, Applied), PresetError> {
     let mut record = BuildRecord::load(staging).map_err(io_error("read build record", staging))?;
     let applied = apply(archive, sha256, staging)?;
@@ -266,8 +257,8 @@ fn apply_to_staged_inner(
         .written
         .iter()
         .find(|path| path.eq_ignore_ascii_case(GAME_INI));
-    if let (Some((width, height)), Some(game_ini)) = (resolution, game_ini) {
-        set_fullscreen_resolution(&on_disk(staging, game_ini), width, height)?;
+    if let Some(game_ini) = game_ini {
+        write_pc_settings(&on_disk(staging, game_ini), pc)?;
     }
     record.preset = Some(*sha256);
     record
@@ -276,40 +267,12 @@ fn apply_to_staged_inner(
     Ok((record, applied))
 }
 
-/// Set `FullscreenViewportX` and `FullscreenViewportY` in the ini file at
-/// `ini` to `width` and `height`: in `[WinDrv.WindowsClient]` always, and in
-/// `[SDLDrv.SDLClient]` when the file has that section, so the two keep the
-/// same choice. Only those values change; every other byte of the file stays
-/// as it was. A width or height of 0 changes nothing.
-///
-/// # Errors
-///
-/// [`PresetError::Io`] when the file can't be read or written,
-/// [`PresetError::Ini`] when the edit is refused.
-pub fn set_fullscreen_resolution(ini: &Path, width: u32, height: u32) -> Result<(), PresetError> {
-    if width == 0 || height == 0 {
-        return Ok(());
-    }
-    let mut doc = IniDoc::load(ini).map_err(io_error("read", ini))?;
-    let (width, height) = (width.to_string(), height.to_string());
-    for section in RESOLUTION_SECTIONS {
-        let present = doc
-            .section_names()
-            .any(|name| name.eq_ignore_ascii_case(section));
-        if present || section == RESOLUTION_SECTIONS[0] {
-            for (key, value) in [
-                ("FullscreenViewportX", &width),
-                ("FullscreenViewportY", &height),
-            ] {
-                doc.set(section, key, value)
-                    .map_err(|source| PresetError::Ini {
-                        path: ini.to_path_buf(),
-                        source,
-                    })?;
-            }
-        }
-    }
-    doc.save(ini).map_err(io_error("write", ini))
+/// Write `pc` into the `UnrealTournament.ini` at `ini` (just written from the
+/// preset) through [`tune::apply`].
+fn write_pc_settings(ini: &Path, pc: &PcSettings) -> Result<(), PresetError> {
+    let system = ini.parent().unwrap_or(Path::new("."));
+    tune::apply(system, &tune::pc_edits(pc))?;
+    Ok(())
 }
 
 /// One of the three settings files a player can put back to PG's settings
@@ -348,9 +311,9 @@ impl SettingsFile {
 /// Replace the one settings file `file` in the game tree at `tree` with the
 /// preset's, produced the way a first install writes it: the preset at
 /// `archive` (checked against `sha256` and every rule of [`apply`]) is
-/// unpacked into a scratch folder beside the tree, the fullscreen resolution
-/// is set to `resolution` in [`GAME_INI`], and only `file` is taken from
-/// there.
+/// unpacked into a scratch folder beside the tree, this PC's values `pc` are
+/// written into [`GAME_INI`] ([`tune::pc_edits`]), and only `file` is taken
+/// from there.
 ///
 /// The file in use (found under any spelling) is first copied beside itself
 /// as `<name>.backup-<stamp>.ini`, or `<name>.backup-<stamp>-2.ini` and up
@@ -361,7 +324,7 @@ impl SettingsFile {
 ///
 /// # Errors
 ///
-/// Every error of [`apply`] and [`set_fullscreen_resolution`], and
+/// Every error of [`apply`], [`PresetError::Tune`], and
 /// [`PresetError::Missing`] when the preset has no such file, all before the
 /// tree is touched; [`PresetError::Io`] while writing.
 pub fn reset_file(
@@ -369,7 +332,7 @@ pub fn reset_file(
     sha256: &Sha256Digest,
     tree: &Path,
     file: SettingsFile,
-    resolution: Option<(u32, u32)>,
+    pc: &PcSettings,
     stamp: &str,
 ) -> Result<Option<PathBuf>, PresetError> {
     let scratch_parent = tree.parent().unwrap_or(tree);
@@ -387,8 +350,8 @@ pub fn reset_file(
         return Err(PresetError::Missing { file: relative });
     };
     let source = on_disk(scratch.path(), written);
-    if let (SettingsFile::UnrealTournament, Some((width, height))) = (file, resolution) {
-        set_fullscreen_resolution(&source, width, height)?;
+    if file == SettingsFile::UnrealTournament {
+        write_pc_settings(&source, pc)?;
     }
 
     let system = Folder::open(tree, 0)?;
@@ -963,33 +926,35 @@ mod tests {
         assert_eq!(fs::read_dir(&tree).unwrap().count(), 0);
     }
 
-    #[test]
-    fn resolution_changes_only_the_two_values_in_both_sections() {
-        let (dir, _) = setup();
-        let ini = dir.path().join("UnrealTournament.ini");
-        fs::write(&ini, UT_INI).unwrap();
-        set_fullscreen_resolution(&ini, 2560, 1440).unwrap();
-        let expected = String::from_utf8(UT_INI.to_vec())
-            .unwrap()
-            .replace("X=1920", "X=2560")
-            .replace("Y=1080", "Y=1440");
-        assert_eq!(fs::read_to_string(&ini).unwrap(), expected);
+    /// A PC with a `width` x `height` desktop at 60 Hz.
+    fn pc(width: u32, height: u32) -> PcSettings {
+        PcSettings {
+            display: Some(crate::ut99::pc::Display {
+                width,
+                height,
+                current_hz: 60,
+                max_hz: 60,
+            }),
+        }
     }
 
     #[test]
-    fn resolution_leaves_a_missing_linux_section_out() {
+    fn a_pc_value_the_preset_has_no_section_for_leaves_the_tree_unpublished() {
         let (dir, _) = setup();
-        let ini = dir.path().join("UnrealTournament.ini");
-        fs::write(
-            &ini,
-            b"[WinDrv.WindowsClient]\r\nFullscreenViewportX=1920\r\n",
-        )
-        .unwrap();
-        set_fullscreen_resolution(&ini, 1280, 1024).unwrap();
-        assert_eq!(
-            fs::read_to_string(&ini).unwrap(),
-            "[WinDrv.WindowsClient]\r\nFullscreenViewportX=1280\r\nFullscreenViewportY=1024\r\n"
+        let root = dir.path().join("root");
+        let staging = staged(&root);
+        // A preset whose game ini has no window section to write the
+        // resolution into.
+        let mut entries = standard_entries();
+        entries[0].1 = b"[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n";
+        let (zip, sha) = preset_zip(dir.path(), &entries);
+        let err = apply_to_staged(&staging, &zip, &sha, &pc(2560, 1440)).unwrap_err();
+        assert!(
+            matches!(err, PresetError::Tune(TuneError::MissingSection { .. })),
+            "{err:?}"
         );
+        assert!(!staging.join(RECORD_FILE).exists());
+        assert!(switch(&root).is_err());
     }
 
     /// A complete staged tree in `root` with a record owning one program.
@@ -1017,7 +982,7 @@ mod tests {
         let root = dir.path().join("root");
         let staging = staged(&root);
         let (zip, sha) = preset_zip(dir.path(), &standard_entries());
-        let (record, applied) = apply_to_staged(&staging, &zip, &sha, Some((3440, 1440))).unwrap();
+        let (record, applied) = apply_to_staged(&staging, &zip, &sha, &pc(3440, 1440)).unwrap();
         assert_eq!(record.preset, Some(sha));
         assert_eq!(BuildRecord::load(&staging).unwrap(), record);
         // The preset's files are the player's, not the build's.
@@ -1036,7 +1001,7 @@ mod tests {
         let root = dir.path().join("root");
         let staging = staged(&root);
         let (zip, sha) = preset_zip(dir.path(), &standard_entries());
-        apply_to_staged(&staging, &zip, &sha, None).unwrap();
+        apply_to_staged(&staging, &zip, &sha, &PcSettings::default()).unwrap();
         assert_eq!(
             fs::read(staging.join("System/UnrealTournament.ini")).unwrap(),
             UT_INI
@@ -1059,7 +1024,7 @@ mod tests {
             } else {
                 sha
             };
-            apply_to_staged(&staging, &zip, &sha, None).unwrap_err();
+            apply_to_staged(&staging, &zip, &sha, &PcSettings::default()).unwrap_err();
             assert!(!staging.join(RECORD_FILE).exists());
             assert!(!staging.join("System/User.ini").exists());
             let err = switch(&root).unwrap_err();
@@ -1094,9 +1059,19 @@ mod tests {
             assert_eq!(&fs::read(on_disk(&tree, name)).unwrap(), bytes, "{name}");
         }
 
-        // The resolution changes exactly the four value lines, nothing else.
+        // This PC's values change exactly their value lines, nothing else:
+        // both resolutions and the rate of every offered renderer that has
+        // one (Glide's `RefreshRate=60Hz` and `OutputRate` stay).
         let ini = on_disk(&tree, GAME_INI);
-        set_fullscreen_resolution(&ini, 2560, 1440).unwrap();
+        let pc = PcSettings {
+            display: Some(crate::ut99::pc::Display {
+                width: 2560,
+                height: 1440,
+                current_hz: 60,
+                max_hz: 144,
+            }),
+        };
+        write_pc_settings(&ini, &pc).unwrap();
         let before = String::from_utf8(files[0].1.clone()).unwrap();
         let after = fs::read_to_string(&ini).unwrap();
         let changed: Vec<(&str, &str)> = before
@@ -1104,7 +1079,7 @@ mod tests {
             .zip(after.split("\r\n"))
             .filter(|(b, a)| b != a)
             .collect();
-        assert_eq!(before.len(), after.len());
+        assert_eq!(before.len() + 4 * 2, after.len());
         assert_eq!(
             changed,
             [
@@ -1112,6 +1087,10 @@ mod tests {
                 ("FullscreenViewportY=1080", "FullscreenViewportY=1440"),
                 ("FullscreenViewportX=1920", "FullscreenViewportX=2560"),
                 ("FullscreenViewportY=1080", "FullscreenViewportY=1440"),
+                ("RefreshRate=0", "RefreshRate=144"),
+                ("RefreshRate=0", "RefreshRate=144"),
+                ("RefreshRate=0", "RefreshRate=144"),
+                ("RefreshRate=0", "RefreshRate=144"),
             ]
         );
     }
@@ -1145,7 +1124,7 @@ mod tests {
             &sha,
             &game,
             SettingsFile::User,
-            Some((2560, 1440)),
+            &pc(2560, 1440),
             STAMP,
         )
         .unwrap()
@@ -1179,11 +1158,26 @@ mod tests {
     fn a_second_reset_in_the_same_second_keeps_the_first_backup() {
         let (dir, _) = setup();
         let (game, zip, sha) = installed_game(dir.path());
-        reset_file(&zip, &sha, &game, SettingsFile::InstaGibPlus, None, STAMP).unwrap();
+        reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::InstaGibPlus,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap();
         fs::write(game.join("System/InstaGibPlus.ini"), "changed again").unwrap();
-        let second = reset_file(&zip, &sha, &game, SettingsFile::InstaGibPlus, None, STAMP)
-            .unwrap()
-            .unwrap();
+        let second = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::InstaGibPlus,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             second,
             game.join("System/InstaGibPlus.backup-20261217-153000-2.ini")
@@ -1205,7 +1199,7 @@ mod tests {
             &sha,
             &game,
             SettingsFile::UnrealTournament,
-            Some((3440, 1440)),
+            &pc(3440, 1440),
             STAMP,
         )
         .unwrap();
@@ -1225,13 +1219,21 @@ mod tests {
             &Sha256Digest::from_bytes([1; 32]),
             &game,
             SettingsFile::User,
-            None,
+            &PcSettings::default(),
             STAMP,
         )
         .unwrap_err();
         assert!(matches!(err, PresetError::Digest { .. }), "{err:?}");
         let (bad, bad_sha) = preset_zip(dir.path(), &[("System/Core.dll", b"x")]);
-        let err = reset_file(&bad, &bad_sha, &game, SettingsFile::User, None, STAMP).unwrap_err();
+        let err = reset_file(
+            &bad,
+            &bad_sha,
+            &game,
+            SettingsFile::User,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap_err();
         assert!(matches!(err, PresetError::Refused { .. }), "{err:?}");
         let (lacking, lacking_sha) =
             preset_zip(dir.path(), &[("System/InstaGibPlus.ini", b"[x]\r\n")]);
@@ -1240,7 +1242,7 @@ mod tests {
             &lacking_sha,
             &game,
             SettingsFile::User,
-            None,
+            &PcSettings::default(),
             STAMP,
         )
         .unwrap_err();
@@ -1255,7 +1257,15 @@ mod tests {
         let (dir, _) = setup();
         let (game, zip, sha) = installed_game(dir.path());
         fs::remove_file(game.join("System/User.ini")).unwrap();
-        let backup = reset_file(&zip, &sha, &game, SettingsFile::User, None, STAMP).unwrap();
+        let backup = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap();
         assert_eq!(backup, None);
         assert_eq!(
             fs::read(game.join("System/User.ini")).unwrap(),

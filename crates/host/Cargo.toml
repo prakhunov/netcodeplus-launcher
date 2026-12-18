@@ -14,8 +14,10 @@ workspace = true
 [features]
 # Unreal Tournament (1999) install support. Off by default: it is the only
 # part of this crate that needs the CD image reader, so a build without the
-# UT99 tab does not carry that dependency tree.
-ut99 = ["dep:hadris-iso"]
+# UT99 tab does not carry that dependency tree. On Windows it also turns on
+# `windows-sys`'s `Win32_Graphics_Gdi`, for the one display-mode query
+# (`ut99::pc`, `EnumDisplayDevicesW` + `EnumDisplaySettingsW`).
+ut99 = ["dep:hadris-iso", "windows-sys/Win32_Graphics_Gdi"]
 
 [dependencies]
 ncp-planner = { path = "../planner" }

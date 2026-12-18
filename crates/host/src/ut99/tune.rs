@@ -1,0 +1,724 @@
+//! Settings the launcher writes into the installed game's ini files, all
+//! through one writer ([`apply`]):
+//!
+//! - this PC's values, written right after the preset lands in a first
+//!   install, a Reinstall and a reset of `UnrealTournament.ini`
+//!   ([`pc_edits`], from [`PcSettings::detect`]): the desktop resolution and
+//!   the refresh rate;
+//! - the renderer picked in the tab ([`renderer_edits`]);
+//! - the "3D headphone audio" box ([`hrtf_edit`]).
+//!
+//! The ini files are the source of truth: players edit them by hand, so what
+//! the tab shows is read back from them ([`GameSettings`]), never remembered.
+//!
+//! Every edit goes through [`IniDoc`], so every other byte of the file stays
+//! as it was. A key missing from its section is added to that section. A
+//! missing section is never made up: it is an error, unless the edit says the
+//! section is optional ([`When`]).
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use thiserror::Error;
+
+use super::ini::{IniDoc, IniError};
+use super::pc::{self, Display};
+use super::preset::SettingsFile;
+
+/// `[Engine.Engine]`, which names the renderer.
+const ENGINE: &str = "Engine.Engine";
+
+/// The three keys of [`ENGINE`] that name the renderer: the one the game
+/// starts with, the one it falls back to and uses in a window, and the
+/// engine's own. All three always get the same value.
+const RENDERER_KEYS: [&str; 3] = ["GameRenderDevice", "WindowedRenderDevice", "RenderDevice"];
+
+/// The sound driver's section.
+const AUDIO: &str = "ALAudio.ALAudioSubsystem";
+
+/// The Windows game's window section, which holds the fullscreen resolution.
+const WINDOWS_CLIENT: &str = "WinDrv.WindowsClient";
+
+/// The Linux and macOS game's window section. Written when the file has it,
+/// so the two keep the same resolution.
+const SDL_CLIENT: &str = "SDLDrv.SDLClient";
+
+/// A refresh rate under this is not written: `RefreshRate=0` stays, which
+/// makes the renderer take the desktop's current rate.
+pub const MIN_REFRESH_HZ: u32 = 120;
+
+/// A renderer the tab offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Renderer {
+    /// Its class, the value of the three renderer keys and the name of its
+    /// own settings section.
+    pub id: &'static str,
+    /// What the tab calls it.
+    pub label: &'static str,
+}
+
+/// The renderers the tab offers, in its order. Every one is set up in the
+/// preset for low input lag and the same look; Direct3D 11 is the default.
+pub const RENDERERS: [Renderer; 6] = [
+    Renderer {
+        id: "D3D11Drv.D3D11RenderDevice",
+        label: "Direct3D 11 (default)",
+    },
+    Renderer {
+        id: "VulkanDrv.VulkanRenderDevice",
+        label: "Vulkan",
+    },
+    Renderer {
+        id: "ICBINDx11Drv.ICBINDx11RenderDevice",
+        label: "ICBIND",
+    },
+    Renderer {
+        id: "OpenGLDrv.OpenGLRenderDevice",
+        label: "OpenGL",
+    },
+    Renderer {
+        id: "XOpenGLDrv.XOpenGLRenderDevice",
+        label: "XOpenGL",
+    },
+    Renderer {
+        id: "D3D9Drv.D3D9RenderDevice",
+        label: "Direct3D 9 (not recommended)",
+    },
+];
+
+/// When an [`Edit`] applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    /// Always. A file without the section is an error.
+    Always,
+    /// Only when the file has the section; skipped otherwise.
+    SectionPresent,
+    /// Only when the section already has the key; skipped otherwise.
+    KeyPresent,
+}
+
+/// One value to write. Files, sections and keys are always the launcher's
+/// own constants; only values vary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    /// The file, in the game's `System` folder.
+    pub file: SettingsFile,
+    /// The section.
+    pub section: &'static str,
+    /// When the edit applies.
+    pub when: When,
+    /// The key, set as a single value.
+    pub key: &'static str,
+    /// The value.
+    pub value: String,
+}
+
+/// Why [`apply`] wrote nothing.
+#[derive(Debug, Error)]
+pub enum TuneError {
+    /// The file has no such section, and the edit needs it.
+    #[error("{file} has no [{section}] section")]
+    MissingSection {
+        /// The file's name.
+        file: &'static str,
+        /// The section.
+        section: &'static str,
+    },
+
+    /// [`IniDoc`] refused the value.
+    #[error("could not set {key} in {file}: {source}")]
+    Ini {
+        /// The file's name.
+        file: &'static str,
+        /// The key.
+        key: &'static str,
+        /// Why.
+        #[source]
+        source: IniError,
+    },
+
+    /// The file could not be read or written. The message names the step
+    /// and the file.
+    #[error("{source}")]
+    Io {
+        /// `read` or `write`.
+        action: &'static str,
+        /// The file.
+        path: PathBuf,
+        /// The underlying error.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Apply `edits` to the game's ini files in the folder `system`, each file
+/// read once and written once, and only when something in it changed. Every
+/// file's edits are worked out before any file is written, so an error writes
+/// nothing (a failed write of a second file can still leave the first one
+/// written).
+///
+/// # Errors
+///
+/// [`TuneError::Io`] when a file can't be read or written,
+/// [`TuneError::MissingSection`] and [`TuneError::Ini`] as [`edit_doc`].
+pub fn apply(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
+    let mut files: Vec<SettingsFile> = Vec::new();
+    for edit in edits {
+        if !files.contains(&edit.file) {
+            files.push(edit.file);
+        }
+    }
+    let mut changed = Vec::with_capacity(files.len());
+    for file in files {
+        let path = system.join(file.name());
+        let mut doc = IniDoc::load(&path).map_err(|source| TuneError::Io {
+            action: "read",
+            path: path.clone(),
+            source,
+        })?;
+        let before = doc.clone();
+        edit_doc(&mut doc, edits.iter().filter(|e| e.file == file))?;
+        if doc != before {
+            changed.push((path, doc));
+        }
+    }
+    for (path, doc) in changed {
+        doc.save(&path).map_err(|source| TuneError::Io {
+            action: "write",
+            path: path.clone(),
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+/// Apply `edits` to `doc`, in order, each as [`IniDoc::set`] does.
+///
+/// # Errors
+///
+/// [`TuneError::MissingSection`] for an [`When::Always`] edit whose section
+/// the file lacks, [`TuneError::Ini`] for a value [`IniDoc`] refuses. `doc`
+/// may hold the edits before the failing one.
+pub fn edit_doc<'a>(
+    doc: &mut IniDoc,
+    edits: impl IntoIterator<Item = &'a Edit>,
+) -> Result<(), TuneError> {
+    for edit in edits {
+        let has_section = || {
+            doc.section_names()
+                .any(|name| name.eq_ignore_ascii_case(edit.section))
+        };
+        let applies = match edit.when {
+            When::Always if has_section() => true,
+            When::Always => {
+                return Err(TuneError::MissingSection {
+                    file: edit.file.name(),
+                    section: edit.section,
+                })
+            }
+            When::SectionPresent => has_section(),
+            When::KeyPresent => doc.get(edit.section, edit.key).is_some(),
+        };
+        if applies {
+            doc.set(edit.section, edit.key, &edit.value)
+                .map_err(|source| TuneError::Ini {
+                    file: edit.file.name(),
+                    key: edit.key,
+                    source,
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// The offered renderer `id` names (ASCII case ignored, as the game does).
+#[must_use]
+pub fn renderer(id: &str) -> Option<&'static Renderer> {
+    RENDERERS
+        .iter()
+        .find(|r| r.id.eq_ignore_ascii_case(id.trim_ascii()))
+}
+
+/// The edits that make the game use the renderer `id`; `None` when it is not
+/// one of [`RENDERERS`]. The value written is the list's own, never `id`.
+#[must_use]
+pub fn renderer_edits(id: &str) -> Option<[Edit; 3]> {
+    let renderer = renderer(id)?;
+    Some(RENDERER_KEYS.map(|key| Edit {
+        file: SettingsFile::UnrealTournament,
+        section: ENGINE,
+        when: When::Always,
+        key,
+        value: renderer.id.to_string(),
+    }))
+}
+
+/// The edit for the "3D headphone audio" box: `UseHRTF=Enable` when ticked,
+/// `Disable` when not. Never `Autodetect`, which turns HRTF on whenever
+/// Windows reports headphones, so an unticked box would not mean off.
+#[must_use]
+pub fn hrtf_edit(on: bool) -> Edit {
+    Edit {
+        file: SettingsFile::UnrealTournament,
+        section: AUDIO,
+        when: When::Always,
+        key: "UseHRTF",
+        value: if on { "Enable" } else { "Disable" }.to_string(),
+    }
+}
+
+/// The renderer and HRTF state as the installed `UnrealTournament.ini` has
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameSettings {
+    /// `GameRenderDevice`, `WindowedRenderDevice` and `RenderDevice` of
+    /// `[Engine.Engine]`, in that order, trimmed; `None` for an absent key.
+    pub render_devices: [Option<String>; 3],
+    /// `UseHRTF` of `[ALAudio.ALAudioSubsystem]`, trimmed; `None` when
+    /// absent.
+    pub hrtf: Option<String>,
+}
+
+impl GameSettings {
+    /// Read from a parsed `UnrealTournament.ini`.
+    #[must_use]
+    pub fn read(doc: &IniDoc) -> Self {
+        let value = |section, key| doc.get(section, key).map(|v| v.trim_ascii().to_string());
+        Self {
+            render_devices: RENDERER_KEYS.map(|key| value(ENGINE, key)),
+            hrtf: value(AUDIO, "UseHRTF"),
+        }
+    }
+
+    /// Read the `UnrealTournament.ini` in the folder `system`.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error reading it.
+    pub fn load(system: &Path) -> io::Result<Self> {
+        Ok(Self::read(&IniDoc::load(
+            &system.join(SettingsFile::UnrealTournament.name()),
+        )?))
+    }
+
+    /// The renderer class all three renderer keys name (ASCII case ignored),
+    /// as `GameRenderDevice` spells it. `None` when a key is missing or the
+    /// three disagree: no one key is taken for the renderer, since the game
+    /// starts with one and falls back to, or runs windowed with, another.
+    #[must_use]
+    pub fn renderer(&self) -> Option<&str> {
+        let [first, rest @ ..] = &self.render_devices;
+        let first = first.as_deref()?;
+        rest.iter()
+            .all(|v| v.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(first)))
+            .then_some(first)
+    }
+
+    /// The offered renderer all three renderer keys name ([`Self::renderer`]);
+    /// `None` for any other state, which the tab shows as the player's own.
+    #[must_use]
+    pub fn offered_renderer(&self) -> Option<&'static Renderer> {
+        self.renderer().and_then(renderer)
+    }
+
+    /// The "3D headphone audio" box is ticked: `UseHRTF=Enable`, nothing
+    /// else (`Autodetect` included).
+    #[must_use]
+    pub fn headphone_audio(&self) -> bool {
+        self.hrtf
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("Enable"))
+    }
+}
+
+/// What this PC runs at, for [`pc_edits`]. A `None` keeps the preset's
+/// value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PcSettings {
+    /// The primary display.
+    pub display: Option<Display>,
+}
+
+impl PcSettings {
+    /// Read this PC's values ([`pc::display`]). Never fails: what can't be
+    /// read is `None`.
+    #[must_use]
+    pub fn detect() -> Self {
+        Self {
+            display: pc::display(),
+        }
+    }
+}
+
+/// The `RefreshRate` value for a display whose highest rate at the desktop
+/// resolution is `max_hz`: that rate, or 0 (the desktop's current rate) when
+/// it is under [`MIN_REFRESH_HZ`].
+#[must_use]
+pub fn refresh_rate_value(max_hz: u32) -> u32 {
+    if max_hz < MIN_REFRESH_HZ {
+        0
+    } else {
+        max_hz
+    }
+}
+
+/// The edits that write `pc` into `UnrealTournament.ini`:
+///
+/// - the desktop resolution as the fullscreen resolution of
+///   `[WinDrv.WindowsClient]`, and of `[SDLDrv.SDLClient]` when the file has
+///   it;
+/// - [`refresh_rate_value`] as `RefreshRate` of every offered renderer whose
+///   section already has that key (another renderer's `RefreshRate`, such as
+///   Glide's `60Hz`, is a value of another kind).
+///
+/// What `pc` does not know is left out.
+#[must_use]
+pub fn pc_edits(pc: &PcSettings) -> Vec<Edit> {
+    let edit = |section, when, key, value: String| Edit {
+        file: SettingsFile::UnrealTournament,
+        section,
+        when,
+        key,
+        value,
+    };
+    let mut edits = Vec::new();
+    if let Some(d) = pc.display.filter(|d| d.width > 0 && d.height > 0) {
+        for (section, when) in [
+            (WINDOWS_CLIENT, When::Always),
+            (SDL_CLIENT, When::SectionPresent),
+        ] {
+            edits.push(edit(
+                section,
+                when,
+                "FullscreenViewportX",
+                d.width.to_string(),
+            ));
+            edits.push(edit(
+                section,
+                when,
+                "FullscreenViewportY",
+                d.height.to_string(),
+            ));
+        }
+        let refresh = refresh_rate_value(d.max_hz).to_string();
+        edits.extend(
+            RENDERERS
+                .iter()
+                .map(|r| edit(r.id, When::KeyPresent, "RefreshRate", refresh.clone())),
+        );
+    }
+    edits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// The shape of the preset's `UnrealTournament.ini`: CRLF, comments the
+    /// game keeps (`;Key=Value`) and plain ones, renderer sections with and
+    /// without `RefreshRate`, Glide's `RefreshRate` of another kind, and a
+    /// second `OutputRate` in another sound driver's section.
+    const GAME: &str = "[URL]\r\nPort=7777\r\n\r\n\
+[Engine.Engine]\r\n\
+; The renderer.\r\n\
+;GameRenderDevice=VulkanDrv.VulkanRenderDevice\r\n\
+GameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
+WindowedRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
+RenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
+\r\n\
+[WinDrv.WindowsClient]\r\n\
+FullscreenViewportX=1920\r\n\
+FullscreenViewportY=1080\r\n\
+\r\n\
+[SDLDrv.SDLClient]\r\n\
+FullscreenViewportX=1920\r\n\
+\r\n\
+[ALAudio.ALAudioSubsystem]\r\n\
+UseHRTF=Enable\r\n\
+OutputRate=44100Hz\r\n\
+\r\n\
+[Galaxy.GalaxyAudioSubsystem]\r\n\
+OutputRate=44100Hz\r\n\
+\r\n\
+[GlideDrv.GlideRenderDevice]\r\n\
+RefreshRate=60Hz\r\n\
+\r\n\
+[OpenGLDrv.OpenGLRenderDevice]\r\n\
+RefreshRate=0\r\n\
+\r\n\
+[D3D11Drv.D3D11RenderDevice]\r\n\
+; 0 = the desktop's rate.\r\n\
+RefreshRate=0\r\n\
+\r\n\
+[VulkanDrv.VulkanRenderDevice]\r\n\
+VkExclusiveFullscreen=True\r\n";
+
+    fn system_with(game: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("UnrealTournament.ini"), game).unwrap();
+        dir
+    }
+
+    fn game_ini(dir: &tempfile::TempDir) -> String {
+        fs::read_to_string(dir.path().join("UnrealTournament.ini")).unwrap()
+    }
+
+    fn pc(width: u32, height: u32, max_hz: u32) -> PcSettings {
+        PcSettings {
+            display: Some(Display {
+                width,
+                height,
+                current_hz: 60,
+                max_hz,
+            }),
+        }
+    }
+
+    #[test]
+    fn pc_values_change_only_their_lines() {
+        let dir = system_with(GAME);
+        apply(dir.path(), &pc_edits(&pc(2560, 1440, 165))).unwrap();
+        let expected = GAME
+            .replace("X=1920", "X=2560")
+            .replace("FullscreenViewportY=1080", "FullscreenViewportY=1440")
+            // Added to the SDL section, which lacked it, after its last line.
+            .replace(
+                "[SDLDrv.SDLClient]\r\nFullscreenViewportX=2560\r\n",
+                "[SDLDrv.SDLClient]\r\nFullscreenViewportX=2560\r\nFullscreenViewportY=1440\r\n",
+            )
+            .replace("RefreshRate=0", "RefreshRate=165");
+        assert_eq!(game_ini(&dir), expected);
+        // Glide's rate, both sound drivers' rates and Vulkan (no key) are as
+        // they were.
+        assert!(expected.contains("RefreshRate=60Hz\r\n"));
+        assert_eq!(expected.matches("OutputRate=44100Hz\r\n").count(), 2);
+        assert!(expected.ends_with("VkExclusiveFullscreen=True\r\n"));
+    }
+
+    #[test]
+    fn a_display_under_120_hz_keeps_the_preset() {
+        let dir = system_with(GAME);
+        apply(dir.path(), &pc_edits(&pc(1920, 1080, 75))).unwrap();
+        // Only the missing SDL height is added; everything else matched.
+        assert_eq!(
+            game_ini(&dir),
+            GAME.replace(
+                "[SDLDrv.SDLClient]\r\nFullscreenViewportX=1920\r\n",
+                "[SDLDrv.SDLClient]\r\nFullscreenViewportX=1920\r\nFullscreenViewportY=1080\r\n",
+            )
+        );
+    }
+
+    #[test]
+    fn nothing_known_writes_nothing() {
+        assert!(pc_edits(&PcSettings::default()).is_empty());
+        // Not even a missing file is looked at.
+        apply(Path::new("/nonexistent"), &[]).unwrap();
+    }
+
+    #[test]
+    fn a_missing_section_is_reported_and_nothing_written() {
+        let without_window = GAME.replace("[WinDrv.WindowsClient]", "[Other.Section]");
+        let dir = system_with(&without_window);
+        let err = apply(dir.path(), &pc_edits(&pc(2560, 1440, 240))).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TuneError::MissingSection {
+                    section: "WinDrv.WindowsClient",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(game_ini(&dir), without_window);
+        // An optional section is left out without an error.
+        let without_sdl = GAME.replace("[SDLDrv.SDLClient]", "[Other.Section]");
+        let dir = system_with(&without_sdl);
+        apply(dir.path(), &pc_edits(&pc(1920, 1080, 60))).unwrap();
+        assert_eq!(game_ini(&dir), without_sdl);
+    }
+
+    #[test]
+    fn a_missing_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = apply(dir.path(), &[hrtf_edit(true)]).unwrap_err();
+        assert!(
+            matches!(err, TuneError::Io { action: "read", .. }),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn refresh_rate_rule() {
+        assert_eq!(refresh_rate_value(0), 0);
+        assert_eq!(refresh_rate_value(60), 0);
+        assert_eq!(refresh_rate_value(119), 0);
+        assert_eq!(refresh_rate_value(120), 120);
+        assert_eq!(refresh_rate_value(360), 360);
+    }
+
+    /// `game` with the three renderer keys (all Direct3D 11 in [`GAME`])
+    /// naming `classes`, in key order.
+    fn with_render_devices(game: &str, classes: [&str; 3]) -> String {
+        RENDERER_KEYS
+            .iter()
+            .zip(classes)
+            .fold(game.to_string(), |text, (key, class)| {
+                text.replace(
+                    &format!("\r\n{key}=D3D11Drv.D3D11RenderDevice\r\n"),
+                    &format!("\r\n{key}={class}\r\n"),
+                )
+            })
+    }
+
+    #[test]
+    fn every_renderer_is_written_to_all_three_keys_and_nothing_else() {
+        let read = |dir: &tempfile::TempDir| GameSettings::load(dir.path()).unwrap();
+        for r in &RENDERERS {
+            let dir = system_with(GAME);
+            apply(dir.path(), &renderer_edits(r.id).unwrap()).unwrap();
+            // Byte for byte: only the three value lines differ.
+            assert_eq!(
+                game_ini(&dir),
+                with_render_devices(GAME, [r.id; 3]),
+                "{}",
+                r.id
+            );
+            assert_eq!(read(&dir).offered_renderer(), Some(r));
+        }
+        // The commented-out line is left alone.
+        assert!(GAME.contains(";GameRenderDevice=VulkanDrv.VulkanRenderDevice\r\n"));
+    }
+
+    #[test]
+    fn three_keys_that_disagree_read_as_custom_and_a_switch_sets_all_three() {
+        let mixed = with_render_devices(
+            GAME,
+            [
+                "VulkanDrv.VulkanRenderDevice",
+                "D3D11Drv.D3D11RenderDevice",
+                "D3D11Drv.D3D11RenderDevice",
+            ],
+        );
+        let dir = system_with(&mixed);
+        let s = GameSettings::load(dir.path()).unwrap();
+        assert_eq!(s.renderer(), None);
+        assert_eq!(s.offered_renderer(), None);
+        apply(
+            dir.path(),
+            &renderer_edits("OpenGLDrv.OpenGLRenderDevice").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            game_ini(&dir),
+            with_render_devices(GAME, ["OpenGLDrv.OpenGLRenderDevice"; 3])
+        );
+    }
+
+    #[test]
+    fn a_missing_renderer_key_reads_as_custom_and_a_switch_adds_it() {
+        let without = GAME.replace("\r\nWindowedRenderDevice=D3D11Drv.D3D11RenderDevice", "");
+        let dir = system_with(&without);
+        assert_eq!(GameSettings::load(dir.path()).unwrap().renderer(), None);
+        apply(
+            dir.path(),
+            &renderer_edits("XOpenGLDrv.XOpenGLRenderDevice").unwrap(),
+        )
+        .unwrap();
+        // Added at the end of [Engine.Engine], after its last line.
+        let class = "XOpenGLDrv.XOpenGLRenderDevice";
+        assert_eq!(
+            game_ini(&dir),
+            GAME.replace(
+                "\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
+WindowedRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
+RenderDevice=D3D11Drv.D3D11RenderDevice\r\n",
+                &format!(
+                    "\r\nGameRenderDevice={class}\r\nRenderDevice={class}\r\nWindowedRenderDevice={class}\r\n"
+                ),
+            )
+        );
+        let s = GameSettings::load(dir.path()).unwrap();
+        assert_eq!(s.offered_renderer().map(|r| r.id), Some(class));
+    }
+
+    #[test]
+    fn a_renderer_off_the_list_is_refused() {
+        assert!(renderer_edits("SoftDrv.SoftwareRenderDevice").is_none());
+        assert!(renderer_edits("GlideDrv.GlideRenderDevice").is_none());
+        assert!(renderer_edits("").is_none());
+        assert!(renderer_edits("D3D11Drv.D3D11RenderDevice\r\nX=1").is_none());
+        // Another spelling of a listed one writes the list's spelling.
+        let edits = renderer_edits("opengldrv.openglrenderdevice").unwrap();
+        assert!(edits
+            .iter()
+            .all(|e| e.value == "OpenGLDrv.OpenGLRenderDevice"));
+    }
+
+    #[test]
+    fn hrtf_box_writes_enable_or_disable() {
+        let dir = system_with(GAME);
+        apply(dir.path(), &[hrtf_edit(false)]).unwrap();
+        assert_eq!(
+            game_ini(&dir),
+            GAME.replace("UseHRTF=Enable", "UseHRTF=Disable")
+        );
+        apply(dir.path(), &[hrtf_edit(true)]).unwrap();
+        assert_eq!(game_ini(&dir), GAME);
+    }
+
+    /// A write replaces the file (a new temp file renamed over it), so an
+    /// unchanged inode means it was not written.
+    #[test]
+    #[cfg(unix)]
+    fn an_unchanged_file_is_not_written() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = system_with(GAME);
+        let path = dir.path().join("UnrealTournament.ini");
+        let inode = || fs::metadata(&path).unwrap().ino();
+        let before = inode();
+        apply(
+            dir.path(),
+            &renderer_edits("D3D11Drv.D3D11RenderDevice").unwrap(),
+        )
+        .unwrap();
+        apply(dir.path(), &[hrtf_edit(true)]).unwrap();
+        apply(dir.path(), &pc_edits(&pc(1920, 1080, 60))[..2]).unwrap();
+        assert_eq!(inode(), before);
+        apply(dir.path(), &[hrtf_edit(false)]).unwrap();
+        assert_ne!(inode(), before);
+    }
+
+    #[test]
+    fn settings_are_read_from_the_file() {
+        let read = |text: &str| GameSettings::read(&IniDoc::parse(text.as_bytes()));
+        let s = read(GAME);
+        assert_eq!(s.offered_renderer(), Some(&RENDERERS[0]));
+        assert!(s.headphone_audio());
+
+        // A renderer of the player's own in all three keys, and Autodetect.
+        let soft = "SoftDrv.SoftwareRenderDevice";
+        let s = read(
+            &with_render_devices(GAME, [soft; 3]).replace("UseHRTF=Enable", "UseHRTF=Autodetect"),
+        );
+        assert_eq!(s.renderer(), Some(soft));
+        assert_eq!(s.offered_renderer(), None);
+        assert_eq!(s.hrtf.as_deref(), Some("Autodetect"));
+        assert!(!s.headphone_audio());
+
+        // Another spelling of a listed renderer is that renderer; spaces
+        // around a value don't count.
+        let s = read(
+            "[Engine.Engine]\r\nGameRenderDevice=vulkandrv.vulkanrenderdevice \r\n\
+WindowedRenderDevice=VulkanDrv.VulkanRenderDevice\r\nRenderDevice=VULKANDRV.VULKANRENDERDEVICE\r\n",
+        );
+        assert_eq!(s.offered_renderer(), Some(&RENDERERS[1]));
+        assert_eq!(s.hrtf, None);
+        assert!(!s.headphone_audio());
+        assert_eq!(read(""), GameSettings::default());
+        assert_eq!(read("").renderer(), None);
+    }
+}

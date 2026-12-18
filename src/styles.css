@@ -2450,3 +2450,11 @@ body {
   display: block;
   margin: 0.45rem 0 0;
 }
+
+/* UT99 tab: renderer and 3D headphone audio, with the installed game. */
+.ut99-settings {
+  margin-top: 0.6rem;
+}
+.ut99-settings .controls {
+  margin-top: 0;
+}
