@@ -21,10 +21,13 @@
 //!   installed game's ini files (this PC's values after the preset lands, the
 //!   renderer, the 3D headphone audio box), and reading them back.
 //! - [`pc`]: what this PC's display and playback devices run at.
+//! - [`mouse`]: the mouse values of `User.ini` that decide how far the view
+//!   turns, and the edit that sets the sensitivity.
 
 pub mod ini;
 #[cfg(feature = "ut99")]
 pub mod iso;
+pub mod mouse;
 pub mod pc;
 pub mod preset;
 pub mod record;

@@ -2458,3 +2458,17 @@ body {
 .ut99-settings .controls {
   margin-top: 0;
 }
+
+/* UT99 tab: mouse row (DPI, cm for a full turn, UT4 sensitivity). */
+.ut99-mouse {
+  margin-top: 0.6rem;
+}
+.ut99-mouse .ut99-mouse-row {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  margin-top: 0.4rem;
+}
+.ut99-mouse .ut99-mouse-row input {
+  width: 8rem;
+}

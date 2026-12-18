@@ -85,10 +85,10 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// RAII release for [`ACTIVE`].
-struct InstallSlot;
+pub(super) struct InstallSlot;
 
 impl InstallSlot {
-    fn claim() -> Result<Self, String> {
+    pub(super) fn claim() -> Result<Self, String> {
         if ACTIVE
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -519,7 +519,10 @@ fn build_status(
 /// Change only the UT99 part of the state file at `path`: lock, re-read, apply
 /// `change`, write, with no await in between (see [`STATE_LOCK`]). Writes only
 /// when something changed.
-fn update_ut99(path: &Path, change: impl FnOnce(&mut Ut99State)) -> Result<LauncherState, String> {
+pub(super) fn update_ut99(
+    path: &Path,
+    change: impl FnOnce(&mut Ut99State),
+) -> Result<LauncherState, String> {
     let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let mut state = ncp_host::state::read(path)
         .map_err(|e| e.to_string())?
@@ -532,7 +535,7 @@ fn update_ut99(path: &Path, change: impl FnOnce(&mut Ut99State)) -> Result<Launc
     Ok(state)
 }
 
-fn read_state(path: &Path) -> Result<LauncherState, String> {
+pub(super) fn read_state(path: &Path) -> Result<LauncherState, String> {
     let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     Ok(ncp_host::state::read(path)
         .map_err(|e| e.to_string())?
@@ -556,7 +559,7 @@ fn count_files(dir: &Path) -> u64 {
 
 /// Finish or undo an interrupted switch in `root`, then make the recorded build
 /// match the tree in use. Returns the sentence for the tab.
-fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
+pub(super) fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
     let recovery = recover(root).map_err(|e| e.to_string())?;
     if let Ok(live) = BuildRecord::load(&game_dir(root)) {
         // After a revert the tree that was left sits where a staged one would.
@@ -1305,7 +1308,7 @@ fn claim_for_reset(game_running: impl FnOnce() -> bool) -> Result<InstallSlot, S
 }
 
 /// Whether the game is running, started by the launcher or by hand.
-fn game_running() -> bool {
+pub(super) fn game_running() -> bool {
     crate::commands::is_game_running("UnrealTournament.exe".to_string())
 }
 
@@ -1399,7 +1402,7 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
 
 /// The refusal a renderer or 3D headphone audio change gives while the game
 /// runs.
-const GAME_RUNNING_CHANGE: &str =
+pub(super) const GAME_RUNNING_CHANGE: &str =
     "Close Unreal Tournament first — it saves its settings when it closes and would undo the change.";
 
 /// Write `edits` into the installed game's ini files ([`tune::apply`]). The
