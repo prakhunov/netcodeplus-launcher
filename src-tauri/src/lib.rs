@@ -242,6 +242,8 @@ pub fn run() {
             ut99::content::ut99_content_status,
             #[cfg(feature = "ut99")]
             ut99::content::ut99_content_sync,
+            #[cfg(feature = "ut99")]
+            ut99::content::ut99_content_start,
             commands::detect_installs,
             commands::check_install,
             commands::affinity_presets,

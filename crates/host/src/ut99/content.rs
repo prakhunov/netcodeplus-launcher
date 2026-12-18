@@ -147,9 +147,12 @@ impl ContentFile {
         self.folder_and_name().0.eq_ignore_ascii_case("Maps")
     }
 
-    /// File name of its zip in the cache folder.
+    /// File name of its zip in the cache folder, by the zip's own digest.
+    /// Not by the plain file's: two entries may hold the same bytes under
+    /// two names (DOM-CampgroundsLE14 and DOM-Campgrounds-sDOM-LE14 do), and
+    /// one zip would then overwrite the other's in the cache.
     fn zip_name(&self) -> String {
-        format!("{}.zip", self.sha256)
+        format!("{}.zip", self.download.sha256)
     }
 }
 
@@ -225,6 +228,17 @@ fn check_space(layout: Layout<'_>, dir: &Path, bytes: u64) -> Result<(), Content
     match (layout.free_space)(dir) {
         Some(free) if free < needed => Err(ContentError::NoSpace { needed, free }),
         _ => Ok(()),
+    }
+}
+
+/// Refuse a step that needs `cache_bytes` on the cache's drive and
+/// `game_bytes` on the game's: one figure when they share a drive.
+fn check_budget(layout: Layout<'_>, cache_bytes: u64, game_bytes: u64) -> Result<(), ContentError> {
+    if layout.shared_drive {
+        check_space(layout, layout.game, cache_bytes.saturating_add(game_bytes))
+    } else {
+        check_space(layout, layout.cache, cache_bytes)?;
+        check_space(layout, layout.game, game_bytes)
     }
 }
 
@@ -485,6 +499,44 @@ pub struct Layout<'a> {
     /// Free bytes on the drive of a folder, `None` when unknown (the app
     /// passes `ncp_host::disk::available_space`; the tests a fake).
     pub free_space: &'a dyn Fn(&Path) -> Option<u64>,
+    /// The game and the cache are on the same drive (see [`same_volume`]):
+    /// their needs are then one budget against one free-space figure.
+    pub shared_drive: bool,
+}
+
+/// Whether `a` and `b` (or their nearest existing parents) are on the same
+/// volume. Unknown counts as the same, the safer budget.
+#[must_use]
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    fn existing(p: &Path) -> Option<&Path> {
+        p.ancestors().find(|a| a.exists())
+    }
+    let (Some(a), Some(b)) = (existing(a), existing(b)) else {
+        return true;
+    };
+    volume_of(a).zip(volume_of(b)).is_none_or(|(a, b)| a == b)
+}
+
+#[cfg(unix)]
+fn volume_of(p: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(p).ok().map(|m| m.dev().to_string())
+}
+
+#[cfg(windows)]
+fn volume_of(p: &Path) -> Option<String> {
+    let full = fs::canonicalize(p).ok()?;
+    match full.components().next()? {
+        std::path::Component::Prefix(prefix) => {
+            Some(prefix.as_os_str().to_string_lossy().to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn volume_of(_p: &Path) -> Option<String> {
+    None
 }
 
 /// Where a file the game lacks can come from without a download.
@@ -636,6 +688,8 @@ pub struct Totals {
     pub files_ready: usize,
     /// Files still to download.
     pub files_missing: usize,
+    /// Maps among them.
+    pub maps_missing: usize,
     /// Paths where the game has another file of the same name, left alone.
     pub other: Vec<String>,
     /// Download bytes of the whole index.
@@ -669,7 +723,10 @@ impl Totals {
                     t.files_ready += 1;
                     t.bytes_done += file.download.size_bytes;
                 }
-                Standing::Missing => t.files_missing += 1,
+                Standing::Missing => {
+                    t.files_missing += 1;
+                    t.maps_missing += usize::from(file.is_map());
+                }
             }
         }
         t
@@ -734,11 +791,31 @@ pub struct Downloaded {
     pub fetched: Vec<String>,
     /// Files whose download failed or was refused (another digest), with why.
     pub failed: Vec<(String, String)>,
+    /// Files put into the game during the round (the game was closed).
+    pub placed: Vec<String>,
+    /// Files that failed their checks when placed, with why.
+    pub place_failed: Vec<(String, String)>,
 }
 
+/// Held while files are placed: the app's install slot. Dropped after each
+/// file, so Play and an update never wait on a download.
+pub type PlaceGuard = Box<dyn std::any::Any>;
+
 /// Download the zip of every file the game lacks and that is not here
-/// already, into the cache folder; check each zip's size and digest. A zip
-/// that is not the signed one is deleted. The game folders are only read.
+/// already, into the cache folder, and check each zip's size and digest. A
+/// zip that is not the signed one is deleted.
+///
+/// `gate` is asked before anything goes into the game: it returns a guard
+/// while the game is closed and nothing else changes the game folder, `None`
+/// otherwise. While it opens, what is here is placed first and each
+/// downloaded file is placed (and its zip deleted) right after it is
+/// checked, so the round needs room for one zip and one file at a time.
+/// While it does not, zips pile up in the cache for a later [`place`]; the
+/// round then needs room for every zip still to fetch and every file not yet
+/// placed, less the zips already here when both are on one drive. Free space
+/// is checked before the round and before each file; when short, the round
+/// stops with [`ContentError::NoSpace`] before fetching anything it can't
+/// keep, and finished files and partial downloads stay.
 ///
 /// Also removes from the cache what the index no longer needs: zips and
 /// partial downloads of files not in it, and zips of files the game has.
@@ -746,18 +823,39 @@ pub struct Downloaded {
 /// # Errors
 ///
 /// [`ContentError::Cancelled`] when `cancel` is set (partial downloads are
-/// kept), or a cache folder that can't be used. A single file's failure is
-/// reported in [`Downloaded::failed`] and does not stop the others.
+/// kept), [`ContentError::NoSpace`], or a folder that can't be used. A single
+/// file's failure is reported in [`Downloaded`] and does not stop the others.
 pub fn download(
     index: &ContentIndex,
     layout: Layout<'_>,
     fetch: &mut dyn Fetch,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&Progress),
+    gate: &mut dyn FnMut() -> Option<PlaceGuard>,
 ) -> Result<Downloaded, ContentError> {
     fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
-    let standings = survey(index, layout)?;
+    let mut standings = survey(index, layout)?;
     prune_cache(index, &standings, layout.cache)?;
+    let mut done = Downloaded::default();
+
+    // While the game is closed, what is here goes in first: it frees zips.
+    let mut interleave = false;
+    if let Some(guard) = gate() {
+        interleave = true;
+        remove_stale_temps(index, layout.game)?;
+        for (file, standing) in index.files.iter().zip(standings.iter_mut()) {
+            let Standing::Ready(source) = standing.clone() else {
+                continue;
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ContentError::Cancelled);
+            }
+            check_space(layout, layout.game, file.size_bytes)?;
+            *standing = place_ready(file, &source, layout.game, &mut done)?;
+        }
+        drop(guard);
+    }
+
     let totals = Totals::from_survey(index, &standings);
     let mut progress = Progress {
         files_done: totals.files - totals.files_missing,
@@ -765,34 +863,50 @@ pub fn download(
         bytes_done: totals.bytes_done,
         bytes_total: totals.bytes_total,
     };
+    let pending: Vec<usize> = (0..index.files.len())
+        .filter(|&i| standings[i] == Standing::Missing)
+        .collect();
     // Only what this round still has to fetch and place counts.
-    let missing = || {
-        index
-            .files
-            .iter()
-            .zip(&standings)
-            .filter(|(_, s)| **s == Standing::Missing)
-    };
-    let fetch_left: u64 = missing().map(|(f, _)| remaining(layout.cache, f)).sum();
-    check_space(layout, layout.cache, fetch_left)?;
-    let place_left: u64 = index
-        .files
-        .iter()
-        .zip(&standings)
-        .filter(|(_, s)| matches!(s, Standing::Missing | Standing::Ready(_)))
-        .map(|(f, _)| f.size_bytes)
-        .sum();
-    check_space(layout, layout.game, place_left)?;
-    on_progress(&progress);
-    let mut done = Downloaded::default();
-    for (file, standing) in index.files.iter().zip(&standings) {
-        if *standing != Standing::Missing {
-            continue;
+    if interleave {
+        let peak = |f: &ContentFile| (remaining(layout.cache, f), f.size_bytes);
+        if layout.shared_drive {
+            let most = pending
+                .iter()
+                .map(|&i| {
+                    let (z, p) = peak(&index.files[i]);
+                    z + p
+                })
+                .max()
+                .unwrap_or(0);
+            check_budget(layout, 0, most)?;
+        } else {
+            let zip = pending
+                .iter()
+                .map(|&i| peak(&index.files[i]).0)
+                .max()
+                .unwrap_or(0);
+            let plain = pending
+                .iter()
+                .map(|&i| peak(&index.files[i]).1)
+                .max()
+                .unwrap_or(0);
+            check_budget(layout, zip, plain)?;
         }
+    } else {
+        check_piled(index, layout, &standings, &pending)?;
+    }
+    on_progress(&progress);
+
+    for (k, &i) in pending.iter().enumerate() {
+        let file = &index.files[i];
         if cancel.load(Ordering::Relaxed) {
             return Err(ContentError::Cancelled);
         }
-        check_space(layout, layout.cache, remaining(layout.cache, file))?;
+        if interleave {
+            check_budget(layout, remaining(layout.cache, file), file.size_bytes)?;
+        } else {
+            check_piled(index, layout, &standings, &pending[k..])?;
+        }
         let zip = layout.cache.join(file.zip_name());
         let part = part_path(layout.cache, file);
         let base = progress.bytes_done;
@@ -803,38 +917,124 @@ pub fn download(
             };
             on_progress(&p);
         };
-        match fetch.fetch(
-            &file.download.url,
-            file.download.size_bytes,
-            &part,
-            &mut report,
-        ) {
-            Ok(()) => {}
-            Err(FetchError::Cancelled) => return Err(ContentError::Cancelled),
-            Err(FetchError::Failed(why)) => {
-                // A partial that is not shorter than the zip can't be resumed.
-                if fs::metadata(&part).is_ok_and(|m| m.len() >= file.download.size_bytes) {
-                    fs::remove_file(&part).map_err(io_error("delete", &part))?;
-                }
-                done.failed.push((file.path.clone(), why));
-                continue;
-            }
-        }
-        if sha256_of(&part)? != file.download.sha256 {
-            fs::remove_file(&part).map_err(io_error("delete", &part))?;
-            done.failed.push((
-                file.path.clone(),
-                "the download does not match the signed list".into(),
-            ));
+        if let Err(why) = fetch_checked(fetch, file, &part, &mut report)? {
+            tracing::warn!(file = %file.path, reason = %why, "PG content: download failed");
+            done.failed.push((file.path.clone(), why));
             continue;
         }
         fs::rename(&part, &zip).map_err(io_error("keep download", &zip))?;
         done.fetched.push(file.path.clone());
+        standings[i] = Standing::Ready(Source::Zip(zip.clone()));
+        if interleave {
+            match gate() {
+                Some(guard) => {
+                    standings[i] = place_ready(file, &Source::Zip(zip), layout.game, &mut done)?;
+                    drop(guard);
+                }
+                // The game was started: the rest piles up for later.
+                None => interleave = false,
+            }
+        }
         progress.files_done += 1;
         progress.bytes_done = base + file.download.size_bytes;
         on_progress(&progress);
     }
     Ok(done)
+}
+
+/// The budget while zips pile up: every zip of `pending` still to fetch,
+/// and every file not in the game yet; on one drive less the zips here,
+/// which placing frees.
+fn check_piled(
+    index: &ContentIndex,
+    layout: Layout<'_>,
+    standings: &[Standing],
+    pending: &[usize],
+) -> Result<(), ContentError> {
+    let fetch_left: u64 = pending
+        .iter()
+        .map(|&i| remaining(layout.cache, &index.files[i]))
+        .sum();
+    let mut plain = 0u64;
+    let mut zips_here = 0u64;
+    for (i, (file, standing)) in index.files.iter().zip(standings).enumerate() {
+        match standing {
+            Standing::Ready(source) => {
+                plain += file.size_bytes;
+                if matches!(source, Source::Zip(_)) {
+                    zips_here += file.download.size_bytes;
+                }
+            }
+            Standing::Missing if pending.contains(&i) => plain += file.size_bytes,
+            Standing::Missing | Standing::InGame | Standing::Other => {}
+        }
+    }
+    let game = if layout.shared_drive {
+        plain.saturating_sub(zips_here)
+    } else {
+        plain
+    };
+    check_budget(layout, fetch_left, game)
+}
+
+/// Place one file that is here, delete its zip either way, and record it.
+/// Returns where it stands afterwards.
+fn place_ready(
+    file: &ContentFile,
+    source: &Source,
+    game: &Path,
+    done: &mut Downloaded,
+) -> Result<Standing, ContentError> {
+    let result = place_one(file, source, game)?;
+    if let Source::Zip(zip) = source {
+        fs::remove_file(zip).map_err(io_error("delete", zip))?;
+    }
+    Ok(match result {
+        Ok(()) => {
+            done.placed.push(file.path.clone());
+            Standing::InGame
+        }
+        Err(why) => {
+            tracing::warn!(file = %file.path, reason = %why, "PG content: file refused");
+            done.place_failed.push((file.path.clone(), why));
+            Standing::Missing
+        }
+    })
+}
+
+/// How often one file is tried within a round before it waits for the next.
+const FETCH_ATTEMPTS: usize = 3;
+
+/// Download `file`'s zip into `part` and check its digest, trying up to
+/// [`FETCH_ATTEMPTS`] times. A network failure keeps the partial to resume
+/// from; a zip of another digest (or a partial that can't be resumed) is
+/// deleted first. The inner error is why the last attempt failed.
+fn fetch_checked(
+    fetch: &mut dyn Fetch,
+    file: &ContentFile,
+    part: &Path,
+    report: &mut dyn FnMut(u64),
+) -> Result<Result<(), String>, ContentError> {
+    let mut why = String::new();
+    for attempt in 1..=FETCH_ATTEMPTS {
+        match fetch.fetch(&file.download.url, file.download.size_bytes, part, report) {
+            Ok(()) if sha256_of(part)? == file.download.sha256 => return Ok(Ok(())),
+            Ok(()) => {
+                fs::remove_file(part).map_err(io_error("delete", part))?;
+                why = "the download does not match the signed list".into();
+            }
+            Err(FetchError::Cancelled) => return Err(ContentError::Cancelled),
+            Err(FetchError::Failed(e)) => {
+                // A partial that is not shorter than the zip can't be resumed.
+                if fs::metadata(part).is_ok_and(|m| m.len() >= file.download.size_bytes) {
+                    fs::remove_file(part).map_err(io_error("delete", part))?;
+                }
+                why = e;
+            }
+        }
+        tracing::info!(file = %file.path, attempt, reason = %why, "PG content: download attempt failed");
+    }
+    Ok(Err(why))
 }
 
 fn part_path(cache: &Path, file: &ContentFile) -> PathBuf {
@@ -859,7 +1059,7 @@ fn prune_cache(
         .iter()
         .zip(standings)
         .filter(|(_, s)| matches!(s, Standing::Missing | Standing::Ready(Source::Zip(_))))
-        .map(|(f, _)| f.sha256.to_string())
+        .map(|(f, _)| f.download.sha256.to_string())
         .collect();
     for entry in fs::read_dir(cache).map_err(io_error("read folder", cache))? {
         let entry = entry.map_err(io_error("read folder", cache))?;
@@ -918,13 +1118,29 @@ pub fn place(
 ) -> Result<Placed, ContentError> {
     remove_stale_temps(index, layout.game)?;
     let standings = survey(index, layout)?;
-    let place_left: u64 = index
-        .files
-        .iter()
-        .zip(&standings)
-        .filter(|(_, s)| matches!(s, Standing::Ready(_)))
-        .map(|(f, _)| f.size_bytes)
-        .sum();
+    // Each file placed frees its zip; on one drive only the growth counts,
+    // plus the largest zip that is still there while its file is written.
+    let ready = || {
+        index
+            .files
+            .iter()
+            .zip(&standings)
+            .filter_map(|(f, s)| match s {
+                Standing::Ready(source) => Some((f, source)),
+                _ => None,
+            })
+    };
+    let plain: u64 = ready().map(|(f, _)| f.size_bytes).sum();
+    let place_left = if layout.shared_drive {
+        let zips = || {
+            ready()
+                .filter(|(_, s)| matches!(s, Source::Zip(_)))
+                .map(|(f, _)| f.download.size_bytes)
+        };
+        plain.saturating_sub(zips().sum()) + zips().max().unwrap_or(0)
+    } else {
+        plain
+    };
     check_space(layout, layout.game, place_left)?;
     let mut out = Placed::default();
     for (file, standing) in index.files.iter().zip(&standings) {
@@ -935,20 +1151,10 @@ pub fn place(
             return Err(ContentError::Cancelled);
         }
         check_space(layout, layout.game, file.size_bytes)?;
-        match place_one(file, source, layout.game)? {
-            Ok(()) => {
-                out.placed.push(file.path.clone());
-                if let Source::Zip(zip) = source {
-                    fs::remove_file(zip).map_err(io_error("delete", zip))?;
-                }
-            }
-            Err(why) => {
-                if let Source::Zip(zip) = source {
-                    fs::remove_file(zip).map_err(io_error("delete", zip))?;
-                }
-                out.failed.push((file.path.clone(), why));
-            }
-        }
+        let mut done = Downloaded::default();
+        place_ready(file, source, layout.game, &mut done)?;
+        out.placed.extend(done.placed);
+        out.failed.extend(done.place_failed);
     }
     out.totals = totals(index, layout)?;
     Ok(out)
@@ -1294,11 +1500,35 @@ mod tests {
             previous: old_ref,
             cache: &cache,
             free_space: &plenty,
+            shared_drive: false,
         };
         let never = AtomicBool::new(false);
-        let d = download(index, layout, host, &never, &mut |_| {}).unwrap();
-        let p = place(index, layout, &never).unwrap();
+        // The game is closed: files go in as they arrive.
+        let d = download(index, layout, host, &never, &mut |_| {}, &mut open_gate).unwrap();
+        let mut p = place(index, layout, &never).unwrap();
+        p.placed.splice(0..0, d.placed.iter().cloned());
+        p.failed.splice(0..0, d.place_failed.iter().cloned());
         (d, p)
+    }
+
+    fn open_gate() -> Option<PlaceGuard> {
+        Some(Box::new(()))
+    }
+
+    /// Bytes of every file under `dir`.
+    fn used(dir: &Path) -> u64 {
+        fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .map(|e| e.unwrap().path())
+                .map(|p| {
+                    if p.is_dir() {
+                        used(&p)
+                    } else {
+                        fs::metadata(&p).unwrap().len()
+                    }
+                })
+                .sum()
+        })
     }
 
     /// Every file under `dir`, relative, `/`-separated, sorted.
@@ -1466,6 +1696,7 @@ mod tests {
             previous: None,
             cache: &cache,
             free_space: &plenty,
+            shared_drive: false,
         };
         let never = AtomicBool::new(false);
         // The app runs only `download` while the game runs.
@@ -1475,6 +1706,7 @@ mod tests {
             &mut FakeHost::serving(&[&map]),
             &never,
             &mut |_| {},
+            &mut || None,
         )
         .unwrap();
         assert_eq!(d.fetched.len(), 1);
@@ -1542,7 +1774,7 @@ mod tests {
         assert!(!s.game().join("Maps").exists());
         assert_eq!(
             tree(&s.cache()),
-            vec![format!("{}.zip.part", map.entry.sha256)]
+            vec![format!("{}.zip.part", map.entry.download.sha256)]
         );
 
         let (game, _, cache) = s.layout();
@@ -1552,10 +1784,13 @@ mod tests {
             previous: None,
             cache: &cache,
             free_space: &plenty,
+            shared_drive: false,
         };
         let cancel = AtomicBool::new(true);
         assert!(matches!(
-            download(&index, layout, &mut host, &cancel, &mut |_| {}),
+            download(&index, layout, &mut host, &cancel, &mut |_| {}, &mut || {
+                None
+            }),
             Err(ContentError::Cancelled)
         ));
         assert_eq!(tree(&s.cache()).len(), 1, "the partial download is kept");
@@ -1581,7 +1816,8 @@ mod tests {
         .unwrap();
         fs::create_dir_all(s.cache()).unwrap();
         fs::write(
-            s.cache().join(format!("{}.zip.part", map.entry.sha256)),
+            s.cache()
+                .join(format!("{}.zip.part", map.entry.download.sha256)),
             &map.zip[..10],
         )
         .unwrap();
@@ -1643,10 +1879,12 @@ mod tests {
             previous: None,
             cache: &cache,
             free_space: &tight,
+            shared_drive: false,
         };
         let mut host = FakeHost::serving(&[&map]);
         let never = AtomicBool::new(false);
-        let err = download(&index, layout, &mut host, &never, &mut |_| {}).unwrap_err();
+        let err =
+            download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap_err();
         assert!(matches!(err, ContentError::NoSpace { free, .. } if free == SPACE_RESERVE));
         assert_eq!(
             err.to_string(),
@@ -1660,13 +1898,13 @@ mod tests {
             free_space: &unknown,
             ..layout
         };
-        download(&index, layout, &mut host, &never, &mut |_| {}).unwrap();
+        download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap();
         place(&index, layout, &never).unwrap();
         let layout = Layout {
             free_space: &tight,
             ..layout
         };
-        download(&index, layout, &mut host, &never, &mut |_| {}).unwrap();
+        download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap();
         assert_eq!(
             place(&index, layout, &never).unwrap().totals.files_in_game,
             1
@@ -1687,6 +1925,7 @@ mod tests {
             previous: None,
             cache: &cache,
             free_space: &plenty,
+            shared_drive: false,
         };
         let never = AtomicBool::new(false);
         download(
@@ -1695,6 +1934,7 @@ mod tests {
             &mut FakeHost::serving(&[&a, &b, &c]),
             &never,
             &mut |_| {},
+            &mut || None,
         )
         .unwrap();
         // Room for the round's check and the first file, then the drive fills.
@@ -1729,10 +1969,15 @@ mod tests {
         let map = item("Maps/CTF-Iztac-PG2.unr", 1);
         let index = index_of(&[&map]);
         let mut host = FakeHost::serving(&[&map]);
-        host.drop_after = Some(40);
+        // Each of the round's attempts gets 10 bytes further.
+        host.drop_after = Some(10);
         sync(&s, &index, &mut host);
-        let part = s.cache().join(format!("{}.zip.part", map.entry.sha256));
-        assert_eq!(fs::metadata(&part).unwrap().len(), 40);
+        let part = s
+            .cache()
+            .join(format!("{}.zip.part", map.entry.download.sha256));
+        let kept = 10 * FETCH_ATTEMPTS as u64;
+        assert!(kept < map.entry.download.size_bytes);
+        assert_eq!(fs::metadata(&part).unwrap().len(), kept);
 
         let (game, _, cache) = s.layout();
         let tight = |_: &Path| Some(0);
@@ -1741,16 +1986,17 @@ mod tests {
             previous: None,
             cache: &cache,
             free_space: &tight,
+            shared_drive: false,
         };
         let never = AtomicBool::new(false);
         host.drop_after = None;
         assert!(matches!(
-            download(&index, layout, &mut host, &never, &mut |_| {}),
+            download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None),
             Err(ContentError::NoSpace { .. })
         ));
         assert_eq!(
             fs::metadata(&part).unwrap().len(),
-            40,
+            kept,
             "the partial is kept"
         );
 
@@ -1763,6 +2009,262 @@ mod tests {
             fs::read(s.game().join("Maps/CTF-Iztac-PG2.unr")).unwrap(),
             map.plain
         );
+    }
+
+    #[test]
+    fn two_names_with_the_same_bytes_are_both_placed() {
+        // DOM-CampgroundsLE14 and DOM-Campgrounds-sDOM-LE14 are one file under
+        // two names (same plain digest, same GUID, zips differ by the entry
+        // name). Keyed by the plain digest, the second zip replaced the first
+        // in the cache and one map stayed "still to download" (2026-12-18).
+        let a = item("Maps/DOM-CampgroundsLE14.unr", 7);
+        let mut b = item("Maps/DOM-Campgrounds-sDOM-LE14.unr", 7);
+        b.entry.download.url.push_str("?b");
+        assert_eq!(a.entry.sha256, b.entry.sha256);
+        assert_ne!(a.entry.download.sha256, b.entry.download.sha256);
+        let index = index_of(&[&a, &b]);
+
+        // Game closed: placed as they arrive.
+        let s = Setup::new();
+        let (d, p) = sync(&s, &index, &mut FakeHost::serving(&[&a, &b]));
+        assert!(d.failed.is_empty() && p.failed.is_empty());
+        assert_eq!(p.totals.files_in_game, 2);
+
+        // Game running: both zips wait side by side, then both go in.
+        let s = Setup::new();
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: true,
+        };
+        let never = AtomicBool::new(false);
+        download(
+            &index,
+            layout,
+            &mut FakeHost::serving(&[&a, &b]),
+            &never,
+            &mut |_| {},
+            &mut || None,
+        )
+        .unwrap();
+        assert_eq!(tree(&s.cache()).len(), 2);
+        let p = place(&index, layout, &never).unwrap();
+        assert_eq!(p.placed.len(), 2);
+        assert_eq!(p.totals.files_missing, 0);
+        assert_eq!(
+            fs::read(s.game().join("Maps/DOM-Campgrounds-sDOM-LE14.unr")).unwrap(),
+            b.plain
+        );
+    }
+
+    #[test]
+    fn a_failed_download_is_tried_again_in_the_same_round() {
+        /// Fails the first `fails` requests, then serves.
+        struct Flaky {
+            host: FakeHost,
+            fails: usize,
+        }
+        impl Fetch for Flaky {
+            fn fetch(
+                &mut self,
+                url: &str,
+                size: u64,
+                part: &Path,
+                on: &mut dyn FnMut(u64),
+            ) -> Result<(), FetchError> {
+                if self.fails > 0 {
+                    self.fails -= 1;
+                    return Err(FetchError::Failed("timed out".into()));
+                }
+                self.host.fetch(url, size, part, on)
+            }
+        }
+        let s = Setup::new();
+        let map = item("Maps/DOM-Campgrounds-sDOM-LE14.unr", 1);
+        let index = index_of(&[&map]);
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: true,
+        };
+        let never = AtomicBool::new(false);
+        let mut flaky = Flaky {
+            host: FakeHost::serving(&[&map]),
+            fails: FETCH_ATTEMPTS - 1,
+        };
+        let d = download(
+            &index,
+            layout,
+            &mut flaky,
+            &never,
+            &mut |_| {},
+            &mut open_gate,
+        )
+        .unwrap();
+        assert!(d.failed.is_empty());
+        assert_eq!(d.placed, vec![map.entry.path.clone()]);
+
+        let s = Setup::new();
+        let (game, _, cache) = s.layout();
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: true,
+        };
+        let mut flaky = Flaky {
+            host: FakeHost::serving(&[&map]),
+            fails: FETCH_ATTEMPTS,
+        };
+        let d = download(
+            &index,
+            layout,
+            &mut flaky,
+            &never,
+            &mut |_| {},
+            &mut open_gate,
+        )
+        .unwrap();
+        assert_eq!(
+            d.failed,
+            vec![(map.entry.path.clone(), "timed out".to_string())]
+        );
+    }
+
+    #[test]
+    fn progress_moves_during_a_file() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let index = index_of(&[&map]);
+        let mut host = FakeHost::serving(&[&map]);
+        host.drop_after = Some(10);
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: true,
+        };
+        let never = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        download(
+            &index,
+            layout,
+            &mut host,
+            &never,
+            &mut |p| seen.push(p.bytes_done),
+            &mut open_gate,
+        )
+        .unwrap();
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]));
+        assert!(
+            seen.iter()
+                .any(|&b| b > 0 && b < map.entry.download.size_bytes),
+            "{seen:?}"
+        );
+    }
+
+    /// Game and cache on one drive with room for all zips alone, and for all
+    /// files alone, but not for both at once.
+    fn shared_drive_case() -> (Setup, ContentIndex, Vec<Item>, u64) {
+        let items: Vec<Item> = (0..3)
+            .map(|n| item(&format!("Maps/CTF-{n}.unr"), 40 + n))
+            .collect();
+        let index = index_of(&items.iter().collect::<Vec<_>>());
+        let zips: u64 = items.iter().map(|i| i.entry.download.size_bytes).sum();
+        let plain: u64 = items.iter().map(|i| i.entry.size_bytes).sum();
+        let largest_zip = items
+            .iter()
+            .map(|i| i.entry.download.size_bytes)
+            .max()
+            .unwrap();
+        let room = plain.max(zips) + largest_zip;
+        assert!(room < zips + plain, "the case must not fit both at once");
+        (Setup::new(), index, items, room + SPACE_RESERVE)
+    }
+
+    #[test]
+    fn one_drive_with_the_game_closed_fills_file_by_file() {
+        let (s, index, items, capacity) = shared_drive_case();
+        let (game, _, cache) = s.layout();
+        let root = s.root.clone();
+        let free = move |_: &Path| Some(capacity.saturating_sub(used(&root)));
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &free,
+            shared_drive: true,
+        };
+        let never = AtomicBool::new(false);
+        let refs: Vec<&Item> = items.iter().collect();
+        let d = download(
+            &index,
+            layout,
+            &mut FakeHost::serving(&refs),
+            &never,
+            &mut |_| {},
+            &mut open_gate,
+        )
+        .unwrap();
+        assert_eq!(d.placed.len(), 3);
+        assert!(tree(&s.cache()).is_empty());
+    }
+
+    #[test]
+    fn one_drive_with_the_game_running_stops_before_stranding_zips() {
+        let (s, index, items, capacity) = shared_drive_case();
+        let (game, _, cache) = s.layout();
+        let root = s.root.clone();
+        let free = move |_: &Path| Some(capacity.saturating_sub(used(&root)));
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &free,
+            shared_drive: true,
+        };
+        let never = AtomicBool::new(false);
+        let refs: Vec<&Item> = items.iter().collect();
+        let mut host = FakeHost::serving(&refs);
+        let err =
+            download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap_err();
+        assert!(matches!(err, ContentError::NoSpace { .. }));
+        assert!(err
+            .to_string()
+            .starts_with("Not enough free disk space for PG maps"));
+        assert!(host.requests.borrow().is_empty());
+        assert!(tree(&s.cache()).is_empty());
+        assert!(tree(&s.game()).is_empty());
+        // On two drives the same sizes fit: each drive holds only its part.
+        let apart = |_: &Path| Some(capacity);
+        let layout = Layout {
+            free_space: &apart,
+            shared_drive: false,
+            ..layout
+        };
+        download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap();
+        assert_eq!(tree(&s.cache()).len(), 3);
+    }
+
+    #[test]
+    fn the_volume_of_two_folders_on_one_drive_is_the_same() {
+        let dir = TempDir::new().unwrap();
+        assert!(same_volume(
+            &dir.path().join("game"),
+            &dir.path().join("downloads/content")
+        ));
     }
 
     // ---- header -------------------------------------------------------------
