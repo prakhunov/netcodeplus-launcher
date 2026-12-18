@@ -1828,6 +1828,7 @@ mod tests {
             windows_amd64: Some(artifact(1)),
             windows_x86: None,
             preset,
+            preset_settings: None,
         };
         let manifest: Ut99Manifest = serde_json::from_value(serde_json::json!({
             "schema_version": 1,

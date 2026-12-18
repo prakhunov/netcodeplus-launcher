@@ -31,9 +31,14 @@
 //! - `aimtrainer` (only with the `ut99` feature): whether RT's aim trainer
 //!   is in the game with the bytes the content index names, and how it is
 //!   started.
+//! - `check` (only with the `ut99` feature): which settings PG checks
+//!   (mouse handling, vertical sync) differ in the player's own ini files
+//!   from PG's preset, from the preset's signed settings index.
 
 #[cfg(feature = "ut99")]
 pub mod aimtrainer;
+#[cfg(feature = "ut99")]
+pub mod check;
 
 #[cfg(feature = "ut99")]
 pub mod content;

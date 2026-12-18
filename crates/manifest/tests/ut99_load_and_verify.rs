@@ -68,12 +68,14 @@ fn sample_manifest(now: DateTime<Utc>) -> Ut99Manifest {
             windows_amd64: None,
             windows_x86: Some(artifact("469e-x86.zip", 1)),
             preset: None,
+            preset_settings: None,
         },
         testing: Some(Build {
             tag: "v469f-rc7".to_string(),
             windows_amd64: Some(artifact("469f-amd64.zip", 2)),
             windows_x86: Some(artifact("469f-x86.zip", 3)),
             preset: None,
+            preset_settings: None,
         }),
         vc_redist_amd64: None,
         vc_runtime_files_amd64: None,
@@ -422,6 +424,46 @@ fn preset_over_plain_http_is_rejected() {
 }
 
 #[test]
+fn manifest_with_a_settings_index_carries_it_per_build() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    let index = Artifact {
+        url: "https://launcher.ut.banko.gg/ut99/preset/v469f-rc7/0606060606060606.settings.json"
+            .to_string(),
+        ..artifact("index", 6)
+    };
+    manifest.testing.as_mut().unwrap().preset_settings = Some(index.clone());
+    let loaded = verify(&manifest, now).expect("should verify");
+    assert_eq!(loaded.stable.preset_settings, None);
+    assert_eq!(
+        loaded
+            .build_by_tag("v469f-rc7")
+            .and_then(|b| b.preset_settings.as_ref()),
+        Some(&index)
+    );
+    assert_eq!(loaded.build_by_tag("v469e").unwrap().tag, "v469e");
+    assert_eq!(loaded.build_by_tag("v469f-rc8"), None);
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(json["testing"]["preset_settings"]["url"], index.url.as_str());
+    assert!(json["stable"].get("preset_settings").is_none());
+}
+
+#[test]
+fn settings_index_over_plain_http_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.testing.as_mut().unwrap().preset_settings = Some(Artifact {
+        url: "http://launcher.ut.banko.gg/ut99/preset/v469f-rc7/x.settings.json".to_string(),
+        ..artifact("x", 6)
+    });
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::InsecureUrl { what, .. } if what == "testing.preset_settings"),
+        "got {err:?}"
+    );
+}
+
+#[test]
 fn help_parses_and_its_absence_too() {
     let now = Utc::now();
     let json = serde_json::to_value(sample_manifest(now)).unwrap();
@@ -558,6 +600,7 @@ mod slh_dsa_fixture {
         let manifest = load(MANIFEST).expect("should verify");
         assert_eq!(manifest.stable.tag, "v469e");
         assert_eq!(manifest.stable.preset, None);
+        assert_eq!(manifest.stable.preset_settings, None);
         // ...and before it could name the help or the content index.
         assert_eq!(manifest.help, None);
         assert_eq!(manifest.content, None);
