@@ -40,7 +40,7 @@ function inner(): string {
     ? `<div class="game-install-actions"><button type="button" data-ut99-aim="play"${
         trainer.disabled || trainer.starting ? " disabled" : ""
       }>Aim trainer</button></div>
-      <div class="src">Made by RT. Practise your aim offline.</div>`
+      <div class="src">Made by RT (MIT licence). Practise your aim offline.</div>`
     : "";
   const line = s.line ? `<div class="warn">${escape(s.line)}</div>` : "";
   return button + line + trainer.message;

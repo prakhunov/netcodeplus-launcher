@@ -74,10 +74,12 @@ pub const FOLDERS: [(&str, &str); 5] = [
     ("System", "u"),
 ];
 
-/// Text files a package brings into `System`: its localisation (`.int`) and
-/// its own settings (`.ini`). Allowed only under a name a `System/*.u` entry
-/// of the same group justifies ([`justifies`]); they carry no GUID.
-pub const TEXT_EXTENSIONS: [&str; 2] = ["int", "ini"];
+/// Text files a package brings along, by folder and extension: its
+/// localisation (`System/*.int`), its own settings (`System/*.ini`) and a
+/// notice such as its licence (`Help/*.txt`). Allowed only under a name a
+/// `System/*.u` entry of the same group justifies ([`justifies`]); they
+/// carry no GUID.
+pub const TEXT_FILES: [(&str, &str); 3] = [("System", "int"), ("System", "ini"), ("Help", "txt")];
 
 /// The game's own settings files, never placed whatever an index says: the
 /// `System` `.ini` names of a stock 469f RC7 install after a game start,
@@ -149,7 +151,7 @@ pub struct ContentFile {
     pub path: String,
     /// The package header's GUID, 32 hex digits. Required for a package
     /// (`.unr`, `.utx`, `.uax`, `.umx`, `.u`); absent for a text file
-    /// ([`TEXT_EXTENSIONS`]), which has no header.
+    /// ([`TEXT_FILES`]), which has no header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guid: Option<String>,
     /// SHA-256 of the plain file.
@@ -454,13 +456,19 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
     }
     for text in texts {
         let base = base_name(&text.path);
+        let help = text
+            .path
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .eq_ignore_ascii_case("Help");
         let justified = index.files.iter().any(|u| {
             u.groups.iter().any(|g| text.groups.contains(g))
                 && u.path.to_ascii_lowercase().ends_with(".u")
                 && u.path
                     .get(..7)
                     .is_some_and(|f| f.eq_ignore_ascii_case("System/"))
-                && justifies(base_name(&u.path), base)
+                && justifies(base_name(&u.path), base, help)
         });
         if !justified {
             return Err(refuse(
@@ -479,15 +487,16 @@ fn base_name(path: &str) -> &str {
 }
 
 /// Whether a package of base name `package` brings the text file of base
-/// name `text`: the same name, or it followed by letters (ASCII case
-/// ignored).
-fn justifies(package: &str, text: &str) -> bool {
+/// name `text` (ASCII case ignored): in `System` the same name, or it
+/// followed by letters; in `Help` (`help`) any name that starts with it.
+fn justifies(package: &str, text: &str, help: bool) -> bool {
     text.len() >= package.len()
         && text.is_char_boundary(package.len())
         && text[..package.len()].eq_ignore_ascii_case(package)
-        && text[package.len()..]
-            .bytes()
-            .all(|b| b.is_ascii_alphabetic())
+        && (help
+            || text[package.len()..]
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic()))
 }
 
 /// The file name of `path` and whether it is a package (else a text file),
@@ -497,11 +506,13 @@ fn check_path(path: &str) -> Result<(&str, bool), &'static str> {
     let (Some(folder), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
         return Err("the path must be one folder and a file name");
     };
-    let Some(&(canonical, extension)) =
-        FOLDERS.iter().find(|(f, _)| f.eq_ignore_ascii_case(folder))
-    else {
-        return Err("the folder must be Maps, Textures, Sounds, Music or System");
+    let Some(canonical) = canonical_folder(folder) else {
+        return Err("the folder must be Maps, Textures, Sounds, Music, System or Help");
     };
+    let extension = FOLDERS
+        .iter()
+        .find(|(f, _)| *f == canonical)
+        .map(|&(_, e)| e);
     if name.chars().count() > MAX_NAME_LEN {
         return Err("the file name is too long");
     }
@@ -520,18 +531,30 @@ fn check_path(path: &str) -> Result<(&str, bool), &'static str> {
         return Err("the file name is reserved by Windows");
     }
     match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case(extension) => {
+        Some((stem, ext))
+            if !stem.is_empty() && extension.is_some_and(|e| ext.eq_ignore_ascii_case(e)) =>
+        {
             Ok((name, true))
         }
         Some((stem, ext))
             if !stem.is_empty()
-                && canonical == "System"
-                && TEXT_EXTENSIONS.iter().any(|t| ext.eq_ignore_ascii_case(t)) =>
+                && TEXT_FILES
+                    .iter()
+                    .any(|&(f, e)| f == canonical && ext.eq_ignore_ascii_case(e)) =>
         {
             Ok((name, false))
         }
         _ => Err("the extension does not belong in that folder"),
     }
+}
+
+/// The game folder `folder` names, spelled as the game spells it.
+fn canonical_folder(folder: &str) -> Option<&'static str> {
+    FOLDERS
+        .iter()
+        .chain(&TEXT_FILES)
+        .map(|&(f, _)| f)
+        .find(|f| f.eq_ignore_ascii_case(folder))
 }
 
 // ---- package header --------------------------------------------------------
@@ -1305,10 +1328,7 @@ fn place_one(
     let folder = match find_folder(game, folder_name)? {
         Some(path) => path,
         None => {
-            let canonical = FOLDERS
-                .iter()
-                .find(|(f, _)| f.eq_ignore_ascii_case(folder_name))
-                .map_or(folder_name, |(f, _)| f);
+            let canonical = canonical_folder(folder_name).unwrap_or(folder_name);
             let path = game.join(canonical);
             fs::create_dir(&path).map_err(io_error("create folder", &path))?;
             path
@@ -2529,7 +2549,11 @@ mod tests {
         );
         assert_eq!(
             with_path("Help/X.unr"),
-            "the folder must be Maps, Textures, Sounds, Music or System"
+            "the extension does not belong in that folder"
+        );
+        assert_eq!(
+            with_path("Docs/X.unr"),
+            "the folder must be Maps, Textures, Sounds, Music, System or Help"
         );
         assert_eq!(
             with_path("Maps/.unr"),
@@ -2740,6 +2764,7 @@ mod tests {
             u,
             text("System/AimTrainer.int", b"[Public]\r\n"),
             text("System/AimTrainerMoves.ini", b"[AimTrainer.ATMoves]\r\n"),
+            text("Help/AimTrainer-LICENSE.txt", b"MIT License\n"),
         ]
     }
 
@@ -2846,6 +2871,73 @@ mod tests {
         assert_eq!(
             fs::read(s.game().join("System/AimTrainerMoves.ini")).unwrap(),
             b"theirs"
+        );
+    }
+
+    #[test]
+    fn a_help_text_needs_a_name_starting_with_a_package_of_its_group() {
+        let items = trainer_items();
+        let good = trainer_index(&items);
+        let with = |path: &str, stock: &BTreeSet<String>| {
+            let mut index = good.clone();
+            index.files[3].path = path.into();
+            check_rules(&index, stock)
+        };
+        for ok in [
+            "Help/AimTrainer-LICENSE.txt",
+            "help/aimtrainer.TXT",
+            "Help/AimTrainer Notes 2.txt",
+        ] {
+            assert!(with(ok, &stock()).is_ok(), "{ok}");
+        }
+        let rule = |path: &str, stock: &BTreeSet<String>| match with(path, stock) {
+            Err(ContentError::Refused { rule, .. }) => rule,
+            other => panic!("{path} not refused: {other:?}"),
+        };
+        let no_package = "no package of its group has this base name";
+        assert_eq!(rule("Help/Other-LICENSE.txt", &stock()), no_package);
+        assert_eq!(rule("Help/Aim-LICENSE.txt", &stock()), no_package);
+        let wrong = "the extension does not belong in that folder";
+        assert_eq!(rule("Help/AimTrainer.int", &stock()), wrong);
+        assert_eq!(rule("Help/AimTrainer.htm", &stock()), wrong);
+        assert_eq!(rule("System/AimTrainer-LICENSE.txt", &stock()), wrong);
+        assert_eq!(rule("Maps/AimTrainer-LICENSE.txt", &stock()), wrong);
+        // A stock Help name (the 469f RC7 install has e.g. BonusPackReadme.txt).
+        let mut with_help = stock();
+        with_help.insert("Help/AimTrainerReadme.txt".into());
+        assert_eq!(
+            rule("Help/AimTrainerReadme.txt", &with_help),
+            "the game ships a file of this name"
+        );
+        let mut index = good.clone();
+        index.files[3].guid = Some("0".repeat(32));
+        assert_eq!(rule_of(&index), "a text file has no GUID");
+    }
+
+    #[test]
+    fn a_help_text_goes_into_a_help_folder_made_when_missing_or_found_in_any_case() {
+        let items = trainer_items();
+        let index = trainer_index(&items);
+        let refs: Vec<&Item> = items.iter().collect();
+        let s = Setup::new();
+        assert!(!s.game().join("Help").exists());
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert_eq!(
+            fs::read(s.game().join("Help/AimTrainer-LICENSE.txt")).unwrap(),
+            items[3].plain
+        );
+        let s = Setup::new();
+        fs::create_dir(s.game().join("HELP")).unwrap();
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert!(s.game().join("HELP/AimTrainer-LICENSE.txt").is_file());
+        assert_eq!(
+            tree(&s.game())
+                .iter()
+                .filter(|f| f.ends_with("LICENSE.txt"))
+                .count(),
+            1
         );
     }
 }
