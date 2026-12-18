@@ -119,6 +119,13 @@ pub struct Build {
     /// install then starts with the game's own settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<Artifact>,
+    /// The settings index of [`Self::preset`]: a JSON list of every setting
+    /// the preset sets, with the text PG wrote for it, and which of them the
+    /// launcher compares with the player's own files. Read only, never run;
+    /// the launcher checks it against this digest before reading it. `None`
+    /// when none is published; manifests signed before it existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_settings: Option<Artifact>,
 }
 
 /// One downloadable archive.
@@ -165,6 +172,16 @@ impl Build {
 }
 
 impl Ut99Manifest {
+    /// The build of this manifest (stable or testing) whose tag is `tag`:
+    /// what the manifest says about an installed build.
+    #[must_use]
+    pub fn build_by_tag(&self, tag: &str) -> Option<&Build> {
+        [Some(&self.stable), self.testing.as_ref()]
+            .into_iter()
+            .flatten()
+            .find(|build| build.tag == tag)
+    }
+
     /// Choose the build to install.
     ///
     /// `testing` is the player's testing-channel choice; it selects
@@ -210,8 +227,9 @@ impl Ut99Manifest {
     /// Every error of [`crate::Manifest::load_and_verify`] except
     /// [`Error::UnsafePakFilename`], plus:
     ///
-    /// - [`Error::InsecureUrl`] if any download URL (a settings preset's, the
-    ///   help's and the content index's included) is not `https://`.
+    /// - [`Error::InsecureUrl`] if any download URL (a settings preset's and
+    ///   its settings index's, the help's and the content index's included)
+    ///   is not `https://`.
     /// - [`Error::NoArtifact`] if the base game has no mirror, or a build has
     ///   no archive for any architecture.
     pub fn load_and_verify(
@@ -271,6 +289,9 @@ impl Ut99Manifest {
             }
             if let Some(preset) = &build.preset {
                 require_https(&format!("{name}.preset"), &preset.url)?;
+            }
+            if let Some(index) = &build.preset_settings {
+                require_https(&format!("{name}.preset_settings"), &index.url)?;
             }
         }
         if let Some(redist) = &self.vc_redist_amd64 {
