@@ -24,7 +24,7 @@ tauri-build = { version = "2", features = [] }
 # The UT99 tab is built only with this feature, so a release can be cut without
 # it until it is ready. Off by default; forwards to the host crate's UT99
 # install support.
-ut99 = ["ncp-host/ut99"]
+ut99 = ["ncp-host/ut99", "dep:tracing"]
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -68,6 +68,10 @@ ncp-host = { path = "../crates/host" }
 ncp-net = { path = "../crates/net" }
 ncp-manifest = { path = "../crates/manifest" }
 ncp-planner = { path = "../crates/planner" }
+
+# The UT99 tab's log file (src/ut99/log.rs): a small subscriber of its own
+# over the `tracing` the library crates already use. Only with `ut99`.
+tracing = { workspace = true, optional = true }
 
 # Verifies update-manifest signatures against the compiled-in trust root
 # (src/trust_root.rs). Same version the manifest crate uses, so the PublicKey

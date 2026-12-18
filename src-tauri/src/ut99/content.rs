@@ -584,9 +584,14 @@ impl content::Fetch for NetFetch {
         on_bytes: &mut dyn FnMut(u64),
     ) -> Result<(), FetchError> {
         let on_bytes = RefCell::new(on_bytes);
-        let run = ncp_net::download_resumable(&self.client, url, size, part, &CANCEL, |d, _| {
-            (on_bytes.borrow_mut())(d);
-        });
+        let run = super::log::scope(ncp_net::download_resumable(
+            &self.client,
+            url,
+            size,
+            part,
+            &CANCEL,
+            |d, _| (on_bytes.borrow_mut())(d),
+        ));
         match tauri::async_runtime::block_on(run) {
             Ok(()) => Ok(()),
             Err(ncp_net::NetError::Cancelled) => Err(FetchError::Cancelled),
@@ -718,7 +723,7 @@ where
 /// Fetch the index over the network.
 async fn fetch_index(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::NetError> {
     let client = ncp_net::Client::new()?;
-    ncp_net::fetch_bytes(&client, &url, limit).await
+    super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await
 }
 
 /// One round: index, downloads, then placing if the game is closed.
@@ -765,6 +770,7 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
                 &mut on_progress,
                 &mut gate,
             )
+            .inspect(super::log::content_downloaded)
             .and_then(|_| content::totals(&index, layout))
         })
         .map(|t| (outcome_of(digest, &t), settled_view(&t)))
@@ -791,6 +797,7 @@ async fn run_round(app: AppHandle, tree: Tree) {
         Ok(done) => done,
         Err(stop) => (stop.outcome, stop.view),
     };
+    tracing::info!(outcome = ?outcome, line = %view.line, note = %view.note, "PG content round ended");
     // A round whose tree was replaced meanwhile says nothing: its line would
     // be about the old tree. The new tree has no round yet, so the next
     // tick starts one at once.
@@ -824,7 +831,9 @@ pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot
     if game_running() {
         return;
     }
-    match with_layout(root, |layout| content::place(&index, layout, &CANCEL)) {
+    match with_layout(root, |layout| {
+        content::place(&index, layout, &CANCEL).inspect(super::log::content_placed)
+    }) {
         Ok(placed) => {
             set_last(&tree, outcome_of(digest, &placed.totals));
             set_view(app, &tree, settled_view(&placed.totals));

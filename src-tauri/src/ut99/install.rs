@@ -751,11 +751,18 @@ impl Download {
         let part = self.part();
         let app_dl = app.clone();
         let phase = self.download_phase;
-        ncp_net::download_resumable(client, url, self.size, &part, &CANCEL, move |d, t| {
-            emit(&app_dl, phase, d, t);
-        })
+        tracing::info!(phase, url, bytes = self.size, "download starts");
+        super::log::scope(ncp_net::download_resumable(
+            client,
+            url,
+            self.size,
+            &part,
+            &CANCEL,
+            move |d, t| emit(&app_dl, phase, d, t),
+        ))
         .await
-        .map_err(download_error)?;
+        .map_err(download_error)
+        .inspect_err(|e| tracing::warn!(phase, url, error = %e, "download failed"))?;
 
         let app_v = app.clone();
         let phase = self.verify_phase;
@@ -763,6 +770,11 @@ impl Download {
             .await
             .map_err(|e| e.to_string())?;
         if digest != self.sha256 {
+            tracing::warn!(
+                phase,
+                url,
+                "download does not match the signed manifest, discarded"
+            );
             let _ = std::fs::remove_file(&part);
             return Err(
                 "the download failed verification (its contents don't match the signed manifest) — it was discarded. Try again."
@@ -804,6 +816,11 @@ pub fn ut99_set_options(
         s.testing_channel = testing_channel;
         s.prefer_32bit = prefer_32bit;
     })?;
+    tracing::info!(
+        testing_builds = testing_channel,
+        prefer_32bit,
+        "UT99 options saved"
+    );
     current_status(&path, None)
 }
 
@@ -898,6 +915,14 @@ async fn install(
         .ok_or("the current UT99 release has no build this PC can run")?;
     let tag = selected.build.tag.clone();
     let arch = selected.arch;
+    tracing::info!(
+        kind = if reinstall { "reinstall" } else if first_install { "install" } else { "update or switch" },
+        from = ?state.ut99.installed_build.as_ref().map(|b| (&b.tag, b.arch)),
+        tag = %tag,
+        arch = ?arch,
+        root = %root.display(),
+        "UT99 install starts"
+    );
     let artifact = selected.artifact.clone();
     // The settings preset goes only into a first install and a reinstall. An
     // update, a switch and going back carry the player's own settings over
@@ -1065,6 +1090,7 @@ async fn install(
             s.preset_applied = record.preset;
         }
     })?;
+    tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), "UT99 install done");
     prune_downloads(&root, &downloads, patch_name);
 
     // The game is installed now. The runtime is a step of its own, checked on
@@ -1073,18 +1099,23 @@ async fn install(
     // failing.
     let mut runtime_note = None;
     if !CANCEL.load(Ordering::Relaxed) {
-        match runtime_remedy(&game_dir(&root), arch, system_runtime()) {
+        let remedy = runtime_remedy(&game_dir(&root), arch, system_runtime());
+        tracing::info!(remedy = ?remedy, "VC runtime check after the install");
+        match remedy {
             Remedy::Nothing => {}
             Remedy::Installer => {
                 if let Some(redist) = &manifest.vc_redist_amd64 {
-                    let _ = install_vc_runtime(&app, redist, &downloads, &client).await;
+                    if let Err(e) = install_vc_runtime(&app, redist, &downloads, &client).await {
+                        tracing::warn!(error = %e, "VC runtime install failed; the install stands");
+                    }
                 }
             }
             Remedy::GameFiles => {
                 runtime_note =
                     place_runtime_files(&app, &manifest, &downloads, &client, &game_dir(&root))
                         .await
-                        .err();
+                        .err()
+                        .inspect(|e| tracing::warn!(error = %e, "VC runtime files not placed"));
             }
         }
     }
@@ -1137,12 +1168,15 @@ async fn install_vc_runtime(
     }
     // No total: the installer reports no progress of its own.
     emit(app, "runtime", 0, 0);
+    tracing::info!("VC runtime installer starts");
     let exe = file.path.clone();
     let ran = tauri::async_runtime::spawn_blocking(move || run_vc_installer(&exe)).await;
     // Only needed once; should the runtime go missing again, it is fetched again.
     let _ = std::fs::remove_file(&file.path);
     let code = ran.map_err(|e| format!("the runtime install step failed to run: {e}"))??;
-    vcruntime::outcome(code).map_err(|e| e.to_string())
+    let outcome = vcruntime::outcome(code).map_err(|e| e.to_string());
+    tracing::info!(exit_code = ?code, ok = outcome.is_ok(), "VC runtime installer finished");
+    outcome
 }
 
 /// What the tab says when the runtime's files are needed next to the game and
@@ -1268,6 +1302,7 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     super::content::tree_changed();
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     update_ut99(&path, |s| went_back_to(s, &record))?;
+    tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 went back to the previous build");
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)
@@ -1286,6 +1321,7 @@ pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
         super::content::tree_changed();
     }
     discard_old(&root).map_err(|e| e.to_string())?;
+    tracing::info!("UT99 previous build deleted");
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)
@@ -1357,6 +1393,7 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
         .ut99
         .installed_build
         .ok_or("UT99 isn't installed")?;
+    tracing::info!(file = file.name(), tag = %installed.tag, "settings reset starts");
     let preset = preset_for(&manifest, &installed.tag).ok_or_else(|| {
         format!(
             "PG has no settings on offer for {} right now. Nothing was changed.",
@@ -1406,6 +1443,12 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     let reset = reset
         .map_err(|e| format!("the reset step failed to run: {e}"))?
         .map_err(|e| format!("couldn't reset {}: {e}", file.name()))?;
+    tracing::info!(
+        file = file.name(),
+        backup = ?reset.backup.as_ref().and_then(|p| p.file_name()),
+        kept = reset.kept.len(),
+        "settings reset done"
+    );
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     Ok(Ut99Reset {
@@ -1540,6 +1583,7 @@ pub(super) async fn start_game(
     std::fs::create_dir_all(game.join("Demos")).ok();
     super::content::place_before_play(app, &root, &slot);
     ready(&game)?;
+    tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
     spawn_game(&exe, &work, args)?;
     Ok(())
 }
