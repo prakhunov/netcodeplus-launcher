@@ -36,6 +36,7 @@ pub mod openal_install;
 pub mod pak_install;
 pub mod plugin_install;
 pub mod repair;
+pub mod sens;
 pub mod shadow;
 pub mod shortcut;
 pub mod state;

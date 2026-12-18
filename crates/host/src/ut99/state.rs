@@ -69,6 +69,11 @@ pub struct Ut99State {
     /// own counter.
     #[serde(default)]
     pub highest_manifest_sequence: u64,
+
+    /// The mouse DPI the player last used in the tab's mouse row. `None`
+    /// until they set one; a state file from before the row loads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mouse_dpi: Option<u32>,
 }
 
 impl Ut99State {
@@ -132,5 +137,22 @@ mod tests {
             serde_json::from_str(r#"{"ut99":{"install_path":"D:/Games/PG-UT99","added_later":1}}"#)
                 .unwrap();
         assert_eq!(state.ut99.install_path, Some("D:/Games/PG-UT99".into()));
+    }
+
+    #[test]
+    fn mouse_dpi_is_optional_both_ways() {
+        // A file from before the mouse row loads without a DPI and is
+        // written back without the key.
+        let state: LauncherState =
+            serde_json::from_str(r#"{"ut99":{"testing_channel":true}}"#).unwrap();
+        assert_eq!(state.ut99.mouse_dpi, None);
+        let json = serde_json::to_value(&state).unwrap();
+        assert!(json["ut99"].get("mouse_dpi").is_none());
+
+        let mut state = state;
+        state.ut99.mouse_dpi = Some(1600);
+        let json = serde_json::to_string(&state).unwrap();
+        let back: LauncherState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ut99.mouse_dpi, Some(1600));
     }
 }

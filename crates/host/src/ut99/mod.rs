@@ -23,12 +23,15 @@
 //! - [`pc`]: what this PC's display and playback devices run at.
 //! - `help` (only with the `ut99` feature): checking the downloaded help
 //!   for the tab against the signed manifest.
+//! - [`mouse`]: the mouse values of `User.ini` that decide how far the view
+//!   turns, and the edit that sets the sensitivity.
 
 #[cfg(feature = "ut99")]
 pub mod help;
 pub mod ini;
 #[cfg(feature = "ut99")]
 pub mod iso;
+pub mod mouse;
 pub mod pc;
 pub mod preset;
 pub mod record;

@@ -143,6 +143,7 @@ fn sample_state() -> LauncherState {
             }),
             preset_applied: Some(Sha256Digest::from_bytes([8u8; 32])),
             highest_manifest_sequence: 3,
+            mouse_dpi: Some(1600),
         },
     }
 }

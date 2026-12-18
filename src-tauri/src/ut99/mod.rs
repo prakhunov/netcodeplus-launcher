@@ -37,6 +37,7 @@ use crate::commands::state_path;
 
 pub mod help;
 pub mod install;
+pub mod mouse;
 
 /// The UT99 manifest signing public key (minisign 2 / SLH-DSA, base64).
 pub const PUBLIC_KEY_B64: &str = "U0w2Qw5aQkSEEZukDlu7hgeGTaIx1m9eh5VIaTdFB5h3AaTFgP4yOMOi";
