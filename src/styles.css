@@ -2482,5 +2482,8 @@ body {
   line-height: 1.5;
 }
 .ut99-old-ini strong {
-  color: var(--orange-hi);
+  color: #fbbf24;
+}
+:root[data-theme="light"] .ut99-old-ini strong {
+  color: #b45309;
 }
