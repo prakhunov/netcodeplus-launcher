@@ -188,6 +188,14 @@ impl IniDoc {
         out
     }
 
+    /// Whether the file starts with a byte order mark but its text does not
+    /// decode. Such a file reads as having no sections, and every edit is
+    /// refused with [`IniError::Undecodable`].
+    #[must_use]
+    pub fn is_undecodable(&self) -> bool {
+        self.encoding == Encoding::Broken
+    }
+
     /// Read and parse the file at `path`.
     ///
     /// # Errors
@@ -718,6 +726,7 @@ mod tests {
         round_trips(&bytes);
         let doc = IniDoc::parse(&bytes);
         assert_eq!(doc.get("Engine.Engine", "Name"), Some("Jürgen\u{20AC}"));
+        assert!(!doc.is_undecodable());
     }
 
     #[test]
@@ -749,6 +758,7 @@ mod tests {
         round_trips(bytes);
         let doc = IniDoc::parse(bytes);
         assert_eq!(doc.get("A", "Name"), Some("J\u{FC}rgen"));
+        assert!(!doc.is_undecodable());
         assert_eq!(
             set(bytes, "A", "Name", "Bob"),
             b"[A]\r\nName=Bob\r\nNote=\x85\x80\r\n"
@@ -770,6 +780,7 @@ mod tests {
         for bytes in broken {
             round_trips(bytes);
             let mut doc = IniDoc::parse(bytes);
+            assert!(doc.is_undecodable(), "{bytes:?}");
             assert_eq!(doc.section_names().count(), 0, "{bytes:?}");
             assert_eq!(doc.get("A", "X"), None);
             assert!(doc.get_all("A", "X").is_empty());
