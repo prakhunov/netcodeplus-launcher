@@ -75,6 +75,13 @@ pub struct Ut99Manifest {
     /// manifests signed before it existed have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<Artifact>,
+    /// PG's content index: the maps and server packages the launcher puts
+    /// into the game's normal folders, one entry per file with its digest
+    /// and download. Game-wide, not per build. The launcher checks the index
+    /// against this digest before reading it. `None` when none is published;
+    /// manifests signed before it existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Artifact>,
 }
 
 /// The unpatched game image (the GOTY CD image OldUnreal's own installers use).
@@ -203,8 +210,8 @@ impl Ut99Manifest {
     /// Every error of [`crate::Manifest::load_and_verify`] except
     /// [`Error::UnsafePakFilename`], plus:
     ///
-    /// - [`Error::InsecureUrl`] if any download URL (a settings preset's and
-    ///   the help's included) is not `https://`.
+    /// - [`Error::InsecureUrl`] if any download URL (a settings preset's, the
+    ///   help's and the content index's included) is not `https://`.
     /// - [`Error::NoArtifact`] if the base game has no mirror, or a build has
     ///   no archive for any architecture.
     pub fn load_and_verify(
@@ -274,6 +281,9 @@ impl Ut99Manifest {
         }
         if let Some(help) = &self.help {
             require_https("help", &help.url)?;
+        }
+        if let Some(content) = &self.content {
+            require_https("content", &content.url)?;
         }
         Ok(())
     }

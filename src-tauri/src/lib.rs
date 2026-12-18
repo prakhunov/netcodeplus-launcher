@@ -238,6 +238,10 @@ pub fn run() {
             ut99::install::ut99_open_folder,
             #[cfg(feature = "ut99")]
             ut99::help::ut99_help,
+            #[cfg(feature = "ut99")]
+            ut99::content::ut99_content_status,
+            #[cfg(feature = "ut99")]
+            ut99::content::ut99_content_sync,
             commands::detect_installs,
             commands::check_install,
             commands::affinity_presets,
@@ -367,6 +371,12 @@ pub fn run() {
             updates::launcher_update_status,
             updates::download_and_apply_launcher_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_app, _event| {
+            #[cfg(feature = "ut99")]
+            if let tauri::RunEvent::Exit = _event {
+                ut99::content::cancel();
+            }
+        });
 }

@@ -1,0 +1,2097 @@
+//! PG's maps and server packages in the game's normal folders (`Maps`,
+//! `Textures`, `Sounds`, `Music`, `System`), named by a content index the
+//! signed manifest's `content` entry points at.
+//!
+//! Three parts:
+//!
+//! - [`verify_index`] checks the downloaded index against the manifest's
+//!   digest and then every rule an entry must keep; one broken rule refuses
+//!   the whole index.
+//! - [`download`] fetches the zip of every file the game lacks into the
+//!   launcher's own cache folder, through a [`Fetch`] the caller supplies (the
+//!   app's resumable downloader; a fake in the tests), and checks each zip's
+//!   digest. The game may run meanwhile: nothing in its folders is touched.
+//! - [`place`] puts the files into the game while it is closed (the caller
+//!   makes sure of that). Each file is unpacked into a temporary name in its
+//!   destination folder, checked (plain SHA-256 and the GUID in the package
+//!   header) and moved to its real name with a move that refuses to replace.
+//!   A crash at any point leaves at most a temporary file, which the next run
+//!   removes; never a partial file under a real name.
+//!
+//! Nothing of the player's is ever replaced or deleted. A path that holds the
+//! same bytes counts as done; a path that holds other bytes is left as it is
+//! and listed. Before downloading, a file of the same path and digest in the
+//! previous build kept by an update (`game.old`) is used instead.
+//!
+//! Every group is placed in this phase; the groups are kept on each entry so
+//! a later phase can let the player choose.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chrono::{DateTime, Utc};
+use ncp_manifest::ut99::Artifact;
+use ncp_manifest::Sha256Digest;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tempfile::{NamedTempFile, TempPath};
+use thiserror::Error;
+use zip::CompressionMethod;
+
+use super::preset::{is_device_name, persist_noclobber};
+
+/// Schema version of [`ContentIndex`] this launcher understands.
+pub const INDEX_SCHEMA_VERSION: u32 = 1;
+
+/// The most the launcher downloads for the index, whatever the manifest
+/// says. About 100 entries are 60 KB. The publish script enforces the same.
+pub const MAX_INDEX_BYTES: u64 = 1024 * 1024;
+
+/// The most entries an index may have.
+pub const MAX_FILES: usize = 4_000;
+
+/// The largest file (plain, and its zip) an entry may name. The largest live
+/// file is 47 MB. The publish script enforces the same.
+pub const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The most all plain files of an index may add up to (659 MiB in December
+/// 2026). The downloads add up to less: they are compressed. The publish
+/// script enforces the same.
+pub const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The longest file name an entry may have.
+pub const MAX_NAME_LEN: usize = 64;
+
+/// The folders files may go into, each with the one extension it takes.
+pub const FOLDERS: [(&str, &str); 5] = [
+    ("Maps", "unr"),
+    ("Textures", "utx"),
+    ("Sounds", "uax"),
+    ("Music", "umx"),
+    ("System", "u"),
+];
+
+/// Name prefixes of the anticheat's packages: the servers send them and a
+/// build switch drops them, so they are never placed.
+const ANTICHEAT_PREFIXES: [&str; 3] = ["ace", "iace", "nploader"];
+
+/// Free space kept on each drive on top of what a round needs, as the
+/// install does (0.5 GB).
+pub const SPACE_RESERVE: u64 = 512 * 1024 * 1024;
+
+/// What a temporary file of ours is called after the file's own name.
+const TEMP_MARK: &str = ".tmp-";
+
+/// The content index: every file PG's pools or a join need.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentIndex {
+    /// On-wire schema version, [`INDEX_SCHEMA_VERSION`].
+    pub schema_version: u32,
+    /// When the index was generated. Informational only.
+    pub generated_at: DateTime<Utc>,
+    /// The groups a file can belong to (the server files, one per mode).
+    pub groups: Vec<Group>,
+    /// One entry per file.
+    pub files: Vec<ContentFile>,
+}
+
+/// One group of files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Group {
+    /// Name the entries refer to it by.
+    pub id: String,
+    /// What a player would see.
+    pub label: String,
+    /// Always placed, whatever the player chooses.
+    #[serde(default)]
+    pub always: bool,
+    /// Queues whose map pools it holds. Display only.
+    #[serde(default)]
+    pub queues: Vec<String>,
+    /// Leagues whose map pools it holds. Display only.
+    #[serde(default)]
+    pub leagues: Vec<String>,
+}
+
+/// One file to place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentFile {
+    /// `<Folder>/<File>`, relative to the game folder.
+    pub path: String,
+    /// The package header's GUID, 32 hex digits.
+    pub guid: String,
+    /// SHA-256 of the plain file.
+    pub sha256: Sha256Digest,
+    /// Size of the plain file.
+    pub size_bytes: u64,
+    /// A one-entry zip of the file.
+    pub download: Artifact,
+    /// The groups it belongs to.
+    pub groups: Vec<String>,
+    /// Queues and leagues that use it. Display only.
+    #[serde(default)]
+    pub needed_by: Vec<String>,
+}
+
+impl ContentFile {
+    fn folder_and_name(&self) -> (&str, &str) {
+        self.path.split_once('/').unwrap_or(("", &self.path))
+    }
+
+    /// Whether it is a map.
+    #[must_use]
+    pub fn is_map(&self) -> bool {
+        self.folder_and_name().0.eq_ignore_ascii_case("Maps")
+    }
+
+    /// File name of its zip in the cache folder.
+    fn zip_name(&self) -> String {
+        format!("{}.zip", self.sha256)
+    }
+}
+
+/// Why content can't be read or placed.
+#[derive(Debug, Error)]
+pub enum ContentError {
+    /// The manifest names a larger index than [`MAX_INDEX_BYTES`], or the host
+    /// sent more than the manifest names.
+    #[error("the PG maps list is larger than {max} bytes")]
+    IndexTooLarge {
+        /// The most that was allowed.
+        max: u64,
+    },
+    /// The index download is shorter than the manifest says.
+    #[error("the PG maps list has {actual} bytes, the signed manifest says {expected}")]
+    IndexSizeMismatch {
+        /// The size the manifest names.
+        expected: u64,
+        /// The size that arrived.
+        actual: u64,
+    },
+    /// The index is not the file the manifest signs.
+    #[error("the PG maps list does not match the signed manifest")]
+    IndexDigestMismatch,
+    /// The index is not JSON of the expected shape.
+    #[error("the PG maps list can't be read: {0}")]
+    IndexUnreadable(String),
+    /// An entry breaks a rule; the whole index is refused.
+    #[error("the PG maps list was refused: {what}: {rule}")]
+    Refused {
+        /// The entry (its path) or part of the index.
+        what: String,
+        /// The rule it breaks.
+        rule: &'static str,
+    },
+    /// A drive has too little free space; the round stopped and is tried
+    /// again next time. Finished files and partial downloads are kept.
+    #[error("Not enough free disk space for PG maps: about {} MB needed, {} MB free.", mb(*needed), mb(*free))]
+    NoSpace {
+        /// Bytes needed, the reserve included.
+        needed: u64,
+        /// Bytes free.
+        free: u64,
+    },
+    /// The work was cancelled.
+    #[error("cancelled")]
+    Cancelled,
+    /// A file operation failed.
+    #[error("couldn't {action} {}: {source}", path.display())]
+    Io {
+        /// What was being done.
+        action: &'static str,
+        /// On which path.
+        path: PathBuf,
+        /// The error.
+        source: io::Error,
+    },
+}
+
+/// Bytes as whole MB (2^20), rounded up.
+fn mb(bytes: u64) -> u64 {
+    bytes.div_ceil(1024 * 1024)
+}
+
+/// Refuse when the drive of `dir` has less than `bytes` plus
+/// [`SPACE_RESERVE`] free. A drive whose free space can't be read is not
+/// refused.
+fn check_space(layout: Layout<'_>, dir: &Path, bytes: u64) -> Result<(), ContentError> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let needed = bytes.saturating_add(SPACE_RESERVE);
+    match (layout.free_space)(dir) {
+        Some(free) if free < needed => Err(ContentError::NoSpace { needed, free }),
+        _ => Ok(()),
+    }
+}
+
+fn io_error<'a>(
+    action: &'static str,
+    path: &'a Path,
+) -> impl FnOnce(io::Error) -> ContentError + 'a {
+    move |source| ContentError::Io {
+        action,
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+// ---- the index -------------------------------------------------------------
+
+/// The index entry of the manifest to download and the most bytes to accept
+/// for it, or `None` when the manifest names none.
+///
+/// # Errors
+///
+/// [`ContentError::IndexTooLarge`] for an entry over [`MAX_INDEX_BYTES`].
+pub fn index_download_limit(
+    content: Option<&Artifact>,
+) -> Result<Option<(&Artifact, u64)>, ContentError> {
+    let Some(content) = content else {
+        return Ok(None);
+    };
+    if content.size_bytes > MAX_INDEX_BYTES {
+        return Err(ContentError::IndexTooLarge {
+            max: MAX_INDEX_BYTES,
+        });
+    }
+    Ok(Some((content, content.size_bytes)))
+}
+
+/// Check downloaded index bytes against the manifest's entry, parse them and
+/// check every rule (see [`check_rules`]).
+///
+/// `stock` holds the paths of the installed build (its record's file list);
+/// an entry may not use the file name of any of them.
+///
+/// # Errors
+///
+/// A size or digest mismatch, unreadable JSON, or the first rule broken.
+pub fn verify_index(
+    descriptor: &Artifact,
+    bytes: &[u8],
+    stock: &BTreeSet<String>,
+) -> Result<ContentIndex, ContentError> {
+    let actual = bytes.len() as u64;
+    if actual > descriptor.size_bytes || actual > MAX_INDEX_BYTES {
+        return Err(ContentError::IndexTooLarge {
+            max: descriptor.size_bytes.min(MAX_INDEX_BYTES),
+        });
+    }
+    if actual != descriptor.size_bytes {
+        return Err(ContentError::IndexSizeMismatch {
+            expected: descriptor.size_bytes,
+            actual,
+        });
+    }
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    if &digest != descriptor.sha256.as_bytes() {
+        return Err(ContentError::IndexDigestMismatch);
+    }
+    let index: ContentIndex =
+        serde_json::from_slice(bytes).map_err(|e| ContentError::IndexUnreadable(e.to_string()))?;
+    check_rules(&index, stock)?;
+    Ok(index)
+}
+
+fn refuse(what: impl Into<String>, rule: &'static str) -> ContentError {
+    ContentError::Refused {
+        what: what.into(),
+        rule,
+    }
+}
+
+/// Every rule of the index:
+///
+/// - the schema version is [`INDEX_SCHEMA_VERSION`]; at most [`MAX_FILES`]
+///   entries; group ids are not empty and appear once;
+/// - each path is `<Folder>/<File>`, one folder level, the folder one of
+///   [`FOLDERS`] with its extension (`Maps/*.unr`, `Textures/*.utx`,
+///   `Sounds/*.uax`, `Music/*.umx`, `System/*.u`);
+/// - the file name is valid on Windows: no control character, none of
+///   `<>:"/\|?*`, no leading or trailing dot or space, not a device name, at
+///   most [`MAX_NAME_LEN`] characters (`[`, `]`, `(`, `)` are allowed);
+/// - not the name of a file the game ships (`stock`), and not an anticheat
+///   package (`ACE*`, `IACE*`, `NPLoader*`);
+/// - `guid` is 32 hex digits;
+/// - no path twice (ASCII case ignored);
+/// - each file and its zip at most [`MAX_FILE_BYTES`], all files together at
+///   most [`MAX_TOTAL_BYTES`];
+/// - the download is HTTPS;
+/// - each entry is in at least one group, and only in groups the index has.
+///
+/// # Errors
+///
+/// [`ContentError::Refused`] naming the first entry and rule broken.
+pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(), ContentError> {
+    if index.schema_version != INDEX_SCHEMA_VERSION {
+        return Err(refuse(
+            "schema_version",
+            "this launcher reads version 1 only",
+        ));
+    }
+    if index.files.len() > MAX_FILES {
+        return Err(refuse("files", "the list has too many entries"));
+    }
+    let mut group_ids = HashSet::new();
+    for group in &index.groups {
+        if group.id.is_empty() {
+            return Err(refuse("groups", "a group has no id"));
+        }
+        if !group_ids.insert(group.id.as_str()) {
+            return Err(refuse(group.id.clone(), "the group id appears twice"));
+        }
+    }
+    let stock_names: HashSet<String> = stock
+        .iter()
+        .map(|p| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    for file in &index.files {
+        let what = || file.path.clone();
+        let name = check_path(&file.path).map_err(|rule| refuse(what(), rule))?;
+        let lower = name.to_ascii_lowercase();
+        if stock_names.contains(&lower) {
+            return Err(refuse(what(), "the game ships a file of this name"));
+        }
+        if ANTICHEAT_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+            return Err(refuse(what(), "anticheat packages are never placed"));
+        }
+        if file.guid.len() != 32 || !file.guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(refuse(what(), "the GUID is not 32 hex digits"));
+        }
+        if !seen.insert(file.path.to_ascii_lowercase()) {
+            return Err(refuse(what(), "the path appears twice"));
+        }
+        if file.size_bytes > MAX_FILE_BYTES || file.download.size_bytes > MAX_FILE_BYTES {
+            return Err(refuse(what(), "the file is larger than allowed"));
+        }
+        total = total.saturating_add(file.size_bytes);
+        if total > MAX_TOTAL_BYTES {
+            return Err(refuse(what(), "the files add up to more than allowed"));
+        }
+        if !file.download.url.starts_with("https://") {
+            return Err(refuse(what(), "the download is not HTTPS"));
+        }
+        if file.groups.is_empty() {
+            return Err(refuse(what(), "the file is in no group"));
+        }
+        if file.groups.iter().any(|g| !group_ids.contains(g.as_str())) {
+            return Err(refuse(
+                what(),
+                "the file is in a group the list does not have",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The file name of `path`, or the rule it breaks.
+fn check_path(path: &str) -> Result<&str, &'static str> {
+    let mut parts = path.split('/');
+    let (Some(folder), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("the path must be one folder and a file name");
+    };
+    let Some(&(_, extension)) = FOLDERS.iter().find(|(f, _)| f.eq_ignore_ascii_case(folder)) else {
+        return Err("the folder must be Maps, Textures, Sounds, Music or System");
+    };
+    if name.chars().count() > MAX_NAME_LEN {
+        return Err("the file name is too long");
+    }
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return Err("the file name has characters Windows does not allow");
+    }
+    if name.starts_with(['.', ' ']) || name.ends_with(['.', ' ']) {
+        return Err("the file name starts or ends with a dot or a space");
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    if is_device_name(stem.trim_end()) {
+        return Err("the file name is reserved by Windows");
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.eq_ignore_ascii_case(extension) => Ok(name),
+        _ => Err("the extension does not belong in that folder"),
+    }
+}
+
+// ---- package header --------------------------------------------------------
+
+/// Tag at the start of every Unreal package.
+const PACKAGE_TAG: u32 = 0x9E2A_83C1;
+
+/// The GUID in the header of the package at `path`, as 32 upper-case hex
+/// digits (four little-endian 32-bit words), or `None` when it is not a
+/// package. Packages before version 68 keep it as the last heritage entry.
+///
+/// # Errors
+///
+/// A read failure.
+pub fn package_guid(path: &Path) -> io::Result<Option<String>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut head = [0u8; 44];
+    if len < head.len() as u64 {
+        return Ok(None);
+    }
+    file.read_exact(&mut head)?;
+    let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    if word(0) != PACKAGE_TAG {
+        return Ok(None);
+    }
+    let version = u16::from_le_bytes([head[4], head[5]]);
+    let at = if version >= 68 {
+        36
+    } else {
+        let count = u64::from(word(36));
+        let offset = u64::from(word(40));
+        if count == 0 {
+            return Ok(None);
+        }
+        offset + (count - 1) * 16
+    };
+    if at.saturating_add(16) > len {
+        return Ok(None);
+    }
+    let mut guid = [0u8; 16];
+    file.seek(SeekFrom::Start(at))?;
+    file.read_exact(&mut guid)?;
+    Ok(Some(
+        guid.chunks_exact(4)
+            .map(|c| format!("{:08X}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+            .collect(),
+    ))
+}
+
+// ---- where things are -------------------------------------------------------
+
+/// The folders a sync reads and writes, and how their free space is read.
+#[derive(Clone, Copy)]
+pub struct Layout<'a> {
+    /// The game in use.
+    pub game: &'a Path,
+    /// The previous build kept by an update, to copy files from instead of
+    /// downloading them. Only read.
+    pub previous: Option<&'a Path>,
+    /// The launcher's own folder for downloaded zips.
+    pub cache: &'a Path,
+    /// Free bytes on the drive of a folder, `None` when unknown (the app
+    /// passes `ncp_host::disk::available_space`; the tests a fake).
+    pub free_space: &'a dyn Fn(&Path) -> Option<u64>,
+}
+
+/// Where a file the game lacks can come from without a download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Source {
+    /// Its zip, downloaded and checked earlier.
+    Zip(PathBuf),
+    /// The same file in the previous build.
+    Previous(PathBuf),
+}
+
+/// Where one file stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Standing {
+    /// The game has it, same bytes.
+    InGame,
+    /// The game has another file at the path; it is left alone.
+    Other,
+    /// Not in the game yet, but here without a download.
+    Ready(Source),
+    /// Must be downloaded.
+    Missing,
+}
+
+/// A folder of a tree, read once: its path as spelled on disk and the files
+/// in it by lower-cased name.
+/// A folder as found on disk, with its files by lower-cased name.
+type Found = (PathBuf, HashMap<String, PathBuf>);
+
+#[derive(Default)]
+struct Listing {
+    folders: HashMap<String, Option<Found>>,
+}
+
+impl Listing {
+    /// The folder `folder` of `tree` under any spelling, and its files.
+    fn folder(&mut self, tree: &Path, folder: &str) -> Result<Option<&Found>, ContentError> {
+        let key = folder.to_ascii_lowercase();
+        if !self.folders.contains_key(&key) {
+            let found = find_folder(tree, folder)?;
+            let read = match found {
+                Some(path) => {
+                    let mut files = HashMap::new();
+                    for entry in fs::read_dir(&path).map_err(io_error("read folder", &path))? {
+                        let entry = entry.map_err(io_error("read folder", &path))?;
+                        if let Ok(name) = entry.file_name().into_string() {
+                            files.insert(name.to_ascii_lowercase(), entry.path());
+                        }
+                    }
+                    Some((path, files))
+                }
+                None => None,
+            };
+            self.folders.insert(key.clone(), read);
+        }
+        Ok(self.folders.get(&key).and_then(Option::as_ref))
+    }
+
+    /// The file `path` (`Folder/Name`) of `tree` under any spelling.
+    fn file(&mut self, tree: &Path, path: &str) -> Result<Option<PathBuf>, ContentError> {
+        let (folder, name) = path.split_once('/').unwrap_or(("", path));
+        Ok(self
+            .folder(tree, folder)?
+            .and_then(|(_, files)| files.get(&name.to_ascii_lowercase()).cloned()))
+    }
+}
+
+/// The child folder `name` of `tree` under any spelling of it.
+fn find_folder(tree: &Path, name: &str) -> Result<Option<PathBuf>, ContentError> {
+    let entries = match fs::read_dir(tree) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error("read folder", tree)(e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(io_error("read folder", tree))?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+            && entry.path().is_dir()
+        {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
+fn sha256_of(path: &Path) -> Result<Sha256Digest, ContentError> {
+    let mut file = File::open(path).map_err(io_error("open", path))?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher).map_err(io_error("read", path))?;
+    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
+}
+
+/// Whether the file at `path` is `file` (size, then digest).
+fn holds(path: &Path, file: &ContentFile) -> Result<bool, ContentError> {
+    let len = fs::metadata(path).map_err(io_error("read", path))?.len();
+    Ok(len == file.size_bytes && sha256_of(path)? == file.sha256)
+}
+
+/// Where every file of `index` stands, in index order.
+fn survey(index: &ContentIndex, layout: Layout<'_>) -> Result<Vec<Standing>, ContentError> {
+    let mut game = Listing::default();
+    let mut previous = Listing::default();
+    let mut out = Vec::with_capacity(index.files.len());
+    for file in &index.files {
+        let standing = if let Some(path) = game.file(layout.game, &file.path)? {
+            if holds(&path, file)? {
+                Standing::InGame
+            } else {
+                Standing::Other
+            }
+        } else {
+            let zip = layout.cache.join(file.zip_name());
+            if fs::metadata(&zip).is_ok_and(|m| m.len() == file.download.size_bytes) {
+                Standing::Ready(Source::Zip(zip))
+            } else {
+                match layout.previous {
+                    Some(tree) => match previous.file(tree, &file.path)? {
+                        Some(path) if holds(&path, file)? => {
+                            Standing::Ready(Source::Previous(path))
+                        }
+                        _ => Standing::Missing,
+                    },
+                    None => Standing::Missing,
+                }
+            }
+        };
+        out.push(standing);
+    }
+    Ok(out)
+}
+
+// ---- status ----------------------------------------------------------------
+
+/// Where the content stands, for the tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Totals {
+    /// Files in the index.
+    pub files: usize,
+    /// Maps in the index.
+    pub maps: usize,
+    /// Files the game has (same bytes).
+    pub files_in_game: usize,
+    /// Maps the game has (same bytes).
+    pub maps_in_game: usize,
+    /// Files here and waiting to be placed (the game was running).
+    pub files_ready: usize,
+    /// Files still to download.
+    pub files_missing: usize,
+    /// Paths where the game has another file of the same name, left alone.
+    pub other: Vec<String>,
+    /// Download bytes of the whole index.
+    pub bytes_total: u64,
+    /// Download bytes of the files the game has or that are here.
+    pub bytes_done: u64,
+}
+
+impl Totals {
+    fn from_survey(index: &ContentIndex, standings: &[Standing]) -> Self {
+        let mut t = Self {
+            files: index.files.len(),
+            ..Self::default()
+        };
+        for (file, standing) in index.files.iter().zip(standings) {
+            t.bytes_total += file.download.size_bytes;
+            if file.is_map() {
+                t.maps += 1;
+            }
+            match standing {
+                Standing::InGame => {
+                    t.files_in_game += 1;
+                    t.maps_in_game += usize::from(file.is_map());
+                    t.bytes_done += file.download.size_bytes;
+                }
+                Standing::Other => {
+                    t.other.push(file.path.clone());
+                    t.bytes_done += file.download.size_bytes;
+                }
+                Standing::Ready(_) => {
+                    t.files_ready += 1;
+                    t.bytes_done += file.download.size_bytes;
+                }
+                Standing::Missing => t.files_missing += 1,
+            }
+        }
+        t
+    }
+}
+
+/// Where the content stands, read from disk without changing anything.
+///
+/// # Errors
+///
+/// A folder or file that can't be read.
+pub fn totals(index: &ContentIndex, layout: Layout<'_>) -> Result<Totals, ContentError> {
+    Ok(Totals::from_survey(index, &survey(index, layout)?))
+}
+
+// ---- download --------------------------------------------------------------
+
+/// Why one download failed.
+#[derive(Debug)]
+pub enum FetchError {
+    /// The cancel flag was set; the partial file is kept for next time.
+    Cancelled,
+    /// Anything else; the file is tried again next round.
+    Failed(String),
+}
+
+/// Downloads one file. The app's implementation is the resumable downloader;
+/// the tests' a fake.
+pub trait Fetch {
+    /// Download `url` (exactly `size` bytes) into `part`, resuming what is
+    /// there, calling `on_bytes` with the bytes of `part` so far.
+    ///
+    /// # Errors
+    ///
+    /// [`FetchError`].
+    fn fetch(
+        &mut self,
+        url: &str,
+        size: u64,
+        part: &Path,
+        on_bytes: &mut dyn FnMut(u64),
+    ) -> Result<(), FetchError>;
+}
+
+/// Progress of a download round.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Progress {
+    /// Files the game has or that are here.
+    pub files_done: usize,
+    /// Files in the index.
+    pub files_total: usize,
+    /// Download bytes done (whole files plus the current one so far).
+    pub bytes_done: u64,
+    /// Download bytes of the whole index.
+    pub bytes_total: u64,
+}
+
+/// What a download round did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Downloaded {
+    /// Files downloaded and checked.
+    pub fetched: Vec<String>,
+    /// Files whose download failed or was refused (another digest), with why.
+    pub failed: Vec<(String, String)>,
+}
+
+/// Download the zip of every file the game lacks and that is not here
+/// already, into the cache folder; check each zip's size and digest. A zip
+/// that is not the signed one is deleted. The game folders are only read.
+///
+/// Also removes from the cache what the index no longer needs: zips and
+/// partial downloads of files not in it, and zips of files the game has.
+///
+/// # Errors
+///
+/// [`ContentError::Cancelled`] when `cancel` is set (partial downloads are
+/// kept), or a cache folder that can't be used. A single file's failure is
+/// reported in [`Downloaded::failed`] and does not stop the others.
+pub fn download(
+    index: &ContentIndex,
+    layout: Layout<'_>,
+    fetch: &mut dyn Fetch,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Downloaded, ContentError> {
+    fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
+    let standings = survey(index, layout)?;
+    prune_cache(index, &standings, layout.cache)?;
+    let totals = Totals::from_survey(index, &standings);
+    let mut progress = Progress {
+        files_done: totals.files - totals.files_missing,
+        files_total: totals.files,
+        bytes_done: totals.bytes_done,
+        bytes_total: totals.bytes_total,
+    };
+    // Only what this round still has to fetch and place counts.
+    let missing = || {
+        index
+            .files
+            .iter()
+            .zip(&standings)
+            .filter(|(_, s)| **s == Standing::Missing)
+    };
+    let fetch_left: u64 = missing().map(|(f, _)| remaining(layout.cache, f)).sum();
+    check_space(layout, layout.cache, fetch_left)?;
+    let place_left: u64 = index
+        .files
+        .iter()
+        .zip(&standings)
+        .filter(|(_, s)| matches!(s, Standing::Missing | Standing::Ready(_)))
+        .map(|(f, _)| f.size_bytes)
+        .sum();
+    check_space(layout, layout.game, place_left)?;
+    on_progress(&progress);
+    let mut done = Downloaded::default();
+    for (file, standing) in index.files.iter().zip(&standings) {
+        if *standing != Standing::Missing {
+            continue;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ContentError::Cancelled);
+        }
+        check_space(layout, layout.cache, remaining(layout.cache, file))?;
+        let zip = layout.cache.join(file.zip_name());
+        let part = part_path(layout.cache, file);
+        let base = progress.bytes_done;
+        let mut report = |bytes: u64| {
+            let p = Progress {
+                bytes_done: base + bytes.min(file.download.size_bytes),
+                ..progress.clone()
+            };
+            on_progress(&p);
+        };
+        match fetch.fetch(
+            &file.download.url,
+            file.download.size_bytes,
+            &part,
+            &mut report,
+        ) {
+            Ok(()) => {}
+            Err(FetchError::Cancelled) => return Err(ContentError::Cancelled),
+            Err(FetchError::Failed(why)) => {
+                // A partial that is not shorter than the zip can't be resumed.
+                if fs::metadata(&part).is_ok_and(|m| m.len() >= file.download.size_bytes) {
+                    fs::remove_file(&part).map_err(io_error("delete", &part))?;
+                }
+                done.failed.push((file.path.clone(), why));
+                continue;
+            }
+        }
+        if sha256_of(&part)? != file.download.sha256 {
+            fs::remove_file(&part).map_err(io_error("delete", &part))?;
+            done.failed.push((
+                file.path.clone(),
+                "the download does not match the signed list".into(),
+            ));
+            continue;
+        }
+        fs::rename(&part, &zip).map_err(io_error("keep download", &zip))?;
+        done.fetched.push(file.path.clone());
+        progress.files_done += 1;
+        progress.bytes_done = base + file.download.size_bytes;
+        on_progress(&progress);
+    }
+    Ok(done)
+}
+
+fn part_path(cache: &Path, file: &ContentFile) -> PathBuf {
+    cache.join(format!("{}.part", file.zip_name()))
+}
+
+/// Bytes of `file`'s zip still to download (a partial download counts).
+fn remaining(cache: &Path, file: &ContentFile) -> u64 {
+    let have = fs::metadata(part_path(cache, file)).map_or(0, |m| m.len());
+    file.download.size_bytes.saturating_sub(have)
+}
+
+/// Delete from the cache every zip or partial download no file of `index`
+/// still waits for. Other files in the folder are not ours and stay.
+fn prune_cache(
+    index: &ContentIndex,
+    standings: &[Standing],
+    cache: &Path,
+) -> Result<(), ContentError> {
+    let waiting: HashSet<String> = index
+        .files
+        .iter()
+        .zip(standings)
+        .filter(|(_, s)| matches!(s, Standing::Missing | Standing::Ready(Source::Zip(_))))
+        .map(|(f, _)| f.sha256.to_string())
+        .collect();
+    for entry in fs::read_dir(cache).map_err(io_error("read folder", cache))? {
+        let entry = entry.map_err(io_error("read folder", cache))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(sha) = name
+            .strip_suffix(".zip.part")
+            .or_else(|| name.strip_suffix(".zip"))
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        else {
+            continue;
+        };
+        if !waiting.contains(sha) {
+            fs::remove_file(entry.path()).map_err(io_error("delete", &entry.path()))?;
+        }
+    }
+    Ok(())
+}
+
+// ---- place -----------------------------------------------------------------
+
+/// What a place round did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Placed {
+    /// Files put into the game.
+    pub placed: Vec<String>,
+    /// Files that failed their checks, with why. Their zip is deleted, so
+    /// they are downloaded again next round.
+    pub failed: Vec<(String, String)>,
+    /// Where the content stands afterwards.
+    pub totals: Totals,
+}
+
+/// Put every file that is here (a checked zip in the cache, or the same file
+/// in the previous build) into the game. **The caller makes sure the game is
+/// not running** and that nothing else changes the game folder meanwhile.
+///
+/// Each file goes into a temporary name in its destination folder, is
+/// checked (plain SHA-256, GUID in the package header) and is moved to its
+/// real name with a move that refuses to replace. Its zip is deleted from
+/// the cache once the file is placed, so the cache never doubles what the
+/// maps take on disk. A file there already
+/// (under any letter case) is never replaced. Temporary files a crashed
+/// earlier run left beside an index file are deleted first.
+///
+/// # Errors
+///
+/// [`ContentError::Cancelled`] between files when `cancel` is set, or a game
+/// folder that can't be used. A file that fails its checks is reported in
+/// [`Placed::failed`] and does not stop the others.
+pub fn place(
+    index: &ContentIndex,
+    layout: Layout<'_>,
+    cancel: &AtomicBool,
+) -> Result<Placed, ContentError> {
+    remove_stale_temps(index, layout.game)?;
+    let standings = survey(index, layout)?;
+    let place_left: u64 = index
+        .files
+        .iter()
+        .zip(&standings)
+        .filter(|(_, s)| matches!(s, Standing::Ready(_)))
+        .map(|(f, _)| f.size_bytes)
+        .sum();
+    check_space(layout, layout.game, place_left)?;
+    let mut out = Placed::default();
+    for (file, standing) in index.files.iter().zip(&standings) {
+        let Standing::Ready(source) = standing else {
+            continue;
+        };
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ContentError::Cancelled);
+        }
+        check_space(layout, layout.game, file.size_bytes)?;
+        match place_one(file, source, layout.game)? {
+            Ok(()) => {
+                out.placed.push(file.path.clone());
+                if let Source::Zip(zip) = source {
+                    fs::remove_file(zip).map_err(io_error("delete", zip))?;
+                }
+            }
+            Err(why) => {
+                if let Source::Zip(zip) = source {
+                    fs::remove_file(zip).map_err(io_error("delete", zip))?;
+                }
+                out.failed.push((file.path.clone(), why));
+            }
+        }
+    }
+    out.totals = totals(index, layout)?;
+    Ok(out)
+}
+
+/// Delete `<Name>.tmp-*` files beside index files: what a crashed earlier
+/// run left. Nothing else is touched.
+fn remove_stale_temps(index: &ContentIndex, game: &Path) -> Result<(), ContentError> {
+    let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
+    for file in &index.files {
+        let (folder, name) = file.folder_and_name();
+        by_folder
+            .entry(folder.to_ascii_lowercase())
+            .or_default()
+            .push(format!("{}{TEMP_MARK}", name.to_ascii_lowercase()));
+    }
+    for (folder, prefixes) in by_folder {
+        let Some(path) = find_folder(game, &folder)? else {
+            continue;
+        };
+        for entry in fs::read_dir(&path).map_err(io_error("read folder", &path))? {
+            let entry = entry.map_err(io_error("read folder", &path))?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if prefixes.iter().any(|p| name.starts_with(p)) && entry.path().is_file() {
+                fs::remove_file(entry.path()).map_err(io_error("delete", &entry.path()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Place one file from `source`. The outer error stops the round (the game
+/// folder can't be used); the inner one is this file failing its checks.
+fn place_one(
+    file: &ContentFile,
+    source: &Source,
+    game: &Path,
+) -> Result<Result<(), String>, ContentError> {
+    let (folder_name, name) = file.folder_and_name();
+    let folder = match find_folder(game, folder_name)? {
+        Some(path) => path,
+        None => {
+            let canonical = FOLDERS
+                .iter()
+                .find(|(f, _)| f.eq_ignore_ascii_case(folder_name))
+                .map_or(folder_name, |(f, _)| f);
+            let path = game.join(canonical);
+            fs::create_dir(&path).map_err(io_error("create folder", &path))?;
+            path
+        }
+    };
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!("{name}{TEMP_MARK}"))
+        .suffix("")
+        .tempfile_in(&folder)
+        .map_err(io_error("create temporary file", &folder))?;
+    let written = match source {
+        Source::Zip(zip) => unpack(zip, file, &mut tmp)?,
+        Source::Previous(path) => copy_limited(path, file, &mut tmp)?,
+    };
+    if let Err(why) = written {
+        return Ok(Err(why));
+    }
+    let tmp = finish_temp(tmp)?;
+    if sha256_of(&tmp)? != file.sha256 {
+        return Ok(Err("the file does not match the signed list".into()));
+    }
+    let guid = package_guid(&tmp).map_err(io_error("read", &tmp))?;
+    if !guid.is_some_and(|g| g.eq_ignore_ascii_case(&file.guid)) {
+        return Ok(Err("the package is not the build the list names".into()));
+    }
+    let target = folder.join(name);
+    match persist_noclobber(tmp, &target) {
+        Ok(()) => Ok(Ok(())),
+        // Something got there first (under this spelling): it stays.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Ok(())),
+        Err(e) => Err(io_error("place file", &target)(e)),
+    }
+}
+
+/// Flush the temporary file to disk and close it (Windows refuses to move an
+/// open file).
+fn finish_temp(mut tmp: NamedTempFile) -> Result<TempPath, ContentError> {
+    tmp.flush()
+        .map_err(io_error("write temporary file", tmp.path()))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(io_error("sync temporary file", tmp.path()))?;
+    Ok(tmp.into_temp_path())
+}
+
+/// Copy at most one byte more than the file's size; another length fails.
+fn copy_capped(
+    mut from: impl Read,
+    file: &ContentFile,
+    to: &mut NamedTempFile,
+) -> Result<Result<(), String>, ContentError> {
+    let path = to.path().to_path_buf();
+    let copied = io::copy(&mut (&mut from).take(file.size_bytes.saturating_add(1)), to)
+        .map_err(io_error("write temporary file", &path))?;
+    if copied == file.size_bytes {
+        Ok(Ok(()))
+    } else {
+        Ok(Err(
+            "the file has another size than the signed list says".into()
+        ))
+    }
+}
+
+fn copy_limited(
+    source: &Path,
+    file: &ContentFile,
+    to: &mut NamedTempFile,
+) -> Result<Result<(), String>, ContentError> {
+    let from = File::open(source).map_err(io_error("open", source))?;
+    copy_capped(from, file, to)
+}
+
+/// Check the zip's digest and that it holds one file of the entry's name,
+/// then unpack that file into `to`.
+fn unpack(
+    zip_path: &Path,
+    file: &ContentFile,
+    to: &mut NamedTempFile,
+) -> Result<Result<(), String>, ContentError> {
+    if sha256_of(zip_path)? != file.download.sha256 {
+        return Ok(Err("the download does not match the signed list".into()));
+    }
+    let reader = File::open(zip_path).map_err(io_error("open", zip_path))?;
+    let Ok(mut archive) = zip::ZipArchive::new(reader) else {
+        return Ok(Err("the download is not a zip".into()));
+    };
+    if archive.len() != 1 {
+        return Ok(Err("the zip must hold exactly one file".into()));
+    }
+    let (_, name) = file.folder_and_name();
+    let Ok(entry) = archive.by_index(0) else {
+        return Ok(Err("the zip can't be read".into()));
+    };
+    let entry_name = entry.name().map(|n| n.to_string()).unwrap_or_default();
+    if entry.is_dir() || !entry_name.eq_ignore_ascii_case(name) {
+        return Ok(Err("the zip holds another file".into()));
+    }
+    if !matches!(
+        entry.compression(),
+        CompressionMethod::Deflated | CompressionMethod::Stored
+    ) {
+        return Ok(Err("the zip uses an unsupported compression".into()));
+    }
+    let path = to.path().to_path_buf();
+    let mut entry = entry;
+    let mut limited = (&mut entry).take(file.size_bytes.saturating_add(1));
+    match io::copy(&mut limited, to) {
+        Ok(n) if n == file.size_bytes => Ok(Ok(())),
+        Ok(_) => Ok(Err(
+            "the file has another size than the signed list says".into()
+        )),
+        // A corrupt deflate stream reads as invalid data; a disk error is ours.
+        Err(e)
+            if e.kind() == io::ErrorKind::InvalidData
+                || e.kind() == io::ErrorKind::UnexpectedEof =>
+        {
+            Ok(Err("the zip can't be unpacked".into()))
+        }
+        Err(e) => Err(io_error("write temporary file", &path)(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    // ---- fakes --------------------------------------------------------------
+
+    /// A package of `size` bytes (at least 52) with `guid` in a version-69
+    /// header and `fill` after it.
+    fn package(guid: [u32; 4], size: usize, fill: u8) -> Vec<u8> {
+        let mut b = vec![fill; size.max(52)];
+        b[..4].copy_from_slice(&PACKAGE_TAG.to_le_bytes());
+        b[4..6].copy_from_slice(&69u16.to_le_bytes());
+        b[6..36].fill(0);
+        for (i, w) in guid.iter().enumerate() {
+            b[36 + i * 4..40 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        b
+    }
+
+    fn guid_hex(guid: [u32; 4]) -> String {
+        guid.iter().map(|w| format!("{w:08X}")).collect()
+    }
+
+    fn sha(bytes: &[u8]) -> Sha256Digest {
+        Sha256Digest::from_bytes(Sha256::digest(bytes).into())
+    }
+
+    fn zip_of(name: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated);
+        w.start_file(name, opts).unwrap();
+        w.write_all(bytes).unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    /// One file of a test index with the zip its host serves.
+    struct Item {
+        entry: ContentFile,
+        zip: Vec<u8>,
+        plain: Vec<u8>,
+    }
+
+    fn item(path: &str, n: u32) -> Item {
+        let guid = [n, n + 1, n + 2, n + 3];
+        let plain = package(guid, 300 + n as usize, n as u8);
+        let name = path.split_once('/').unwrap().1;
+        let zip = zip_of(name, &plain);
+        let entry = ContentFile {
+            path: path.to_string(),
+            guid: guid_hex(guid),
+            sha256: sha(&plain),
+            size_bytes: plain.len() as u64,
+            download: Artifact {
+                url: format!("https://launcher.test/ut99/content/files/{n}/{name}.zip"),
+                sha256: sha(&zip),
+                size_bytes: zip.len() as u64,
+            },
+            groups: vec!["ictf".into()],
+            needed_by: vec!["ictf-all".into()],
+        };
+        Item { entry, zip, plain }
+    }
+
+    fn index_of(items: &[&Item]) -> ContentIndex {
+        ContentIndex {
+            schema_version: 1,
+            generated_at: "2026-12-18T09:00:00Z".parse().unwrap(),
+            groups: vec![
+                Group {
+                    id: "server".into(),
+                    label: "Files every PG server sends".into(),
+                    always: true,
+                    queues: vec![],
+                    leagues: vec![],
+                },
+                Group {
+                    id: "ictf".into(),
+                    label: "iCTF".into(),
+                    always: false,
+                    queues: vec!["ictf-all".into()],
+                    leagues: vec![],
+                },
+            ],
+            files: items.iter().map(|i| i.entry.clone()).collect(),
+        }
+    }
+
+    /// The host: serves bytes by URL, counts requests, can be told to write
+    /// part of a file and fail (a dropped connection).
+    #[derive(Default)]
+    struct FakeHost {
+        files: BTreeMap<String, Vec<u8>>,
+        requests: RefCell<Vec<String>>,
+        drop_after: Option<usize>,
+    }
+
+    impl FakeHost {
+        fn serving(items: &[&Item]) -> Self {
+            Self {
+                files: items
+                    .iter()
+                    .map(|i| (i.entry.download.url.clone(), i.zip.clone()))
+                    .collect(),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Fetch for FakeHost {
+        fn fetch(
+            &mut self,
+            url: &str,
+            size: u64,
+            part: &Path,
+            on_bytes: &mut dyn FnMut(u64),
+        ) -> Result<(), FetchError> {
+            self.requests.borrow_mut().push(url.to_string());
+            let body = self
+                .files
+                .get(url)
+                .ok_or(FetchError::Failed("404".into()))?;
+            let have = fs::metadata(part).map_or(0, |m| m.len() as usize);
+            let end = self
+                .drop_after
+                .map_or(body.len(), |n| (have + n).min(body.len()));
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(part)
+                .unwrap();
+            f.write_all(&body[have.min(body.len())..end]).unwrap();
+            on_bytes(end as u64);
+            if end as u64 != size {
+                return Err(FetchError::Failed("connection dropped".into()));
+            }
+            Ok(())
+        }
+    }
+
+    struct Setup {
+        _dir: TempDir,
+        root: PathBuf,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path().to_path_buf();
+            fs::create_dir_all(root.join("game/System")).unwrap();
+            Self { _dir: dir, root }
+        }
+        fn game(&self) -> PathBuf {
+            self.root.join("game")
+        }
+        fn cache(&self) -> PathBuf {
+            self.root.join("downloads/content")
+        }
+        fn layout(&self) -> (PathBuf, PathBuf, PathBuf) {
+            (self.game(), self.root.join("game.old"), self.cache())
+        }
+    }
+
+    fn sync(s: &Setup, index: &ContentIndex, host: &mut FakeHost) -> (Downloaded, Placed) {
+        let (game, old, cache) = s.layout();
+        let old_ref = old.is_dir().then_some(old.as_path());
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: old_ref,
+            cache: &cache,
+            free_space: &plenty,
+        };
+        let never = AtomicBool::new(false);
+        let d = download(index, layout, host, &never, &mut |_| {}).unwrap();
+        let p = place(index, layout, &never).unwrap();
+        (d, p)
+    }
+
+    /// Every file under `dir`, relative, `/`-separated, sorted.
+    fn tree(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries {
+                let e = e.unwrap();
+                let name = e.file_name().into_string().unwrap();
+                if e.path().is_dir() {
+                    out.extend(tree(&e.path()).into_iter().map(|f| format!("{name}/{f}")));
+                } else {
+                    out.push(name);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    // ---- sync ---------------------------------------------------------------
+
+    #[test]
+    fn a_fresh_install_gets_everything_and_a_second_run_downloads_nothing() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let tex = item("Textures/SGTech1.utx", 10);
+        let pkg = item("System/NewCTF_v19.u", 20);
+        let odd = item("Maps/DOM-Curse][-sDOM-LE14.unr", 30);
+        let index = index_of(&[&map, &tex, &pkg, &odd]);
+        let mut host = FakeHost::serving(&[&map, &tex, &pkg, &odd]);
+        let (d, p) = sync(&s, &index, &mut host);
+        assert_eq!(d.fetched.len(), 4);
+        assert_eq!(p.placed.len(), 4);
+        assert!(p.failed.is_empty() && d.failed.is_empty());
+        for i in [&map, &tex, &pkg, &odd] {
+            assert_eq!(fs::read(s.game().join(&i.entry.path)).unwrap(), i.plain);
+        }
+        assert_eq!(p.totals.files_in_game, 4);
+        assert_eq!(p.totals.maps_in_game, 2);
+        assert_eq!(p.totals.maps, 2);
+        // Nothing of ours is left in the cache or the game.
+        assert!(tree(&s.cache()).is_empty(), "{:?}", tree(&s.cache()));
+        assert_eq!(tree(&s.game()).len(), 4);
+
+        host.requests.borrow_mut().clear();
+        let (d, p) = sync(&s, &index, &mut host);
+        assert!(host.requests.borrow().is_empty());
+        assert!(d.fetched.is_empty() && p.placed.is_empty());
+        assert_eq!(p.totals.files_in_game, 4);
+    }
+
+    #[test]
+    fn folders_are_found_under_any_letter_case() {
+        let s = Setup::new();
+        fs::create_dir(s.game().join("maps")).unwrap();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let index = index_of(&[&map]);
+        sync(&s, &index, &mut FakeHost::serving(&[&map]));
+        assert_eq!(tree(&s.game()), vec!["maps/CTF-Iztac-PG2.unr"]);
+    }
+
+    #[test]
+    fn same_bytes_already_there_are_done_and_other_bytes_are_left_alone_and_listed() {
+        let s = Setup::new();
+        let same = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let theirs = item("System/SmartCTF_4G_FM2.u", 2);
+        fs::create_dir(s.game().join("Maps")).unwrap();
+        // Another spelling of the same name, with the same bytes.
+        fs::write(s.game().join("Maps/ctf-iztac-pg2.UNR"), &same.plain).unwrap();
+        fs::write(
+            s.game().join("System/smartctf_4g_fm2.u"),
+            b"the player's own build",
+        )
+        .unwrap();
+        let index = index_of(&[&same, &theirs]);
+        let mut host = FakeHost::serving(&[&same, &theirs]);
+        let (d, p) = sync(&s, &index, &mut host);
+        assert!(host.requests.borrow().is_empty(), "nothing to download");
+        assert!(d.fetched.is_empty() && p.placed.is_empty());
+        assert_eq!(p.totals.files_in_game, 1);
+        assert_eq!(p.totals.other, vec!["System/SmartCTF_4G_FM2.u".to_string()]);
+        assert_eq!(
+            fs::read(s.game().join("System/smartctf_4g_fm2.u")).unwrap(),
+            b"the player's own build"
+        );
+        assert_eq!(
+            tree(&s.game()),
+            vec!["Maps/ctf-iztac-pg2.UNR", "System/smartctf_4g_fm2.u"]
+        );
+    }
+
+    /// A file whose download or contents fail a check is refused: nothing is
+    /// placed, nothing of it is left behind.
+    fn refused(mutate: impl FnOnce(&mut Item)) -> (Setup, Downloaded, Placed) {
+        let s = Setup::new();
+        let mut bad = item("Maps/CTF-Bad.unr", 5);
+        mutate(&mut bad);
+        let good = item("Maps/CTF-Good.unr", 6);
+        let index = index_of(&[&bad, &good]);
+        let (d, p) = sync(&s, &index, &mut FakeHost::serving(&[&bad, &good]));
+        assert_eq!(tree(&s.game()), vec!["Maps/CTF-Good.unr"]);
+        assert!(tree(&s.cache()).is_empty(), "{:?}", tree(&s.cache()));
+        (s, d, p)
+    }
+
+    #[test]
+    fn a_zip_of_another_digest_is_refused() {
+        let (_, d, p) = refused(|i| i.zip.push(0));
+        // One byte longer than signed: the fake host fails the size.
+        assert_eq!(d.failed.len(), 1);
+        assert_eq!(p.placed, vec!["Maps/CTF-Good.unr".to_string()]);
+        let (_, d, _) = refused(|i| {
+            let n = i.zip.len();
+            i.zip[n - 1] ^= 0xff;
+        });
+        assert_eq!(d.failed[0].1, "the download does not match the signed list");
+    }
+
+    #[test]
+    fn a_plain_file_of_another_digest_is_refused() {
+        let (_, d, p) = refused(|i| {
+            // The zip is what the list signs, its content is not.
+            let mut other = i.plain.clone();
+            other[100] ^= 0xff;
+            i.zip = zip_of("CTF-Bad.unr", &other);
+            i.entry.download.sha256 = sha(&i.zip);
+            i.entry.download.size_bytes = i.zip.len() as u64;
+        });
+        assert!(d.failed.is_empty());
+        assert_eq!(
+            p.failed,
+            vec![(
+                "Maps/CTF-Bad.unr".to_string(),
+                "the file does not match the signed list".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_package_of_another_guid_is_refused() {
+        let (_, _, p) = refused(|i| i.entry.guid = "0".repeat(32));
+        assert_eq!(p.failed[0].1, "the package is not the build the list names");
+    }
+
+    #[test]
+    fn a_zip_holding_another_file_is_refused() {
+        let (_, _, p) = refused(|i| {
+            i.zip = zip_of("Other.unr", &i.plain);
+            i.entry.download.sha256 = sha(&i.zip);
+            i.entry.download.size_bytes = i.zip.len() as u64;
+        });
+        assert_eq!(p.failed[0].1, "the zip holds another file");
+    }
+
+    #[test]
+    fn while_the_game_runs_downloads_continue_and_nothing_is_placed() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let index = index_of(&[&map]);
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+        };
+        let never = AtomicBool::new(false);
+        // The app runs only `download` while the game runs.
+        let d = download(
+            &index,
+            layout,
+            &mut FakeHost::serving(&[&map]),
+            &never,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(d.fetched.len(), 1);
+        assert!(!s.game().join("Maps").exists());
+        let t = totals(&index, layout).unwrap();
+        assert_eq!((t.files_ready, t.files_in_game, t.files_missing), (1, 0, 0));
+        // Once it is closed, placing needs no download.
+        let p = place(&index, layout, &never).unwrap();
+        assert_eq!(p.placed.len(), 1);
+    }
+
+    #[test]
+    fn a_file_of_the_previous_build_is_reused_instead_of_downloaded() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let changed = item("Maps/CTF-Duku-PG1.unr", 2);
+        fs::create_dir_all(s.root.join("game.old/maps")).unwrap();
+        fs::write(s.root.join("game.old/maps/CTF-Iztac-PG2.unr"), &map.plain).unwrap();
+        fs::write(
+            s.root.join("game.old/maps/CTF-Duku-PG1.unr"),
+            b"another build",
+        )
+        .unwrap();
+        let index = index_of(&[&map, &changed]);
+        let mut host = FakeHost::serving(&[&map, &changed]);
+        let (_, p) = sync(&s, &index, &mut host);
+        assert_eq!(
+            *host.requests.borrow(),
+            vec![changed.entry.download.url.clone()]
+        );
+        assert_eq!(p.placed.len(), 2);
+        assert_eq!(
+            fs::read(s.game().join("Maps/CTF-Iztac-PG2.unr")).unwrap(),
+            map.plain
+        );
+        // The previous build is only read.
+        assert!(s.root.join("game.old/maps/CTF-Iztac-PG2.unr").is_file());
+    }
+
+    #[test]
+    fn a_new_index_with_one_more_file_fetches_only_that_file() {
+        let s = Setup::new();
+        let a = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let b = item("Textures/SGTech1.utx", 2);
+        let c = item("Maps/CTF-Klondike-PG1.unr", 3);
+        let mut host = FakeHost::serving(&[&a, &b, &c]);
+        sync(&s, &index_of(&[&a, &b]), &mut host);
+        host.requests.borrow_mut().clear();
+        let (d, p) = sync(&s, &index_of(&[&a, &b, &c]), &mut host);
+        assert_eq!(*host.requests.borrow(), vec![c.entry.download.url.clone()]);
+        assert_eq!(d.fetched, vec![c.entry.path.clone()]);
+        assert_eq!(p.totals.files_in_game, 3);
+    }
+
+    #[test]
+    fn a_dropped_download_resumes_and_a_cancel_keeps_the_partial() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let index = index_of(&[&map]);
+        let mut host = FakeHost::serving(&[&map]);
+        host.drop_after = Some(40);
+        let (d, p) = sync(&s, &index, &mut host);
+        assert_eq!(d.failed.len(), 1);
+        assert!(p.placed.is_empty());
+        assert!(!s.game().join("Maps").exists());
+        assert_eq!(
+            tree(&s.cache()),
+            vec![format!("{}.zip.part", map.entry.sha256)]
+        );
+
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+        };
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            download(&index, layout, &mut host, &cancel, &mut |_| {}),
+            Err(ContentError::Cancelled)
+        ));
+        assert_eq!(tree(&s.cache()).len(), 1, "the partial download is kept");
+
+        host.drop_after = None;
+        let (d, p) = sync(&s, &index, &mut host);
+        assert_eq!(d.fetched.len(), 1);
+        assert_eq!(p.placed.len(), 1);
+    }
+
+    #[test]
+    fn a_crash_leaves_no_half_file_under_a_real_name_and_the_next_run_recovers() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let index = index_of(&[&map]);
+        // What a crash mid-unpack leaves: a temporary file of ours with half
+        // the bytes, and a partial download.
+        fs::create_dir(s.game().join("Maps")).unwrap();
+        fs::write(
+            s.game().join("Maps/CTF-Iztac-PG2.unr.tmp-a1b2c3"),
+            &map.plain[..100],
+        )
+        .unwrap();
+        fs::create_dir_all(s.cache()).unwrap();
+        fs::write(
+            s.cache().join(format!("{}.zip.part", map.entry.sha256)),
+            &map.zip[..10],
+        )
+        .unwrap();
+        // The game's own files whose names only look alike stay.
+        fs::write(s.game().join("Maps/CTF-Other.unr.tmp-x"), b"not ours").unwrap();
+        // ...and a crash mid-place: the temp file is never under the real name,
+        // because the unpack goes through a temporary file first.
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&[&map]));
+        assert_eq!(p.placed.len(), 1);
+        assert_eq!(
+            tree(&s.game()),
+            vec!["Maps/CTF-Iztac-PG2.unr", "Maps/CTF-Other.unr.tmp-x"]
+        );
+        assert_eq!(
+            fs::read(s.game().join("Maps/CTF-Iztac-PG2.unr")).unwrap(),
+            map.plain
+        );
+    }
+
+    #[test]
+    fn a_failed_unpack_leaves_no_file_under_the_real_name() {
+        let s = Setup::new();
+        let mut map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        // A zip whose entry says it holds fewer bytes than the list: the
+        // unpack stops part way, as a crash would.
+        let short = map.plain[..map.plain.len() - 1].to_vec();
+        map.zip = zip_of("CTF-Iztac-PG2.unr", &short);
+        map.entry.download.sha256 = sha(&map.zip);
+        map.entry.download.size_bytes = map.zip.len() as u64;
+        let index = index_of(&[&map]);
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&[&map]));
+        assert_eq!(p.failed.len(), 1);
+        assert!(tree(&s.game().join("Maps")).is_empty());
+    }
+
+    #[test]
+    fn the_cache_drops_what_the_index_no_longer_needs() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        fs::create_dir_all(s.cache()).unwrap();
+        let stale = format!("{}.zip", "ab".repeat(32));
+        fs::write(s.cache().join(&stale), b"old").unwrap();
+        fs::write(s.cache().join("notes.txt"), b"not ours").unwrap();
+        sync(&s, &index_of(&[&map]), &mut FakeHost::serving(&[&map]));
+        assert_eq!(tree(&s.cache()), vec!["notes.txt"]);
+    }
+
+    // ---- free space -----------------------------------------------------------
+
+    #[test]
+    fn too_little_space_before_a_round_fetches_and_places_nothing() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let index = index_of(&[&map]);
+        let (game, _, cache) = s.layout();
+        let tight = |_: &Path| Some(SPACE_RESERVE);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &tight,
+        };
+        let mut host = FakeHost::serving(&[&map]);
+        let never = AtomicBool::new(false);
+        let err = download(&index, layout, &mut host, &never, &mut |_| {}).unwrap_err();
+        assert!(matches!(err, ContentError::NoSpace { free, .. } if free == SPACE_RESERVE));
+        assert_eq!(
+            err.to_string(),
+            "Not enough free disk space for PG maps: about 513 MB needed, 512 MB free."
+        );
+        assert!(host.requests.borrow().is_empty());
+        assert!(!s.game().join("Maps").exists());
+        // Files already there cost nothing: a round with nothing to do passes.
+        let unknown = |_: &Path| None;
+        let layout = Layout {
+            free_space: &unknown,
+            ..layout
+        };
+        download(&index, layout, &mut host, &never, &mut |_| {}).unwrap();
+        place(&index, layout, &never).unwrap();
+        let layout = Layout {
+            free_space: &tight,
+            ..layout
+        };
+        download(&index, layout, &mut host, &never, &mut |_| {}).unwrap();
+        assert_eq!(
+            place(&index, layout, &never).unwrap().totals.files_in_game,
+            1
+        );
+    }
+
+    #[test]
+    fn space_running_out_mid_round_keeps_what_was_placed() {
+        let s = Setup::new();
+        let a = item("Maps/CTF-A.unr", 1);
+        let b = item("Maps/CTF-B.unr", 2);
+        let c = item("Maps/CTF-C.unr", 3);
+        let index = index_of(&[&a, &b, &c]);
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+        };
+        let never = AtomicBool::new(false);
+        download(
+            &index,
+            layout,
+            &mut FakeHost::serving(&[&a, &b, &c]),
+            &never,
+            &mut |_| {},
+        )
+        .unwrap();
+        // Room for the round's check and the first file, then the drive fills.
+        let probes = std::cell::Cell::new(0);
+        let filling = |_: &Path| {
+            probes.set(probes.get() + 1);
+            Some(if probes.get() <= 2 { u64::MAX } else { 0 })
+        };
+        let layout = Layout {
+            free_space: &filling,
+            ..layout
+        };
+        assert!(matches!(
+            place(&index, layout, &never),
+            Err(ContentError::NoSpace { .. })
+        ));
+        assert_eq!(tree(&s.game()), vec!["Maps/CTF-A.unr"]);
+        assert_eq!(fs::read(s.game().join("Maps/CTF-A.unr")).unwrap(), a.plain);
+        // The other two wait in the cache for the next round.
+        let layout = Layout {
+            free_space: &plenty,
+            ..layout
+        };
+        let p = place(&index, layout, &never).unwrap();
+        assert_eq!(p.placed.len(), 2);
+        assert!(tree(&s.cache()).is_empty());
+    }
+
+    #[test]
+    fn a_partial_download_is_kept_while_space_is_short_and_resumed_after() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let index = index_of(&[&map]);
+        let mut host = FakeHost::serving(&[&map]);
+        host.drop_after = Some(40);
+        sync(&s, &index, &mut host);
+        let part = s.cache().join(format!("{}.zip.part", map.entry.sha256));
+        assert_eq!(fs::metadata(&part).unwrap().len(), 40);
+
+        let (game, _, cache) = s.layout();
+        let tight = |_: &Path| Some(0);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &tight,
+        };
+        let never = AtomicBool::new(false);
+        host.drop_after = None;
+        assert!(matches!(
+            download(&index, layout, &mut host, &never, &mut |_| {}),
+            Err(ContentError::NoSpace { .. })
+        ));
+        assert_eq!(
+            fs::metadata(&part).unwrap().len(),
+            40,
+            "the partial is kept"
+        );
+
+        host.requests.borrow_mut().clear();
+        let (d, p) = sync(&s, &index, &mut host);
+        assert_eq!(host.requests.borrow().len(), 1);
+        assert_eq!(d.fetched.len(), 1);
+        assert_eq!(p.placed.len(), 1);
+        assert_eq!(
+            fs::read(s.game().join("Maps/CTF-Iztac-PG2.unr")).unwrap(),
+            map.plain
+        );
+    }
+
+    // ---- header -------------------------------------------------------------
+
+    #[test]
+    fn the_guid_is_read_from_new_and_old_headers() {
+        let dir = TempDir::new().unwrap();
+        let new = dir.path().join("new.u");
+        fs::write(
+            &new,
+            package([0xA115_86E7, 0x4181_20F6, 0xF7B3_92AD, 0x0E85_F235], 64, 0),
+        )
+        .unwrap();
+        assert_eq!(
+            package_guid(&new).unwrap().as_deref(),
+            Some("A11586E7418120F6F7B392AD0E85F235")
+        );
+
+        // Version 61: the last of two heritage entries at offset 64.
+        let mut old = vec![0u8; 96];
+        old[..4].copy_from_slice(&PACKAGE_TAG.to_le_bytes());
+        old[4..6].copy_from_slice(&61u16.to_le_bytes());
+        old[36..40].copy_from_slice(&2u32.to_le_bytes());
+        old[40..44].copy_from_slice(&64u32.to_le_bytes());
+        old[80..84].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        let path = dir.path().join("old.utx");
+        fs::write(&path, &old).unwrap();
+        assert_eq!(
+            package_guid(&path).unwrap().as_deref(),
+            Some("11223344000000000000000000000000")
+        );
+
+        let not = dir.path().join("not.u");
+        fs::write(&not, [0u8; 64]).unwrap();
+        assert_eq!(package_guid(&not).unwrap(), None);
+    }
+
+    // ---- index --------------------------------------------------------------
+
+    fn stock() -> BTreeSet<String> {
+        [
+            "Maps/DM-Deck16][.unr",
+            "System/Botpack.u",
+            "Textures/GenFX.utx",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    }
+
+    fn descriptor(bytes: &[u8]) -> Artifact {
+        Artifact {
+            url: "https://launcher.test/ut99/content/index/0.json".into(),
+            sha256: sha(bytes),
+            size_bytes: bytes.len() as u64,
+        }
+    }
+
+    fn good_index() -> ContentIndex {
+        index_of(&[
+            &item("Maps/CTF-Iztac-PG2.unr", 1),
+            &item("System/NewCTF_v19.u", 2),
+        ])
+    }
+
+    fn rule_of(index: &ContentIndex) -> &'static str {
+        match check_rules(index, &stock()) {
+            Err(ContentError::Refused { rule, .. }) => rule,
+            other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    fn with_path(path: &str) -> &'static str {
+        let mut index = good_index();
+        index.files[0].path = path.to_string();
+        rule_of(&index)
+    }
+
+    #[test]
+    fn the_index_is_checked_against_the_manifest() {
+        let bytes = serde_json::to_vec(&good_index()).unwrap();
+        let d = descriptor(&bytes);
+        assert_eq!(verify_index(&d, &bytes, &stock()).unwrap(), good_index());
+        let mut longer = bytes.clone();
+        longer.push(b' ');
+        assert!(matches!(
+            verify_index(&d, &longer, &stock()),
+            Err(ContentError::IndexTooLarge { .. })
+        ));
+        assert!(matches!(
+            verify_index(&d, &bytes[..bytes.len() - 1], &stock()),
+            Err(ContentError::IndexSizeMismatch { .. })
+        ));
+        let mut other = bytes.clone();
+        other[0] = b' ';
+        assert!(matches!(
+            verify_index(&d, &other, &stock()),
+            Err(ContentError::IndexDigestMismatch)
+        ));
+        let junk = b"{\"schema_version\":1}";
+        assert!(matches!(
+            verify_index(&descriptor(junk), junk, &stock()),
+            Err(ContentError::IndexUnreadable(_))
+        ));
+    }
+
+    #[test]
+    fn an_index_entry_over_the_cap_is_refused_before_download() {
+        let mut d = descriptor(b"x");
+        assert!(index_download_limit(None).unwrap().is_none());
+        assert_eq!(index_download_limit(Some(&d)).unwrap().unwrap().1, 1);
+        d.size_bytes = MAX_INDEX_BYTES + 1;
+        assert!(matches!(
+            index_download_limit(Some(&d)),
+            Err(ContentError::IndexTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored_for_later_versions() {
+        let mut json = serde_json::to_value(good_index()).unwrap();
+        json["choices"] = serde_json::json!({"x": 1});
+        json["files"][0]["later"] = serde_json::json!(true);
+        let bytes = serde_json::to_vec(&json).unwrap();
+        assert!(verify_index(&descriptor(&bytes), &bytes, &stock()).is_ok());
+    }
+
+    #[test]
+    fn rule_schema_version() {
+        let mut index = good_index();
+        index.schema_version = 2;
+        assert_eq!(rule_of(&index), "this launcher reads version 1 only");
+    }
+
+    #[test]
+    fn rule_folder_by_extension() {
+        assert_eq!(
+            with_path("Maps/CTF-X.u"),
+            "the extension does not belong in that folder"
+        );
+        assert_eq!(
+            with_path("System/X.unr"),
+            "the extension does not belong in that folder"
+        );
+        assert_eq!(
+            with_path("System/X.int"),
+            "the extension does not belong in that folder"
+        );
+        assert_eq!(
+            with_path("System/X.dll"),
+            "the extension does not belong in that folder"
+        );
+        assert_eq!(
+            with_path("Help/X.unr"),
+            "the folder must be Maps, Textures, Sounds, Music or System"
+        );
+        assert_eq!(
+            with_path("Maps/.unr"),
+            "the file name starts or ends with a dot or a space"
+        );
+        for ok in [
+            "Textures/A.utx",
+            "Sounds/A.uax",
+            "Music/A.umx",
+            "System/A.u",
+            "maps/a.UNR",
+        ] {
+            let mut index = good_index();
+            index.files[0].path = ok.into();
+            assert!(check_rules(&index, &stock()).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn rule_one_folder_level() {
+        assert_eq!(
+            with_path("Maps/Sub/CTF-X.unr"),
+            "the path must be one folder and a file name"
+        );
+        assert_eq!(
+            with_path("CTF-X.unr"),
+            "the path must be one folder and a file name"
+        );
+        assert_eq!(
+            with_path("Maps/../System/X.u"),
+            "the path must be one folder and a file name"
+        );
+    }
+
+    #[test]
+    fn rule_windows_valid_name() {
+        for bad in [
+            "Maps/A<B.unr",
+            "Maps/A:B.unr",
+            "Maps/A\"B.unr",
+            "Maps/A|B.unr",
+            "Maps/A?.unr",
+            "Maps/A*.unr",
+            "Maps/A\\B.unr",
+            "Maps/A\u{1}.unr",
+        ] {
+            assert_eq!(
+                with_path(bad),
+                "the file name has characters Windows does not allow",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            with_path("Maps/ CTF.unr"),
+            "the file name starts or ends with a dot or a space"
+        );
+        assert_eq!(
+            with_path("Maps/CON.unr"),
+            "the file name is reserved by Windows"
+        );
+        assert_eq!(
+            with_path("Maps/com1.unr"),
+            "the file name is reserved by Windows"
+        );
+        let long = format!("Maps/{}.unr", "A".repeat(61));
+        assert_eq!(with_path(&long), "the file name is too long");
+        for ok in [
+            "Maps/DM-Cityzen(fix2).unr",
+            "Maps/DOM-Curse][-sDOM-LE14.unr",
+            &format!("Maps/{}.unr", "A".repeat(60)),
+        ] {
+            let mut index = good_index();
+            index.files[0].path = ok.into();
+            assert!(check_rules(&index, &stock()).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn rule_no_stock_name() {
+        assert_eq!(
+            with_path("Maps/dm-deck16][.unr"),
+            "the game ships a file of this name"
+        );
+        assert_eq!(
+            with_path("System/Botpack.u"),
+            "the game ships a file of this name"
+        );
+    }
+
+    #[test]
+    fn rule_no_anticheat() {
+        for bad in [
+            "System/ACEv14g_C.u",
+            "System/IACEv14.u",
+            "System/NPLoader_v19b.u",
+            "System/ace.u",
+        ] {
+            assert_eq!(
+                with_path(bad),
+                "anticheat packages are never placed",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn rule_guid_is_32_hex() {
+        for bad in ["", "0123", &"g".repeat(32), &"0".repeat(33)] {
+            let mut index = good_index();
+            index.files[0].guid = bad.to_string();
+            assert_eq!(rule_of(&index), "the GUID is not 32 hex digits");
+        }
+    }
+
+    #[test]
+    fn rule_no_path_twice() {
+        let mut index = good_index();
+        let mut twin = index.files[0].clone();
+        twin.path = twin.path.to_ascii_lowercase();
+        index.files.push(twin);
+        assert_eq!(rule_of(&index), "the path appears twice");
+    }
+
+    #[test]
+    fn rule_size_caps() {
+        let mut index = good_index();
+        index.files[0].size_bytes = MAX_FILE_BYTES + 1;
+        assert_eq!(rule_of(&index), "the file is larger than allowed");
+        let mut index = good_index();
+        index.files[0].download.size_bytes = MAX_FILE_BYTES + 1;
+        assert_eq!(rule_of(&index), "the file is larger than allowed");
+        let mut index = good_index();
+        let template = index.files[0].clone();
+        index.files = (0..17)
+            .map(|n| ContentFile {
+                path: format!("Maps/CTF-{n}.unr"),
+                size_bytes: MAX_FILE_BYTES,
+                ..template.clone()
+            })
+            .collect();
+        assert_eq!(rule_of(&index), "the files add up to more than allowed");
+        let mut index = good_index();
+        index.files = (0..=MAX_FILES)
+            .map(|n| ContentFile {
+                path: format!("Maps/CTF-{n}.unr"),
+                ..template.clone()
+            })
+            .collect();
+        assert_eq!(rule_of(&index), "the list has too many entries");
+    }
+
+    #[test]
+    fn rule_https_download() {
+        let mut index = good_index();
+        index.files[0].download.url = "http://launcher.test/x.zip".into();
+        assert_eq!(rule_of(&index), "the download is not HTTPS");
+    }
+
+    #[test]
+    fn rule_groups() {
+        let mut index = good_index();
+        index.files[0].groups.clear();
+        assert_eq!(rule_of(&index), "the file is in no group");
+        let mut index = good_index();
+        index.files[0].groups = vec!["nope".into()];
+        assert_eq!(
+            rule_of(&index),
+            "the file is in a group the list does not have"
+        );
+        let mut index = good_index();
+        index.groups.push(index.groups[0].clone());
+        assert_eq!(rule_of(&index), "the group id appears twice");
+        let mut index = good_index();
+        index.groups[0].id.clear();
+        assert_eq!(rule_of(&index), "a group has no id");
+    }
+}
