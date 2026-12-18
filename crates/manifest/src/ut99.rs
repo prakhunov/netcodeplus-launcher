@@ -68,6 +68,13 @@ pub struct Ut99Manifest {
     /// published.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vc_runtime_files_amd64: Option<Artifact>,
+    /// PG's help for the tab: a snapshot of the plain HTML of the website's
+    /// `/launcher` page (headings, paragraphs, lists, tables, links). The
+    /// launcher checks its digest and copies only plain elements into the
+    /// tab, never running anything from it. `None` when none is published;
+    /// manifests signed before it existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<Artifact>,
 }
 
 /// The unpatched game image (the GOTY CD image OldUnreal's own installers use).
@@ -196,8 +203,8 @@ impl Ut99Manifest {
     /// Every error of [`crate::Manifest::load_and_verify`] except
     /// [`Error::UnsafePakFilename`], plus:
     ///
-    /// - [`Error::InsecureUrl`] if any download URL (a settings preset's
-    ///   included) is not `https://`.
+    /// - [`Error::InsecureUrl`] if any download URL (a settings preset's and
+    ///   the help's included) is not `https://`.
     /// - [`Error::NoArtifact`] if the base game has no mirror, or a build has
     ///   no archive for any architecture.
     pub fn load_and_verify(
@@ -264,6 +271,9 @@ impl Ut99Manifest {
         }
         if let Some(files) = &self.vc_runtime_files_amd64 {
             require_https("vc_runtime_files_amd64", &files.url)?;
+        }
+        if let Some(help) = &self.help {
+            require_https("help", &help.url)?;
         }
         Ok(())
     }
