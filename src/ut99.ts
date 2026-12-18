@@ -19,6 +19,7 @@ import {
 } from "./ut99-check";
 import { contentHtml, initUt99Content, resetUt99Content, syncUt99Content } from "./ut99-content";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse } from "./ut99-sens";
+import "./ut99.css";
 
 // Mirrors ncp_manifest::ut99::Arch (kebab-case).
 type Ut99Arch = "windows-amd64" | "windows-x86";
@@ -76,7 +77,12 @@ interface Ut99ManifestStatus {
   expires_at: string;
   stable_tag: string;
   testing_tag: string | null;
-  selected: { tag: string; arch: Ut99Arch; size_bytes: number } | null;
+  selected: {
+    tag: string;
+    arch: Ut99Arch;
+    size_bytes: number;
+    downloads: { base: number; preset: number; runtime: number; content: number | null };
+  } | null;
   up_to_date: boolean;
   newer: boolean;
 }
@@ -133,6 +139,7 @@ function escape(value: string): string {
 
 // Same units as the UT4 download bars: GB for the big files, MB below that.
 function size(bytes: number): string {
+  if (bytes < 1e6) return bytes < 1000 ? `${bytes} B` : `${(bytes / 1000).toFixed(1)} KB`;
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
 }
 
@@ -173,6 +180,13 @@ function phaseLabel(phase: string): string {
   }
 }
 
+function progressSteps(phase: string): string {
+  const step = ["switch", "runtime", "runtime_files"].includes(phase) ? 2
+    : ["copy_image", "unpack_patch", "decompress_maps", "preset"].includes(phase) ? 1 : 0;
+  return ["Download &amp; verify", "Set up game", "Finish"].map((label, i) =>
+    `<span${step === i ? ' aria-current="step"' : ""}>${i + 1}. ${label}</span>`).join("");
+}
+
 function progressText(p: Ut99Progress | null): string {
   if (!p) return "Starting…";
   // Sent with no total once the download is done and the installer runs.
@@ -209,6 +223,11 @@ export async function initUt99(): Promise<void> {
   // attached and only touches them when they exist.
   await listen<Ut99Progress>("ut99-progress", (e) => {
     ut99.progress = e.payload;
+    const steps = document.getElementById("ut99-steps");
+    if (steps && steps.dataset.phase !== e.payload.phase) {
+      steps.dataset.phase = e.payload.phase;
+      steps.innerHTML = progressSteps(e.payload.phase);
+    }
     const bar = document.getElementById("ut99-progress-bar");
     if (bar) bar.style.width = `${progressPct(e.payload)}%`;
     const label = document.getElementById("ut99-progress-label");
@@ -230,8 +249,11 @@ export async function initUt99(): Promise<void> {
     if (action === "reset") return void resetUt99Settings(btn.dataset.file ?? "");
     if (action === "reinstall") return void reinstallUt99();
     if (action === "advanced") {
+      const body = document.getElementById("ut99-options");
+      if (!body) return;
       ut99.advancedOpen = !ut99.advancedOpen;
-      return drawUt99();
+      body.hidden = !ut99.advancedOpen;
+      btn.setAttribute("aria-expanded", String(ut99.advancedOpen));
     }
   });
   document.getElementById("view-ut99")?.addEventListener("change", (ev) => {
@@ -310,7 +332,7 @@ async function refreshUt99(): Promise<void> {
   if (ut99.status?.installed) syncUt99Content();
 }
 
-// What the manifest offers, as one line ("v469e, 64-bit, 21.3 MB download").
+// Build and architecture are separate from the download estimate.
 function selectedLine(): string {
   if (ut99.manifestLoading && !ut99.manifest) return `<span class="ut99-checking">Checking for the latest build…</span>`;
   if (ut99.manifestError !== null)
@@ -318,7 +340,28 @@ function selectedLine(): string {
   const sel = ut99.manifest?.selected;
   if (!sel)
     return `<span class="warn">No build fits this computer right now. Try the other options below.</span>`;
-  return `${escape(sel.tag)}, ${archLabel(sel.arch)}, ${size(sel.size_bytes)} download`;
+  return `${escape(sel.tag)} · ${archLabel(sel.arch)}`;
+}
+
+function downloadHtml(): string {
+  const sel = ut99.manifest?.selected;
+  if (!sel) return "";
+  const { base, preset, runtime, content } = sel.downloads;
+  const row = (label: string, bytes: number | null) => bytes === 0 ? "" :
+    `<div><dt>${label}</dt><dd>${bytes === null ? "Size unavailable" : size(bytes)}</dd></div>`;
+  const total = base + sel.size_bytes + preset + runtime + (content ?? 0);
+  return `<section class="ut99-sizes">
+    <h3>Estimated download</h3>
+    <dl>
+      ${row("Base game", base)}
+      ${row("OldUnreal patch", sel.size_bytes)}
+      ${row("PG settings", preset)}
+      ${row("Visual C++ files", runtime)}
+      ${row("PG maps &amp; add-ons", content)}
+      ${row(content === null ? "Before maps &amp; add-ons" : "Total", total)}
+    </dl>
+    <div class="src">Cached files can reduce the download. Maps and add-ons download after setup.</div>
+  </section>`;
 }
 
 // Whether moving to the selected build is said as a switch and not as an
@@ -333,31 +376,34 @@ function isSwitch(): boolean {
 // away until asked for.
 function optionsHtml(s: Ut99Status, disabled: boolean): string {
   const dis = disabled ? " disabled" : "";
-  const toggle = `<button type="button" class="link-btn" data-ut99="advanced">${
-    ut99.advancedOpen ? "Hide advanced options" : "Advanced options"
-  }</button>`;
-  if (!ut99.advancedOpen) return `<div class="ut99-advanced">${toggle}</div>`;
+  const toggle = `<button type="button" data-ut99="advanced" aria-controls="ut99-options"
+    aria-expanded="${ut99.advancedOpen}">Advanced options</button>`;
   const previous =
     s.can_revert && !disabled
-      ? `<div class="ut99-advanced-row">The build you had before the last change is kept.
-          <button type="button" class="link-btn" data-ut99="revert">Go back to it</button>
-          <button type="button" class="link-btn" data-ut99="discard">Delete it</button></div>`
+      ? `<div class="ut99-advanced-row">Previous build
+          <button type="button" class="link-btn" data-ut99="revert">Restore previous build</button>
+          <button type="button" class="link-btn ut99-danger" data-ut99="discard">Delete previous build</button></div>`
       : "";
   // Only for an installed game, and not while something else runs.
   const restore =
     s.installed && !disabled
-      ? `<div class="ut99-advanced-row">Restore PG's settings: ${SETTINGS_FILES.map(
+      ? `<h3>Restore PG settings</h3>
+        <div class="src">Reset one settings file to PG's defaults.</div>
+        <div class="ut99-advanced-row">${SETTINGS_FILES.map(
           (f) =>
-            `<button type="button" class="link-btn" data-ut99="reset" data-file="${f}"${
+            `<button type="button" class="ut99-secondary" data-ut99="reset" data-file="${f}"${
               ut99.resetting ? " disabled" : ""
             }>${f}</button>`,
         ).join(" ")}</div>
-        <div class="ut99-advanced-row">A clean install with PG's settings:
-          <button type="button" class="link-btn" data-ut99="reinstall"${ut99.resetting ? " disabled" : ""}>Reinstall</button></div>`
+        <h3>Installation</h3>
+        <div class="ut99-advanced-row"><code>${escape(s.install_path ?? s.default_install_path)}</code>
+          <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${ut99.resetting ? " disabled" : ""}>Reinstall UT99</button></div>`
       : "";
   return `
     <div class="ut99-advanced">
       ${toggle}
+      <div id="ut99-options"${ut99.advancedOpen ? "" : " hidden"}>
+      <h3>Game build</h3>
       <label class="discord-rpc-toggle ut99-advanced-row"><input id="ut99-testing" type="checkbox"${
         s.testing_channel ? " checked" : ""
       }${dis} /> Testing builds (try the next build before it is approved for everyone${
@@ -368,7 +414,9 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
       }${dis} /> Use the 32-bit build</label>
       ${previous}
       ${restore}
+      <h3>Troubleshooting</h3>
       ${logHtml()}
+      </div>
     </div>`;
 }
 
@@ -397,18 +445,20 @@ function drawUt99(): void {
     panel.innerHTML = ut99.message || `<span class="ut99-checking">Loading…</span>`;
     return;
   }
-  const msg = `<div id="ut99-msg" class="launch-status">${ut99.message}</div>`;
+  const msg = `<div id="ut99-msg" role="status">${ut99.message}</div>`;
   const recovered = ut99.recovered ? `<div class="src">${escape(ut99.recovered)}</div>` : "";
 
   if (ut99.installing || s.busy) {
     panel.innerHTML = `
-      <div class="game-install">
-        <div><strong>${ut99.reinstalling ? "Reinstalling UT99" : s.installed ? "Updating UT99" : "Installing UT99"}</strong></div>
+      <div class="ut99-card">
+        <h3>${ut99.reinstalling ? "Reinstalling UT99" : s.installed ? "Updating UT99" : "Installing UT99"}</h3>
+        <div id="ut99-steps">${progressSteps(ut99.progress?.phase ?? "")}</div>
         <div class="game-progress"><div id="ut99-progress-bar" class="game-progress-bar" style="width:${progressPct(
           ut99.progress,
         )}%"></div></div>
-        <div class="src"><span id="ut99-progress-label">${escape(progressText(ut99.progress))}</span>
-          <button type="button" class="link-btn" data-ut99="cancel"${ut99.cancelRequested ? " disabled" : ""}>Cancel</button></div>
+        <div class="ut99-row"><span id="ut99-progress-label">${escape(progressText(ut99.progress))}</span>
+          <button type="button" class="link-btn" data-ut99="cancel"${ut99.cancelRequested ? " disabled" : ""}>${ut99.cancelRequested ? "Cancelling…" : "Cancel"}</button></div>
+        <div class="src">PG maps and add-ons download automatically after setup.</div>
       </div>
       ${msg}
       ${optionsHtml(s, true)}`;
@@ -423,14 +473,28 @@ function drawUt99(): void {
     const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
     panel.innerHTML = `
       ${oldIniNoteHtml()}
-      <div class="game-install">
-        <div>The launcher downloads Unreal Tournament (1999) and OldUnreal's patch, checks both, and sets the game up in a folder of its own.</div>
-        <div style="margin-top:6px">Build: ${selectedLine()}</div>
-        <div class="src">The first install also downloads the game itself once (about 650 MB).</div>
-        <div style="margin-top:6px">Folder: <code>${escape(folder)}</code>${change}</div>
-        <div class="src">The Epic Games <button type="button" class="link-btn" data-extlink="${EPIC_TOS_URL}">Terms of Service</button> apply to the use and distribution of the game.</div>
-        <div class="game-install-actions">
-          <button type="button" data-ut99="install"${canInstall ? "" : " disabled"}>Install UT99</button>
+      <div class="ut99-card ut99-setup">
+        <div class="ut99-setup-grid">
+          <div>
+            <h3>Get ready to play</h3>
+            <p>Install a fresh copy of UT99 with OldUnreal's patch and PG's competitive settings. Your existing game stays untouched.</p>
+            <div class="ut99-row"><span class="src">Game version</span> ${selectedLine()}</div>
+            <div class="ut99-row"><span class="src">Install folder</span> <code>${escape(folder)}</code>${change}</div>
+          </div>
+          ${downloadHtml()}
+        </div>
+        <section class="ut99-community">
+          <h3>Included from our community</h3>
+          <dl>
+            <div><dt>Berserker</dt><dd>10 CrossDot crosshairs</dd></div>
+            <div><dt>finalz</dt><dd>finalzje hit sounds</dd></div>
+            <div><dt>xtreme</dt><dd>Hit sound pack</dd></div>
+            <div><dt>RT</dt><dd>Offline aim trainer</dd></div>
+          </dl>
+        </section>
+        <div class="ut99-row ut99-install">
+          <div class="src">Epic Games <button type="button" class="link-btn" data-extlink="${EPIC_TOS_URL}">Terms of Service</button> apply to the use and distribution of the game.</div>
+          <button type="button" class="ut99-primary" data-ut99="install"${canInstall ? "" : " disabled"}>Install UT99</button>
         </div>
       </div>
       ${msg}
@@ -448,14 +512,14 @@ function drawUt99(): void {
   } else if (m && !m.selected) {
     update = `<div class="warn">No build fits this computer right now. Try the other options below.</div>`;
   } else if (m?.selected && !m.up_to_date) {
-    const build = `${escape(m.selected.tag)}, ${archLabel(m.selected.arch)}, ${size(m.selected.size_bytes)} download`;
+    const build = `${selectedLine()} · ${size(m.selected.size_bytes)} patch`;
     update = isSwitch()
       ? `<div class="warn">Your install is on another build than the one selected: ${build}.
       <button type="button" data-ut99="update">Switch</button></div>`
       : `<div class="warn">Update available: ${build}.
       <button type="button" data-ut99="update">Update</button></div>`;
   } else if (m?.up_to_date) {
-    update = `<div class="ok">✓ Up to date.</div>`;
+    update = `<div class="ok">✓ Game up to date</div>`;
   }
   const kept =
     s.kept_files > 0
@@ -464,29 +528,36 @@ function drawUt99(): void {
         } moved to the <code>kept</code> folder.</div>`
       : "";
   const runtime = s.vc_runtime_missing
-    ? `<div class="warn">The game needs Microsoft's Visual C++ runtime (version 14.44 or newer), which this PC doesn't have.
-      <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install it</button></div>`
+    ? `<div class="ut99-blocker">UT99 needs Microsoft Visual C++ 14.44 or newer.
+      <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install runtime</button></div>`
     : "";
   panel.innerHTML = `
     ${oldIniNoteHtml()}
-    <div class="game-install">
-      <div>Installed: <strong>${escape(s.installed.tag)}</strong>, ${archLabel(s.installed.arch)}</div>
-      ${s.install_path ? `<div class="src">${escape(s.install_path)}</div>` : ""}
-      <div class="game-install-actions">
-        <button type="button" data-ut99="play"${s.vc_runtime_missing ? " disabled" : ""}>Play</button>
-        <button type="button" class="link-btn" data-ut99="folder">Open folder</button>
+    <div class="ut99-card ut99-overview">
+      <div class="ut99-row ut99-launch">
+        <div>
+          <h3>${s.vc_runtime_missing ? "Setup required" : "Ready to play"}</h3>
+          <div class="src">OldUnreal ${escape(s.installed.tag)} · ${archLabel(s.installed.arch)}</div>
+        </div>
+        ${aimTrainerHtml(s.vc_runtime_missing)}
+        <button type="button" class="ut99-primary" data-ut99="play"${s.vc_runtime_missing ? " disabled" : ""}>Play UT99</button>
       </div>
-      ${aimTrainerHtml(s.vc_runtime_missing)}
       ${runtime}
-      ${contentHtml()}
-      ${update}
+      ${msg}
+      <div class="ut99-row ut99-health">
+        ${update}
+        ${contentHtml()}
+        <button type="button" class="link-btn" data-ut99="folder">Open folder</button>
+        ${settingsCheckHtml()}
+      </div>
       ${kept}
       ${recovered}
+    </div>
+    <h3 class="ut99-section">Game settings</h3>
+    <div class="ut99-grid">
       ${settingsHtml(s)}
       ${mouseHtml(s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting)}
-      ${settingsCheckHtml()}
     </div>
-    ${msg}
     ${optionsHtml(s, false)}`;
 }
 
@@ -516,13 +587,14 @@ function settingsHtml(s: Ut99Status): string {
     )
     .join("");
   return `
-    <div class="ut99-settings">
+    <div class="ut99-card ut99-settings">
+      <h3>Video &amp; audio</h3>
       <div class="controls"><label>Renderer<select id="ut99-renderer"${dis}>${custom}${options}</select></label></div>
-      <div class="src">Every renderer is set up by us for low input lag and the same look. Direct3D 11 is the default.</div>
-      <label class="discord-rpc-toggle ut99-advanced-row"><input id="ut99-hrtf" type="checkbox"${
+      <div class="src">All renderers are tuned for low input lag. Direct3D 11 is the default.</div>
+      <label class="ut99-audio">3D headphone audio<input id="ut99-hrtf" type="checkbox"${
         set.headphone_audio ? " checked" : ""
-      }${dis} /> 3D headphone audio</label>
-      <div class="src">For headphones. Turn off other surround software such as Windows Sonic.</div>
+      }${dis} /></label>
+      <div class="src">Turn off Windows Sonic and other surround effects.</div>
       ${notice}
     </div>`;
 }

@@ -85,20 +85,17 @@ function useButton(i: number): string {
 function flagHtml(f: Flag, i: number): string {
   switch (f.kind) {
     case "differs":
-      return `<li><div>${escape(f.comment.join(" "))}</div>
-        <div>Yours: <code>${escape(f.yours.join(", "))}</code>. PG's: <code>${escape(f.pg)}</code>.${useButton(
-          i,
-        )}</div>
-        ${where(f.file, f.section, f.key)}</li>`;
-    case "not_set":
-      return `<li><div>${escape(f.comment.join(" "))}</div>
-        <div>Not set in your file, so the game uses <code>${escape(f.game_uses)}</code>. PG's: <code>${escape(
-          f.pg,
-        )}</code>.${useButton(i)}</div>
-        ${where(f.file, f.section, f.key)}</li>`;
+    case "not_set": {
+      const value = f.kind === "differs" ? f.yours.join(", ") : `${f.game_uses} (default)`;
+      return `<li class="ut99-comparison">
+        <div>${escape(f.comment.join(" "))}${where(f.file, f.section, f.key)}</div>
+        <div>Yours: <code>${escape(value)}</code></div>
+        <div>PG: <code>${escape(f.pg)}</code></div>
+        ${useButton(i)}</li>`;
+    }
     case "renderer": {
       const line = (key: string, value: string | null) => `${key}=${value ?? "(missing)"}`;
-      return `<li><div>Your game's renderer lines don't all name one of the renderers above, so your renderer settings weren't checked. Pick a renderer above to fix it.</div>
+      return `<li><div>Your renderer settings couldn't be checked. Choose a renderer in Video &amp; audio below.</div>
         <div class="src">UnrealTournament.ini [Engine.Engine] ${escape(
           [
             line("GameRenderDevice", f.game),
@@ -119,7 +116,7 @@ function body(): string {
   const r = check.result;
   if (!r) return `<div class="ut99-checking">Checking your settings…</div>`;
   if (r.unavailable !== null) return `<div class="src">${escape(r.unavailable)}</div>`;
-  if (r.flags.length === 0) return `<div class="src">Your settings match PG's on the ones we check.</div>`;
+  if (r.flags.length === 0) return `<div class="ok">✓ Checked settings match PG</div>`;
   const n = r.flags.length;
   const many = fixable(r);
   const all =
@@ -128,8 +125,10 @@ function body(): string {
           check.writing ? " disabled" : ""
         }>Use PG's value for all ${many}</button>`
       : "";
-  return `<div class="warn">${n} setting${n === 1 ? " differs" : "s differ"} from what PG recommends.${all}</div>
-    <ul style="margin:0.3rem 0 0;padding-left:1.2rem">${r.flags.map(flagHtml).join("")}</ul>`;
+  return `<div class="ut99-recommendations">
+    <div class="ut99-row warn">${n} setting${n === 1 ? "" : "s"} to review${all}</div>
+    <ul>${r.flags.map(flagHtml).join("")}</ul>
+    <div class="src">These recommendations are optional. You can still play.</div></div>`;
 }
 
 function inner(): string {
@@ -140,7 +139,7 @@ function inner(): string {
 
 // The part, inside a holder that is refreshed in place.
 export function settingsCheckHtml(): string {
-  return `<div id="ut99-check" style="margin-top:0.6rem">${inner()}</div>`;
+  return `<div id="ut99-check">${inner()}</div>`;
 }
 
 function redraw(): void {
@@ -225,9 +224,9 @@ async function useAll(): Promise<void> {
 // The note about old ini files, with a link into the Help view. It stands at
 // the top of the tab, before and after the install, where nobody misses it.
 export function oldIniNoteHtml(): string {
-  return `<div class="ut99-old-ini" role="note"><strong>Don't copy your old ini files into this install.</strong>
-    Old <code>UnrealTournament.ini</code>, <code>User.ini</code> and <code>InstaGibPlus.ini</code> files undo what this install sets up.
-    Set your keys in the game's controls menu instead.
+  return `<div class="ut99-old-ini" role="note">
+    <strong>Don't copy your old INI files into this install.</strong>
+    <span>Set your key binds in the game's controls menu instead.</span>
     <button type="button" class="link-btn" data-ut99-open-help>Read why</button></div>`;
 }
 

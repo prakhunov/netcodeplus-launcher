@@ -28,6 +28,7 @@
 //! game runs ([`game_running`]), as the settings changes are.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -79,6 +80,15 @@ static INDEX: Mutex<Option<(TreeKey, Sha256Digest, ContentIndex)>> = Mutex::new(
 
 /// The content entry of the last verified manifest and when it was verified.
 static MANIFEST: Mutex<Option<(Instant, Option<Artifact>)>> = Mutex::new(None);
+
+/// The download bytes of a fresh install's content ([`fresh_install_bytes`])
+/// for the index with this digest. Not tied to a tree: the sizes are the
+/// index's own.
+static FRESH: Mutex<Option<(Sha256Digest, u64)>> = Mutex::new(None);
+
+/// How long the tab's manifest check waits for the index when it sizes a
+/// fresh install; past it the size is unknown, never an error.
+const FRESH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How the last round ended, when, and for which tree.
 static LAST: Mutex<Option<Last>> = Mutex::new(None);
@@ -726,6 +736,99 @@ async fn fetch_index(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::NetErr
     super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await
 }
 
+/// What a fresh install downloads of PG's content: the zip of every file the
+/// index names (each [`content::ContentFile::download`]), all of which a new
+/// tree lacks. Neither the plain file sizes nor the index itself.
+fn zip_bytes(index: &ContentIndex) -> u64 {
+    index.files.iter().fold(0, |total: u64, file| {
+        total.saturating_add(file.download.size_bytes)
+    })
+}
+
+/// The bytes of [`zip_bytes`] already known for the index with `digest`,
+/// from an earlier sizing or the index a round verified (for any tree).
+fn known_fresh_bytes(digest: &Sha256Digest) -> Option<u64> {
+    let sized = *FRESH.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, bytes)) = sized.filter(|(d, _)| d == digest) {
+        return Some(bytes);
+    }
+    let bytes = INDEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(_, d, _)| d == digest)
+        .map(|(_, _, index)| zip_bytes(index))?;
+    *FRESH.lock().unwrap_or_else(PoisonError::into_inner) = Some((*digest, bytes));
+    Some(bytes)
+}
+
+/// Download bytes of PG's content for a fresh install from the manifest's
+/// content `entry`: `Some(0)` when the manifest names no index, `None` when
+/// the size is not known. Answered from what is cached for the index's
+/// digest; otherwise, only when `may_fetch`, the index is downloaded
+/// (bounded by [`FRESH_TIMEOUT`]) and checked against the signed digest.
+/// Every failure is `None`; nothing is retried here, the next check tries
+/// again.
+///
+/// No installed tree is needed, so the index is checked without the stock
+/// names of a build (see [`content::verify_index`]): the rounds check those
+/// once a tree exists.
+pub(super) async fn fresh_install_bytes(entry: Option<&Artifact>, may_fetch: bool) -> Option<u64> {
+    fresh_install_bytes_with(entry, may_fetch, fetch_index_quick).await
+}
+
+/// [`fresh_install_bytes`] with the index downloaded through `fetch`.
+async fn fresh_install_bytes_with<F, Fut>(
+    entry: Option<&Artifact>,
+    may_fetch: bool,
+    fetch: F,
+) -> Option<u64>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    let Some(entry) = entry else {
+        return Some(0);
+    };
+    if let Some(bytes) = known_fresh_bytes(&entry.sha256) {
+        return Some(bytes);
+    }
+    if !may_fetch {
+        return None;
+    }
+    let (entry, limit) = match content::index_download_limit(Some(entry)) {
+        Ok(found) => found?,
+        Err(e) => {
+            tracing::warn!(error = %e, "PG content index not sized");
+            return None;
+        }
+    };
+    let index = match fetch(entry.url.clone(), limit).await {
+        Ok(bytes) => content::verify_index(entry, &bytes, &BTreeSet::new()),
+        Err(e) => {
+            tracing::warn!(error = %e, "PG content index not sized");
+            return None;
+        }
+    };
+    let index = index
+        .inspect_err(|e| tracing::warn!(error = %e, "PG content index not sized"))
+        .ok()?;
+    let bytes = zip_bytes(&index);
+    *FRESH.lock().unwrap_or_else(PoisonError::into_inner) = Some((entry.sha256, bytes));
+    Some(bytes)
+}
+
+/// Fetch the index over the network with [`FRESH_TIMEOUT`] for the whole
+/// request, so a slow host cannot hold the tab's manifest check.
+async fn fetch_index_quick(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::NetError> {
+    let client = ncp_net::Client::with_config(ncp_net::ClientConfig {
+        request_timeout: FRESH_TIMEOUT,
+        connect_timeout: FRESH_TIMEOUT,
+        ..ncp_net::ClientConfig::default()
+    })?;
+    super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await
+}
+
 /// One round: index, downloads, then placing if the game is closed.
 async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView), Stop> {
     let none = || Stop {
@@ -1297,5 +1400,167 @@ mod tests {
             error_line(&e),
             "Not enough free disk space for PG maps: about 600 MB needed, 100 MB free. Trying again in a minute."
         );
+    }
+
+    // ---- sizing a fresh install ----
+
+    /// An index of one map and one add-on, its entry, and its bytes. Plain
+    /// sizes, zip sizes and the index's own size all differ.
+    fn sized_index(dir: &Path) -> (Artifact, Vec<u8>) {
+        let file = |path: &str, plain: u64, zip: u64, n: u8| {
+            serde_json::json!({
+                "path": path,
+                "guid": "0123456789abcdef0123456789abcdef",
+                "sha256": digest(n).to_string(),
+                "size_bytes": plain,
+                "download": {
+                    "url": format!("https://launcher.test/ut99/content/{n}.zip"),
+                    "sha256": digest(n + 100).to_string(),
+                    "size_bytes": zip
+                },
+                "groups": ["ctf"]
+            })
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-18T09:00:00Z",
+            "groups": [{ "id": "ctf", "label": "CTF" }],
+            "files": [
+                file("Maps/CTF-Test.unr", 9_000_000, 3_000_000, 1),
+                // A package named like a stock file of some build: sizing
+                // has no tree to check it against, so it still counts.
+                file("System/Botpack.u", 2_000_000, 700_000, 2)
+            ]
+        }))
+        .unwrap();
+        let entry = Artifact {
+            url: "https://launcher.test/ut99/content/index/1.json".into(),
+            sha256: digest_of(dir, &bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        (entry, bytes)
+    }
+
+    fn clear_sizes() {
+        *FRESH.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+    }
+
+    fn never(_url: String, _limit: u64) -> std::future::Ready<Result<Vec<u8>, ncp_net::NetError>> {
+        panic!("no fetch expected")
+    }
+
+    #[test]
+    fn fresh_content_is_the_zips_of_every_file_fetched_once() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_sizes();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (entry, bytes) = sized_index(dir.path());
+        let limit_seen = Mutex::new(0);
+        let fetch = |_url: String, limit: u64| {
+            *limit_seen.lock().unwrap() = limit;
+            let body = bytes.clone();
+            async move { Ok(body) }
+        };
+        let sized =
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), true, fetch));
+        assert_eq!(
+            sized,
+            Some(3_700_000),
+            "zip sizes, not plain or index sizes"
+        );
+        assert_eq!(*limit_seen.lock().unwrap(), entry.size_bytes);
+        // Known now: no second fetch, even where fetching is not allowed.
+        for may_fetch in [true, false] {
+            assert_eq!(
+                tauri::async_runtime::block_on(fresh_install_bytes_with(
+                    Some(&entry),
+                    may_fetch,
+                    never
+                )),
+                Some(3_700_000)
+            );
+        }
+        // Another index is not answered from it.
+        let other = Artifact {
+            sha256: digest(7),
+            ..entry
+        };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&other), false, never)),
+            None
+        );
+        clear_sizes();
+    }
+
+    #[test]
+    fn fresh_content_without_an_index_is_zero_and_unknown_without_a_fetch() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_sizes();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (entry, _) = sized_index(dir.path());
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(None, true, never)),
+            Some(0)
+        );
+        // An installed tab's refresh: nothing cached, nothing fetched.
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), false, never)),
+            None
+        );
+    }
+
+    #[test]
+    fn fresh_content_is_unknown_when_the_index_fails_and_is_tried_again() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_sizes();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (entry, bytes) = sized_index(dir.path());
+        let offline = |_url: String, _limit: u64| async { Err(ncp_net::NetError::Cancelled) };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), true, offline)),
+            None
+        );
+        // Bytes that are not the signed index.
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 2;
+        tampered[last] = b' ';
+        let wrong = |_url: String, _limit: u64| async move { Ok(tampered) };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), true, wrong)),
+            None
+        );
+        // An entry over the index cap is never fetched.
+        let huge = Artifact {
+            size_bytes: content::MAX_INDEX_BYTES + 1,
+            ..entry.clone()
+        };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&huge), true, never)),
+            None
+        );
+        // No failure is remembered: the next check fetches again.
+        assert!(FRESH.lock().unwrap().is_none());
+        let good = |_url: String, _limit: u64| async move { Ok(bytes) };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), true, good)),
+            Some(3_700_000)
+        );
+        clear_sizes();
+    }
+
+    #[test]
+    fn fresh_content_reuses_the_index_a_round_verified() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_sizes();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (entry, bytes) = sized_index(dir.path());
+        let index = content::verify_index(&entry, &bytes, &BTreeSet::new()).unwrap();
+        *INDEX.lock().unwrap() = Some((tree_key(dir.path(), 3), entry.sha256, index));
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), false, never)),
+            Some(3_700_000)
+        );
+        clear_sizes();
     }
 }

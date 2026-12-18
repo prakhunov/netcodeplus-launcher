@@ -2442,36 +2442,6 @@ body {
   }
 }
 
-/* UT99 tab: the folded-away choices, one per line. */
-.ut99-advanced {
-  margin-top: 0.6rem;
-}
-.ut99-advanced-row {
-  display: block;
-  margin: 0.45rem 0 0;
-}
-
-/* UT99 tab: renderer and 3D headphone audio, with the installed game. */
-.ut99-settings {
-  margin-top: 0.6rem;
-}
-.ut99-settings .controls {
-  margin-top: 0;
-}
-
-/* UT99 tab: mouse row (DPI, cm for a full turn, UT4 sensitivity). */
-.ut99-mouse {
-  margin-top: 0.6rem;
-}
-.ut99-mouse .ut99-mouse-row {
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  margin-top: 0.4rem;
-}
-.ut99-mouse .ut99-mouse-row input {
-  width: 8rem;
-}
 .ut99-old-ini {
   margin-bottom: 0.7rem;
   padding: 0.6rem 0.8rem;

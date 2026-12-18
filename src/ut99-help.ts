@@ -39,7 +39,7 @@ function showView(): void {
   const toggle = document.getElementById("ut99-help-toggle");
   if (panel) panel.hidden = help.open;
   if (view) view.hidden = !help.open;
-  if (toggle) toggle.textContent = help.open ? "Back to install" : "Help";
+  if (toggle) toggle.textContent = help.open ? "Back to UT99" : "Help";
 }
 
 // A one-line state in the help view: the spinner, or a message.

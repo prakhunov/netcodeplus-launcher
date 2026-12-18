@@ -466,7 +466,7 @@ fn installed_from(record: &BuildRecord) -> InstalledBuild {
 
 /// What the system folder holds of the Visual C++ runtime, the worst of its
 /// three files. Only Windows (or Wine) has one; `None` elsewhere.
-fn system_runtime() -> Option<RuntimeState> {
+pub(super) fn system_runtime() -> Option<RuntimeState> {
     vcruntime::system_dir().map(|dir| vcruntime::check(&dir).state())
 }
 
@@ -478,6 +478,31 @@ fn runtime_remedy(game: &Path, arch: Arch, system: Option<RuntimeState>) -> Reme
         return Remedy::Nothing;
     }
     vcruntime::remedy(vcruntime::check(&game.join("System")), system)
+}
+
+/// Download for a fresh game folder with no local runtime files. The installer
+/// is downloaded before Windows asks for permission to run it.
+pub(super) fn fresh_runtime_bytes(
+    manifest: &Ut99Manifest,
+    arch: Arch,
+    system: Option<RuntimeState>,
+) -> u64 {
+    if arch != Arch::WindowsAmd64 {
+        return 0;
+    }
+    match vcruntime::remedy(vcruntime::FolderCheck([RuntimeState::Missing; 3]), system) {
+        Remedy::GameFiles => manifest
+            .vc_runtime_files_amd64
+            .as_ref()
+            .filter(|files| vcruntime::approved_runtime_files(&files.sha256))
+            .map_or(0, |files| files.size_bytes),
+        Remedy::Installer => manifest
+            .vc_redist_amd64
+            .as_ref()
+            .filter(|redist| vcruntime::approved(&redist.sha256))
+            .map_or(0, |redist| redist.size_bytes),
+        Remedy::Nothing => 0,
+    }
 }
 
 /// Build the tab's status from the UT99 state and what is on disk.

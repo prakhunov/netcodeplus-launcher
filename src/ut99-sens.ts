@@ -1,14 +1,17 @@
-// ---- UT99 tab: mouse row ----------------------------------------------------
+// ---- UT99 tab: mouse sensitivity card ---------------------------------------
 //
 // Sets the installed game's mouse sensitivity from the centimetres a full
 // turn should take at the player's DPI, or from their UT4 sensitivity. The
 // backend (src-tauri ut99::mouse) reads the game's User.ini on every call,
 // so the field of view and mouse speed used are always the file's current
-// ones; this file only keeps what the player typed. While they type, an
-// "After" line shows what the button would write, asked from the same
-// backend code (a preview that writes nothing).
+// ones; this file only keeps what the player typed. The card shows a short
+// summary of what the game has now; "Adjust sensitivity" and "Match my UT4
+// sensitivity" open the editor below it, one way (and its fields) at a time.
+// While they type, an "After" line shows what Apply would write, asked from
+// the same backend code (a preview that writes nothing).
 
 import { invoke } from "./ut99-log";
+import "./ut99-sens.css";
 
 // Mirrors src-tauri ut99::mouse::Ut99MouseLook: up and down, when MouseY's
 // mouse speed differs from MouseX's.
@@ -73,6 +76,11 @@ const mouse = {
   message: "",
   // The "After" line of each source (already escaped HTML); empty = none.
   after: { cm: "", ut4: "" } as Record<Source, string>,
+  // The editor is open, showing `mode`'s fields; `opener` is the summary
+  // button that opened it, which gets focus back on Done.
+  open: false,
+  mode: "cm" as Source,
+  opener: "cm" as Source,
 };
 
 let mouseWired = false;
@@ -162,9 +170,82 @@ export function initUt99Mouse(): void {
     }
   });
   view?.addEventListener("click", (ev) => {
-    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ut99-mouse]");
-    if (!btn || btn.disabled) return;
-    if (btn.dataset.ut99Mouse === "cm" || btn.dataset.ut99Mouse === "ut4") void change(btn.dataset.ut99Mouse);
+    const target = ev.target as HTMLElement | null;
+    const btn = target?.closest<HTMLButtonElement>("#ut99-mouse [data-ut99-mouse]");
+    if (btn && !btn.disabled) {
+      const action = btn.dataset.ut99Mouse;
+      if (action === "open-cm") openEditor("cm");
+      else if (action === "open-ut4") openEditor("ut4");
+      else if (action === "apply") void change(mouse.mode);
+      return;
+    }
+    const ui = target?.closest<HTMLButtonElement>("#ut99-mouse [data-ut99-mouse-ui]")?.dataset.ut99MouseUi;
+    if (ui === "cm" || ui === "ut4") selectMode(ui, false);
+    else if (ui === "done") closeEditor();
+  });
+  view?.addEventListener("keydown", (ev) => {
+    const t = ev.target as HTMLElement | null;
+    if (!t?.closest(".ut99-sens-editor")) return;
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeEditor();
+      return;
+    }
+    // The segmented control is a tab list: arrows and Home/End move between
+    // the two ways.
+    if (t.getAttribute("role") !== "tab") return;
+    const next: Source | null =
+      ev.key === "ArrowLeft" || ev.key === "Home"
+        ? "cm"
+        : ev.key === "ArrowRight" || ev.key === "End"
+          ? "ut4"
+          : null;
+    if (next === null) return;
+    ev.preventDefault();
+    selectMode(next, true);
+  });
+}
+
+// Open the editor on `source` and move focus to its first empty field (else
+// its first field).
+function openEditor(source: Source): void {
+  mouse.open = true;
+  mouse.mode = source;
+  mouse.opener = source;
+  drawEditor();
+  const panel = document.getElementById(`ut99-sens-panel-${source}`);
+  const inputs: HTMLInputElement[] = panel ? Array.from(panel.querySelectorAll<HTMLInputElement>("input")) : [];
+  (inputs.find((i) => i.value.trim() === "") ?? inputs[0])?.focus();
+}
+
+// Show `source`'s fields; `focusTab` moves focus to its tab (arrow keys).
+function selectMode(source: Source, focusTab: boolean): void {
+  mouse.mode = source;
+  drawEditor();
+  if (focusTab) document.getElementById(`ut99-sens-tab-${source}`)?.focus();
+}
+
+// Fold the editor away (what was typed stays) and give focus back to the
+// button that opened it.
+function closeEditor(): void {
+  mouse.open = false;
+  drawEditor();
+  document.querySelector<HTMLButtonElement>(`#ut99-mouse [data-ut99-mouse="open-${mouse.opener}"]`)?.focus();
+}
+
+// Show the summary's buttons or the editor, and the chosen way's fields,
+// leaving the inputs alone.
+function drawEditor(): void {
+  const root = document.getElementById("ut99-mouse");
+  if (!root) return;
+  root.querySelector(".ut99-sens-actions")?.toggleAttribute("hidden", mouse.open);
+  root.querySelector(".ut99-sens-editor")?.toggleAttribute("hidden", !mouse.open);
+  (["cm", "ut4"] as const).forEach((s) => {
+    const on = s === mouse.mode;
+    const tab = document.getElementById(`ut99-sens-tab-${s}`);
+    tab?.setAttribute("aria-selected", String(on));
+    tab?.setAttribute("tabindex", on ? "0" : "-1");
+    document.getElementById(`ut99-sens-panel-${s}`)?.toggleAttribute("hidden", !on);
   });
 }
 
@@ -218,12 +299,12 @@ async function preview(source: Source): Promise<void> {
   drawMouseParts();
 }
 
-// "Up and down: 37.50 cm for a full turn, because their mouse speed is
-// 0.8." for MouseY's own speed; empty when it has none.
+// "Up and down: 37.50 cm for a full turn (vertical mouse speed 0.8)." for
+// MouseY's own speed; empty when it has none.
 function lookHtml(look: Ut99MouseLook | null): string {
   if (!look) return "";
   const turn = look.cm360 !== null ? `${look.cm360.toFixed(2)} cm for a full turn` : "a different turn";
-  return `<div class="src">${escape(`Up and down: ${turn}, because their mouse speed is ${look.speed}.`)}</div>`;
+  return `<div class="src">${escape(`Up and down: ${turn} (vertical mouse speed ${look.speed}).`)}</div>`;
 }
 
 // The After line for a preview.
@@ -245,62 +326,104 @@ function afterHtml(source: Source, p: Ut99MousePreview): string {
   return `<div class="src">${escape(text)}</div>${a.unchanged ? "" : lookHtml(a.look)}`;
 }
 
-// What the game has now, read from its User.ini. When the turn can't be
+// Label/value pairs of the summary.
+function statsHtml(rows: [string, string][]): string {
+  return `<dl class="ut99-sens-stats">${rows
+    .map(([k, v]) => `<div><dt>${escape(k)}</dt><dd>${escape(v)}</dd></div>`)
+    .join("")}</dl>`;
+}
+
+// Up and down against left and right: the same unless MouseY has its own
+// mouse speed.
+function verticalText(look: Ut99MouseLook | null): string {
+  if (!look) return "Same as horizontal";
+  return look.cm360 !== null ? `${look.cm360.toFixed(2)} cm / 360° (speed ${look.speed})` : `Speed ${look.speed}`;
+}
+
+// The summary of what the game has now, read from its User.ini: the turn
+// in cm at the DPI when known, then its values. When the turn can't be
 // worked out, why, and the mouse speed when it could be read.
 function nowHtml(): string {
   const s = mouse.status;
   if (!s) return "";
-  if (s.problem)
-    return `${warn(s.problem)}${
-      s.speed !== null ? `<div class="src">${escape(`Your mouse speed is ${s.speed}.`)}</div>` : ""
-    }`;
+  if (s.problem) return `${warn(s.problem)}${s.speed !== null ? statsHtml([["Mouse speed", String(s.speed)]]) : ""}`;
   const now = s.now;
   if (!now) return "";
-  const values = `mouse speed ${now.speed}, field of view ${now.fov}`;
-  let line: string;
-  if (now.sensitivity === null) line = `Your game has no mouse sensitivity set yet (${values}).`;
+  let turn: string;
+  if (now.sensitivity === null) turn = `<div class="ut99-sens-turn"><span class="ut99-sens-none">No sensitivity set yet</span></div>`;
   else if (now.cm360 !== null && now.dpi !== null)
-    line = `Now: ${now.cm360.toFixed(2)} cm for a full turn at ${now.dpi} DPI (sensitivity ${now.sensitivity}, ${values}).`;
-  else line = `Now: sensitivity ${now.sensitivity}, ${values}. Type your DPI to see it in cm.`;
-  return `<div class="src">${escape(line)}</div>${lookHtml(now.look)}`;
+    turn = `<div class="ut99-sens-turn"><span class="ut99-sens-cm">${now.cm360.toFixed(
+      2,
+    )}</span><span class="ut99-sens-unit">cm / 360°</span><span class="ut99-sens-dpi">at ${now.dpi} DPI</span></div>`;
+  else turn = `<div class="ut99-sens-turn src">Enter your DPI under Adjust sensitivity to see cm / 360°.</div>`;
+  return `${turn}${statsHtml([
+    ["Sensitivity", now.sensitivity === null ? "Not set" : String(now.sensitivity)],
+    ["Field of view", String(now.fov)],
+    ["Mouse speed", String(now.speed)],
+    ["Vertical", verticalText(now.look)],
+  ])}`;
 }
 
-// The mouse row, shown with the installed game. `disabled` is the tab's own
-// busy state.
+// The mouse sensitivity card, shown with the installed game. `disabled` is
+// the tab's own busy state.
 export function mouseHtml(disabled: boolean): string {
   mouse.tabBusy = disabled;
   const dis = mouse.busy || disabled ? " disabled" : "";
+  const hide = (hidden: boolean): string => (hidden ? " hidden" : "");
+  const tab = (s: Source, label: string): string => {
+    const on = mouse.mode === s;
+    return `<button type="button" role="tab" id="ut99-sens-tab-${s}" aria-controls="ut99-sens-panel-${s}" aria-selected="${on}" tabindex="${
+      on ? 0 : -1
+    }" data-ut99-mouse-ui="${s}">${label}</button>`;
+  };
   return `
-    <div id="ut99-mouse" class="ut99-mouse">
-      <div class="controls ut99-mouse-row">
-        <label>Mouse DPI<input id="ut99-dpi" type="number" min="100" max="64000" step="50" value="${escape(
-          mouse.dpi,
-        )}"${dis} /></label>
-        <label>cm for a full turn<input id="ut99-cm360" type="number" min="1" max="300" step="0.1" value="${escape(
-          mouse.cm,
-        )}"${dis} /></label>
-        <button type="button" data-ut99-mouse="cm"${dis}>Set sensitivity</button>
-      </div>
+    <div id="ut99-mouse" class="ut99-card ut99-sens">
+      <h3>Mouse sensitivity</h3>
       <div id="ut99-mouse-now">${nowHtml()}</div>
-      <div id="ut99-mouse-after-cm">${mouse.after.cm}</div>
-      <div class="src">Your field of view and mouse speed change how far you turn. If you change them, set this again. Mouse speed is the Speed= number of MouseX under [Engine.Input] in your User.ini (MouseY for up and down).</div>
-      <div class="controls ut99-mouse-row">
-        <label>UT4 sensitivity<input id="ut99-ut4-sens" type="number" min="0.05" max="10" step="0.01" value="${escape(
-          mouse.ut4Sensitivity,
-        )}"${dis} /></label>
-        <label>UT4 field of view<input id="ut99-ut4-fov" type="number" min="80" max="120" step="1" placeholder="100" value="${escape(
-          mouse.ut4Fov,
-        )}"${dis} /></label>
-        <button type="button" data-ut99-mouse="ut4"${dis}>Use my UT4 sensitivity</button>
+      <div class="ut99-sens-actions"${hide(mouse.open)}>
+        <button type="button" class="ut99-secondary" data-ut99-mouse="open-cm"${dis}>Adjust sensitivity</button>
+        <button type="button" class="ut99-secondary" data-ut99-mouse="open-ut4"${dis}>Match my UT4 sensitivity</button>
       </div>
-      <div id="ut99-mouse-after-ut4">${mouse.after.ut4}</div>
-      <div class="src">Type both as UT4's settings show them. You then turn as far per hand movement as in UT4.</div>
-      <div id="ut99-mouse-msg">${mouse.message}</div>
+      <div class="ut99-sens-editor"${hide(!mouse.open)}>
+        <div class="ut99-sens-seg" role="tablist" aria-label="Set the sensitivity from">
+          ${tab("cm", "Distance / 360°")}${tab("ut4", "Match UT4")}
+        </div>
+        <div id="ut99-sens-panel-cm" role="tabpanel" aria-labelledby="ut99-sens-tab-cm"${hide(mouse.mode !== "cm")}>
+          <div class="controls ut99-sens-fields">
+            <label>Mouse DPI<input id="ut99-dpi" type="number" min="100" max="64000" step="50" value="${escape(
+              mouse.dpi,
+            )}"${dis} /></label>
+            <label>cm / 360°<input id="ut99-cm360" type="number" min="1" max="300" step="0.1" value="${escape(
+              mouse.cm,
+            )}"${dis} /></label>
+          </div>
+          <div id="ut99-mouse-after-cm" class="ut99-sens-after">${mouse.after.cm}</div>
+        </div>
+        <div id="ut99-sens-panel-ut4" role="tabpanel" aria-labelledby="ut99-sens-tab-ut4"${hide(mouse.mode !== "ut4")}>
+          <div class="controls ut99-sens-fields">
+            <label>UT4 sensitivity<input id="ut99-ut4-sens" type="number" min="0.05" max="10" step="0.01" value="${escape(
+              mouse.ut4Sensitivity,
+            )}"${dis} /></label>
+            <label>UT4 field of view<input id="ut99-ut4-fov" type="number" min="80" max="120" step="1" placeholder="100" value="${escape(
+              mouse.ut4Fov,
+            )}"${dis} /></label>
+          </div>
+          <div class="src ut99-sens-hint">Enter both as UT4's settings show them.</div>
+          <div id="ut99-mouse-after-ut4" class="ut99-sens-after">${mouse.after.ut4}</div>
+        </div>
+        <div class="src ut99-sens-note">Field of view and mouse speed change how far you turn: apply again after changing them.</div>
+        <div class="ut99-sens-buttons">
+          <button type="button" data-ut99-mouse="apply"${dis}>Apply sensitivity</button>
+          <button type="button" class="ut99-secondary" data-ut99-mouse-ui="done">Done</button>
+        </div>
+      </div>
+      <div id="ut99-mouse-msg" aria-live="polite">${mouse.message}</div>
     </div>`;
 }
 
-// Redraw the row's text and the controls' disabled state, leaving the
-// inputs (and what has focus) alone.
+// Redraw the card's text and the controls' disabled state, leaving the
+// inputs (and what has focus) alone. The tabs and Done stay usable while a
+// change runs.
 function drawMouseParts(): void {
   const parts: [string, string][] = [
     ["ut99-mouse-now", nowHtml()],
@@ -314,7 +437,7 @@ function drawMouseParts(): void {
   });
   const off = mouse.busy || mouse.tabBusy;
   document
-    .querySelectorAll<HTMLInputElement | HTMLButtonElement>("#ut99-mouse input, #ut99-mouse button")
+    .querySelectorAll<HTMLInputElement | HTMLButtonElement>("#ut99-mouse input, #ut99-mouse [data-ut99-mouse]")
     .forEach((el) => (el.disabled = off));
 }
 

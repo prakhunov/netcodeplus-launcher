@@ -27,6 +27,7 @@ use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 use minisign_verify::PublicKey;
+use ncp_host::ut99::vcruntime::RuntimeState;
 use ncp_host::{LauncherState, Ut99State};
 use ncp_manifest::ut99::{Arch, Ut99Manifest};
 use semver::Version;
@@ -198,8 +199,30 @@ pub struct Ut99SelectedBuild {
     pub tag: String,
     /// Which architecture's archive was chosen.
     pub arch: Arch,
-    /// Download size in bytes.
+    /// Download size in bytes of the patch archive.
     pub size_bytes: u64,
+    /// What a fresh install of this build downloads besides the patch.
+    pub downloads: Ut99FreshDownloads,
+}
+
+/// The bytes a fresh install (first install or Reinstall) of the selected
+/// build downloads, by part, each counted in full: what an earlier attempt
+/// left in the downloads folder is not subtracted, and no installed tree is
+/// looked at. The patch archive is [`Ut99SelectedBuild::size_bytes`].
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct Ut99FreshDownloads {
+    /// The game's CD image.
+    pub base: u64,
+    /// PG's settings preset for the build and its settings index; `0` when
+    /// the build has neither.
+    pub preset: u64,
+    /// Visual C++ files or installer for this machine, if required.
+    pub runtime: u64,
+    /// The zips of every PG map, server package and add-on the content index
+    /// names (not the index itself). `0` when the manifest names no index;
+    /// `None` when its size is not known (the index could not be fetched or
+    /// checked); the install does not wait for it either way.
+    pub content: Option<u64>,
 }
 
 /// Outcome of a UT99 manifest check, summarised for the UI.
@@ -231,8 +254,17 @@ pub struct Ut99ManifestStatus {
 /// Build the UI summary from a verified manifest and the UT99 state.
 ///
 /// `machine_64bit` is whether this machine can run 64-bit programs; the
-/// player's `prefer_32bit` choice can only narrow it.
-fn status(manifest: &Ut99Manifest, state: &Ut99State, machine_64bit: bool) -> Ut99ManifestStatus {
+/// player's `prefer_32bit` choice can only narrow it. `system_runtime` is what
+/// [`install::system_runtime`] found, `content` what
+/// [`content::fresh_install_bytes`] answered; both are passed in so tests do
+/// not depend on the machine or the network.
+fn status(
+    manifest: &Ut99Manifest,
+    state: &Ut99State,
+    machine_64bit: bool,
+    system_runtime: Option<RuntimeState>,
+    content: Option<u64>,
+) -> Ut99ManifestStatus {
     let allow_64bit = !state.prefer_32bit && machine_64bit;
     let selected = manifest.select_build(state.testing_channel, allow_64bit);
     let up_to_date = match (selected, &state.installed_build) {
@@ -257,6 +289,15 @@ fn status(manifest: &Ut99Manifest, state: &Ut99State, machine_64bit: bool) -> Ut
             tag: sel.build.tag.clone(),
             arch: sel.arch,
             size_bytes: sel.artifact.size_bytes,
+            downloads: Ut99FreshDownloads {
+                base: manifest.base_game.size_bytes,
+                preset: [&sel.build.preset, &sel.build.preset_settings]
+                    .into_iter()
+                    .flatten()
+                    .fold(0, |total: u64, a| total.saturating_add(a.size_bytes)),
+                runtime: install::fresh_runtime_bytes(manifest, sel.arch, system_runtime),
+                content,
+            },
         }),
         up_to_date,
         newer,
@@ -296,10 +337,32 @@ pub(crate) fn machine_64bit() -> bool {
 ///
 /// Any verification failure or transport error is surfaced as a stringified
 /// error — the manifest is never partially trusted.
+///
+/// The content part of the fresh-install sizes may fetch the content index,
+/// but only while nothing is installed (and the build has an archive here):
+/// with an install, only a size already known for that index is used (a
+/// content round verifies it soon after the launcher starts), so a refresh
+/// of an installed tab never waits on it.
 #[tauri::command]
 pub async fn ut99_manifest_status(app: AppHandle) -> Result<Ut99ManifestStatus, String> {
     let (manifest, state) = fetch_verify(&app).await?;
-    Ok(status(&manifest, &state.ut99, machine_64bit()))
+    let machine_64bit = machine_64bit();
+    let selected = manifest.select_build(
+        state.ut99.testing_channel,
+        machine_64bit && !state.ut99.prefer_32bit,
+    );
+    let may_fetch = selected.is_some() && state.ut99.installed_build.is_none();
+    let content = content::fresh_install_bytes(manifest.content.as_ref(), may_fetch).await;
+    let system_runtime = selected
+        .filter(|sel| sel.arch == Arch::WindowsAmd64)
+        .and_then(|_| install::system_runtime());
+    Ok(status(
+        &manifest,
+        &state.ut99,
+        machine_64bit,
+        system_runtime,
+        content,
+    ))
 }
 
 #[cfg(test)]
@@ -377,7 +440,7 @@ mod tests {
     #[test]
     fn stable_player_gets_32bit_469e_and_no_install_is_not_up_to_date() {
         let m = manifest();
-        let s = status(&m, &Ut99State::default(), true);
+        let s = status(&m, &Ut99State::default(), true, None, Some(42));
         assert_eq!(s.sequence, 7);
         assert_eq!(s.expires_at, "2027-01-15T00:00:00+00:00");
         assert_eq!(s.stable_tag, "v469e");
@@ -388,9 +451,87 @@ mod tests {
                 tag: "v469e".to_string(),
                 arch: Arch::WindowsX86,
                 size_bytes: 106165760,
+                downloads: Ut99FreshDownloads {
+                    base: 649633792,
+                    preset: 0,
+                    runtime: 0,
+                    content: Some(42),
+                },
             })
         );
         assert!(!s.up_to_date);
+    }
+
+    /// The fresh-install sizes follow the selected build: its own preset
+    /// and settings index, and the runtime files only for the 64-bit build
+    /// where the install fetches them by itself.
+    #[test]
+    fn fresh_downloads_follow_the_selected_build_and_this_machine() {
+        let mut m = manifest();
+        let artifact = |name: &str, sha256, size_bytes| ncp_manifest::ut99::Artifact {
+            url: format!("https://example.invalid/{name}"),
+            sha256,
+            size_bytes,
+        };
+        let byte = |b: u8| ncp_manifest::Sha256Digest::from_bytes([b; 32]);
+        let approved = ncp_manifest::Sha256Digest::from_hex(
+            ncp_host::ut99::vcruntime::APPROVED_RUNTIME_FILES[0],
+        )
+        .unwrap();
+        let testing = m.testing.as_mut().unwrap();
+        testing.preset = Some(artifact("preset.zip", byte(1), 1_000));
+        testing.preset_settings = Some(artifact("settings.json", byte(2), 200));
+        m.vc_runtime_files_amd64 = Some(artifact("vc-runtime.zip", approved, 5_000));
+        m.vc_redist_amd64 = Some(artifact("VC_redist.x64.exe", byte(3), 25_000_000));
+
+        let on = |m: &Ut99Manifest, testing_channel, prefer_32bit, system| {
+            let state = Ut99State {
+                testing_channel,
+                prefer_32bit,
+                ..Ut99State::default()
+            };
+            let sel = status(m, &state, true, system, None).selected.unwrap();
+            (sel.arch, sel.downloads)
+        };
+        let wine = Some(RuntimeState::WineBuiltin);
+
+        let (arch, d) = on(&m, true, false, wine);
+        assert_eq!(arch, Arch::WindowsAmd64);
+        assert_eq!(
+            d,
+            Ut99FreshDownloads {
+                base: 649633792,
+                preset: 1_200,
+                runtime: 5_000,
+                content: None,
+            }
+        );
+        // A missing or old runtime downloads the installer, but only
+        // when this launcher trusts the digest in the manifest.
+        let missing = Some(RuntimeState::Missing);
+        assert_eq!(on(&m, true, false, missing).1.runtime, 0);
+        let digest = ncp_host::ut99::vcruntime::APPROVED_INSTALLERS[0];
+        let installer = ncp_manifest::Sha256Digest::from_hex(digest).unwrap();
+        m.vc_redist_amd64 = Some(artifact("VC_redist.x64.exe", installer, 25_000_000));
+        for system in [missing, Some(RuntimeState::TooOld)] {
+            assert_eq!(on(&m, true, false, system).1.runtime, 25_000_000);
+        }
+        for system in [Some(RuntimeState::Ok), None] {
+            assert_eq!(on(&m, true, false, system).1.runtime, 0, "{system:?}");
+        }
+        // The 32-bit build of the same release needs no runtime; the preset
+        // serves both architectures.
+        let (arch, d) = on(&m, true, true, wine);
+        assert_eq!(arch, Arch::WindowsX86);
+        assert_eq!((d.preset, d.runtime), (1_200, 0));
+        // Stable has no preset of its own.
+        assert_eq!(on(&m, false, false, wine).1.preset, 0);
+
+        // A runtime zip this launcher would not unpack is never fetched.
+        m.vc_runtime_files_amd64 = Some(artifact("vc-runtime.zip", byte(4), 5_000));
+        assert_eq!(on(&m, true, false, wine).1.runtime, 0);
+        m.vc_runtime_files_amd64 = None;
+        assert_eq!(on(&m, true, false, wine).1.runtime, 0);
     }
 
     #[test]
@@ -400,7 +541,7 @@ mod tests {
             testing_channel: true,
             ..Ut99State::default()
         };
-        let sel = status(&m, &state, true).selected.unwrap();
+        let sel = status(&m, &state, true, None, None).selected.unwrap();
         assert_eq!(
             (sel.tag.as_str(), sel.arch),
             ("v469f-rc7", Arch::WindowsAmd64)
@@ -416,7 +557,7 @@ mod tests {
             ..Ut99State::default()
         };
         assert_eq!(
-            status(&m, &prefer, true).selected.unwrap().arch,
+            status(&m, &prefer, true, None, None).selected.unwrap().arch,
             Arch::WindowsX86
         );
         let testing = Ut99State {
@@ -424,7 +565,10 @@ mod tests {
             ..Ut99State::default()
         };
         assert_eq!(
-            status(&m, &testing, false).selected.unwrap().arch,
+            status(&m, &testing, false, None, None)
+                .selected
+                .unwrap()
+                .arch,
             Arch::WindowsX86
         );
     }
@@ -437,14 +581,14 @@ mod tests {
             installed_build: Some(installed(&m, "v469f-rc7", Arch::WindowsAmd64)),
             ..Ut99State::default()
         };
-        assert!(status(&m, &state, true).up_to_date);
+        assert!(status(&m, &state, true, None, None).up_to_date);
         // Same release, other architecture selected: an update is due.
         state.prefer_32bit = true;
-        assert!(!status(&m, &state, true).up_to_date);
+        assert!(!status(&m, &state, true, None, None).up_to_date);
         // Switching back to stable: also due.
         state.prefer_32bit = false;
         state.testing_channel = false;
-        assert!(!status(&m, &state, true).up_to_date);
+        assert!(!status(&m, &state, true, None, None).up_to_date);
     }
 
     #[test]
@@ -484,7 +628,7 @@ mod tests {
                 installed_build: Some(build),
                 ..Ut99State::default()
             };
-            status(&m, &state, true)
+            status(&m, &state, true, None, None)
         };
         // Installed 469e, testing selects RC7.
         assert!(on("v469e", Arch::WindowsX86, true).newer);
@@ -497,7 +641,7 @@ mod tests {
         // A tag this launcher cannot read.
         assert!(!on("nightly", Arch::WindowsAmd64, true).newer);
         // Nothing installed.
-        assert!(!status(&m, &Ut99State::default(), true).newer);
+        assert!(!status(&m, &Ut99State::default(), true, None, None).newer);
     }
 
     // ---------- applying a fetched manifest to the state file ----------

@@ -39,12 +39,10 @@ function escape(value: string): string {
 function inner(): string {
   const s = trainer.status;
   const button = s.ready
-    ? `<div class="game-install-actions"><button type="button" data-ut99-aim="play"${
+    ? `<button type="button" class="ut99-secondary" data-ut99-aim="play"${
         trainer.disabled || trainer.starting ? " disabled" : ""
-      }>Aim trainer</button></div>
-      <div class="src">${
-        s.version ? `Aim trainer ${escape(s.version)}. ` : ""
-      }Made by RT (MIT licence). Practise your aim offline.</div>`
+      }>Aim trainer</button>
+      <div class="src">Offline · RT${s.version ? ` · ${escape(s.version)}` : ""} · MIT</div>`
     : "";
   const line = s.line ? `<div class="${s.problem ? "warn" : "src"}">${escape(s.line)}</div>` : "";
   return button + line + trainer.message;
