@@ -10,7 +10,13 @@ import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { initUt99Help } from "./ut99-help";
 import { aimTrainerHtml, initUt99AimTrainer, refreshUt99AimTrainer, resetUt99AimTrainer } from "./ut99-aimtrainer";
-import { refreshUt99SettingsCheck, resetUt99SettingsCheck, settingsCheckHtml } from "./ut99-check";
+import {
+  initUt99SettingsCheck,
+  oldIniNoteHtml,
+  refreshUt99SettingsCheck,
+  resetUt99SettingsCheck,
+  settingsCheckHtml,
+} from "./ut99-check";
 import { contentHtml, initUt99Content, resetUt99Content, syncUt99Content } from "./ut99-content";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse } from "./ut99-sens";
 
@@ -193,6 +199,7 @@ export async function initUt99(): Promise<void> {
   ut99Wired = true;
   initUt99Mouse();
   initUt99AimTrainer();
+  initUt99SettingsCheck();
   initUt99Log();
   const nav = document.getElementById("nav-ut99");
   if (nav) nav.style.display = "";
@@ -361,6 +368,7 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
       }${dis} /> Use the 32-bit build</label>
       ${previous}
       ${restore}
+      ${s.installed ? `<div class="ut99-advanced-row">${oldIniNoteHtml()}</div>` : ""}
       ${logHtml()}
     </div>`;
 }
@@ -420,6 +428,7 @@ function drawUt99(): void {
         <div style="margin-top:6px">Build: ${selectedLine()}</div>
         <div class="src">The first install also downloads the game itself once (about 650 MB).</div>
         <div style="margin-top:6px">Folder: <code>${escape(folder)}</code>${change}</div>
+        ${oldIniNoteHtml()}
         <div class="src">The Epic Games <button type="button" class="link-btn" data-extlink="${EPIC_TOS_URL}">Terms of Service</button> apply to the use and distribution of the game.</div>
         <div class="game-install-actions">
           <button type="button" data-ut99="install"${canInstall ? "" : " disabled"}>Install UT99</button>
@@ -637,6 +646,8 @@ async function launchUt99(): Promise<void> {
   try {
     await invoke("ut99_launch");
     setMessage(`<span class="ok">Launched UT99.</span>`);
+    // Play may have set settings our servers require: say so.
+    void refreshUt99SettingsCheck();
   } catch (err) {
     setMessage(`<span class="warn">Launch failed: ${escape(String(err))}</span>`);
   }

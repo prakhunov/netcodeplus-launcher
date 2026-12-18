@@ -248,6 +248,10 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::check::ut99_settings_check,
             #[cfg(feature = "ut99")]
+            ut99::check::ut99_settings_use_pg,
+            #[cfg(feature = "ut99")]
+            ut99::check::ut99_settings_use_pg_all,
+            #[cfg(feature = "ut99")]
             ut99::content::ut99_content_status,
             #[cfg(feature = "ut99")]
             ut99::content::ut99_content_sync,

@@ -1471,7 +1471,7 @@ pub(super) const GAME_RUNNING_CHANGE: &str =
 /// is looked for right before the write: the game saves its settings when it
 /// closes and would undo the change, and it can be started by hand, which
 /// the slot does not see.
-fn write_installed(
+pub(super) fn write_installed(
     state_file: &Path,
     edits: &[Edit],
     game_running: impl FnOnce() -> bool,
@@ -1582,6 +1582,7 @@ pub(super) async fn start_game(
     // the game.
     std::fs::create_dir_all(game.join("Demos")).ok();
     super::content::place_before_play(app, &root, &slot);
+    super::check::enforce_installed(&game, "before Play", game_running);
     ready(&game)?;
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
     spawn_game(&exe, &work, args)?;
