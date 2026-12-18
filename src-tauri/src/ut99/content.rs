@@ -1,13 +1,28 @@
 //! UT99 tab: PG's maps and server packages in the game's normal folders.
 //!
 //! The signed manifest names a content index ([`ncp_host::ut99::content`]).
-//! While the launcher is open, a round downloads the files the game lacks in
+//! While the launcher is open, rounds download the files the game lacks in
 //! the background into `<root>/downloads/content/` (the game may run
-//! meanwhile), then places them when the game is closed. Rounds start when the
-//! tab shows an installed game (so after an install too, and whenever the
-//! manifest names a new index); placing also happens right before Play starts
-//! the game. Play never waits on a download. Closing the launcher cancels a
-//! round; partial downloads are kept and resumed next time.
+//! meanwhile) and place them when the game is closed.
+//!
+//! When rounds run ([`start`], a thread of its own for as long as the
+//! launcher is open):
+//!
+//! - one when the launcher starts, when a UT99 install exists;
+//! - every [`CALM`] after that, which only checks whether the manifest names
+//!   another index (one small manifest fetch, none when the tab checked it
+//!   within [`RECENT`]); a full round runs only when it does;
+//! - every [`SOON`] after a round that ended on a network error, too little
+//!   free space, or files that failed;
+//! - while downloaded files wait for the game to close: a look every
+//!   [`SOON`] whether it is still running (no network, no disk), and a round
+//!   that places them once it is not;
+//! - when the tab shows an installed game, under the same rules but without
+//!   waiting for the next tick.
+//!
+//! Placing also happens right before Play starts the game. Play never waits
+//! on a download. Never two rounds at once. Closing the launcher stops the
+//! thread and cancels a round; partial downloads are kept and resumed.
 //!
 //! Placing holds the install slot ([`InstallSlot`]) and is skipped while the
 //! game runs ([`game_running`]), as the settings changes are.
@@ -16,12 +31,14 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use ncp_host::ut99::content::{
     self, ContentError, ContentIndex, FetchError, Layout, Progress, Totals,
 };
 use ncp_host::ut99::record::BuildRecord;
 use ncp_host::ut99::switch::{game_dir, old_dir};
+use ncp_manifest::ut99::Artifact;
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -30,8 +47,25 @@ use super::fetch_verify;
 use super::install::{game_running, read_state, InstallSlot};
 use crate::commands::state_path;
 
-/// Set when the launcher closes; polled by the downloads and between files.
+/// How long a round waits after one that settled.
+const CALM: Duration = Duration::from_secs(10 * 60);
+
+/// How long a round waits after one that should be tried again soon, and how
+/// often the game is looked for while files wait for it to close.
+const SOON: Duration = Duration::from_secs(60);
+
+/// A manifest check younger than this is reused instead of fetched again.
+const RECENT: Duration = Duration::from_secs(5 * 60);
+
+/// How often the scheduler thread wakes to see whether a round is due or
+/// the launcher is closing.
+const WAKE: Duration = Duration::from_secs(1);
+
+/// Set when the launcher closes; stops the scheduler and a running round.
 static CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// The scheduler thread was started.
+static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// One round at a time.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -40,12 +74,20 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// network.
 static INDEX: Mutex<Option<(Sha256Digest, ContentIndex)>> = Mutex::new(None);
 
+/// The content entry of the last verified manifest and when it was verified.
+static MANIFEST: Mutex<Option<(Instant, Option<Artifact>)>> = Mutex::new(None);
+
+/// How the last round ended, and when.
+static LAST: Mutex<Option<Last>> = Mutex::new(None);
+
 /// What the tab shows.
 static VIEW: Mutex<Ut99ContentView> = Mutex::new(Ut99ContentView {
     line: String::new(),
     note: String::new(),
     busy: false,
     problem: false,
+    done: 0,
+    total: 0,
 });
 
 /// Folder of the download cache, under the install root's `downloads`.
@@ -62,12 +104,211 @@ pub struct Ut99ContentView {
     pub busy: bool,
     /// `line` reports a problem.
     pub problem: bool,
+    /// Download bytes done this round, for the bar (with `total`).
+    pub done: u64,
+    /// Download bytes of the whole list; 0 shows no bar.
+    pub total: u64,
 }
 
-/// Stop a running round: called when the launcher closes.
+// ---- scheduling ----------------------------------------------------------------
+
+/// How a round ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    /// No UT99 install (or no complete game folder).
+    NoInstall,
+    /// The manifest names no index.
+    NoContent,
+    /// Every file of the index with this digest is in the game (or left
+    /// alone because the player has another file there).
+    UpToDate(Sha256Digest),
+    /// Files are downloaded and wait for the game to close.
+    Waiting,
+    /// Files are still missing after the round: their downloads failed.
+    Missing,
+    /// The round stopped on an error; `soon` for a network error or too
+    /// little free space.
+    Failed {
+        /// Try again after [`SOON`] rather than [`CALM`].
+        soon: bool,
+    },
+    /// The launcher is closing.
+    Cancelled,
+}
+
+/// The last round's outcome and when it ended.
+#[derive(Debug, Clone)]
+struct Last {
+    outcome: Outcome,
+    at: Instant,
+}
+
+/// What to do when a round is due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tick {
+    /// Nothing this time.
+    Skip,
+    /// A full round.
+    Round,
+    /// Check the manifest; a full round only when its index is not this one
+    /// (`None`: it named none).
+    RoundIfNew(Option<Sha256Digest>),
+}
+
+/// How long after `outcome` the next round is due.
+fn next_delay(outcome: &Outcome) -> Duration {
+    match outcome {
+        Outcome::Waiting | Outcome::Missing | Outcome::Failed { soon: true } => SOON,
+        Outcome::NoInstall
+        | Outcome::NoContent
+        | Outcome::UpToDate(_)
+        | Outcome::Failed { soon: false }
+        | Outcome::Cancelled => CALM,
+    }
+}
+
+/// Whether a round is due at `now`. Before any round, it is.
+fn due(last: Option<&Last>, now: Instant) -> bool {
+    last.is_none_or(|l| now.duration_since(l.at) >= next_delay(&l.outcome))
+}
+
+/// What a due round does after `last`. `game_running` is only asked while
+/// files wait for the game.
+fn tick_action(last: Option<&Outcome>, game_running: impl FnOnce() -> bool) -> Tick {
+    match last {
+        Some(Outcome::Waiting) if game_running() => Tick::Skip,
+        Some(Outcome::UpToDate(digest)) => Tick::RoundIfNew(Some(*digest)),
+        Some(Outcome::NoContent) => Tick::RoundIfNew(None),
+        Some(Outcome::Cancelled) => Tick::Skip,
+        None
+        | Some(Outcome::NoInstall)
+        | Some(Outcome::Waiting)
+        | Some(Outcome::Missing)
+        | Some(Outcome::Failed { .. }) => Tick::Round,
+    }
+}
+
+/// How a round ends, from where the content stands afterwards.
+fn outcome_of(digest: Sha256Digest, t: &Totals) -> Outcome {
+    if t.files_missing > 0 {
+        Outcome::Missing
+    } else if t.files_ready > 0 {
+        Outcome::Waiting
+    } else {
+        Outcome::UpToDate(digest)
+    }
+}
+
+/// Whether an error is worth trying again after [`SOON`]: too little space
+/// (the player may free some) or a file that couldn't be read or written.
+fn soon_after(e: &ContentError) -> bool {
+    match e {
+        ContentError::NoSpace { .. } | ContentError::Io { .. } => true,
+        ContentError::IndexTooLarge { .. }
+        | ContentError::IndexSizeMismatch { .. }
+        | ContentError::IndexDigestMismatch
+        | ContentError::IndexUnreadable(_)
+        | ContentError::Refused { .. }
+        | ContentError::Cancelled => false,
+    }
+}
+
+fn last() -> Option<Last> {
+    LAST.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
+
+fn set_last(outcome: Outcome) {
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Last {
+        outcome,
+        at: Instant::now(),
+    });
+}
+
+/// Remember the content entry of a manifest just verified, so a round soon
+/// after needs no fetch of its own. Called by [`super::fetch_verify`].
+pub(super) fn note_manifest(content: Option<&Artifact>) {
+    *MANIFEST.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some((Instant::now(), content.cloned()));
+}
+
+/// The manifest's content entry: the one verified within [`RECENT`], else
+/// fetched and verified now.
+async fn content_entry(app: &AppHandle) -> Result<Option<Artifact>, String> {
+    let recent = MANIFEST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < RECENT)
+        .map(|(_, entry)| entry.clone());
+    if let Some(entry) = recent {
+        return Ok(entry);
+    }
+    let (manifest, _) = fetch_verify(app).await?;
+    Ok(manifest.content)
+}
+
+/// Stop the scheduler and a running round: called when the launcher closes.
 pub fn cancel() {
     CANCEL.store(true, Ordering::Relaxed);
 }
+
+/// Run what a due tick asks for, unless a round already runs.
+fn run_tick(app: &AppHandle) {
+    let action = tick_action(last().as_ref().map(|l| &l.outcome), game_running);
+    match action {
+        Tick::Skip => {
+            // Looked again after SOON: keep the outcome, move its time.
+            if let Some(l) = last() {
+                set_last(l.outcome);
+            }
+        }
+        Tick::Round => {
+            if claim_round() {
+                tauri::async_runtime::block_on(run_round(app.clone()));
+            }
+        }
+        Tick::RoundIfNew(known) => {
+            match tauri::async_runtime::block_on(content_entry(app)) {
+                Ok(entry) if entry.as_ref().map(|e| e.sha256) == known => {
+                    if let Some(l) = last() {
+                        set_last(l.outcome);
+                    }
+                }
+                Ok(_) => {
+                    if claim_round() {
+                        tauri::async_runtime::block_on(run_round(app.clone()));
+                    }
+                }
+                // Offline or the manifest can't be read: look again soon.
+                Err(_) => set_last(Outcome::Failed { soon: true }),
+            }
+        }
+    }
+}
+
+/// Start the scheduler thread, once. Called when the UT99 tab is wired at
+/// startup; a launcher built without UT99 never calls it.
+#[tauri::command]
+pub fn ut99_content_start(app: AppHandle) {
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("ut99-content".into())
+        .spawn(move || {
+            while !CANCEL.load(Ordering::Relaxed) {
+                if due(last().as_ref(), Instant::now()) && !RUNNING.load(Ordering::Acquire) {
+                    run_tick(&app);
+                }
+                std::thread::sleep(WAKE);
+            }
+        });
+    if spawned.is_err() {
+        STARTED.store(false, Ordering::Release);
+    }
+}
+
+// ---- texts ---------------------------------------------------------------------
 
 /// Whole MB (2^20) of `bytes`, rounded up.
 fn mb(bytes: u64) -> u64 {
@@ -76,6 +317,15 @@ fn mb(bytes: u64) -> u64 {
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// When the next try is, as a sentence.
+fn retry_words(soon: bool) -> &'static str {
+    if soon {
+        "Trying again in a minute."
+    } else {
+        "Trying again in 10 minutes."
+    }
 }
 
 /// The note about files left alone.
@@ -101,25 +351,17 @@ fn progress_line(p: &Progress) -> String {
     )
 }
 
-/// The line after a round, from where the content stands and how many
-/// files failed this round.
-fn settled_line(t: &Totals, failed: usize) -> (String, bool) {
-    if t.files_missing > 0 && failed > 0 {
-        return (
-            format!(
-                "PG maps: {} couldn't be downloaded. The launcher tries again later.",
-                plural(failed, "file", "files")
-            ),
-            true,
-        );
-    }
+/// The line after a round, from where the content stands.
+fn settled_line(t: &Totals) -> (String, bool) {
     if t.files_missing > 0 {
+        let what = if t.maps_missing == t.files_missing {
+            plural(t.files_missing, "map", "maps")
+        } else {
+            plural(t.files_missing, "file", "files")
+        };
         return (
-            format!(
-                "PG maps: {} still to download.",
-                plural(t.files_missing, "file", "files")
-            ),
-            false,
+            format!("{what} could not be downloaded. {}", retry_words(true)),
+            true,
         );
     }
     if t.files_ready > 0 {
@@ -142,8 +384,11 @@ fn settled_line(t: &Totals, failed: usize) -> (String, bool) {
 
 fn error_line(e: &ContentError) -> String {
     match e {
-        ContentError::NoSpace { .. } => e.to_string(),
-        other => format!("Couldn't get PG maps: {other}. The launcher tries again later."),
+        ContentError::NoSpace { .. } => format!("{e} {}", retry_words(true)),
+        other => format!(
+            "Couldn't get PG maps: {other}. {}",
+            retry_words(soon_after(other))
+        ),
     }
 }
 
@@ -155,6 +400,26 @@ fn set_view(app: &AppHandle, view: Ut99ContentView) {
 fn current_view() -> Ut99ContentView {
     VIEW.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
+
+fn settled_view(totals: &Totals) -> Ut99ContentView {
+    let (line, problem) = settled_line(totals);
+    Ut99ContentView {
+        line,
+        note: other_note(totals),
+        problem,
+        ..Ut99ContentView::default()
+    }
+}
+
+fn error_view(e: &ContentError) -> Ut99ContentView {
+    Ut99ContentView {
+        line: error_line(e),
+        problem: true,
+        ..Ut99ContentView::default()
+    }
+}
+
+// ---- rounds --------------------------------------------------------------------
 
 /// The download cache folder of `root`.
 fn cache_dir(root: &Path) -> PathBuf {
@@ -175,6 +440,7 @@ fn with_layout<T>(root: &Path, work: impl FnOnce(Layout<'_>) -> T) -> T {
         previous: old.is_dir().then_some(old.as_path()),
         cache: &cache,
         free_space: &free_space,
+        shared_drive: content::same_volume(&game, &cache),
     })
 }
 
@@ -203,92 +469,106 @@ impl content::Fetch for NetFetch {
     }
 }
 
-/// Place what is here, when the install slot is free and the game closed.
-/// Returns where the content stands, or `None` when it was not the moment.
-fn place_if_closed(
-    root: &Path,
-    index: &ContentIndex,
-    slot: Option<&InstallSlot>,
-) -> Option<Result<content::Placed, ContentError>> {
-    let _claimed = match slot {
-        Some(_) => None,
-        None => Some(InstallSlot::claim().ok()?),
-    };
+/// The install slot, while the game is closed: what lets files go into the
+/// game. Taken per file, so Play never waits on a download.
+fn place_gate() -> Option<content::PlaceGuard> {
+    let slot = InstallSlot::claim().ok()?;
     if game_running() {
         return None;
     }
-    Some(with_layout(root, |layout| {
-        content::place(index, layout, &CANCEL)
-    }))
+    Some(Box::new(slot))
 }
 
-/// The view after a round or a place.
-fn settled_view(totals: &Totals, failed: usize) -> Ut99ContentView {
-    let (line, problem) = settled_line(totals, failed);
-    Ut99ContentView {
-        line,
-        note: other_note(totals),
-        busy: false,
-        problem,
+/// Why a round ended early, and when to try again.
+struct Stop {
+    view: Ut99ContentView,
+    outcome: Outcome,
+}
+
+impl Stop {
+    fn from_error(e: &ContentError) -> Self {
+        let outcome = match e {
+            ContentError::Cancelled => Outcome::Cancelled,
+            other => Outcome::Failed {
+                soon: soon_after(other),
+            },
+        };
+        Self {
+            view: error_view(e),
+            outcome,
+        }
+    }
+
+    /// The manifest or the index couldn't be fetched (offline, host down):
+    /// tried again soon.
+    fn offline(why: String) -> Self {
+        Self {
+            view: Ut99ContentView {
+                line: format!("Couldn't get PG maps: {why}. {}", retry_words(true)),
+                problem: true,
+                ..Ut99ContentView::default()
+            },
+            outcome: Outcome::Failed { soon: true },
+        }
     }
 }
 
-fn error_view(e: &ContentError) -> Ut99ContentView {
-    Ut99ContentView {
-        line: error_line(e),
-        problem: true,
-        ..Ut99ContentView::default()
-    }
-}
-
-/// The verified index the manifest names, downloaded only when its digest is
-/// new. `None` when none is published.
-async fn load_index(app: &AppHandle, root: &Path) -> Result<Option<ContentIndex>, String> {
-    let (manifest, _) = fetch_verify(app).await?;
-    let Some((entry, limit)) =
-        content::index_download_limit(manifest.content.as_ref()).map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
+/// The verified index of `entry`, downloaded only when its digest is new.
+async fn load_index(root: &Path, entry: &Artifact) -> Result<ContentIndex, Stop> {
     if let Some((digest, index)) = INDEX
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
     {
         if *digest == entry.sha256 {
-            return Ok(Some(index.clone()));
+            return Ok(index.clone());
         }
     }
-    let record = BuildRecord::load(&game_dir(root))
-        .map_err(|_| "the UT99 game folder is missing or incomplete".to_string())?;
-    let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+    let (entry, limit) = match content::index_download_limit(Some(entry)) {
+        Ok(Some(found)) => found,
+        Ok(None) => unreachable!("an entry was passed"),
+        Err(e) => return Err(Stop::from_error(&e)),
+    };
+    let record = BuildRecord::load(&game_dir(root)).map_err(|_| Stop {
+        view: Ut99ContentView::default(),
+        outcome: Outcome::NoInstall,
+    })?;
+    let client = ncp_net::Client::new().map_err(|e| Stop::offline(e.to_string()))?;
     let bytes = match ncp_net::fetch_bytes(&client, &entry.url, limit).await {
         Ok(bytes) => bytes,
         Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
-            return Err(ContentError::IndexTooLarge { max: limit }.to_string())
+            return Err(Stop::from_error(&ContentError::IndexTooLarge {
+                max: limit,
+            }))
         }
-        Err(e) => return Err(e.to_string()),
+        Err(e) => return Err(Stop::offline(e.to_string())),
     };
-    let index = content::verify_index(entry, &bytes, &record.files).map_err(|e| e.to_string())?;
+    let index =
+        content::verify_index(entry, &bytes, &record.files).map_err(|e| Stop::from_error(&e))?;
     *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = Some((entry.sha256, index.clone()));
-    Ok(Some(index))
+    Ok(index)
 }
 
 /// One round: index, downloads, then placing if the game is closed.
-async fn round(app: &AppHandle) -> Result<Option<Ut99ContentView>, String> {
-    let path = state_path(app)?;
-    let Some(root) = read_state(&path)?.ut99.install_path else {
-        return Ok(None);
+async fn round(app: &AppHandle) -> Result<(Outcome, Ut99ContentView), Stop> {
+    let none = || Stop {
+        view: Ut99ContentView::default(),
+        outcome: Outcome::NoInstall,
     };
-    if BuildRecord::load(&game_dir(&root)).is_err() {
-        return Ok(None);
-    }
-    let Some(index) = load_index(app, &root).await? else {
-        return Ok(Some(Ut99ContentView::default()));
+    let path = state_path(app).map_err(|_| none())?;
+    let root = read_state(&path)
+        .ok()
+        .and_then(|s| s.ut99.install_path)
+        .ok_or_else(none)?;
+    BuildRecord::load(&game_dir(&root)).map_err(|_| none())?;
+    let Some(entry) = content_entry(app).await.map_err(Stop::offline)? else {
+        return Ok((Outcome::NoContent, Ut99ContentView::default()));
     };
-    let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+    let index = load_index(&root, &entry).await?;
+    let digest = entry.sha256;
+    let client = ncp_net::Client::new().map_err(|e| Stop::offline(e.to_string()))?;
     let app_p = app.clone();
-    let view = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let mut fetch = NetFetch { client };
         let mut on_progress = |p: &Progress| {
             if p.files_done < p.files_total {
@@ -297,43 +577,80 @@ async fn round(app: &AppHandle) -> Result<Option<Ut99ContentView>, String> {
                     Ut99ContentView {
                         line: progress_line(p),
                         busy: true,
+                        done: p.bytes_done,
+                        total: p.bytes_total,
                         ..Ut99ContentView::default()
                     },
                 );
             }
         };
-        let downloaded = with_layout(&root, |layout| {
-            content::download(&index, layout, &mut fetch, &CANCEL, &mut on_progress)
-        });
-        let failed = match downloaded {
-            Ok(d) => d.failed.len(),
-            Err(e) => return error_view(&e),
-        };
-        match place_if_closed(&root, &index, None) {
-            Some(Ok(placed)) => settled_view(&placed.totals, failed + placed.failed.len()),
-            Some(Err(e)) => error_view(&e),
-            None => match with_layout(&root, |layout| content::totals(&index, layout)) {
-                Ok(t) => settled_view(&t, failed),
-                Err(e) => error_view(&e),
-            },
-        }
+        let mut gate = place_gate;
+        with_layout(&root, |layout| {
+            content::download(
+                &index,
+                layout,
+                &mut fetch,
+                &CANCEL,
+                &mut on_progress,
+                &mut gate,
+            )
+            .and_then(|_| content::totals(&index, layout))
+        })
+        .map(|t| (outcome_of(digest, &t), settled_view(&t)))
+        .map_err(|e| Stop::from_error(&e))
     })
     .await
-    .map_err(|e| e.to_string())?;
-    Ok(Some(view))
+    .map_err(|e| Stop::offline(e.to_string()))?
+}
+
+/// Take the one-round latch.
+fn claim_round() -> bool {
+    RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// Run a round (the latch is held), record how it ended, show it, and
+/// release the latch.
+async fn run_round(app: AppHandle) {
+    let mut busy = current_view();
+    busy.busy = true;
+    set_view(&app, busy);
+    let (outcome, view) = match round(&app).await {
+        Ok(done) => done,
+        Err(stop) => (stop.outcome, stop.view),
+    };
+    if outcome != Outcome::Cancelled {
+        set_view(&app, view);
+    }
+    set_last(outcome);
+    RUNNING.store(false, Ordering::Release);
 }
 
 /// Place what is downloaded right before Play starts the game. The caller
 /// holds the install slot. Never fails the start: a problem only shows in
 /// the status line.
 pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot) {
-    let Some((_, index)) = INDEX.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
+    let Some((digest, index)) = INDEX.lock().unwrap_or_else(PoisonError::into_inner).clone() else {
         return;
     };
-    match place_if_closed(root, &index, Some(slot)) {
-        Some(Ok(placed)) => set_view(app, settled_view(&placed.totals, placed.failed.len())),
-        Some(Err(e)) => set_view(app, error_view(&e)),
-        None => {}
+    if RUNNING.load(Ordering::Acquire) {
+        // A round is running and places what it downloads itself.
+        return;
+    }
+    let _held = slot;
+    if game_running() {
+        return;
+    }
+    match with_layout(root, |layout| content::place(&index, layout, &CANCEL)) {
+        Ok(placed) => {
+            set_last(outcome_of(digest, &placed.totals));
+            set_view(app, settled_view(&placed.totals));
+        }
+        Err(e) => {
+            set_last(Stop::from_error(&e).outcome);
+            set_view(app, error_view(&e));
+        }
     }
 }
 
@@ -343,37 +660,16 @@ pub fn ut99_content_status() -> Ut99ContentView {
     current_view()
 }
 
-/// Start a round in the background unless one runs; returns at once. The
-/// tab calls it whenever it shows an installed game.
+/// What a due tick would do, now, in the background; returns at once. The
+/// tab calls it whenever it shows an installed game, after its own manifest
+/// check (which the round then reuses).
 #[tauri::command]
 pub fn ut99_content_sync(app: AppHandle) -> Ut99ContentView {
-    if RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return current_view();
+    if !RUNNING.load(Ordering::Acquire) {
+        let app_t = app.clone();
+        tauri::async_runtime::spawn_blocking(move || run_tick(&app_t));
     }
-    let mut view = current_view();
-    view.busy = true;
-    set_view(&app, view.clone());
-    tauri::async_runtime::spawn(async move {
-        let result = round(&app).await;
-        RUNNING.store(false, Ordering::Release);
-        match result {
-            Ok(Some(view)) => set_view(&app, view),
-            Ok(None) => set_view(&app, Ut99ContentView::default()),
-            Err(_) if CANCEL.load(Ordering::Relaxed) => {}
-            Err(e) => set_view(
-                &app,
-                Ut99ContentView {
-                    line: format!("Couldn't get PG maps: {e}. The launcher tries again later."),
-                    problem: true,
-                    ..Ut99ContentView::default()
-                },
-            ),
-        }
-    });
-    view
+    current_view()
 }
 
 #[cfg(test)]
@@ -390,10 +686,105 @@ mod tests {
         }
     }
 
+    fn digest(b: u8) -> Sha256Digest {
+        Sha256Digest::from_bytes([b; 32])
+    }
+
+    // ---- scheduling ----
+
+    #[test]
+    fn the_first_round_is_due_at_once_and_a_full_one() {
+        assert!(due(None, Instant::now()));
+        assert_eq!(
+            tick_action(None, || panic!("looked for the game")),
+            Tick::Round
+        );
+    }
+
+    #[test]
+    fn a_settled_round_waits_calm_and_then_only_checks_the_manifest() {
+        let at = Instant::now();
+        let l = Last {
+            outcome: Outcome::UpToDate(digest(1)),
+            at,
+        };
+        assert!(!due(Some(&l), at + CALM - Duration::from_secs(1)));
+        assert!(due(Some(&l), at + CALM));
+        assert_eq!(
+            tick_action(Some(&l.outcome), || panic!("looked for the game")),
+            Tick::RoundIfNew(Some(digest(1)))
+        );
+        assert_eq!(
+            tick_action(Some(&Outcome::NoContent), || panic!()),
+            Tick::RoundIfNew(None)
+        );
+    }
+
+    #[test]
+    fn network_errors_short_space_and_failed_files_retry_soon() {
+        let at = Instant::now();
+        for outcome in [Outcome::Failed { soon: true }, Outcome::Missing] {
+            let l = Last {
+                outcome: outcome.clone(),
+                at,
+            };
+            assert!(!due(Some(&l), at + SOON - Duration::from_secs(1)));
+            assert!(due(Some(&l), at + SOON));
+            assert_eq!(tick_action(Some(&outcome), || panic!()), Tick::Round);
+        }
+        assert!(soon_after(&ContentError::NoSpace { needed: 2, free: 1 }));
+        assert!(!soon_after(&ContentError::IndexDigestMismatch));
+        assert_eq!(next_delay(&Outcome::Failed { soon: false }), CALM);
+        assert_eq!(
+            Stop::offline("timed out".into()).outcome,
+            Outcome::Failed { soon: true }
+        );
+        assert_eq!(
+            Stop::from_error(&ContentError::NoSpace { needed: 2, free: 1 }).outcome,
+            Outcome::Failed { soon: true }
+        );
+    }
+
+    #[test]
+    fn waiting_files_are_placed_soon_after_the_game_closes() {
+        assert_eq!(next_delay(&Outcome::Waiting), SOON);
+        assert_eq!(tick_action(Some(&Outcome::Waiting), || true), Tick::Skip);
+        assert_eq!(tick_action(Some(&Outcome::Waiting), || false), Tick::Round);
+    }
+
+    #[test]
+    fn no_install_is_looked_at_calmly_and_cancel_stops() {
+        assert_eq!(next_delay(&Outcome::NoInstall), CALM);
+        assert_eq!(
+            tick_action(Some(&Outcome::NoInstall), || panic!()),
+            Tick::Round
+        );
+        assert_eq!(
+            tick_action(Some(&Outcome::Cancelled), || panic!()),
+            Tick::Skip
+        );
+    }
+
+    #[test]
+    fn the_outcome_follows_where_the_files_stand() {
+        let t = totals();
+        assert_eq!(outcome_of(digest(2), &t), Outcome::UpToDate(digest(2)));
+        let mut waiting = t.clone();
+        waiting.files_ready = 2;
+        assert_eq!(outcome_of(digest(2), &waiting), Outcome::Waiting);
+        let mut missing = t;
+        missing.files_missing = 1;
+        assert_eq!(outcome_of(digest(2), &missing), Outcome::Missing);
+        // A missing file is never left to sit: it is tried again soon.
+        assert_eq!(next_delay(&Outcome::Missing), SOON);
+    }
+
+    // ---- texts ----
+
     #[test]
     fn up_to_date_counts_maps() {
         assert_eq!(
-            settled_line(&totals(), 0),
+            settled_line(&totals()),
             ("PG maps: up to date (61 maps)".to_string(), false)
         );
     }
@@ -426,23 +817,32 @@ mod tests {
     }
 
     #[test]
-    fn waiting_and_failed_rounds_say_so() {
+    fn waiting_and_failed_rounds_say_when_they_try_again() {
         let mut t = totals();
         t.files_in_game = 100;
         t.files_ready = 3;
         assert_eq!(
-            settled_line(&t, 0).0,
+            settled_line(&t).0,
             "PG maps: 3 files ready. They go into your game when it is closed."
         );
         t.files_ready = 0;
-        t.files_missing = 3;
+        t.files_missing = 1;
+        t.maps_missing = 1;
         assert_eq!(
-            settled_line(&t, 3),
+            settled_line(&t),
             (
-                "PG maps: 3 files couldn't be downloaded. The launcher tries again later."
-                    .to_string(),
+                "1 map could not be downloaded. Trying again in a minute.".to_string(),
                 true
             )
+        );
+        t.files_missing = 3;
+        assert_eq!(
+            settled_line(&t).0,
+            "3 files could not be downloaded. Trying again in a minute."
+        );
+        assert_eq!(
+            error_line(&ContentError::IndexDigestMismatch),
+            "Couldn't get PG maps: the PG maps list does not match the signed manifest. Trying again in 10 minutes."
         );
     }
 
@@ -454,7 +854,7 @@ mod tests {
         };
         assert_eq!(
             error_line(&e),
-            "Not enough free disk space for PG maps: about 600 MB needed, 100 MB free."
+            "Not enough free disk space for PG maps: about 600 MB needed, 100 MB free. Trying again in a minute."
         );
     }
 }

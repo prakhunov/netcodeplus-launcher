@@ -265,7 +265,6 @@ async function refreshUt99(): Promise<void> {
     if (mine !== ut99Refresh) return;
     keepRecovered(s);
     void refreshUt99Mouse();
-    if (s.installed) syncUt99Content();
   } catch (err) {
     if (mine !== ut99Refresh) return;
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;
@@ -283,6 +282,8 @@ async function refreshUt99(): Promise<void> {
   ut99.manifestError = error;
   ut99.manifestLoading = false;
   drawUt99();
+  // After the manifest check, which the round then reuses.
+  if (ut99.status?.installed) syncUt99Content();
 }
 
 // What the manifest offers, as one line ("v469e, 64-bit, 21.3 MB download").

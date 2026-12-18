@@ -1,9 +1,10 @@
 // ---- UT99 tab: PG maps status line ------------------------------------------
 //
 // One line under the installed game saying where PG's maps and server files
-// stand. The backend (src-tauri ut99::content) downloads them in the
-// background and puts them into the game while it is closed; this file only
-// starts a round and shows its line.
+// stand, with a bar while they download. The backend (src-tauri
+// ut99::content) runs the rounds on a schedule of its own, started once at
+// launcher start; this file starts it, asks for a round when the tab shows an
+// installed game, and shows what it reports.
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -14,9 +15,11 @@ interface Ut99ContentView {
   note: string;
   busy: boolean;
   problem: boolean;
+  done: number;
+  total: number;
 }
 
-let view: Ut99ContentView = { line: "", note: "", busy: false, problem: false };
+let view: Ut99ContentView = { line: "", note: "", busy: false, problem: false, done: 0, total: 0 };
 let wired = false;
 
 function escape(value: string): string {
@@ -29,9 +32,15 @@ function escape(value: string): string {
 }
 
 function inner(): string {
+  const bar =
+    view.busy && view.total > 0
+      ? `<div class="game-progress"><div class="game-progress-bar" style="width:${Math.floor(
+          (Math.min(view.done, view.total) / view.total) * 100,
+        )}%"></div></div>`
+      : "";
   const line = view.line ? `<div class="${view.problem ? "warn" : "src"}">${escape(view.line)}</div>` : "";
   const note = view.note ? `<div class="src">${escape(view.note)}</div>` : "";
-  return line + note;
+  return bar + line + note;
 }
 
 // The line, inside a holder the event listener refreshes in place.
@@ -44,6 +53,8 @@ function redraw(): void {
   if (el) el.innerHTML = inner();
 }
 
+// Listens for the backend's reports and starts its schedule (a first round
+// right away when UT99 is installed). Called once at launcher start.
 export async function initUt99Content(): Promise<void> {
   if (wired) return;
   wired = true;
@@ -51,10 +62,11 @@ export async function initUt99Content(): Promise<void> {
     view = e.payload;
     redraw();
   });
+  void invoke("ut99_content_start").catch(() => {});
 }
 
-// Start a background round (download, then place when the game is closed).
-// Returns at once; never waits on downloads.
+// Ask for a round now (the backend decides whether one is needed). Returns
+// at once; never waits on downloads.
 export function syncUt99Content(): void {
   invoke<Ut99ContentView>("ut99_content_sync")
     .then((v) => {

@@ -100,7 +100,9 @@ static STATE_LOCK: Mutex<()> = Mutex::new(());
 /// written only when the floor actually moved. No state is held across the
 /// fetches; see [`apply_manifest`].
 pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, LauncherState), String> {
-    fetch_verify_at(&state_path(app)?).await
+    let verified = fetch_verify_at(&state_path(app)?).await?;
+    content::note_manifest(verified.0.content.as_ref());
+    Ok(verified)
 }
 
 /// [`fetch_verify`] against the state file at `path`.
