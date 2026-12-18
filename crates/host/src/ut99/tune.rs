@@ -92,24 +92,27 @@ pub const RENDERERS: [Renderer; 6] = [
 pub enum When {
     /// Always. A file without the section is an error.
     Always,
+    /// Always; a file without the section gets it, at its end.
+    AddSection,
     /// Only when the file has the section; skipped otherwise.
     SectionPresent,
     /// Only when the section already has the key; skipped otherwise.
     KeyPresent,
 }
 
-/// One value to write. Files, sections and keys are always the launcher's
-/// own constants; only values vary.
+/// One value to write. Sections and keys are the launcher's own constants,
+/// or ones a signed settings index or the file itself names; only values
+/// come from elsewhere.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Edit {
+pub struct Edit<'a> {
     /// The file, in the game's `System` folder.
     pub file: SettingsFile,
     /// The section.
-    pub section: &'static str,
+    pub section: &'a str,
     /// When the edit applies.
     pub when: When,
     /// The key, set as a single value.
-    pub key: &'static str,
+    pub key: &'a str,
     /// The value.
     pub value: String,
 }
@@ -123,7 +126,7 @@ pub enum TuneError {
         /// The file's name.
         file: &'static str,
         /// The section.
-        section: &'static str,
+        section: String,
     },
 
     /// [`IniDoc`] refused the value.
@@ -132,7 +135,7 @@ pub enum TuneError {
         /// The file's name.
         file: &'static str,
         /// The key.
-        key: &'static str,
+        key: String,
         /// Why.
         #[source]
         source: IniError,
@@ -200,9 +203,9 @@ pub fn apply(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
 /// [`TuneError::MissingSection`] for an [`When::Always`] edit whose section
 /// the file lacks, [`TuneError::Ini`] for a value [`IniDoc`] refuses. `doc`
 /// may hold the edits before the failing one.
-pub fn edit_doc<'a>(
+pub fn edit_doc<'a, 'b: 'a>(
     doc: &mut IniDoc,
-    edits: impl IntoIterator<Item = &'a Edit>,
+    edits: impl IntoIterator<Item = &'a Edit<'b>>,
 ) -> Result<(), TuneError> {
     for edit in edits {
         let has_section = || {
@@ -214,9 +217,10 @@ pub fn edit_doc<'a>(
             When::Always => {
                 return Err(TuneError::MissingSection {
                     file: edit.file.name(),
-                    section: edit.section,
+                    section: edit.section.to_string(),
                 })
             }
+            When::AddSection => true,
             When::SectionPresent => has_section(),
             When::KeyPresent => doc.get(edit.section, edit.key).is_some(),
         };
@@ -224,7 +228,7 @@ pub fn edit_doc<'a>(
             doc.set(edit.section, edit.key, &edit.value)
                 .map_err(|source| TuneError::Ini {
                     file: edit.file.name(),
-                    key: edit.key,
+                    key: edit.key.to_string(),
                     source,
                 })?;
         }
@@ -243,7 +247,7 @@ pub fn renderer(id: &str) -> Option<&'static Renderer> {
 /// The edits that make the game use the renderer `id`; `None` when it is not
 /// one of [`RENDERERS`]. The value written is the list's own, never `id`.
 #[must_use]
-pub fn renderer_edits(id: &str) -> Option<[Edit; 3]> {
+pub fn renderer_edits(id: &str) -> Option<[Edit<'static>; 3]> {
     let renderer = renderer(id)?;
     Some(RENDERER_KEYS.map(|key| Edit {
         file: SettingsFile::UnrealTournament,
@@ -258,7 +262,7 @@ pub fn renderer_edits(id: &str) -> Option<[Edit; 3]> {
 /// `Disable` when not. Never `Autodetect`, which turns HRTF on whenever
 /// Windows reports headphones, so an unticked box would not mean off.
 #[must_use]
-pub fn hrtf_edit(on: bool) -> Edit {
+pub fn hrtf_edit(on: bool) -> Edit<'static> {
     Edit {
         file: SettingsFile::UnrealTournament,
         section: AUDIO,
@@ -374,7 +378,7 @@ pub fn refresh_rate_value(max_hz: u32) -> u32 {
 ///
 /// What `pc` does not know is left out.
 #[must_use]
-pub fn pc_edits(pc: &PcSettings) -> Vec<Edit> {
+pub fn pc_edits(pc: &PcSettings) -> Vec<Edit<'static>> {
     let edit = |section, when, key, value: String| Edit {
         file: SettingsFile::UnrealTournament,
         section,
@@ -525,11 +529,8 @@ VkExclusiveFullscreen=True\r\n";
         let err = apply(dir.path(), &pc_edits(&pc(2560, 1440, 240))).unwrap_err();
         assert!(
             matches!(
-                err,
-                TuneError::MissingSection {
-                    section: "WinDrv.WindowsClient",
-                    ..
-                }
+                &err,
+                TuneError::MissingSection { section, .. } if section == "WinDrv.WindowsClient"
             ),
             "{err:?}"
         );

@@ -197,12 +197,44 @@ struct IndexSetting {
     check: bool,
     #[serde(default)]
     game_default: Option<String>,
+    #[serde(default)]
+    force: Option<String>,
 }
 
-/// The settings PG checks, read from a verified index of the build `tag`.
-/// `preset` is the preset the manifest names with the index: the index must
-/// say it belongs to it. A file the launcher does not know is skipped, as is
-/// a commented-out setting line of the preset.
+/// A setting the index marks as one PG's servers require (`"force"`). For
+/// display and for keeping the launcher's built-in rules
+/// ([`super::force::RULES`]) in step with the preset only: the launcher
+/// never writes a value because the index says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForceMark {
+    /// The file it is in.
+    pub file: SettingsFile,
+    /// Its section, as the index spells it.
+    pub section: String,
+    /// Its key, as the index spells it.
+    pub key: String,
+    /// The index's `force` value (`exact`, `at_most`).
+    pub kind: String,
+    /// PG's value.
+    pub value: String,
+}
+
+/// What the launcher reads from a settings index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Index {
+    /// The settings the check compares.
+    pub checked: Vec<Checked>,
+    /// The settings the index marks as required by PG's servers.
+    pub forced: Vec<ForceMark>,
+}
+
+/// The settings PG checks and the ones it marks as required, read from a
+/// verified index of the build `tag`. `preset` is the preset the manifest
+/// names with the index: the index must say it belongs to it. A file the
+/// launcher does not know is skipped, as is a commented-out setting line of
+/// the preset. A setting the index marks `force`, or one a built-in rule
+/// holds ([`super::force::governs`]), is never a checked one: the launcher
+/// keeps those itself, so the check never lists them.
 ///
 /// # Errors
 ///
@@ -212,7 +244,7 @@ pub fn parse_index(
     bytes: &[u8],
     tag: &str,
     preset: Option<&Sha256Digest>,
-) -> Result<Vec<Checked>, IndexError> {
+) -> Result<Index, IndexError> {
     let doc: IndexDoc =
         serde_json::from_slice(bytes).map_err(|e| IndexError::Malformed(e.to_string()))?;
     if doc.schema != INDEX_SCHEMA {
@@ -231,7 +263,8 @@ pub fn parse_index(
     if doc.build != tag || !preset_matches {
         return Err(IndexError::OtherPreset);
     }
-    Ok(doc
+    let mut index = Index::default();
+    let entries = doc
         .files
         .into_iter()
         .filter_map(|f| SettingsFile::from_name(&f.file).map(|file| (file, f.sections)))
@@ -240,18 +273,31 @@ pub fn parse_index(
                 let section = s.section;
                 s.settings
                     .into_iter()
-                    .filter(|e| e.check && !e.disabled)
-                    .map(move |e| Checked {
-                        file,
-                        section: section.clone(),
-                        key: e.key,
-                        value: e.value,
-                        comment: e.comment,
-                        game_default: e.game_default,
-                    })
+                    .filter(|e| !e.disabled)
+                    .map(move |e| (file, section.clone(), e))
             })
-        })
-        .collect())
+        });
+    for (file, section, e) in entries {
+        if let Some(kind) = e.force {
+            index.forced.push(ForceMark {
+                file,
+                section,
+                key: e.key,
+                kind,
+                value: e.value,
+            });
+        } else if e.check && !super::force::governs(file, &section, &e.key) {
+            index.checked.push(Checked {
+                file,
+                section,
+                key: e.key,
+                value: e.value,
+                comment: e.comment,
+                game_default: e.game_default,
+            });
+        }
+    }
+    Ok(index)
 }
 
 /// Which window and input section the game reads: the one of the system the
@@ -311,7 +357,9 @@ impl PlayerFiles {
         })
     }
 
-    fn doc(&self, file: SettingsFile) -> Option<&IniDoc> {
+    /// The parsed file `file`, `None` when the game has none.
+    #[must_use]
+    pub fn doc(&self, file: SettingsFile) -> Option<&IniDoc> {
         match file {
             SettingsFile::UnrealTournament => self.game.as_ref(),
             SettingsFile::User => self.user.as_ref(),
@@ -435,7 +483,7 @@ fn applies(c: &Checked, renderer: Option<&Renderer>, client: Client) -> bool {
 
 /// A renderer's own settings section: one the tab offers, or any other
 /// whose class is a render device.
-fn is_renderer_section(section: &str) -> bool {
+pub(super) fn is_renderer_section(section: &str) -> bool {
     tune::renderer(section).is_some() || section.to_ascii_lowercase().ends_with("renderdevice")
 }
 
@@ -455,7 +503,7 @@ pub fn same(a: &str, b: &str) -> bool {
 
 /// The value without the spaces around it, and without the double quotes
 /// around it when it has them.
-fn as_read(value: &str) -> &str {
+pub(super) fn as_read(value: &str) -> &str {
     let value = value.trim_ascii();
     value
         .strip_prefix('"')
@@ -475,7 +523,7 @@ fn as_bool(value: &str) -> Option<bool> {
 
 /// A plain decimal number (`-1`, `0.85`, `.5`, `1.000000`); not `inf`,
 /// `NaN` or an exponent, which no setting here is written as.
-fn as_number(value: &str) -> Option<f64> {
+pub(super) fn as_number(value: &str) -> Option<f64> {
     let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
     let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
     let plain = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
@@ -523,6 +571,12 @@ mod tests {
                 { "file": "Other.ini", "sections": [{ "section": "X", "settings": [
                     { "key": "Y", "value": "1", "comment": [], "group": 4, "disabled": false,
                       "visible": false, "check": true }
+                ]}]},
+                { "file": "UnrealTournament.ini", "sections": [{ "section": "D3D9Drv.D3D9RenderDevice", "settings": [
+                    { "key": "LODBias", "value": "0.000000", "comment": ["Sharp."], "group": 5,
+                      "disabled": false, "visible": true, "force": "at_most" },
+                    { "key": "MaxLogTextureSize", "value": "8", "comment": ["Size."], "group": 6,
+                      "disabled": false, "visible": true, "check": true }
                 ]}]}
             ]
         })
@@ -533,9 +587,21 @@ mod tests {
     fn index_gives_only_checked_settings_of_known_files() {
         let preset = Sha256Digest::from_bytes(PRESET);
         let json = index_json(&preset.to_string().to_uppercase());
-        let list = parse_index(json.as_bytes(), "v469f-rc7", Some(&preset)).unwrap();
+        let index = parse_index(json.as_bytes(), "v469f-rc7", Some(&preset)).unwrap();
+        // Forced settings are never checked: one marked in the index, and
+        // one a built-in rule holds though the index only says "check".
         assert_eq!(
-            list,
+            index.forced,
+            [ForceMark {
+                file: SettingsFile::UnrealTournament,
+                section: "D3D9Drv.D3D9RenderDevice".into(),
+                key: "LODBias".into(),
+                kind: "at_most".into(),
+                value: "0.000000".into(),
+            }]
+        );
+        assert_eq!(
+            index.checked,
             [
                 Checked {
                     file: SettingsFile::User,
@@ -892,7 +958,9 @@ mod tests {
 
     fn built_list(dir: &Path) -> Vec<Checked> {
         let tag = std::env::var("UT99_PRESET_BUILD").unwrap_or_else(|_| "v469f-rc7".into());
-        parse_index(&fs::read(dir.join("settings.json")).unwrap(), &tag, None).unwrap()
+        parse_index(&fs::read(dir.join("settings.json")).unwrap(), &tag, None)
+            .unwrap()
+            .checked
     }
 
     /// A launcher-made install right after the install, this PC's display
@@ -922,6 +990,8 @@ mod tests {
         for client in [Client::Windows, Client::Linux] {
             assert_eq!(check(&list, &files, client), [], "{client:?}");
         }
+        // The launcher's required settings hold as installed: nothing to set.
+        assert_eq!(super::super::force::fixes(&files), []);
         // Each offered renderer, picked in the tab, has nothing to flag either.
         for r in &tune::RENDERERS {
             tune::apply(dir.path(), &tune::renderer_edits(r.id).unwrap()).unwrap();

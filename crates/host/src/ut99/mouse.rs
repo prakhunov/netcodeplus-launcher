@@ -309,7 +309,7 @@ fn axis_speed(binding: &str, axis: &str) -> AxisSpeed {
 /// `[Engine.PlayerPawn]` of `User.ini`, with the game's six decimals, for
 /// [`super::tune::apply`]. Only that one line changes.
 #[must_use]
-pub fn sensitivity_edit(sensitivity: f64) -> Edit {
+pub fn sensitivity_edit(sensitivity: f64) -> Edit<'static> {
     Edit {
         file: SettingsFile::User,
         section: PLAYER_PAWN,

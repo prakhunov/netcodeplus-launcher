@@ -34,11 +34,15 @@
 //! - `check` (only with the `ut99` feature): which settings PG checks
 //!   (mouse handling, vertical sync) differ in the player's own ini files
 //!   from PG's preset, from the preset's signed settings index.
+//! - `force` (only with the `ut99` feature): the settings PG's servers
+//!   require, built into the launcher and kept by it with the game closed.
 
 #[cfg(feature = "ut99")]
 pub mod aimtrainer;
 #[cfg(feature = "ut99")]
 pub mod check;
+#[cfg(feature = "ut99")]
+pub mod force;
 
 #[cfg(feature = "ut99")]
 pub mod content;
