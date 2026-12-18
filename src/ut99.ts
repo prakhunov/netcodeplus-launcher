@@ -52,6 +52,7 @@ interface Ut99Display {
 interface Ut99Reset {
   status: Ut99Status;
   backup: string | null;
+  kept: string[];
 }
 
 // The settings files "Restore PG's settings" offers, one action each. There
@@ -576,9 +577,12 @@ async function resetUt99Settings(file: string): Promise<void> {
   try {
     const r = await invoke<Ut99Reset>("ut99_reset_settings", { file });
     keepRecovered(r.status);
+    const kept = r.kept.length
+      ? ` Kept your own ${escape(r.kept.join(", "))}; PG's ${r.kept.length === 1 ? "copy was" : "copies were"} not placed.`
+      : "";
     ut99.message = r.backup
-      ? `<span class="ok">✓ ${escape(file)} has PG's settings again; your old one is ${escape(r.backup)}.</span>`
-      : `<span class="ok">✓ ${escape(file)} written with PG's settings.</span>`;
+      ? `<span class="ok">✓ ${escape(file)} has PG's settings again; your old one is ${escape(r.backup)}.${kept}</span>`
+      : `<span class="ok">✓ ${escape(file)} written with PG's settings.${kept}</span>`;
   } catch (err) {
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;
   } finally {
