@@ -176,6 +176,71 @@ fn mouse_status(state_file: &Path, dpi: Option<u32>) -> Result<Ut99MouseStatus, 
     Ok(status)
 }
 
+/// What setting the sensitivity from a [`Target`] would do, worked out from
+/// `User.ini` as it is now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Plan {
+    /// The target it was worked out for.
+    target: Target,
+    /// The file's values now.
+    now: Ut99Mouse,
+    /// The sensitivity to write.
+    new: f64,
+}
+
+impl Plan {
+    /// Read `User.ini` in `system` and work out the sensitivity for `target`
+    /// (already [`Target::check`]ed).
+    fn make(system: &Path, target: Target) -> Result<Self, String> {
+        let now = Ut99Mouse::load(system)
+            .map_err(|e| format!("Couldn't read your User.ini ({e})."))?
+            .map_err(|e| e.to_string())?;
+        let new = match target {
+            Target::Cm360 { dpi, cm360 } => now.sensitivity_for(cm360, f64::from(dpi)),
+            Target::Ut4 {
+                sensitivity, fov, ..
+            } => now.sensitivity_from_ut4(sensitivity, fov),
+        }
+        .map_err(|e| format!("That gives no sensitivity the game can use ({e})."))?;
+        Ok(Self { target, now, new })
+    }
+
+    /// The value as written, with the game's six decimals.
+    fn text(&self) -> String {
+        sens::ut99_sensitivity_text(self.new)
+    }
+
+    /// The file already holds it: writing changes nothing.
+    fn unchanged(&self) -> bool {
+        self.now.holds(self.new)
+    }
+
+    /// cm/360 at the target's DPI of the written value, rounded as the game
+    /// keeps it; `None` without a DPI.
+    fn cm360(&self) -> Option<f64> {
+        let written = Ut99Mouse {
+            sensitivity: self.text().parse().ok(),
+            ..self.now
+        };
+        written.cm360(f64::from(self.target.dpi()?)).ok().flatten()
+    }
+
+    /// "1.248845: 44.38 cm/360 at 1600 DPI, field of view 110", with "the
+    /// same turn as in UT4" for a UT4 target.
+    fn summary(&self) -> String {
+        let fov = self.now.fov;
+        let turn = match (self.cm360(), self.target.dpi()) {
+            (Some(cm), Some(dpi)) => format!("{cm:.2} cm/360 at {dpi} DPI, field of view {fov}"),
+            _ => format!("field of view {fov}"),
+        };
+        let same_as_ut4 = match self.target {
+            Target::Ut4 { .. } => " the same turn as in UT4,",
+            Target::Cm360 { .. } => "",
+        };
+        format!("{}:{same_as_ut4} {turn}", self.text())
+    }
+}
+
 /// Set the installed game's sensitivity from `target`, reading `User.ini`
 /// right before the write. The caller holds the install slot. Refused while
 /// the game runs (`game_running`, looked for only when there is something to
@@ -190,50 +255,84 @@ fn set_mouse(
         .ut99
         .install_path
         .filter(|root| root.is_dir())
-        .ok_or("UT99 isn't installed")?;
+        .ok_or(NOT_INSTALLED)?;
     recover_and_sync(state_file, &root)?;
-    let system = installed_system(state_file)?.ok_or("UT99 isn't installed")?;
+    let system = installed_system(state_file)?.ok_or(NOT_INSTALLED)?;
     if let Some(dpi) = target.dpi() {
         update_ut99(state_file, |s| s.mouse_dpi = Some(dpi))?;
     }
-    let m = Ut99Mouse::load(&system)
-        .map_err(|e| format!("Couldn't read your User.ini ({e})."))?
-        .map_err(|e| e.to_string())?;
-    let new = match target {
-        Target::Cm360 { dpi, cm360 } => m.sensitivity_for(cm360, f64::from(dpi)),
-        Target::Ut4 {
-            sensitivity, fov, ..
-        } => m.sensitivity_from_ut4(sensitivity, fov),
-    }
-    .map_err(|e| format!("That gives no sensitivity the game can use ({e})."))?;
-    let text = sens::ut99_sensitivity_text(new);
-    // The turn the written value gives, rounded as the game keeps it.
-    let written = Ut99Mouse {
-        sensitivity: text.parse().ok(),
-        ..m
-    };
-    let turn = match target.dpi() {
-        Some(dpi) => match written.cm360(f64::from(dpi)) {
-            Ok(Some(cm)) => format!("{cm:.2} cm/360 at {dpi} DPI, field of view {}", m.fov),
-            _ => format!("field of view {}", m.fov),
-        },
-        None => format!("field of view {}", m.fov),
-    };
-    let same_as_ut4 = match target {
-        Target::Ut4 { .. } => " the same turn as in UT4,",
-        Target::Cm360 { .. } => "",
-    };
-    if m.holds(new) {
+    let plan = Plan::make(&system, target)?;
+    if plan.unchanged() {
         return Ok(format!(
-            "Your sensitivity is already {text}:{same_as_ut4} {turn}. Nothing changed."
+            "Your sensitivity is already {}. Nothing changed.",
+            plan.summary()
         ));
     }
     if game_running() {
         return Err(GAME_RUNNING_CHANGE.into());
     }
-    tune::apply(&system, &[sensitivity_edit(new)])
+    tune::apply(&system, &[sensitivity_edit(plan.new)])
         .map_err(|e| format!("couldn't change the setting: {e}"))?;
-    Ok(format!("Sensitivity set to {text}:{same_as_ut4} {turn}."))
+    Ok(format!("Sensitivity set to {}.", plan.summary()))
+}
+
+/// The refusal when no game is installed.
+const NOT_INSTALLED: &str = "UT99 isn't installed";
+
+/// What a change would write, for the row's "After" line.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Ut99MousePreview {
+    /// What would be written; `None` when the change would be refused.
+    pub after: Option<Ut99MouseAfter>,
+    /// Why the change would be refused, in the words the button would use.
+    pub refused: Option<String>,
+}
+
+/// The sensitivity a change would write and the turn it gives.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Ut99MouseAfter {
+    /// The value as it would be written (six decimals).
+    pub sensitivity: String,
+    /// cm/360 at `dpi`; `None` without a DPI.
+    pub cm360: Option<f64>,
+    /// The DPI typed, if any.
+    pub dpi: Option<u32>,
+    /// The field of view read from `User.ini` just now.
+    pub fov: f64,
+    /// `User.ini` already holds this value: the change would write nothing.
+    pub unchanged: bool,
+}
+
+/// What [`set_mouse`] would write for `target`, `User.ini` read now. Writes
+/// nothing (no state, no ini), takes no slot and works while the game runs.
+/// Refusals that need no file come first, in [`set_mouse`]'s order and words.
+fn preview(state_file: &Path, target: Target) -> Result<Ut99MousePreview, String> {
+    let refused = |why: String| {
+        Ok(Ut99MousePreview {
+            after: None,
+            refused: Some(why),
+        })
+    };
+    let target = match target.check() {
+        Ok(t) => t,
+        Err(why) => return refused(why),
+    };
+    let Some(system) = installed_system(state_file)? else {
+        return refused(NOT_INSTALLED.into());
+    };
+    match Plan::make(&system, target) {
+        Err(why) => refused(why),
+        Ok(plan) => Ok(Ut99MousePreview {
+            after: Some(Ut99MouseAfter {
+                sensitivity: plan.text(),
+                cm360: plan.cm360(),
+                dpi: target.dpi(),
+                fov: plan.now.fov,
+                unchanged: plan.unchanged(),
+            }),
+            refused: None,
+        }),
+    }
 }
 
 /// [`set_mouse`] with the install slot held, then the row's state.
@@ -276,6 +375,34 @@ pub fn ut99_mouse_from_ut4(
 ) -> Result<Ut99MouseChange, String> {
     change(
         &app,
+        Target::Ut4 {
+            sensitivity,
+            fov,
+            dpi,
+        },
+    )
+}
+
+/// What [`ut99_set_mouse`] would write now, without writing anything.
+#[tauri::command]
+pub fn ut99_preview_mouse(
+    app: AppHandle,
+    dpi: u32,
+    cm360: f64,
+) -> Result<Ut99MousePreview, String> {
+    preview(&state_path(&app)?, Target::Cm360 { dpi, cm360 })
+}
+
+/// What [`ut99_mouse_from_ut4`] would write now, without writing anything.
+#[tauri::command]
+pub fn ut99_preview_mouse_from_ut4(
+    app: AppHandle,
+    sensitivity: f64,
+    fov: f64,
+    dpi: Option<u32>,
+) -> Result<Ut99MousePreview, String> {
+    preview(
+        &state_path(&app)?,
         Target::Ut4 {
             sensitivity,
             fov,
@@ -459,5 +586,86 @@ mod tests {
         assert_eq!((s.dpi, s.now, s.problem), (None, None, None));
         let err = set_mouse(&state_file, cm(800, 30.0), || false).unwrap_err();
         assert!(err.contains("isn't installed"), "{err}");
+    }
+
+    #[test]
+    fn the_preview_is_what_the_next_set_writes_and_writes_nothing() {
+        let (_dir, state_file, ini) = installed_with(USER_INI);
+        let state_before = fs::read(&state_file).unwrap();
+        let p = preview(&state_file, cm(1600, 44.38)).unwrap();
+        assert_eq!(p.refused, None);
+        let after = p.after.unwrap();
+        assert_eq!(
+            (
+                after.sensitivity.as_str(),
+                after.dpi,
+                after.fov,
+                after.unchanged
+            ),
+            ("1.248845", Some(1600), 110.0, false)
+        );
+        assert!((after.cm360.unwrap() - 44.38).abs() < 0.001);
+        // Neither the ini nor the state (the DPI) changed.
+        assert_eq!(fs::read_to_string(&ini).unwrap(), USER_INI);
+        assert_eq!(fs::read(&state_file).unwrap(), state_before);
+
+        set_mouse(&state_file, cm(1600, 44.38), || false).unwrap();
+        assert!(fs::read_to_string(&ini)
+            .unwrap()
+            .contains(&format!("MouseSensitivity={}\r\n", after.sensitivity)));
+        let again = preview(&state_file, cm(1600, 44.38))
+            .unwrap()
+            .after
+            .unwrap();
+        assert!(again.unchanged);
+        assert_eq!(again.sensitivity, after.sensitivity);
+    }
+
+    #[test]
+    fn the_preview_follows_the_file_s_field_of_view_and_ut4() {
+        let (_dir, state_file, ini) = installed_with(USER_INI);
+        fs::write(&ini, USER_INI.replace("FOV=110", "FOV=90")).unwrap();
+        let p = preview(&state_file, cm(1600, 44.38))
+            .unwrap()
+            .after
+            .unwrap();
+        assert_eq!((p.sensitivity.as_str(), p.fov), ("1.526366", 90.0));
+        // UT4 0.5572519 at FOV 104: no DPI, no cm; with one, the cm too.
+        let ut4 = |dpi| Target::Ut4 {
+            sensitivity: 0.557_251_9,
+            fov: 104.0,
+            dpi,
+        };
+        let p = preview(&state_file, ut4(None)).unwrap().after.unwrap();
+        assert_eq!((p.sensitivity.as_str(), p.cm360), ("1.526366", None));
+        let p = preview(&state_file, ut4(Some(1600)))
+            .unwrap()
+            .after
+            .unwrap();
+        assert!((p.cm360.unwrap() - 44.38).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_refused_preview_says_what_the_button_would() {
+        let hor = USER_INI.replace("FOVFix=0", "FOVFix=2");
+        let no_speed = USER_INI.replace("aMouseX Speed=1.0", "aMouseX");
+        for (ini, target) in [
+            (USER_INI.to_string(), cm(99, 30.0)),
+            (USER_INI.to_string(), cm(800, 400.0)),
+            (hor, cm(800, 30.0)),
+            (no_speed, cm(800, 30.0)),
+        ] {
+            let (_dir, state_file, path) = installed_with(&ini);
+            let p = preview(&state_file, target).unwrap();
+            assert_eq!(p.after, None);
+            let err = set_mouse(&state_file, target, || false).unwrap_err();
+            assert_eq!(p.refused.as_deref(), Some(err.as_str()));
+            assert_eq!(fs::read_to_string(&path).unwrap(), ini);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join("state.json");
+        let p = preview(&state_file, cm(800, 30.0)).unwrap();
+        assert_eq!(p.refused.as_deref(), Some(NOT_INSTALLED));
+        assert!(!state_file.exists());
     }
 }
