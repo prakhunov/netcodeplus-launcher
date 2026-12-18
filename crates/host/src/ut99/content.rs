@@ -857,12 +857,21 @@ fn is_earlier_copy(path: &Path, file: &ContentFile) -> Result<bool, ContentError
     Ok(!file.replaces.is_empty() && file.is_earlier(&sha256_of(path)?))
 }
 
-/// Where every file of `index` stands, in index order.
+/// The files of one mod's update: its own files the game does not hold
+/// with the new bytes, when at least one of them is an earlier PG copy.
+/// They go in together ([`place_set`]), never one by one.
+type UpdateSet = Vec<usize>;
+
+/// Where every file of `index` stands, in index order, and the mods'
+/// update sets.
 ///
 /// A mod is updated all or nothing: when one of its own files is in the
 /// game with bytes PG never published there (the player changed it), none
 /// of its earlier copies is replaced, so the old release stays as it was.
-fn survey(index: &ContentIndex, layout: Layout<'_>) -> Result<Vec<Standing>, ContentError> {
+fn survey(
+    index: &ContentIndex,
+    layout: Layout<'_>,
+) -> Result<(Vec<Standing>, Vec<UpdateSet>), ContentError> {
     let mut game = Listing::default();
     let mut previous = Listing::default();
     let mut out = Vec::with_capacity(index.files.len());
@@ -880,22 +889,26 @@ fn survey(index: &ContentIndex, layout: Layout<'_>) -> Result<Vec<Standing>, Con
         out.push(standing);
         earlier.push(old);
     }
+    let mut sets = Vec::new();
     for group in index.groups.iter().filter(|g| g.mod_group) {
-        let own = |f: &ContentFile| matches!(f.groups.as_slice(), [g] if *g == group.id);
-        let changed = index
-            .files
-            .iter()
-            .zip(&out)
-            .any(|(f, s)| own(f) && *s == Standing::Other);
-        if changed {
-            for (i, file) in index.files.iter().enumerate() {
-                if own(file) && earlier[i] {
+        let own: Vec<usize> = (0..index.files.len())
+            .filter(|&i| matches!(index.files[i].groups.as_slice(), [g] if *g == group.id))
+            .collect();
+        if own.iter().any(|&i| out[i] == Standing::Other) {
+            for &i in &own {
+                if earlier[i] {
                     out[i] = Standing::Other;
                 }
             }
+        } else if own.iter().any(|&i| earlier[i]) {
+            sets.push(
+                own.into_iter()
+                    .filter(|&i| out[i] != Standing::InGame)
+                    .collect(),
+            );
         }
     }
-    Ok(out)
+    Ok((out, sets))
 }
 
 /// Where a file stands that the game lacks (or has an earlier copy of):
@@ -986,7 +999,7 @@ impl Totals {
 ///
 /// A folder or file that can't be read.
 pub fn totals(index: &ContentIndex, layout: Layout<'_>) -> Result<Totals, ContentError> {
-    Ok(Totals::from_survey(index, &survey(index, layout)?))
+    Ok(Totals::from_survey(index, &survey(index, layout)?.0))
 }
 
 // ---- download --------------------------------------------------------------
@@ -1064,6 +1077,12 @@ pub type PlaceGuard = Box<dyn std::any::Any>;
 /// stops with [`ContentError::NoSpace`] before fetching anything it can't
 /// keep, and finished files and partial downloads stay.
 ///
+/// A mod's update ([`UpdateSet`]) is never placed file by file: its zips
+/// stay in the cache until the whole set is here, and then it goes in with
+/// [`place_set`] (first thing in a round, so a set an earlier round left
+/// half done is finished before anything else). Its zips and files all
+/// count in the space check up front.
+///
 /// Also removes from the cache what the index no longer needs: zips and
 /// partial downloads of files not in it, and zips of files the game has.
 ///
@@ -1081,19 +1100,26 @@ pub fn download(
     gate: &mut dyn FnMut() -> Option<PlaceGuard>,
 ) -> Result<Downloaded, ContentError> {
     fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
-    let mut standings = survey(index, layout)?;
+    let (mut standings, sets) = survey(index, layout)?;
     prune_cache(index, &standings, layout.cache)?;
     let mut done = Downloaded::default();
+    let in_set: HashSet<usize> = sets.iter().flatten().copied().collect();
 
     // While the game is closed, what is here goes in first: it frees zips.
     let mut interleave = false;
     if let Some(guard) = gate() {
         interleave = true;
         remove_stale_temps(index, layout.game)?;
-        for (file, standing) in index.files.iter().zip(standings.iter_mut()) {
+        for set in &sets {
+            place_set(index, set, &mut standings, layout, cancel, &mut done)?;
+        }
+        for (i, (file, standing)) in index.files.iter().zip(standings.iter_mut()).enumerate() {
             let Standing::Ready(source) = standing.clone() else {
                 continue;
             };
+            if in_set.contains(&i) {
+                continue;
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Err(ContentError::Cancelled);
             }
@@ -1113,31 +1139,37 @@ pub fn download(
     let pending: Vec<usize> = (0..index.files.len())
         .filter(|&i| standings[i] == Standing::Missing)
         .collect();
-    // Only what this round still has to fetch and place counts.
+    // Only what this round still has to fetch and place counts. A mod's
+    // update set piles up whole: all its zips still to fetch, then all its
+    // files at once while they are staged.
     if interleave {
         let peak = |f: &ContentFile| (remaining(layout.cache, f), f.size_bytes);
+        let singles = || pending.iter().filter(|i| !in_set.contains(i));
+        let set_zips: u64 = pending
+            .iter()
+            .filter(|i| in_set.contains(i))
+            .map(|&i| remaining(layout.cache, &index.files[i]))
+            .sum();
+        let set_files: u64 = in_set.iter().map(|&i| index.files[i].size_bytes).sum();
         if layout.shared_drive {
-            let most = pending
-                .iter()
+            let most = singles()
                 .map(|&i| {
                     let (z, p) = peak(&index.files[i]);
                     z + p
                 })
                 .max()
                 .unwrap_or(0);
-            check_budget(layout, 0, most)?;
+            check_budget(layout, 0, most + set_zips + set_files)?;
         } else {
-            let zip = pending
-                .iter()
+            let zip = singles()
                 .map(|&i| peak(&index.files[i]).0)
                 .max()
                 .unwrap_or(0);
-            let plain = pending
-                .iter()
+            let plain = singles()
                 .map(|&i| peak(&index.files[i]).1)
                 .max()
                 .unwrap_or(0);
-            check_budget(layout, zip, plain)?;
+            check_budget(layout, zip + set_zips, plain + set_files)?;
         }
     } else {
         check_piled(index, layout, &standings, &pending)?;
@@ -1172,7 +1204,7 @@ pub fn download(
         fs::rename(&part, &zip).map_err(io_error("keep download", &zip))?;
         done.fetched.push(file.path.clone());
         standings[i] = Standing::Ready(Source::Zip(zip.clone()));
-        if interleave {
+        if interleave && !in_set.contains(&i) {
             match gate() {
                 Some(guard) => {
                     standings[i] = place_ready(file, &Source::Zip(zip), layout.game, &mut done)?;
@@ -1185,6 +1217,15 @@ pub fn download(
         progress.files_done += 1;
         progress.bytes_done = base + file.download.size_bytes;
         on_progress(&progress);
+    }
+    // A mod's update goes in once all of it is here.
+    if interleave && !sets.is_empty() {
+        if let Some(guard) = gate() {
+            for set in &sets {
+                place_set(index, set, &mut standings, layout, cancel, &mut done)?;
+            }
+            drop(guard);
+        }
     }
     Ok(done)
 }
@@ -1350,8 +1391,9 @@ pub struct Placed {
 /// real name with a move that refuses to replace. Its zip is deleted from
 /// the cache once the file is placed, so the cache never doubles what the
 /// maps take on disk. A file there already
-/// (under any letter case) is never replaced. Temporary files a crashed
-/// earlier run left beside an index file are deleted first.
+/// (under any letter case) is never replaced, except a mod's update
+/// ([`place_set`]), which goes in first and whole. Temporary files a
+/// crashed earlier run left beside an index file are deleted first.
 ///
 /// # Errors
 ///
@@ -1364,7 +1406,7 @@ pub fn place(
     cancel: &AtomicBool,
 ) -> Result<Placed, ContentError> {
     remove_stale_temps(index, layout.game)?;
-    let standings = survey(index, layout)?;
+    let (mut standings, sets) = survey(index, layout)?;
     // Each file placed frees its zip; on one drive only the growth counts,
     // plus the largest zip that is still there while its file is written.
     let ready = || {
@@ -1390,19 +1432,26 @@ pub fn place(
     };
     check_space(layout, layout.game, place_left)?;
     let mut out = Placed::default();
-    for (file, standing) in index.files.iter().zip(&standings) {
+    let mut done = Downloaded::default();
+    for set in &sets {
+        place_set(index, set, &mut standings, layout, cancel, &mut done)?;
+    }
+    let in_set: HashSet<usize> = sets.iter().flatten().copied().collect();
+    for (i, (file, standing)) in index.files.iter().zip(&standings).enumerate() {
         let Standing::Ready(source) = standing else {
             continue;
         };
+        if in_set.contains(&i) {
+            continue;
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err(ContentError::Cancelled);
         }
         check_space(layout, layout.game, file.size_bytes)?;
-        let mut done = Downloaded::default();
         place_ready(file, source, layout.game, &mut done)?;
-        out.placed.extend(done.placed);
-        out.failed.extend(done.place_failed);
     }
+    out.placed = done.placed;
+    out.failed = done.place_failed;
     out.totals = totals(index, layout)?;
     Ok(out)
 }
@@ -1433,13 +1482,24 @@ fn remove_stale_temps(index: &ContentIndex, game: &Path) -> Result<(), ContentEr
     Ok(())
 }
 
-/// Place one file from `source`. The outer error stops the round (the game
-/// folder can't be used); the inner one is this file failing its checks.
-fn place_one(
+/// One file written under a temporary name in its destination folder and
+/// checked, waiting to be moved to its real name.
+struct Staged {
+    tmp: TempPath,
+    /// Its real name.
+    target: PathBuf,
+}
+
+/// Write `file` from `source` under a temporary name in its folder (made
+/// when missing) and check it: plain SHA-256, and the GUID of a package.
+/// The outer error stops the round (the game folder can't be used); the
+/// inner one is this file failing its checks. A dropped [`Staged`] deletes
+/// its temporary file.
+fn stage_one(
     file: &ContentFile,
     source: &Source,
     game: &Path,
-) -> Result<Result<(), String>, ContentError> {
+) -> Result<Result<Staged, String>, ContentError> {
     let (folder_name, name) = file.folder_and_name();
     let folder = match find_folder(game, folder_name)? {
         Some(path) => path,
@@ -1472,22 +1532,134 @@ fn place_one(
             return Ok(Err("the package is not the build the list names".into()));
         }
     }
-    // PG's own earlier copy is replaced in one step (the temporary file is
-    // renamed over it); any other file there stays.
-    if let Some(old) = find_file(game, &file.path)? {
-        if is_earlier_copy(&old, file)? {
-            return persist_replace(tmp, &old)
-                .map(Ok)
-                .map_err(io_error("replace file", &old));
-        }
-    }
-    let target = folder.join(name);
-    match persist_noclobber(tmp, &target) {
+    Ok(Ok(Staged {
+        tmp,
+        target: folder.join(name),
+    }))
+}
+
+/// Place one file from `source` with a move that refuses to replace: a
+/// file there already (under any spelling) stays. The outer error stops the
+/// round; the inner one is this file failing its checks.
+fn place_one(
+    file: &ContentFile,
+    source: &Source,
+    game: &Path,
+) -> Result<Result<(), String>, ContentError> {
+    let staged = match stage_one(file, source, game)? {
+        Ok(staged) => staged,
+        Err(why) => return Ok(Err(why)),
+    };
+    match persist_noclobber(staged.tmp, &staged.target) {
         Ok(()) => Ok(Ok(())),
         // Something got there first (under this spelling): it stays.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Ok(())),
-        Err(e) => Err(io_error("place file", &target)(e)),
+        Err(e) => Err(io_error("place file", &staged.target)(e)),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: stop a set's moves after this many, as a crash would.
+    static CRASH_AFTER_RENAMES: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Tests stop a set here after `done` moves ([`CRASH_AFTER_RENAMES`]).
+#[cfg(test)]
+fn crash_point(done: usize) -> Result<(), ContentError> {
+    if CRASH_AFTER_RENAMES.with(std::cell::Cell::get) == Some(done) {
+        return Err(ContentError::Cancelled);
+    }
+    Ok(())
+}
+
+/// Tests stop a set here; nothing happens outside them.
+#[cfg(not(test))]
+#[inline]
+fn crash_point(_done: usize) -> Result<(), ContentError> {
+    Ok(())
+}
+
+/// Put a mod's update ([`UpdateSet`]) into the game, all files or none.
+///
+/// Only when every file of the set is here (its zip checked, or the same
+/// file in the previous build) are they all written under temporary names
+/// and checked (with room for all of them at once). Then they are moved to
+/// their real names back to back: over PG's earlier copy in one step, or
+/// to a free name. Anything missing, cancelled or failing before that
+/// changes nothing in the game; a file that fails its checks loses its zip
+/// and is fetched again. Only a crash between the moves leaves a mix, which
+/// the next round finishes first.
+fn place_set(
+    index: &ContentIndex,
+    set: &[usize],
+    standings: &mut [Standing],
+    layout: Layout<'_>,
+    cancel: &AtomicBool,
+    done: &mut Downloaded,
+) -> Result<(), ContentError> {
+    let sources: Option<Vec<Source>> = set
+        .iter()
+        .map(|&i| match &standings[i] {
+            Standing::Ready(source) => Some(source.clone()),
+            _ => None,
+        })
+        .collect();
+    let Some(sources) = sources else {
+        return Ok(());
+    };
+    check_space(
+        layout,
+        layout.game,
+        set.iter().map(|&i| index.files[i].size_bytes).sum(),
+    )?;
+    let mut staged = Vec::with_capacity(set.len());
+    for (&i, source) in set.iter().zip(&sources) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ContentError::Cancelled);
+        }
+        let file = &index.files[i];
+        match stage_one(file, source, layout.game)? {
+            Ok(s) => staged.push(s),
+            Err(why) => {
+                tracing::warn!(file = %file.path, reason = %why, "PG content: file refused");
+                if let Source::Zip(zip) = source {
+                    fs::remove_file(zip).map_err(io_error("delete", zip))?;
+                }
+                done.place_failed.push((file.path.clone(), why));
+                standings[i] = Standing::Missing;
+                return Ok(());
+            }
+        }
+    }
+    // The old copies, found again right before the moves.
+    let mut targets = Vec::with_capacity(set.len());
+    for &i in set {
+        targets.push(find_file(layout.game, &index.files[i].path)?);
+    }
+    for (k, ((s, old), &i)) in staged.into_iter().zip(targets).zip(set).enumerate() {
+        crash_point(k)?;
+        let file = &index.files[i];
+        match old {
+            Some(old) if is_earlier_copy(&old, file)? => {
+                persist_replace(s.tmp, &old).map_err(io_error("replace file", &old))?;
+            }
+            _ => match persist_noclobber(s.tmp, &s.target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(io_error("place file", &s.target)(e)),
+            },
+        }
+    }
+    for (&i, source) in set.iter().zip(&sources) {
+        if let Source::Zip(zip) = source {
+            fs::remove_file(zip).map_err(io_error("delete", zip))?;
+        }
+        done.placed.push(index.files[i].path.clone());
+        standings[i] = Standing::InGame;
+    }
+    Ok(())
 }
 
 /// Flush the temporary file to disk and close it (Windows refuses to move an
@@ -3386,6 +3558,142 @@ mod tests {
             new[0].plain
         );
         assert!(tree(&s.game()).iter().all(|f| !f.contains(TEMP_MARK)));
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
+    }
+
+    /// One download round with the game closed, with `cancel` and `fetch`.
+    fn round(
+        s: &Setup,
+        index: &ContentIndex,
+        fetch: &mut dyn Fetch,
+        cancel: &AtomicBool,
+    ) -> Result<Downloaded, ContentError> {
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+        };
+        download(index, layout, fetch, cancel, &mut |_| {}, &mut open_gate)
+    }
+
+    fn assert_release(s: &Setup, items: &[Item]) {
+        for i in items {
+            assert_eq!(
+                fs::read(s.game().join(&i.entry.path)).unwrap(),
+                i.plain,
+                "{}",
+                i.entry.path
+            );
+        }
+        assert!(tree(&s.game()).iter().all(|f| !f.contains(TEMP_MARK)));
+    }
+
+    #[test]
+    fn a_bad_zip_after_the_first_file_leaves_the_old_release_whole_and_startable() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let refs: Vec<&Item> = new.iter().collect();
+        let mut host = FakeHost::serving(&refs);
+        host.files
+            .insert(new[1].entry.download.url.clone(), b"not the zip".to_vec());
+        let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
+        assert_eq!(d.failed.len(), 1, "{:?}", d.failed);
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        assert_release(&s, &old);
+        assert_eq!(trainer(&index, &s), Trainer::Older("v1.3.0".into()));
+        // The next round fetches only the bad one and puts the whole set in.
+        let mut host = FakeHost::serving(&refs);
+        let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
+        // (Only the bad file: the partial a bad zip left may take a retry.)
+        assert!(host
+            .requests
+            .borrow()
+            .iter()
+            .all(|u| *u == new[1].entry.download.url));
+        assert_eq!(d.placed.len(), new.len());
+        assert_release(&s, &new);
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
+    }
+
+    #[test]
+    fn a_cancel_mid_download_leaves_the_old_release_whole_and_startable() {
+        use crate::ut99::aimtrainer::Trainer;
+        struct CancelAfterOne<'a> {
+            host: FakeHost,
+            cancel: &'a AtomicBool,
+        }
+        impl Fetch for CancelAfterOne<'_> {
+            fn fetch(
+                &mut self,
+                url: &str,
+                size: u64,
+                part: &Path,
+                on_bytes: &mut dyn FnMut(u64),
+            ) -> Result<(), FetchError> {
+                let r = self.host.fetch(url, size, part, on_bytes);
+                self.cancel.store(true, Ordering::Relaxed);
+                r
+            }
+        }
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let refs: Vec<&Item> = new.iter().collect();
+        let cancel = AtomicBool::new(false);
+        let mut fetch = CancelAfterOne {
+            host: FakeHost::serving(&refs),
+            cancel: &cancel,
+        };
+        assert!(matches!(
+            round(&s, &index, &mut fetch, &cancel),
+            Err(ContentError::Cancelled)
+        ));
+        assert_eq!(fetch.host.requests.borrow().len(), 1);
+        assert_release(&s, &old);
+        assert_eq!(trainer(&index, &s), Trainer::Older("v1.3.0".into()));
+    }
+
+    #[test]
+    fn a_crash_between_the_moves_is_a_mix_the_next_round_finishes_first() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let refs: Vec<&Item> = new.iter().collect();
+        CRASH_AFTER_RENAMES.with(|c| c.set(Some(1)));
+        let crashed = round(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+        );
+        CRASH_AFTER_RENAMES.with(|c| c.set(None));
+        assert!(matches!(crashed, Err(ContentError::Cancelled)));
+        assert_eq!(
+            fs::read(s.game().join(&new[0].entry.path)).unwrap(),
+            new[0].plain
+        );
+        assert_eq!(
+            fs::read(s.game().join(&old[1].entry.path)).unwrap(),
+            old[1].plain
+        );
+        assert_eq!(trainer(&index, &s), Trainer::Updating);
+        // The zips stayed: the next round needs no download and finishes it
+        // before anything else.
+        let mut host = FakeHost::serving(&refs);
+        let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
+        assert!(host.requests.borrow().is_empty());
+        assert_eq!(d.placed.len(), new.len() - 1);
+        assert_release(&s, &new);
         assert_eq!(trainer(&index, &s), Trainer::Ready);
     }
 }
