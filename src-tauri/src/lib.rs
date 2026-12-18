@@ -194,10 +194,17 @@ pub fn run() {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 let _ = app.deep_link().register_all();
             }
+            // The UT99 tab's log file, next to state.json.
+            #[cfg(feature = "ut99")]
+            ut99::log::init(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             ut99_enabled,
+            #[cfg(feature = "ut99")]
+            ut99::log::ut99_log_error,
+            #[cfg(feature = "ut99")]
+            ut99::log::ut99_open_log,
             #[cfg(feature = "ut99")]
             ut99::ut99_manifest_status,
             #[cfg(feature = "ut99")]

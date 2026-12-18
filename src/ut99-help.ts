@@ -7,7 +7,7 @@
 // plain elements. Links to https pages open in the browser through the
 // launcher's opener; links to a heading scroll the help.
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./ut99-log";
 import { buildHelp, type HelpHeading } from "./ut99-help-copy";
 import "./ut99-help.css";
 

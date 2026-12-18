@@ -2862,6 +2862,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
  "tempfile",
+ "tracing",
  "windows-sys 0.59.0",
  "x11rb",
 ]

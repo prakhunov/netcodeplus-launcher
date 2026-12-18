@@ -5,7 +5,7 @@
 // PG's bytes; the tab never guesses from the maps list. The trainer comes
 // with PG's maps, so the status is asked again whenever their line changes.
 
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./ut99-log";
 import { listen } from "@tauri-apps/api/event";
 
 // Mirrors src-tauri ut99::aimtrainer::Ut99AimTrainer.
