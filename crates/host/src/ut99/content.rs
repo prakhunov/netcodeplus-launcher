@@ -2179,6 +2179,58 @@ mod tests {
     }
 
     #[test]
+    fn a_reinstall_fills_the_new_tree_from_the_kept_one_without_downloading() {
+        // After a Reinstall the game folder is a clean tree and the tree
+        // before it is game.old, holding every file PG placed there.
+        let s = Setup::new();
+        let items: Vec<Item> = [
+            "Maps/DOM-CampgroundsLE14.unr",
+            "Textures/SGTech1.utx",
+            "System/NewCTF_v19.u",
+        ]
+        .iter()
+        .zip(1..)
+        .map(|(p, n)| item(p, n))
+        .collect();
+        for i in &items {
+            let path = s.root.join("game.old").join(&i.entry.path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &i.plain).unwrap();
+        }
+        let refs: Vec<&Item> = items.iter().collect();
+        let index = index_of(&refs);
+        let mut host = FakeHost::serving(&refs);
+
+        // Game running first: nothing to download, all three wait.
+        let (game, old, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: Some(&old),
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: true,
+        };
+        let never = AtomicBool::new(false);
+        download(&index, layout, &mut host, &never, &mut |_| {}, &mut || None).unwrap();
+        assert!(host.requests.borrow().is_empty());
+        assert_eq!(totals(&index, layout).unwrap().files_ready, 3);
+
+        // Game closed: all three go in, still without a download, and the
+        // kept tree is only read.
+        let (d, p) = sync(&s, &index, &mut host);
+        assert!(host.requests.borrow().is_empty());
+        assert!(d.fetched.is_empty());
+        assert_eq!(p.placed.len(), 3);
+        assert_eq!(p.totals.files_in_game, 3);
+        for i in &items {
+            assert_eq!(fs::read(s.game().join(&i.entry.path)).unwrap(), i.plain);
+            assert!(s.root.join("game.old").join(&i.entry.path).is_file());
+        }
+        assert!(tree(&s.cache()).is_empty());
+    }
+
+    #[test]
     fn a_new_index_with_one_more_file_fetches_only_that_file() {
         let s = Setup::new();
         let a = item("Maps/CTF-Iztac-PG2.unr", 1);

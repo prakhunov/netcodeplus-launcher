@@ -75,6 +75,15 @@ export async function refreshUt99AimTrainer(): Promise<void> {
   redraw();
 }
 
+// The installed tree changed: drop the old tree's answer at once (and any
+// still on its way). It is asked again once the new tree's maps line settles.
+export function resetUt99AimTrainer(): void {
+  asked++;
+  trainer.status = { ready: false, version: null, line: "", problem: false };
+  trainer.message = "";
+  redraw();
+}
+
 async function startTrainer(): Promise<void> {
   if (trainer.starting) return;
   trainer.starting = true;
