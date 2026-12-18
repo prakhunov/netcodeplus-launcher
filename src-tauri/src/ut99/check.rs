@@ -119,6 +119,13 @@ pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, St
                 .put(entry.sha256, list)
         }
     };
+    // An index published before settings were marked for checking names
+    // none: saying "your settings match" would be wrong.
+    if list.is_empty() {
+        return Ok(Ut99SettingsCheck::unavailable(
+            "PG's settings list doesn't name any settings to check yet, so your settings weren't checked.",
+        ));
+    }
     let files = PlayerFiles::load(&game_dir(&root).join("System"))
         .map_err(|e| format!("couldn't read your settings files ({e})"))?;
     let flags = check::check(&list, &files, Client::this_system());
