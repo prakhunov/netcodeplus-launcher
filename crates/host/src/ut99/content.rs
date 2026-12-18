@@ -1524,22 +1524,68 @@ fn own_temp(folder: &Path, name: &str, mark: &str) -> Result<NamedTempFile, Cont
         .map_err(io_error("create temporary file", folder))
 }
 
-/// Move `from` to `to` only while `to` is free (under any letter case the
-/// drive ignores): `Ok(false)`, and nothing moved, when it is taken.
+#[cfg(test)]
+type NoReplaceHook = Box<dyn FnMut(&Path, &Path) -> io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: run right before [`move_to_free_name`] moves, with its two
+    /// paths. It may put a file at the destination (one that appears at
+    /// that moment); an error stands for a drive where a move that can't
+    /// replace is not possible.
+    static BEFORE_NO_REPLACE: std::cell::RefCell<Option<NoReplaceHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests change the disk or refuse the move here ([`BEFORE_NO_REPLACE`]).
+#[cfg(test)]
+fn before_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    BEFORE_NO_REPLACE.with(|hook| hook.borrow_mut().as_mut().map_or(Ok(()), |f| f(from, to)))
+}
+
+/// Tests change the disk or refuse the move here; nothing happens outside
+/// them.
+#[cfg(not(test))]
+#[inline]
+fn before_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Move `from` to `to` with a move that can't replace anything: `Ok(false)`,
+/// and nothing moved, when `to` is taken. It is `tempfile`'s no-clobber
+/// persist, the one placing uses, applied to `from` without ever deleting
+/// it: on Windows one `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`
+/// (any drive, FAT32 and exFAT included; it resets the moved file's
+/// attributes to normal); on Linux and macOS a rename with `NOREPLACE`, else
+/// a hard link and unlink. Where none of these works (a drive without
+/// `NOREPLACE` and without hard links) it fails and both files stay where
+/// they are: there is no look-then-move.
 fn move_to_free_name(from: &Path, to: &Path) -> io::Result<bool> {
-    match fs::hard_link(from, to) {
-        Ok(()) => fs::remove_file(from).map(|()| true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        // A drive without hard links (FAT32, exFAT): look, then move.
-        Err(_) if fs::symlink_metadata(to).is_ok() => Ok(false),
-        Err(_) => fs::rename(from, to).map(|()| true),
+    before_no_replace(from, to)?;
+    let mut path = TempPath::from_path(from);
+    // `from` is not ours to delete when the move fails.
+    path.disable_cleanup(true);
+    match path.persist_noclobber(to) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            // A failed move on Windows leaves `from` marked temporary; this
+            // sets it back to normal (nothing on other systems). The path's
+            // cleanup stays off either way.
+            let _ = e.path.keep();
+            if e.error.kind() == io::ErrorKind::AlreadyExists {
+                Ok(false)
+            } else {
+                Err(e.error)
+            }
+        }
     }
 }
 
 /// Settle an earlier copy a crashed mod update left moved aside at `aside`:
 /// back to its own name when that is free (the update had not put the new
 /// file there yet); deleted when the name is taken and it holds PG's bytes
-/// (the new or an earlier copy); otherwise left as it is.
+/// (the new or an earlier copy); otherwise left as it is. When it can't be
+/// moved back (see [`move_to_free_name`]) it stays aside for the next run.
 fn settle_aside(
     aside: &Path,
     game: &Path,
@@ -1547,10 +1593,20 @@ fn settle_aside(
     file: &ContentFile,
 ) -> Result<(), ContentError> {
     let (_, name) = file.folder_and_name();
-    if find_file(game, &file.path)?.is_none()
-        && move_to_free_name(aside, &folder.join(name)).map_err(io_error("put back", aside))?
-    {
-        return Ok(());
+    if find_file(game, &file.path)?.is_none() {
+        match move_to_free_name(aside, &folder.join(name)) {
+            Ok(true) => return Ok(()),
+            // Taken meanwhile: settled below like a taken name.
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(
+                    path = %aside.display(),
+                    error = %e,
+                    "PG content: couldn't put an earlier copy back; it stays aside"
+                );
+                return Ok(());
+            }
+        }
     }
     let digest = sha256_of(aside)?;
     if digest == file.sha256 || file.is_earlier(&digest) {
@@ -4547,5 +4603,169 @@ mod tests {
         assert_eq!(d.placed.len(), new.len());
         assert_release(&s, &new);
         assert_eq!(trainer(&index, &s), Trainer::Ready);
+    }
+
+    /// `run` with `hook` called right before each move that can't replace
+    /// ([`BEFORE_NO_REPLACE`]).
+    fn with_no_replace_hook<T>(
+        hook: impl FnMut(&Path, &Path) -> io::Result<()> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        BEFORE_NO_REPLACE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let out = run();
+        BEFORE_NO_REPLACE.with(|h| *h.borrow_mut() = None);
+        out
+    }
+
+    /// A drive where a move that can't replace is not possible.
+    fn no_such_move(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    #[test]
+    fn a_move_to_a_free_name_never_replaces_a_file_that_appears_meanwhile() {
+        let dir = TempDir::new().unwrap();
+        let from = dir.path().join(own_name("AimTrainerMoves.ini", ASIDE_MARK));
+        let to = dir.path().join("AimTrainerMoves.ini");
+        fs::write(&from, b"set aside").unwrap();
+        // The name is free when it is looked at; a file appears right
+        // before the move.
+        let moved = with_no_replace_hook(
+            |_, to| fs::write(to, b"the player's"),
+            || move_to_free_name(&from, &to),
+        );
+        assert!(!moved.unwrap());
+        assert_eq!(fs::read(&to).unwrap(), b"the player's");
+        assert_eq!(fs::read(&from).unwrap(), b"set aside");
+        // Where a move that can't replace is not possible: an error, and
+        // both files stay where they are.
+        let refused = with_no_replace_hook(no_such_move, || move_to_free_name(&from, &to));
+        assert!(refused.is_err());
+        assert_eq!(fs::read(&to).unwrap(), b"the player's");
+        assert_eq!(fs::read(&from).unwrap(), b"set aside");
+        // A free name takes the file.
+        fs::remove_file(&to).unwrap();
+        assert!(move_to_free_name(&from, &to).unwrap());
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), b"set aside");
+    }
+
+    #[test]
+    fn without_a_move_that_cant_replace_a_changed_file_stays_aside_and_is_never_overwritten() {
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let refs: Vec<&Item> = new.iter().collect();
+        let system = s.game().join("System");
+        let moves = system.join("AimTrainerMoves.ini");
+        // The player saves into the moves file right before it is replaced,
+        // on a drive where it can't be moved back without the risk of
+        // replacing something.
+        let d = with_no_replace_hook(no_such_move, || {
+            with_move_hook(
+                |k, path| {
+                    if k == 2 {
+                        fs::write(path, b"my moves")?;
+                    }
+                    Ok(())
+                },
+                || {
+                    round(
+                        &s,
+                        &index,
+                        &mut FakeHost::serving(&refs),
+                        &AtomicBool::new(false),
+                    )
+                },
+            )
+        })
+        .unwrap();
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        // The update was undone; the player's bytes wait under a name of
+        // ours.
+        let aside = || {
+            tree(&system)
+                .into_iter()
+                .filter(|f| f.starts_with(&format!("AimTrainerMoves.ini{ASIDE_MARK}")))
+                .map(|f| system.join(f))
+                .collect::<Vec<_>>()
+        };
+        let kept = aside();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fs::read(&kept[0]).unwrap(), b"my moves");
+        assert!(!moves.exists());
+        for i in old.iter().filter(|i| i.entry.path != "System/AimTrainerMoves.ini") {
+            assert_eq!(
+                fs::read(s.game().join(&i.entry.path)).unwrap(),
+                i.plain,
+                "{}",
+                i.entry.path
+            );
+        }
+        // Still on such a drive, the next round can't put it back: the
+        // update goes in and the player's bytes stay aside, untouched.
+        let d = with_no_replace_hook(no_such_move, || {
+            round(
+                &s,
+                &index,
+                &mut FakeHost::serving(&refs),
+                &AtomicBool::new(false),
+            )
+        })
+        .unwrap();
+        assert_eq!(d.placed.len(), new.len());
+        for i in &new {
+            assert_eq!(
+                fs::read(s.game().join(&i.entry.path)).unwrap(),
+                i.plain,
+                "{}",
+                i.entry.path
+            );
+        }
+        assert_eq!(aside(), kept);
+        assert_eq!(fs::read(&kept[0]).unwrap(), b"my moves");
+    }
+
+    #[test]
+    fn where_the_move_back_works_the_changed_file_returns_to_its_name() {
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let refs: Vec<&Item> = new.iter().collect();
+        let moves = s.game().join("System/AimTrainerMoves.ini");
+        with_no_replace_hook(no_such_move, || {
+            with_move_hook(
+                |k, path| {
+                    if k == 2 {
+                        fs::write(path, b"my moves")?;
+                    }
+                    Ok(())
+                },
+                || {
+                    round(
+                        &s,
+                        &index,
+                        &mut FakeHost::serving(&refs),
+                        &AtomicBool::new(false),
+                    )
+                },
+            )
+        })
+        .unwrap();
+        assert!(!moves.exists());
+        // The next round, where the move works, puts it back first and then
+        // leaves the old release: the player changed a file of it.
+        let d = round(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        assert_eq!(fs::read(&moves).unwrap(), b"my moves");
+        assert!(none_of_ours(&s.game()));
     }
 }
