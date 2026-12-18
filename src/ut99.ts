@@ -8,6 +8,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
+import { initUt99Help } from "./ut99-help";
 
 // Mirrors ncp_manifest::ut99::Arch (kebab-case).
 type Ut99Arch = "windows-amd64" | "windows-x86";
@@ -188,6 +189,7 @@ export async function initUt99(): Promise<void> {
   ut99Wired = true;
   const nav = document.getElementById("nav-ut99");
   if (nav) nav.style.display = "";
+  initUt99Help();
   // The bar and label are re-created on every render, so the listener stays
   // attached and only touches them when they exist.
   await listen<Ut99Progress>("ut99-progress", (e) => {

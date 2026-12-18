@@ -226,6 +226,8 @@ pub fn run() {
             ut99::install::ut99_install_vc_runtime,
             #[cfg(feature = "ut99")]
             ut99::install::ut99_open_folder,
+            #[cfg(feature = "ut99")]
+            ut99::help::ut99_help,
             commands::detect_installs,
             commands::check_install,
             commands::affinity_presets,

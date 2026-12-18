@@ -35,6 +35,7 @@ use tauri::AppHandle;
 
 use crate::commands::state_path;
 
+pub mod help;
 pub mod install;
 
 /// The UT99 manifest signing public key (minisign 2 / SLH-DSA, base64).

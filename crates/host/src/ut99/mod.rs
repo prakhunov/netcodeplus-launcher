@@ -21,7 +21,11 @@
 //!   installed game's ini files (this PC's values after the preset lands, the
 //!   renderer, the 3D headphone audio box), and reading them back.
 //! - [`pc`]: what this PC's display and playback devices run at.
+//! - `help` (only with the `ut99` feature): checking the downloaded help
+//!   for the tab against the signed manifest.
 
+#[cfg(feature = "ut99")]
+pub mod help;
 pub mod ini;
 #[cfg(feature = "ut99")]
 pub mod iso;

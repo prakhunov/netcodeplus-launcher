@@ -77,6 +77,7 @@ fn sample_manifest(now: DateTime<Utc>) -> Ut99Manifest {
         }),
         vc_redist_amd64: None,
         vc_runtime_files_amd64: None,
+        help: None,
     }
 }
 
@@ -419,6 +420,41 @@ fn preset_over_plain_http_is_rejected() {
     );
 }
 
+#[test]
+fn help_parses_and_its_absence_too() {
+    let now = Utc::now();
+    let json = serde_json::to_value(sample_manifest(now)).unwrap();
+    assert!(json.get("help").is_none());
+    assert_eq!(verify(&sample_manifest(now), now).unwrap().help, None);
+
+    let mut manifest = sample_manifest(now);
+    let help = Artifact {
+        url: "https://launcher.ut.banko.gg/ut99/help/0606060606060606.html".to_string(),
+        ..artifact("help", 6)
+    };
+    manifest.help = Some(help.clone());
+    let loaded = verify(&manifest, now).expect("should verify");
+    assert_eq!(loaded.help, Some(help.clone()));
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(json["help"]["url"], help.url.as_str());
+    assert_eq!(json["help"]["size_bytes"], 1_006);
+}
+
+#[test]
+fn help_over_plain_http_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.help = Some(Artifact {
+        url: "http://launcher.ut.banko.gg/ut99/help/x.html".to_string(),
+        ..artifact("x", 6)
+    });
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::InsecureUrl { what, .. } if what == "help"),
+        "got {err:?}"
+    );
+}
+
 // ---------- build selection ------------------------------------------
 
 #[test]
@@ -487,6 +523,8 @@ mod slh_dsa_fixture {
         let manifest = load(MANIFEST).expect("should verify");
         assert_eq!(manifest.stable.tag, "v469e");
         assert_eq!(manifest.stable.preset, None);
+        // ...and before it could name the help.
+        assert_eq!(manifest.help, None);
     }
 
     #[test]
