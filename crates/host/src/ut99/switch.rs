@@ -716,7 +716,8 @@ where
     };
     let plan = plan(root, game, Some(&old_record), Some(incoming), scope)
         .map_err(SwitchError::NotStarted)?;
-    let journal = Journal::new(operation, leftover, &plan.moves).map_err(SwitchError::NotStarted)?;
+    let journal =
+        Journal::new(operation, leftover, &plan.moves).map_err(SwitchError::NotStarted)?;
     // From here until the trees are whole again, done or undone, the journal
     // lets the next start put them in order. Nothing has moved yet.
     if let Err(e) = save(&journal, root) {

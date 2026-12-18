@@ -496,8 +496,12 @@ fn is_launcher_download(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".zip") else {
         return false;
     };
-    if stem.strip_prefix("preset-").is_some_and(|hex| is_hex(hex, 16))
-        || stem.strip_prefix("vc-runtime-").is_some_and(|hex| is_hex(hex, 12))
+    if stem
+        .strip_prefix("preset-")
+        .is_some_and(|hex| is_hex(hex, 16))
+        || stem
+            .strip_prefix("vc-runtime-")
+            .is_some_and(|hex| is_hex(hex, 12))
     {
         return true;
     }
@@ -505,16 +509,18 @@ fn is_launcher_download(name: &str) -> bool {
         return false;
     };
     is_hex(hex, 12)
-        && [Arch::WindowsAmd64, Arch::WindowsX86].into_iter().any(|arch| {
-            rest.strip_suffix(arch_label(arch))
-                .and_then(|tag| tag.strip_suffix('-'))
-                .is_some_and(|tag| {
-                    !tag.is_empty()
-                        && tag
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-                })
-        })
+        && [Arch::WindowsAmd64, Arch::WindowsX86]
+            .into_iter()
+            .any(|arch| {
+                rest.strip_suffix(arch_label(arch))
+                    .and_then(|tag| tag.strip_suffix('-'))
+                    .is_some_and(|tag| {
+                        !tag.is_empty()
+                            && tag
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                    })
+            })
 }
 
 /// Whether `text` is `len` lower-case hex digits.
@@ -1184,7 +1190,9 @@ async fn install(
         }
         let staging = staging_dir(&root);
         if staging.exists() {
-            std::fs::remove_dir_all(&staging)
+            // Never deleted where it stands, and never with a demo or
+            // screenshot still in it.
+            ncp_host::ut99::switch::discard_staged(&root)
                 .map_err(|e| format!("couldn't clear the previous unfinished build: {e}"))?;
         }
         check_space(
@@ -2159,7 +2167,10 @@ mod tests {
             "preset-mine.zip",
             OWNED_MARKER,
         ];
-        for name in [current.as_str(), stale.as_str()].into_iter().chain(players) {
+        for name in [current.as_str(), stale.as_str()]
+            .into_iter()
+            .chain(players)
+        {
             fs::write(downloads.join(name), name.as_bytes()).unwrap();
         }
 
@@ -2167,7 +2178,11 @@ mod tests {
         assert!(downloads.join(&current).is_file());
         assert!(!downloads.join(&stale).exists());
         for name in players {
-            assert_eq!(fs::read(downloads.join(name)).unwrap(), name.as_bytes(), "{name}");
+            assert_eq!(
+                fs::read(downloads.join(name)).unwrap(),
+                name.as_bytes(),
+                "{name}"
+            );
         }
     }
 

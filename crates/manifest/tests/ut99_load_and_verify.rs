@@ -205,14 +205,7 @@ fn replayed_older_sequence_is_rejected_and_equal_is_accepted() {
     let json = serde_json::to_vec(&manifest).unwrap();
     let sig = sign_blob(&json, &keys);
     let load = |floor| {
-        Ut99Manifest::load_and_verify(
-            &json,
-            &sig,
-            &keys.trust,
-            now,
-            &current_launcher(),
-            floor,
-        )
+        Ut99Manifest::load_and_verify(&json, &sig, &keys.trust, now, &current_launcher(), floor)
     };
     assert!(load(4).is_ok());
     assert!(matches!(
@@ -653,8 +646,8 @@ fn a_valid_ed25519_signature_with_a_malformed_slh_dsa_one_is_refused() {
     let encoded = good.slh_dsa.lines().nth(1).unwrap().to_string();
     let tag = slh_dsa::ALGORITHM;
     for bad in [
-        encoded.clone(),                                         // no algorithm line
-        format!("{tag}\n"),                                      // no signature
+        encoded.clone(),                                       // no algorithm line
+        format!("{tag}\n"),                                    // no signature
         format!("{tag}\n{}\n", &encoded[..encoded.len() / 2]), // truncated
         format!("{tag}\nnot base64!\n"),
         format!("{tag}\n{encoded}\n{encoded}\n"), // trailing content
@@ -741,12 +734,16 @@ fn a_valid_slh_dsa_signature_with_an_ed25519_one_by_another_key_is_refused() {
 
 #[test]
 fn a_changed_trusted_comment_is_refused() {
-    // The trusted comment is signed too (minisign's global signature).
+    // The trusted comment is signed too (minisign's global signature). The
+    // line break keeps the match off "untrusted comment: ", which holds the
+    // same text.
     let (keys, json, good) = signed_sample();
+    let changed = good
+        .minisig
+        .replacen("\ntrusted comment: ", "\ntrusted comment: changed ", 1);
+    assert_ne!(changed, good.minisig);
     let sigs = ManifestSignatures {
-        minisig: good
-            .minisig
-            .replacen("trusted comment: ", "trusted comment: changed ", 1),
+        minisig: changed,
         ..good
     };
     let err = rejected(&json, &sigs, &keys.trust);

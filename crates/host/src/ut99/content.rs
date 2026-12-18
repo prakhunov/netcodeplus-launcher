@@ -1562,7 +1562,7 @@ fn before_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
 /// they are: there is no look-then-move.
 fn move_to_free_name(from: &Path, to: &Path) -> io::Result<bool> {
     before_no_replace(from, to)?;
-    let mut path = TempPath::from_path(from);
+    let mut path = TempPath::try_from_path(from)?;
     // `from` is not ours to delete when the move fails.
     path.disable_cleanup(true);
     match path.persist_noclobber(to) {
@@ -2810,7 +2810,10 @@ mod tests {
     fn only_names_of_exactly_our_shape_count_as_ours() {
         let name = "AimTrainerMoves.ini";
         assert_eq!(own_file(&own_name(name, TEMP_MARK), name), Some(Own::Temp));
-        assert_eq!(own_file(&own_name(name, ASIDE_MARK), name), Some(Own::Aside));
+        assert_eq!(
+            own_file(&own_name(name, ASIDE_MARK), name),
+            Some(Own::Aside)
+        );
         // Under any letter case, as Windows lists it.
         assert_eq!(
             own_file(&own_name(name, TEMP_MARK).to_ascii_uppercase(), name),
@@ -2836,7 +2839,13 @@ mod tests {
         let dir = TempDir::new().unwrap();
         for (mark, own) in [(TEMP_MARK, Own::Temp), (ASIDE_MARK, Own::Aside)] {
             let made = own_temp(dir.path(), name, mark).unwrap();
-            let made_name = made.path().file_name().unwrap().to_str().unwrap().to_string();
+            let made_name = made
+                .path()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
             assert_eq!(own_file(&made_name, name), Some(own), "{made_name}");
         }
     }
@@ -2865,7 +2874,11 @@ mod tests {
         assert!(p.failed.is_empty(), "{:?}", p.failed);
         assert!(!ours.exists());
         for name in &theirs {
-            assert_eq!(fs::read(system.join(name)).unwrap(), b"the player's", "{name}");
+            assert_eq!(
+                fs::read(system.join(name)).unwrap(),
+                b"the player's",
+                "{name}"
+            );
         }
         assert_eq!(
             fs::read(system.join("AimTrainerMoves.ini")).unwrap(),
@@ -2895,7 +2908,10 @@ mod tests {
         assert_eq!(fs::read(&u).unwrap(), old[0].plain);
         assert!(!u_aside.exists());
         assert!(!int_aside.exists());
-        assert_eq!(fs::read(system.join("AimTrainer.int")).unwrap(), new[1].plain);
+        assert_eq!(
+            fs::read(system.join("AimTrainer.int")).unwrap(),
+            new[1].plain
+        );
         assert_eq!(fs::read(&moves_aside).unwrap(), b"my moves");
         assert_eq!(
             fs::read(system.join("AimTrainerMoves.ini")).unwrap(),
@@ -4518,7 +4534,11 @@ mod tests {
         let d = with_move_hook(
             |k, path| {
                 if k == 3 {
-                    assert!(path.ends_with("AimTrainer-LICENSE.txt"), "{}", path.display());
+                    assert!(
+                        path.ends_with("AimTrainer-LICENSE.txt"),
+                        "{}",
+                        path.display()
+                    );
                     fs::write(path, b"my notes")?;
                 }
                 Ok(())
@@ -4695,7 +4715,10 @@ mod tests {
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(fs::read(&kept[0]).unwrap(), b"my moves");
         assert!(!moves.exists());
-        for i in old.iter().filter(|i| i.entry.path != "System/AimTrainerMoves.ini") {
+        for i in old
+            .iter()
+            .filter(|i| i.entry.path != "System/AimTrainerMoves.ini")
+        {
             assert_eq!(
                 fs::read(s.game().join(&i.entry.path)).unwrap(),
                 i.plain,

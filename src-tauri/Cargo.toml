@@ -88,6 +88,9 @@ semver = { workspace = true }
 [dev-dependencies]
 minisign = { workspace = true }
 tempfile = { workspace = true }
+fips205 = { workspace = true }
+rand_core = { workspace = true }
+base64 = { workspace = true }
 
 # WebView2-runtime pre-flight (src/webview2.rs): a Tauri app's UI is rendered by
 # the Edge WebView2 runtime; debloated Windows images strip it, which makes the

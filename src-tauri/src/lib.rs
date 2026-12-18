@@ -20,10 +20,11 @@ mod ut99;
 mod webview2;
 
 /// Whether this build carries the UT99 tab, so the front end can decide whether
-/// to show it.
+/// to show it. The first release is Windows only: a build for another system
+/// cannot start the game, so it does not offer the install.
 #[tauri::command]
 fn ut99_enabled() -> bool {
-    cfg!(feature = "ut99")
+    cfg!(all(feature = "ut99", windows))
 }
 
 pub use elevated::{run_elevated_install, run_elevated_install_openal, run_elevated_install_ut4ac};
