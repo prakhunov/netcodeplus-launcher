@@ -222,10 +222,13 @@ async function useAll(): Promise<void> {
   if (ok) await usePg("ut99_settings_use_pg_all", { basis });
 }
 
-// The note about old ini files, with a link into the Help view.
+// The note about old ini files, with a link into the Help view. It stands at
+// the top of the tab, before and after the install, where nobody misses it.
 export function oldIniNoteHtml(): string {
-  return `<div class="src">Don't copy your old ini files into this install. Set your keys in the game instead.
-    <button type="button" class="link-btn" data-ut99-open-help>Help</button></div>`;
+  return `<div class="ut99-old-ini" role="note"><strong>Don't copy your old ini files into this install.</strong>
+    Old <code>UnrealTournament.ini</code>, <code>User.ini</code> and <code>InstaGibPlus.ini</code> files undo what this install sets up.
+    Set your keys in the game's controls menu instead.
+    <button type="button" class="link-btn" data-ut99-open-help>Read why</button></div>`;
 }
 
 // Wires the buttons. Called once from initUt99.

@@ -368,7 +368,6 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
       }${dis} /> Use the 32-bit build</label>
       ${previous}
       ${restore}
-      ${s.installed ? `<div class="ut99-advanced-row">${oldIniNoteHtml()}</div>` : ""}
       ${logHtml()}
     </div>`;
 }
@@ -423,12 +422,12 @@ function drawUt99(): void {
     const change = ` <button type="button" class="link-btn" data-ut99="pick">Change</button>`;
     const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
     panel.innerHTML = `
+      ${oldIniNoteHtml()}
       <div class="game-install">
         <div>The launcher downloads Unreal Tournament (1999) and OldUnreal's patch, checks both, and sets the game up in a folder of its own.</div>
         <div style="margin-top:6px">Build: ${selectedLine()}</div>
         <div class="src">The first install also downloads the game itself once (about 650 MB).</div>
         <div style="margin-top:6px">Folder: <code>${escape(folder)}</code>${change}</div>
-        ${oldIniNoteHtml()}
         <div class="src">The Epic Games <button type="button" class="link-btn" data-extlink="${EPIC_TOS_URL}">Terms of Service</button> apply to the use and distribution of the game.</div>
         <div class="game-install-actions">
           <button type="button" data-ut99="install"${canInstall ? "" : " disabled"}>Install UT99</button>
@@ -469,6 +468,7 @@ function drawUt99(): void {
       <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install it</button></div>`
     : "";
   panel.innerHTML = `
+    ${oldIniNoteHtml()}
     <div class="game-install">
       <div>Installed: <strong>${escape(s.installed.tag)}</strong>, ${archLabel(s.installed.arch)}</div>
       ${s.install_path ? `<div class="src">${escape(s.install_path)}</div>` : ""}
