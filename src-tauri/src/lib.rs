@@ -245,6 +245,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::content::ut99_content_start,
             #[cfg(feature = "ut99")]
+            ut99::content::ut99_content_reset,
+            #[cfg(feature = "ut99")]
             ut99::aimtrainer::ut99_aimtrainer_status,
             #[cfg(feature = "ut99")]
             ut99::aimtrainer::ut99_aimtrainer_launch,

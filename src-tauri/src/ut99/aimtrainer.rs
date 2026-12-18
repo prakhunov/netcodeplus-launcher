@@ -12,12 +12,13 @@ use ncp_host::ut99::switch::game_dir;
 use serde::Serialize;
 use tauri::AppHandle;
 
-use super::content::with_index;
+use super::content::{tree_of_game, with_index, TreeKey};
 use super::install::{game_running, read_state, start_game};
 use crate::commands::state_path;
 
-/// Digests of the trainer's files, kept between calls.
-static DIGESTS: Mutex<Option<DigestCache>> = Mutex::new(None);
+/// Digests of the trainer's files, kept between calls, for one tree: a
+/// switch, Reinstall or going back starts over.
+static DIGESTS: Mutex<Option<(TreeKey, DigestCache)>> = Mutex::new(None);
 
 /// The refusal while the game runs: a new start would go to the open game.
 const GAME_RUNNING: &str =
@@ -55,14 +56,14 @@ fn trainer_state(game: &Path) -> (Trainer, Option<String>) {
     let Some((files, version)) = found else {
         return (Trainer::Absent, None);
     };
+    let tree = tree_of_game(game);
     let mut digests = DIGESTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if digests.as_ref().is_none_or(|(t, _)| *t != tree) {
+        *digests = Some((tree, DigestCache::default()));
+    }
+    let cache = &mut digests.as_mut().expect("set just above").1;
     // A file that can't be read counts as not there.
-    let state = aimtrainer::state(
-        &files,
-        game,
-        digests.get_or_insert_with(DigestCache::default),
-    )
-    .unwrap_or(Trainer::Absent);
+    let state = aimtrainer::state(&files, game, cache).unwrap_or(Trainer::Absent);
     (state, version)
 }
 

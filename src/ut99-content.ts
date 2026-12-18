@@ -17,10 +17,26 @@ interface Ut99ContentView {
   problem: boolean;
   done: number;
   total: number;
+  known: boolean;
+  generation: number;
 }
 
-let view: Ut99ContentView = { line: "", note: "", busy: false, problem: false, done: 0, total: 0 };
+function notKnown(generation: number): Ut99ContentView {
+  return { line: "", note: "", busy: false, problem: false, done: 0, total: 0, known: false, generation };
+}
+
+let view: Ut99ContentView = notKnown(0);
+// The tree generation shown; reports about an older tree are dropped.
+let generation = 0;
+// A reset is on its way: every report is dropped until it returns.
+let resetting = false;
 let wired = false;
+
+function take(v: Ut99ContentView): void {
+  if (resetting || v.generation < generation) return;
+  view = v;
+  redraw();
+}
 
 function escape(value: string): string {
   return value
@@ -32,6 +48,7 @@ function escape(value: string): string {
 }
 
 function inner(): string {
+  if (!view.known) return `<div class="ut99-checking">Checking PG maps…</div>`;
   const bar =
     view.busy && view.total > 0
       ? `<div class="game-progress"><div class="game-progress-bar" style="width:${Math.floor(
@@ -58,10 +75,7 @@ function redraw(): void {
 export async function initUt99Content(): Promise<void> {
   if (wired) return;
   wired = true;
-  await listen<Ut99ContentView>("ut99-content", (e) => {
-    view = e.payload;
-    redraw();
-  });
+  await listen<Ut99ContentView>("ut99-content", (e) => take(e.payload));
   void invoke("ut99_content_start").catch(() => {});
 }
 
@@ -69,9 +83,24 @@ export async function initUt99Content(): Promise<void> {
 // at once; never waits on downloads.
 export function syncUt99Content(): void {
   invoke<Ut99ContentView>("ut99_content_sync")
-    .then((v) => {
-      view = v;
-      redraw();
-    })
+    .then(take)
     .catch(() => {});
+}
+
+// The installed tree changed (install, update or switch, Reinstall, going
+// back, an interrupted switch finished): forget the old tree's line at once
+// and show "Checking PG maps…" until the new tree's first report.
+export async function resetUt99Content(): Promise<void> {
+  resetting = true;
+  view = notKnown(generation);
+  redraw();
+  try {
+    generation = await invoke<number>("ut99_content_reset");
+  } catch {
+    // Without the backend's answer the old reports can't be told apart.
+  } finally {
+    resetting = false;
+  }
+  view = notKnown(generation);
+  redraw();
 }

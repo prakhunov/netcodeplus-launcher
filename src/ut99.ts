@@ -9,8 +9,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { initUt99Help } from "./ut99-help";
-import { aimTrainerHtml, initUt99AimTrainer, refreshUt99AimTrainer } from "./ut99-aimtrainer";
-import { contentHtml, initUt99Content, syncUt99Content } from "./ut99-content";
+import { aimTrainerHtml, initUt99AimTrainer, refreshUt99AimTrainer, resetUt99AimTrainer } from "./ut99-aimtrainer";
+import { contentHtml, initUt99Content, resetUt99Content, syncUt99Content } from "./ut99-content";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse } from "./ut99-sens";
 
 // Mirrors ncp_manifest::ut99::Arch (kebab-case).
@@ -243,7 +243,17 @@ export async function renderUt99(): Promise<void> {
 
 function keepRecovered(s: Ut99Status): void {
   ut99.status = s;
-  if (s.recovered) ut99.recovered = s.recovered;
+  if (s.recovered) {
+    ut99.recovered = s.recovered;
+    treeChanged();
+  }
+}
+
+// The installed tree is another one now: what the maps line and the aim
+// trainer said was about the old one.
+function treeChanged(): void {
+  resetUt99AimTrainer();
+  void resetUt99Content();
 }
 
 // Counts refreshes, so one that was overtaken by a newer one drops its
@@ -551,6 +561,7 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
       ? await invoke<Ut99Status>("ut99_reinstall")
       : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
     keepRecovered(s);
+    treeChanged();
     ut99.message = `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
     if (s.runtime_note) ut99.message += ` <span class="warn">${escape(s.runtime_note)}</span>`;
   } catch (err) {
@@ -660,6 +671,7 @@ async function revertUt99(): Promise<void> {
   if (!ok) return;
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_revert"));
+    treeChanged();
     ut99.message = `<span class="ok">✓ Back on ${escape(ut99.status?.installed?.tag ?? "the previous build")}.</span>`;
   } catch (err) {
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;

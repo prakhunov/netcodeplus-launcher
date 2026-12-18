@@ -29,14 +29,14 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ncp_host::ut99::content::{
     self, ContentError, ContentIndex, FetchError, Layout, Progress, Totals,
 };
-use ncp_host::ut99::record::BuildRecord;
+use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
 use ncp_host::ut99::switch::{game_dir, old_dir};
 use ncp_manifest::ut99::Artifact;
 use ncp_manifest::Sha256Digest;
@@ -77,18 +77,103 @@ static INDEX: Mutex<Option<(Sha256Digest, ContentIndex)>> = Mutex::new(None);
 /// The content entry of the last verified manifest and when it was verified.
 static MANIFEST: Mutex<Option<(Instant, Option<Artifact>)>> = Mutex::new(None);
 
-/// How the last round ended, and when.
+/// How the last round ended, when, and for which tree.
 static LAST: Mutex<Option<Last>> = Mutex::new(None);
 
-/// What the tab shows.
-static VIEW: Mutex<Ut99ContentView> = Mutex::new(Ut99ContentView {
-    line: String::new(),
-    note: String::new(),
-    busy: false,
-    problem: false,
-    done: 0,
-    total: 0,
-});
+/// What the tab shows, and for which tree.
+static VIEW: Mutex<Option<(Tree, Ut99ContentView)>> = Mutex::new(None);
+
+/// Bumped by the tab whenever it changed the installed tree (install,
+/// update or switch, Reinstall, going back): nothing worked out before
+/// counts for the tree after.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+// ---- which tree ----------------------------------------------------------------
+
+/// The tree a cached answer belongs to: the install root, the build record
+/// of its game folder as it is on disk (every tree the launcher builds or
+/// switches in has its own), and the tab's generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TreeKey {
+    root: PathBuf,
+    record: Option<RecordStamp>,
+    generation: u64,
+}
+
+/// The build record file of a game folder: size, time of change and, where
+/// the system has one, file number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    id: u64,
+}
+
+/// `None` while there is no install.
+type Tree = Option<TreeKey>;
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> u64 {
+    0
+}
+
+/// The key of the tree at `root` now.
+fn tree_key(root: &Path, generation: u64) -> TreeKey {
+    let record = std::fs::metadata(game_dir(root).join(RECORD_FILE))
+        .ok()
+        .map(|m| RecordStamp {
+            len: m.len(),
+            modified: m.modified().ok(),
+            id: file_id(&m),
+        });
+    TreeKey {
+        root: root.to_path_buf(),
+        record,
+        generation,
+    }
+}
+
+/// The key of the tree whose game folder is `game`, now.
+pub(super) fn tree_of_game(game: &Path) -> TreeKey {
+    tree_key(
+        game.parent().unwrap_or(game),
+        GENERATION.load(Ordering::Acquire),
+    )
+}
+
+/// The installed tree now (reads the state file and one file's metadata).
+fn current_tree(app: &AppHandle) -> Tree {
+    let path = state_path(app).ok()?;
+    let root = read_state(&path).ok()?.ut99.install_path?;
+    Some(tree_key(&root, GENERATION.load(Ordering::Acquire)))
+}
+
+/// The installed tree changed (an install, update or switch, a Reinstall,
+/// going back, a recovered switch): forget everything worked out for the
+/// one before (how its last round ended, its line, the index checked
+/// against its build), so the next tick is a full round at once. Returns
+/// the new generation; views of older ones are stale.
+pub(super) fn tree_changed() -> u64 {
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *VIEW.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    generation
+}
+
+/// The tab changed the installed tree: [`tree_changed`]. The backend calls
+/// it itself after every switch; the tab's call also drops reports of a
+/// round that was still running for the old tree.
+#[tauri::command]
+pub fn ut99_content_reset() -> u64 {
+    tree_changed()
+}
 
 /// Folder of the download cache, under the install root's `downloads`.
 const CACHE: &str = "downloads/content";
@@ -108,6 +193,10 @@ pub struct Ut99ContentView {
     pub done: u64,
     /// Download bytes of the whole list; 0 shows no bar.
     pub total: u64,
+    /// Worked out for the installed tree; `false` shows "Checking PG maps…".
+    pub known: bool,
+    /// The generation of the tree it is about (see `ut99_content_reset`).
+    pub generation: u64,
 }
 
 // ---- scheduling ----------------------------------------------------------------
@@ -136,11 +225,12 @@ enum Outcome {
     Cancelled,
 }
 
-/// The last round's outcome and when it ended.
+/// The last round's outcome, when it ended, and for which tree.
 #[derive(Debug, Clone)]
 struct Last {
     outcome: Outcome,
     at: Instant,
+    tree: Tree,
 }
 
 /// What to do when a round is due.
@@ -213,14 +303,25 @@ fn soon_after(e: &ContentError) -> bool {
     }
 }
 
-fn last() -> Option<Last> {
-    LAST.lock().unwrap_or_else(PoisonError::into_inner).clone()
+/// `stored`, when it is about `tree`.
+fn last_for<'a>(stored: Option<&'a Last>, tree: &Tree) -> Option<&'a Last> {
+    stored.filter(|l| l.tree == *tree)
 }
 
-fn set_last(outcome: Outcome) {
+/// How the last round for `tree` ended; `None` when none ran for it.
+fn last(tree: &Tree) -> Option<Last> {
+    last_for(
+        LAST.lock().unwrap_or_else(PoisonError::into_inner).as_ref(),
+        tree,
+    )
+    .cloned()
+}
+
+fn set_last(tree: &Tree, outcome: Outcome) {
     *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Last {
         outcome,
         at: Instant::now(),
+        tree: tree.clone(),
     });
 }
 
@@ -254,33 +355,34 @@ pub fn cancel() {
 
 /// Run what a due tick asks for, unless a round already runs.
 fn run_tick(app: &AppHandle) {
-    let action = tick_action(last().as_ref().map(|l| &l.outcome), game_running);
+    let tree = current_tree(app);
+    let action = tick_action(last(&tree).as_ref().map(|l| &l.outcome), game_running);
     match action {
         Tick::Skip => {
             // Looked again after SOON: keep the outcome, move its time.
-            if let Some(l) = last() {
-                set_last(l.outcome);
+            if let Some(l) = last(&tree) {
+                set_last(&tree, l.outcome);
             }
         }
         Tick::Round => {
             if claim_round() {
-                tauri::async_runtime::block_on(run_round(app.clone()));
+                tauri::async_runtime::block_on(run_round(app.clone(), tree));
             }
         }
         Tick::RoundIfNew(known) => {
             match tauri::async_runtime::block_on(content_entry(app)) {
                 Ok(entry) if entry.as_ref().map(|e| e.sha256) == known => {
-                    if let Some(l) = last() {
-                        set_last(l.outcome);
+                    if let Some(l) = last(&tree) {
+                        set_last(&tree, l.outcome);
                     }
                 }
                 Ok(_) => {
                     if claim_round() {
-                        tauri::async_runtime::block_on(run_round(app.clone()));
+                        tauri::async_runtime::block_on(run_round(app.clone(), tree));
                     }
                 }
                 // Offline or the manifest can't be read: look again soon.
-                Err(_) => set_last(Outcome::Failed { soon: true }),
+                Err(_) => set_last(&tree, Outcome::Failed { soon: true }),
             }
         }
     }
@@ -297,7 +399,10 @@ pub fn ut99_content_start(app: AppHandle) {
         .name("ut99-content".into())
         .spawn(move || {
             while !CANCEL.load(Ordering::Relaxed) {
-                if due(last().as_ref(), Instant::now()) && !RUNNING.load(Ordering::Acquire) {
+                // A tree with no round of its own yet (a new install,
+                // a Reinstall, a switch, going back) is due at once.
+                let tree = current_tree(&app);
+                if due(last(&tree).as_ref(), Instant::now()) && !RUNNING.load(Ordering::Acquire) {
                     run_tick(&app);
                 }
                 std::thread::sleep(WAKE);
@@ -392,13 +497,31 @@ fn error_line(e: &ContentError) -> String {
     }
 }
 
-fn set_view(app: &AppHandle, view: Ut99ContentView) {
-    *VIEW.lock().unwrap_or_else(PoisonError::into_inner) = view.clone();
+/// Show `view` as the line of `tree`.
+fn set_view(app: &AppHandle, tree: &Tree, mut view: Ut99ContentView) {
+    view.known = true;
+    view.generation = tree.as_ref().map_or(0, |t| t.generation);
+    *VIEW.lock().unwrap_or_else(PoisonError::into_inner) = Some((tree.clone(), view.clone()));
     let _ = app.emit("ut99-content", view);
 }
 
-fn current_view() -> Ut99ContentView {
-    VIEW.lock().unwrap_or_else(PoisonError::into_inner).clone()
+/// The view stored for `tree`, or "not known yet" when what is stored is
+/// about another tree (or nothing is).
+fn view_for(stored: Option<&(Tree, Ut99ContentView)>, tree: &Tree) -> Ut99ContentView {
+    match stored {
+        Some((t, view)) if t == tree => view.clone(),
+        _ => Ut99ContentView {
+            generation: tree.as_ref().map_or(0, |t| t.generation),
+            ..Ut99ContentView::default()
+        },
+    }
+}
+
+fn current_view(tree: &Tree) -> Ut99ContentView {
+    view_for(
+        VIEW.lock().unwrap_or_else(PoisonError::into_inner).as_ref(),
+        tree,
+    )
 }
 
 fn settled_view(totals: &Totals) -> Ut99ContentView {
@@ -550,16 +673,12 @@ async fn load_index(root: &Path, entry: &Artifact) -> Result<ContentIndex, Stop>
 }
 
 /// One round: index, downloads, then placing if the game is closed.
-async fn round(app: &AppHandle) -> Result<(Outcome, Ut99ContentView), Stop> {
+async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView), Stop> {
     let none = || Stop {
         view: Ut99ContentView::default(),
         outcome: Outcome::NoInstall,
     };
-    let path = state_path(app).map_err(|_| none())?;
-    let root = read_state(&path)
-        .ok()
-        .and_then(|s| s.ut99.install_path)
-        .ok_or_else(none)?;
+    let root = tree.as_ref().map(|t| t.root.clone()).ok_or_else(none)?;
     BuildRecord::load(&game_dir(&root)).map_err(|_| none())?;
     let Some(entry) = content_entry(app).await.map_err(Stop::offline)? else {
         return Ok((Outcome::NoContent, Ut99ContentView::default()));
@@ -568,12 +687,14 @@ async fn round(app: &AppHandle) -> Result<(Outcome, Ut99ContentView), Stop> {
     let digest = entry.sha256;
     let client = ncp_net::Client::new().map_err(|e| Stop::offline(e.to_string()))?;
     let app_p = app.clone();
+    let tree_p = tree.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut fetch = NetFetch { client };
         let mut on_progress = |p: &Progress| {
             if p.files_done < p.files_total {
                 set_view(
                     &app_p,
+                    &tree_p,
                     Ut99ContentView {
                         line: progress_line(p),
                         busy: true,
@@ -612,18 +733,18 @@ fn claim_round() -> bool {
 
 /// Run a round (the latch is held), record how it ended, show it, and
 /// release the latch.
-async fn run_round(app: AppHandle) {
-    let mut busy = current_view();
+async fn run_round(app: AppHandle, tree: Tree) {
+    let mut busy = current_view(&tree);
     busy.busy = true;
-    set_view(&app, busy);
-    let (outcome, view) = match round(&app).await {
+    set_view(&app, &tree, busy);
+    let (outcome, view) = match round(&app, &tree).await {
         Ok(done) => done,
         Err(stop) => (stop.outcome, stop.view),
     };
     if outcome != Outcome::Cancelled {
-        set_view(&app, view);
+        set_view(&app, &tree, view);
     }
-    set_last(outcome);
+    set_last(&tree, outcome);
     RUNNING.store(false, Ordering::Release);
 }
 
@@ -642,14 +763,15 @@ pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot
     if game_running() {
         return;
     }
+    let tree = Some(tree_key(root, GENERATION.load(Ordering::Acquire)));
     match with_layout(root, |layout| content::place(&index, layout, &CANCEL)) {
         Ok(placed) => {
-            set_last(outcome_of(digest, &placed.totals));
-            set_view(app, settled_view(&placed.totals));
+            set_last(&tree, outcome_of(digest, &placed.totals));
+            set_view(app, &tree, settled_view(&placed.totals));
         }
         Err(e) => {
-            set_last(Stop::from_error(&e).outcome);
-            set_view(app, error_view(&e));
+            set_last(&tree, Stop::from_error(&e).outcome);
+            set_view(app, &tree, error_view(&e));
         }
     }
 }
@@ -665,10 +787,12 @@ pub(super) fn with_index<T>(read: impl FnOnce(Option<&ContentIndex>) -> T) -> T 
     )
 }
 
-/// Where PG's maps stand, as last worked out. No network, no disk.
+/// Where PG's maps stand, as last worked out for the installed tree; "not
+/// known yet" (`known: false`) when nothing was worked out for it. No
+/// network; reads the state file and the build record's metadata.
 #[tauri::command]
-pub fn ut99_content_status() -> Ut99ContentView {
-    current_view()
+pub fn ut99_content_status(app: AppHandle) -> Ut99ContentView {
+    current_view(&current_tree(&app))
 }
 
 /// What a due tick would do, now, in the background; returns at once. The
@@ -680,7 +804,7 @@ pub fn ut99_content_sync(app: AppHandle) -> Ut99ContentView {
         let app_t = app.clone();
         tauri::async_runtime::spawn_blocking(move || run_tick(&app_t));
     }
-    current_view()
+    current_view(&current_tree(&app))
 }
 
 #[cfg(test)]
@@ -718,6 +842,7 @@ mod tests {
         let l = Last {
             outcome: Outcome::UpToDate(digest(1)),
             at,
+            tree: None,
         };
         assert!(!due(Some(&l), at + CALM - Duration::from_secs(1)));
         assert!(due(Some(&l), at + CALM));
@@ -738,6 +863,7 @@ mod tests {
             let l = Last {
                 outcome: outcome.clone(),
                 at,
+                tree: None,
             };
             assert!(!due(Some(&l), at + SOON - Duration::from_secs(1)));
             assert!(due(Some(&l), at + SOON));
@@ -788,6 +914,120 @@ mod tests {
         assert_eq!(outcome_of(digest(2), &missing), Outcome::Missing);
         // A missing file is never left to sit: it is tried again soon.
         assert_eq!(next_delay(&Outcome::Missing), SOON);
+    }
+
+    // ---- which tree ----
+
+    fn tree_at(dir: &Path) -> PathBuf {
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(game_dir(&root)).unwrap();
+        std::fs::write(game_dir(&root).join(RECORD_FILE), b"{}").unwrap();
+        root
+    }
+
+    fn stamp(root: &Path, secs: u64) {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(game_dir(root).join(RECORD_FILE))
+            .unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_tree_key_changes_with_the_tree_and_the_generation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        stamp(&root, 1_000);
+        let before = tree_key(&root, 3);
+        assert_eq!(
+            tree_key(&root, 3),
+            before,
+            "an untouched tree keeps its key"
+        );
+        // A Reinstall or an update writes a new record.
+        stamp(&root, 2_000);
+        assert_ne!(tree_key(&root, 3), before);
+        // Going back swaps in another folder with its own record.
+        let other = tree_at(&dir.path().join("elsewhere"));
+        stamp(&other, 1_000);
+        assert_ne!(tree_key(&other, 3), tree_key(&root, 3));
+        // The tab said the tree changed.
+        assert_ne!(tree_key(&root, 4), tree_key(&root, 3));
+    }
+
+    #[test]
+    fn the_status_of_another_tree_is_not_known_yet() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        stamp(&root, 1_000);
+        let old = Some(tree_key(&root, 0));
+        let up_to_date = Ut99ContentView {
+            line: "PG maps: up to date (61 maps)".into(),
+            known: true,
+            ..Ut99ContentView::default()
+        };
+        let stored = (old.clone(), up_to_date.clone());
+        assert_eq!(view_for(Some(&stored), &old), up_to_date);
+
+        stamp(&root, 2_000);
+        let new = Some(tree_key(&root, 0));
+        let shown = view_for(Some(&stored), &new);
+        assert!(!shown.known);
+        assert!(shown.line.is_empty());
+        let bumped = Some(tree_key(&root, 1));
+        assert_eq!(view_for(Some(&stored), &bumped).generation, 1);
+        assert!(!view_for(Some(&stored), &bumped).known);
+        assert!(!view_for(None, &new).known);
+        assert!(!view_for(Some(&stored), &None).known);
+    }
+
+    #[test]
+    fn a_new_tree_gets_a_full_round_at_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        stamp(&root, 1_000);
+        let old = Some(tree_key(&root, 0));
+        let settled = Last {
+            outcome: Outcome::UpToDate(digest(1)),
+            at: Instant::now(),
+            tree: old.clone(),
+        };
+        assert!(last_for(Some(&settled), &old).is_some());
+        stamp(&root, 2_000);
+        let new = Some(tree_key(&root, 0));
+        let last = last_for(Some(&settled), &new);
+        assert!(last.is_none());
+        assert!(due(last, Instant::now()));
+        assert_eq!(
+            tick_action(last.map(|l| &l.outcome), || panic!("looked for the game")),
+            Tick::Round
+        );
+    }
+
+    #[test]
+    fn a_tree_change_makes_the_next_tick_a_full_round_with_the_same_index() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        stamp(&root, 1_000);
+        let tree = Some(tree_key(&root, GENERATION.load(Ordering::Acquire)));
+        set_last(&tree, Outcome::UpToDate(digest(1)));
+        assert_eq!(
+            tick_action(last(&tree).as_ref().map(|l| &l.outcome), || false),
+            Tick::RoundIfNew(Some(digest(1)))
+        );
+        // A Reinstall whose record looks the same on disk: the switch's own
+        // call still makes the next tick a full round, at once.
+        tree_changed();
+        let now = Some(tree_key(&root, GENERATION.load(Ordering::Acquire)));
+        let last = last(&now);
+        assert!(last.is_none());
+        assert!(due(last.as_ref(), Instant::now()));
+        assert_eq!(
+            tick_action(last.as_ref().map(|l| &l.outcome), || false),
+            Tick::Round
+        );
+        assert!(!current_view(&now).known);
     }
 
     // ---- texts ----

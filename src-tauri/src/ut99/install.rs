@@ -561,6 +561,9 @@ fn count_files(dir: &Path) -> u64 {
 /// match the tree in use. Returns the sentence for the tab.
 pub(super) fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
     let recovery = recover(root).map_err(|e| e.to_string())?;
+    if recovery != Recovery::Nothing {
+        super::content::tree_changed();
+    }
     if let Ok(live) = BuildRecord::load(&game_dir(root)) {
         // After a revert the tree that was left sits where a staged one would.
         let aside = BuildRecord::load(&staging_dir(root)).ok();
@@ -986,7 +989,9 @@ async fn install(
     let root_bg = root.clone();
     let handle = tauri::async_runtime::spawn_blocking(move || -> Result<BuildRecord, String> {
         let root = root_bg;
-        recover(&root).map_err(|e| e.to_string())?;
+        if recover(&root).map_err(|e| e.to_string())? != Recovery::Nothing {
+            super::content::tree_changed();
+        }
         let staging = staging_dir(&root);
         if staging.exists() {
             std::fs::remove_dir_all(&staging)
@@ -1043,6 +1048,7 @@ async fn install(
         }
         emit(&app_bg, "switch", 0, 1);
         switch(&root).map_err(|e| e.to_string())?;
+        super::content::tree_changed();
         emit(&app_bg, "switch", 1, 1);
         Ok(record)
     });
@@ -1255,8 +1261,11 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     if crate::commands::is_game_running("UnrealTournament.exe".to_string()) {
         return Err("Close Unreal Tournament first — going back replaces its files.".into());
     }
-    recover(&root).map_err(|e| e.to_string())?;
+    if recover(&root).map_err(|e| e.to_string())? != Recovery::Nothing {
+        super::content::tree_changed();
+    }
     revert(&root).map_err(|e| e.to_string())?;
+    super::content::tree_changed();
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     update_ut99(&path, |s| went_back_to(s, &record))?;
     // Released first: the status reports a held slot as "busy".
@@ -1273,7 +1282,9 @@ pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
         .ut99
         .install_path
         .ok_or("UT99 isn't installed")?;
-    recover(&root).map_err(|e| e.to_string())?;
+    if recover(&root).map_err(|e| e.to_string())? != Recovery::Nothing {
+        super::content::tree_changed();
+    }
     discard_old(&root).map_err(|e| e.to_string())?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
