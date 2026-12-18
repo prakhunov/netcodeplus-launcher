@@ -2,10 +2,11 @@
 //! (PassionateGaming).
 //!
 //! A **separate** manifest from the UT4 [`crate::Manifest`]: it is published at
-//! its own URL, signed with its own key and tracked with its own replay floor,
+//! its own URL, signed with its own keys and tracked with its own replay floor,
 //! so neither community's publishing can block or break the other's. It shares
-//! only the verification rules (signature first, then freshness, minimum
-//! launcher and sequence).
+//! the verification rules: the same two signatures (minisign Ed25519 and
+//! SLH-DSA, see [`crate::TrustRoot`]) checked by the same code before any
+//! parsing, then freshness, minimum launcher and sequence.
 //!
 //! What it describes is small. The base game never changes: one CD image,
 //! downloaded from OldUnreal's own mirrors. On top of it goes one OldUnreal
@@ -15,13 +16,12 @@
 //! page and checked against the digests signed here.
 
 use chrono::{DateTime, Utc};
-use minisign_verify::PublicKey;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::schema::Sha256Digest;
-use crate::{verify_signature, Envelope};
+use crate::{verify_signatures, Envelope, ManifestSignatures, TrustRoot};
 
 /// Schema version of [`Ut99Manifest`] this crate understands.
 pub const UT99_SCHEMA_VERSION: u32 = 1;
@@ -216,9 +216,10 @@ impl Ut99Manifest {
 
     /// Verify a signed UT99 manifest and return the parsed value.
     ///
-    /// Same contract and order as [`crate::Manifest::load_and_verify`]: the
-    /// signature is checked over the raw bytes before any JSON parsing, then
-    /// schema version, freshness, minimum launcher and replay sequence.
+    /// Same contract and order as [`crate::Manifest::load_and_verify`]: both
+    /// `signatures` must verify against `trust_root` over the raw bytes before
+    /// any JSON parsing, then schema version, freshness, minimum launcher and
+    /// replay sequence. `trust_root` holds the UT99 keys, never the UT4 ones.
     /// `min_sequence` is the highest sequence previously accepted **from this
     /// manifest source**; pass `0` on first run.
     ///
@@ -234,13 +235,13 @@ impl Ut99Manifest {
     ///   no archive for any architecture.
     pub fn load_and_verify(
         json_bytes: &[u8],
-        signature_text: &str,
-        public_key: &PublicKey,
+        signatures: &ManifestSignatures,
+        trust_root: &TrustRoot,
         now: DateTime<Utc>,
         current_launcher_version: &Version,
         min_sequence: u64,
     ) -> Result<Self> {
-        verify_signature(json_bytes, signature_text, public_key)?;
+        verify_signatures(json_bytes, signatures, trust_root)?;
         let manifest: Self = serde_json::from_slice(json_bytes)?;
         Envelope {
             schema_version: manifest.schema_version,

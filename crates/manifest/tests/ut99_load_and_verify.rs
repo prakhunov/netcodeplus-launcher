@@ -1,37 +1,76 @@
 //! Integration tests for [`ncp_manifest::ut99::Ut99Manifest`]: verification
 //! and build selection.
+//!
+//! The UT99 manifest carries the same two signatures as the UT4 one, checked
+//! by the same code: minisign (Ed25519, pre-hashed) and SLH-DSA-SHA2-256s with
+//! the launcher's context string. Both must pass before the JSON is parsed.
 
 use std::io::Cursor;
 
 use chrono::{DateTime, Duration, Utc};
+use fips205::slh_dsa_sha2_256s as slh;
+use fips205::traits::{SerDes, Signer};
 use minisign::{sign, KeyPair, PublicKeyBox, SignatureBox};
 use minisign_verify::PublicKey;
 use ncp_manifest::ut99::{Arch, Artifact, BaseGame, Build, Ut99Manifest, UT99_SCHEMA_VERSION};
-use ncp_manifest::{Error, Sha256Digest};
+use ncp_manifest::{slh_dsa, Error, ManifestSignatures, Sha256Digest, SlhDsaPublicKey, TrustRoot};
 use semver::Version;
 
 // ---------- helpers --------------------------------------------------
 
 struct TestKeys {
     keypair: KeyPair,
-    verify_pk: PublicKey,
+    slh_secret: slh::PrivateKey,
+    trust: TrustRoot,
+}
+
+fn base64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn fresh_slh_keys() -> (SlhDsaPublicKey, slh::PrivateKey) {
+    let (public, secret) =
+        slh::try_keygen_with_rng(&mut rand_core::OsRng).expect("slh-dsa keygen should not fail");
+    let public = SlhDsaPublicKey::from_base64(&base64(&public.into_bytes())).unwrap();
+    (public, secret)
 }
 
 fn fresh_keys() -> TestKeys {
     let kp = KeyPair::generate_unencrypted_keypair().expect("keypair generation should not fail");
     let pk_box: PublicKeyBox = kp.pk.to_box().expect("pk to box");
-    let verify_pk =
+    let minisign =
         PublicKey::decode(&pk_box.to_string()).expect("pubkey roundtrip should not fail");
+    let (slh_public, slh_secret) = fresh_slh_keys();
     TestKeys {
         keypair: kp,
-        verify_pk,
+        slh_secret,
+        trust: TrustRoot {
+            minisign,
+            slh_dsa: vec![slh_public],
+        },
     }
 }
 
-fn sign_blob(data: &[u8], keys: &TestKeys) -> String {
+fn minisign_blob(data: &[u8], keys: &TestKeys) -> String {
     let sig_box: SignatureBox = sign(None, &keys.keypair.sk, Cursor::new(data), None, None)
         .expect("signing should not fail");
     sig_box.into_string()
+}
+
+fn slh_blob(data: &[u8], secret: &slh::PrivateKey) -> String {
+    let sig = secret
+        .try_sign_with_rng(&mut rand_core::OsRng, data, slh_dsa::CONTEXT, true)
+        .expect("slh-dsa signing should not fail");
+    format!("{}\n{}\n", slh_dsa::ALGORITHM, base64(&sig))
+}
+
+/// Both signatures, as a correct publish carries them.
+fn sign_blob(data: &[u8], keys: &TestKeys) -> ManifestSignatures {
+    ManifestSignatures {
+        minisig: minisign_blob(data, keys),
+        slh_dsa: slh_blob(data, &keys.slh_secret),
+    }
 }
 
 fn current_launcher() -> Version {
@@ -88,7 +127,7 @@ fn verify(manifest: &Ut99Manifest, now: DateTime<Utc>) -> Result<Ut99Manifest, E
     let keys = fresh_keys();
     let json = serde_json::to_vec(manifest).unwrap();
     let sig = sign_blob(&json, &keys);
-    Ut99Manifest::load_and_verify(&json, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+    Ut99Manifest::load_and_verify(&json, &sig, &keys.trust, now, &current_launcher(), 0)
 }
 
 // ---------- verification ---------------------------------------------
@@ -109,7 +148,7 @@ fn tampered_bytes_are_rejected_before_parsing() {
     // Not even JSON any more: the signature check must reject it first.
     let tampered = b"not json at all";
     let err =
-        Ut99Manifest::load_and_verify(tampered, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+        Ut99Manifest::load_and_verify(tampered, &sig, &keys.trust, now, &current_launcher(), 0)
             .unwrap_err();
     assert!(matches!(err, Error::SignatureInvalid), "got {err:?}");
 }
@@ -122,9 +161,8 @@ fn a_manifest_signed_by_another_key_is_rejected() {
     let (ours, theirs) = (fresh_keys(), fresh_keys());
     let json = serde_json::to_vec(&sample_manifest(now)).unwrap();
     let sig = sign_blob(&json, &theirs);
-    let err =
-        Ut99Manifest::load_and_verify(&json, &sig, &ours.verify_pk, now, &current_launcher(), 0)
-            .unwrap_err();
+    let err = Ut99Manifest::load_and_verify(&json, &sig, &ours.trust, now, &current_launcher(), 0)
+        .unwrap_err();
     assert!(matches!(err, Error::SignatureInvalid), "got {err:?}");
 }
 
@@ -170,7 +208,7 @@ fn replayed_older_sequence_is_rejected_and_equal_is_accepted() {
         Ut99Manifest::load_and_verify(
             &json,
             &sig,
-            &keys.verify_pk,
+            &keys.trust,
             now,
             &current_launcher(),
             floor,
@@ -244,7 +282,7 @@ fn manifest_without_testing_and_with_unknown_fields_parses() {
     let json = serde_json::to_vec(&value).unwrap();
     let sig = sign_blob(&json, &keys);
     let loaded =
-        Ut99Manifest::load_and_verify(&json, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+        Ut99Manifest::load_and_verify(&json, &sig, &keys.trust, now, &current_launcher(), 0)
             .expect("should verify");
     assert_eq!(loaded.testing, None);
     assert_eq!(loaded.stable.tag, "v469e");
@@ -345,7 +383,7 @@ fn a_field_this_launcher_does_not_know_is_ignored() {
     let keys = fresh_keys();
     let sig = sign_blob(&bytes, &keys);
     let loaded =
-        Ut99Manifest::load_and_verify(&bytes, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+        Ut99Manifest::load_and_verify(&bytes, &sig, &keys.trust, now, &current_launcher(), 0)
             .expect("should verify");
     assert_eq!(loaded, sample_manifest(now));
 }
@@ -398,7 +436,7 @@ fn preset_digest_in_upper_case_hex_is_accepted() {
     let json = serde_json::to_vec(&value).unwrap();
     let sig = sign_blob(&json, &keys);
     let loaded =
-        Ut99Manifest::load_and_verify(&json, &sig, &keys.verify_pk, now, &current_launcher(), 0)
+        Ut99Manifest::load_and_verify(&json, &sig, &keys.trust, now, &current_launcher(), 0)
             .expect("should verify");
     let preset = loaded.stable.preset.unwrap();
     assert_eq!(
@@ -577,44 +615,253 @@ fn a_64bit_only_release_offers_nothing_to_a_32bit_only_machine() {
     assert_eq!(manifest.select_build(true, false), None);
 }
 
-// ---------- post-quantum signatures ----------------------------------
+// ---------- both signatures are required ------------------------------
 
-/// A manifest signed with the `minisign` 2 command line and its default
-/// SLH-DSA key, as the UT99 manifest is in production. The helpers above sign
-/// with Ed25519, so this checked-in fixture is what proves the launcher reads
-/// the other algorithm. The key was made for this fixture and then discarded.
-mod slh_dsa_fixture {
+/// Verify `json` with `sigs` against `trust`, expecting failure.
+fn rejected(json: &[u8], sigs: &ManifestSignatures, trust: &TrustRoot) -> Error {
+    Ut99Manifest::load_and_verify(json, sigs, trust, Utc::now(), &current_launcher(), 0)
+        .unwrap_err()
+}
+
+/// The sample manifest, both its signatures and the keys that made them.
+fn signed_sample() -> (TestKeys, Vec<u8>, ManifestSignatures) {
+    let keys = fresh_keys();
+    let json = serde_json::to_vec(&sample_manifest(Utc::now())).unwrap();
+    let sigs = sign_blob(&json, &keys);
+    (keys, json, sigs)
+}
+
+#[test]
+fn a_valid_ed25519_signature_with_the_slh_dsa_one_missing_is_refused() {
+    let (keys, json, good) = signed_sample();
+    for missing in ["", "\n", "\r\n"] {
+        let sigs = ManifestSignatures {
+            slh_dsa: missing.to_string(),
+            ..good.clone()
+        };
+        let err = rejected(&json, &sigs, &keys.trust);
+        assert!(
+            matches!(err, Error::SlhDsaSignatureMalformed(_)),
+            "{missing:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_valid_ed25519_signature_with_a_malformed_slh_dsa_one_is_refused() {
+    let (keys, json, good) = signed_sample();
+    let encoded = good.slh_dsa.lines().nth(1).unwrap().to_string();
+    let tag = slh_dsa::ALGORITHM;
+    for bad in [
+        encoded.clone(),                                         // no algorithm line
+        format!("{tag}\n"),                                      // no signature
+        format!("{tag}\n{}\n", &encoded[..encoded.len() / 2]), // truncated
+        format!("{tag}\nnot base64!\n"),
+        format!("{tag}\n{encoded}\n{encoded}\n"), // trailing content
+        good.minisig.clone(),                     // the other signature's file
+    ] {
+        let sigs = ManifestSignatures {
+            slh_dsa: bad.clone(),
+            ..good.clone()
+        };
+        let err = rejected(&json, &sigs, &keys.trust);
+        assert!(
+            matches!(err, Error::SlhDsaSignatureMalformed(_)),
+            "{:?}: {err:?}",
+            &bad[..bad.len().min(40)]
+        );
+    }
+}
+
+#[test]
+fn a_valid_ed25519_signature_with_an_slh_dsa_one_by_another_key_is_refused() {
+    let (keys, json, good) = signed_sample();
+    let (_, stranger) = fresh_slh_keys();
+    let sigs = ManifestSignatures {
+        slh_dsa: slh_blob(&json, &stranger),
+        ..good
+    };
+    let err = rejected(&json, &sigs, &keys.trust);
+    assert!(matches!(err, Error::SlhDsaSignatureInvalid), "{err:?}");
+}
+
+#[test]
+fn a_valid_slh_dsa_signature_with_the_ed25519_one_missing_is_refused() {
+    let (keys, json, good) = signed_sample();
+    for missing in ["", "\n", "\r\n"] {
+        let sigs = ManifestSignatures {
+            minisig: missing.to_string(),
+            ..good.clone()
+        };
+        let err = rejected(&json, &sigs, &keys.trust);
+        assert!(
+            matches!(err, Error::SignatureMalformed(_)),
+            "{missing:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_valid_slh_dsa_signature_with_a_malformed_ed25519_one_is_refused() {
+    let (keys, json, good) = signed_sample();
+    // untrusted comment, signature, trusted comment, global signature
+    let lines: Vec<&str> = good.minisig.lines().collect();
+    assert_eq!(lines.len(), 4, "{:?}", good.minisig);
+    let half = &lines[1][..lines[1].len() / 2];
+    for bad in [
+        format!("{}\n{}\n", lines[0], lines[1]), // no trusted comment
+        format!("{}\n{half}\n{}\n{}\n", lines[0], lines[2], lines[3]), // truncated
+        format!("{}\n{}\ncomment: x\n{}\n", lines[0], lines[1], lines[3]), // not a trusted comment
+        "not a minisign signature".to_string(),
+        good.slh_dsa.clone(), // the other signature's file
+    ] {
+        let sigs = ManifestSignatures {
+            minisig: bad.clone(),
+            ..good.clone()
+        };
+        let err = rejected(&json, &sigs, &keys.trust);
+        assert!(
+            matches!(err, Error::SignatureMalformed(_)),
+            "{:?}: {err:?}",
+            &bad[..bad.len().min(40)]
+        );
+    }
+}
+
+#[test]
+fn a_valid_slh_dsa_signature_with_an_ed25519_one_by_another_key_is_refused() {
+    let (keys, json, good) = signed_sample();
+    let sigs = ManifestSignatures {
+        minisig: minisign_blob(&json, &fresh_keys()),
+        ..good
+    };
+    let err = rejected(&json, &sigs, &keys.trust);
+    assert!(matches!(err, Error::SignatureInvalid), "{err:?}");
+}
+
+#[test]
+fn a_changed_trusted_comment_is_refused() {
+    // The trusted comment is signed too (minisign's global signature).
+    let (keys, json, good) = signed_sample();
+    let sigs = ManifestSignatures {
+        minisig: good
+            .minisig
+            .replacen("trusted comment: ", "trusted comment: changed ", 1),
+        ..good
+    };
+    let err = rejected(&json, &sigs, &keys.trust);
+    assert!(matches!(err, Error::SignatureInvalid), "{err:?}");
+}
+
+#[test]
+fn each_signature_valid_but_over_different_bytes_is_refused() {
+    // Two real manifests by the same keys; the pair mixes one signature of
+    // each. Whichever document is presented, one of its signatures is for the
+    // other, and that one must fail.
+    let keys = fresh_keys();
+    let now = Utc::now();
+    let first = serde_json::to_vec(&sample_manifest(now)).unwrap();
+    let mut next = sample_manifest(now);
+    next.sequence += 1;
+    let second = serde_json::to_vec(&next).unwrap();
+    let mixed = ManifestSignatures {
+        minisig: minisign_blob(&first, &keys),
+        slh_dsa: slh_blob(&second, &keys.slh_secret),
+    };
+
+    let err = rejected(&first, &mixed, &keys.trust);
+    assert!(matches!(err, Error::SlhDsaSignatureInvalid), "{err:?}");
+    let err = rejected(&second, &mixed, &keys.trust);
+    assert!(matches!(err, Error::SignatureInvalid), "{err:?}");
+}
+
+// ---------- signed by FragMath's publish script ------------------------
+
+/// A manifest signed the way FragMath's publish script signs the real one:
+/// `minisign -S` with an Ed25519 key, and OpenSSL for the SLH-DSA signature.
+/// The helpers above sign with other libraries, so this checked-in fixture is
+/// what proves the two sides agree on algorithms, context string and file
+/// formats. Made with throwaway keys whose secret halves were deleted.
+/// `manifest.json.legacy.minisig` is a legacy (not pre-hashed) signature of the
+/// same bytes by the same Ed25519 key.
+mod publisher_fixture {
     use super::*;
 
-    const MANIFEST: &[u8] = include_bytes!("fixtures/ut99-slh-dsa/manifest.json");
-    const SIGNATURE: &str = include_str!("fixtures/ut99-slh-dsa/manifest.json.minisig2");
-    const PUBLIC_KEY: &str = include_str!("fixtures/ut99-slh-dsa/test-key.pub");
+    const MANIFEST: &[u8] = include_bytes!("fixtures/ut99-signed-by-publisher/manifest.json");
+    const MINISIG: &str = include_str!("fixtures/ut99-signed-by-publisher/manifest.json.minisig");
+    const LEGACY_MINISIG: &str =
+        include_str!("fixtures/ut99-signed-by-publisher/manifest.json.legacy.minisig");
+    const SLH_DSA: &str = include_str!("fixtures/ut99-signed-by-publisher/manifest.json.slhdsa");
+    const MINISIGN_PUB: &str = include_str!("fixtures/ut99-signed-by-publisher/minisign.pub");
+    const SLH_DSA_PUB: &str = include_str!("fixtures/ut99-signed-by-publisher/slhdsa.pub");
 
-    fn load(json: &[u8]) -> Result<Ut99Manifest, Error> {
-        let key = PublicKey::decode(PUBLIC_KEY).expect("fixture public key parses");
-        // Inside the fixture's validity window, so the test does not age out.
+    fn fixture_trust() -> TrustRoot {
+        TrustRoot {
+            minisign: PublicKey::decode(MINISIGN_PUB).expect("fixture minisign key parses"),
+            slh_dsa: vec![SlhDsaPublicKey::from_base64(SLH_DSA_PUB.trim())
+                .expect("fixture SLH-DSA key parses")],
+        }
+    }
+
+    fn fixture_signatures() -> ManifestSignatures {
+        ManifestSignatures {
+            minisig: MINISIG.to_string(),
+            slh_dsa: SLH_DSA.to_string(),
+        }
+    }
+
+    fn load(
+        json: &[u8],
+        sigs: &ManifestSignatures,
+        trust: &TrustRoot,
+    ) -> Result<Ut99Manifest, Error> {
+        // Inside the fixture's validity window, so the test does not age out,
+        // and the launcher version the fixture asks for.
         let now = "2026-12-20T00:00:00Z".parse().unwrap();
-        Ut99Manifest::load_and_verify(json, SIGNATURE, &key, now, &current_launcher(), 0)
+        Ut99Manifest::load_and_verify(json, sigs, trust, now, &Version::new(1, 9, 1), 0)
     }
 
     #[test]
-    fn cli_signed_slh_dsa_manifest_verifies() {
-        // Signed before builds could name a settings preset: still verifies.
-        let manifest = load(MANIFEST).expect("should verify");
-        assert_eq!(manifest.stable.tag, "v469e");
-        assert_eq!(manifest.stable.preset, None);
-        assert_eq!(manifest.stable.preset_settings, None);
-        // ...and before it could name the help or the content index.
-        assert_eq!(manifest.help, None);
-        assert_eq!(manifest.content, None);
+    fn a_manifest_signed_by_the_publish_script_verifies() {
+        let manifest =
+            load(MANIFEST, &fixture_signatures(), &fixture_trust()).expect("should verify");
+        assert_eq!(manifest.sequence, 12);
+        assert_eq!(manifest.stable.tag, "v469f-rc7");
+        assert!(manifest.help.is_some());
+        assert_eq!(manifest.content.expect("names content").size_bytes, 87_792);
     }
 
     #[test]
-    fn cli_signed_slh_dsa_manifest_with_one_changed_byte_is_rejected() {
+    fn one_changed_byte_is_refused() {
         let mut tampered = MANIFEST.to_vec();
         let at = tampered.iter().position(|&b| b == b'9').unwrap();
         tampered[at] = b'8';
-        let err = load(&tampered).unwrap_err();
+        let err = load(&tampered, &fixture_signatures(), &fixture_trust()).unwrap_err();
+        assert!(matches!(err, Error::SignatureInvalid), "got {err:?}");
+    }
+
+    #[test]
+    fn a_legacy_ed25519_signature_by_the_right_key_is_refused() {
+        let sigs = ManifestSignatures {
+            minisig: LEGACY_MINISIG.to_string(),
+            ..fixture_signatures()
+        };
+        let err = load(MANIFEST, &sigs, &fixture_trust()).unwrap_err();
+        assert!(matches!(err, Error::SignatureInvalid), "got {err:?}");
+    }
+
+    #[test]
+    fn neither_fixture_key_is_enough_alone() {
+        let mut other_slh_dsa = fixture_trust();
+        other_slh_dsa.slh_dsa = vec![fresh_slh_keys().0];
+        let err = load(MANIFEST, &fixture_signatures(), &other_slh_dsa).unwrap_err();
+        assert!(matches!(err, Error::SlhDsaSignatureInvalid), "got {err:?}");
+
+        let other_minisign = TrustRoot {
+            minisign: fresh_keys().trust.minisign,
+            ..fixture_trust()
+        };
+        let err = load(MANIFEST, &fixture_signatures(), &other_minisign).unwrap_err();
         assert!(matches!(err, Error::SignatureInvalid), "got {err:?}");
     }
 }

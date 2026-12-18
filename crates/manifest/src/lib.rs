@@ -99,17 +99,7 @@ impl Manifest {
     ) -> Result<Self> {
         // 1. Decode and verify both signatures first. Any failure here
         //    short-circuits before serde_json sees a single byte.
-        let signature = Signature::decode(&signatures.minisig)
-            .map_err(|err| Error::SignatureMalformed(err.to_string()))?;
-        trust_root
-            .minisign
-            .verify(json_bytes, &signature, false)
-            .map_err(|_| Error::SignatureInvalid)?;
-        slh_dsa::verify(json_bytes, &signatures.slh_dsa, &trust_root.slh_dsa)?;
-        debug!(
-            json_len = json_bytes.len(),
-            "both manifest signatures verified"
-        );
+        verify_signatures(json_bytes, signatures, trust_root)?;
 
         // 2. Parse the (now-trusted) JSON.
         let manifest: Manifest = serde_json::from_slice(json_bytes)?;
@@ -145,21 +135,28 @@ impl Manifest {
     }
 }
 
-/// Decode a minisign `.minisig` blob and verify it over `json_bytes`.
+/// Verify both of a manifest's signatures over `json_bytes` against
+/// `trust_root`: the minisign (Ed25519) one, pre-hashed only (legacy
+/// signatures are refused), then the SLH-DSA one (see [`slh_dsa`]).
 ///
 /// The first step for every manifest kind: nothing may parse the bytes until
 /// this has returned `Ok`.
-pub(crate) fn verify_signature(
+pub(crate) fn verify_signatures(
     json_bytes: &[u8],
-    signature_text: &str,
-    public_key: &PublicKey,
+    signatures: &ManifestSignatures,
+    trust_root: &TrustRoot,
 ) -> Result<()> {
-    let signature = Signature::decode(signature_text)
+    let signature = Signature::decode(&signatures.minisig)
         .map_err(|err| Error::SignatureMalformed(err.to_string()))?;
-    public_key
+    trust_root
+        .minisign
         .verify(json_bytes, &signature, false)
         .map_err(|_| Error::SignatureInvalid)?;
-    debug!(json_len = json_bytes.len(), "manifest signature verified");
+    slh_dsa::verify(json_bytes, &signatures.slh_dsa, &trust_root.slh_dsa)?;
+    debug!(
+        json_len = json_bytes.len(),
+        "both manifest signatures verified"
+    );
     Ok(())
 }
 

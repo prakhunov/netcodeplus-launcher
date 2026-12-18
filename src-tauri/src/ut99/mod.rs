@@ -2,24 +2,27 @@
 //!
 //! # Trust root
 //!
-//! The UT99 manifest is signed with its own key, separate from the UT4 trust
+//! The UT99 manifest is signed with its own keys, separate from the UT4 trust
 //! root in [`crate::trust_root`] on purpose: the two manifests are separate
-//! documents with separate publishers, and neither key can sign for the other.
-//! A compromise or mistake on one side cannot push builds to the other game.
+//! documents with separate publishers, and neither publisher's keys can sign
+//! for the other. A compromise or mistake on one side cannot push builds to
+//! the other game.
 //!
-//! It is an SLH-DSA key, signed with minisign 2, so the detached signature is a
-//! `.minisig2` file (about 10.6 KB) rather than the classic `.minisig`. The
-//! constant below is the raw base64 form (the second line of the `.pub` file),
-//! which [`minisign_verify::PublicKey::from_base64`] parses. Rotating it is a
-//! breaking change exactly like the UT4 key: installed launchers trust only the
-//! value baked in here.
+//! It is checked exactly as the UT4 manifest is, by the same code
+//! ([`ncp_manifest::TrustRoot`]): two detached signatures, both required before
+//! the JSON is parsed. `manifest.json.minisig` is a pre-hashed minisign
+//! signature from an Ed25519 key ([`PUBLIC_KEY_B64`], the second line of its
+//! `.pub` file); `manifest.json.slhdsa` is an SLH-DSA-SHA2-256s signature with
+//! the manifest crate's context string ([`SLH_DSA_PUBLIC_KEY_B64`], base64 of
+//! the raw 64-byte key). Rotating either key is a breaking change exactly like
+//! the UT4 keys: installed launchers trust only the values baked in here.
 //!
 //! # Trust boundary
 //!
 //! Same as [`crate::updates`]: the manifest URLs are **untrusted** and the
 //! signature is the gate. The verified manifest stays in Rust; the webview gets
 //! only the small [`Ut99ManifestStatus`] summary. Fetching and verifying is
-//! independent of the UT4 manifest — its own URLs, key and replay floor — so a
+//! independent of the UT4 manifest — its own URLs, keys and replay floor — so a
 //! failure of one never affects the other.
 
 use std::path::Path;
@@ -30,6 +33,7 @@ use minisign_verify::PublicKey;
 use ncp_host::ut99::vcruntime::RuntimeState;
 use ncp_host::{LauncherState, Ut99State};
 use ncp_manifest::ut99::{Arch, Ut99Manifest};
+use ncp_manifest::{ManifestSignatures, SlhDsaPublicKey, TrustRoot};
 use semver::Version;
 use serde::Serialize;
 use tauri::AppHandle;
@@ -44,24 +48,37 @@ pub mod install;
 pub mod log;
 pub mod mouse;
 
-/// The UT99 manifest signing public key (minisign 2 / SLH-DSA, base64).
-pub const PUBLIC_KEY_B64: &str = "U0w2Qw5aQkSEEZukDlu7hgeGTaIx1m9eh5VIaTdFB5h3AaTFgP4yOMOi";
+/// The UT99 manifest's minisign (Ed25519) public key, base64: the second line
+/// of the `.pub` file.
+pub const PUBLIC_KEY_B64: &str = "SET_BY_INTEGRATOR_BEFORE_MERGE";
 
-/// Where the signed UT99 manifest and its detached signature live.
+/// The UT99 manifest's SLH-DSA-SHA2-256s public key: base64 of the raw 64
+/// bytes.
+pub const SLH_DSA_PUBLIC_KEY_B64: &str = "SET_BY_INTEGRATOR_BEFORE_MERGE";
+
+/// Where the signed UT99 manifest and its two detached signatures live.
 ///
 /// Hosted by us, not on the launcher's GitHub releases. The host is untrusted
-/// regardless; the signature is the gate. Baked into the binary like the key it
-/// is paired with.
+/// regardless; the signatures are the gate. Baked into the binary like the
+/// keys they are paired with.
 const MANIFEST_URL: &str = "https://launcher.ut.banko.gg/ut99/manifest.json";
-const MANIFEST_SIG_URL: &str = "https://launcher.ut.banko.gg/ut99/manifest.json.minisig2";
+const MANIFEST_MINISIG_URL: &str = "https://launcher.ut.banko.gg/ut99/manifest.json.minisig";
+const MANIFEST_SLH_DSA_URL: &str = "https://launcher.ut.banko.gg/ut99/manifest.json.slhdsa";
 
-/// Parse the compiled-in UT99 public key.
+/// The UT99 trust root: both compiled-in keys.
 ///
-/// Infallible in practice: the input is a compile-time constant validated by
-/// the `public_key_parses` test.
-pub fn public_key() -> PublicKey {
-    PublicKey::from_base64(PUBLIC_KEY_B64)
-        .expect("compiled-in UT99 public key must be valid base64 minisign key")
+/// A key that does not parse is an error, not a panic, so a build without
+/// valid keys refuses every manifest instead of crashing. The
+/// `production_keys_are_set` test keeps such a build from being released.
+pub fn trust_root() -> Result<TrustRoot, String> {
+    let minisign = PublicKey::from_base64(PUBLIC_KEY_B64)
+        .map_err(|e| format!("this launcher build has no valid UT99 manifest key: {e}"))?;
+    let slh_dsa = SlhDsaPublicKey::from_base64(SLH_DSA_PUBLIC_KEY_B64)
+        .map_err(|e| format!("this launcher build has no valid UT99 manifest key: {e}"))?;
+    Ok(TrustRoot {
+        minisign,
+        slh_dsa: vec![slh_dsa],
+    })
 }
 
 /// Serialises the UT99 module's read-modify-write of the launcher state file,
@@ -96,8 +113,8 @@ pub fn public_key() -> PublicKey {
 /// by every writer on both sides, with this static replaced by it.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Fetch the UT99 manifest + signature, verify against the UT99 key, and
-/// advance the persisted UT99 replay floor.
+/// Fetch the UT99 manifest and both its signatures, verify against the UT99
+/// keys, and advance the persisted UT99 replay floor.
 ///
 /// Returns the verified [`Ut99Manifest`] together with the persisted
 /// [`LauncherState`] (already reflecting the advanced floor). The state file is
@@ -111,21 +128,32 @@ pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, Launc
 
 /// [`fetch_verify`] against the state file at `path`.
 async fn fetch_verify_at(path: &Path) -> Result<(Ut99Manifest, LauncherState), String> {
-    // Fetch the manifest JSON and its detached signature. Both are small (the
-    // SLH-DSA signature is about 10.6 KB, far under the 4 MiB cap); the bounded
-    // fetch caps the body so a hostile host cannot stream us gigabytes. The
-    // URLs are untrusted — the signature is the gate.
+    // Without valid keys nothing could verify: fail before any network work.
+    let keys = trust_root()?;
+
+    // Fetch the manifest JSON and its two detached signatures. All are small
+    // (the SLH-DSA signature is about 40 KB, far under the 4 MiB cap); the
+    // bounded fetch caps the body so a hostile host cannot stream us
+    // gigabytes. The URLs are untrusted — the signatures are the gate.
     let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
     let json = ncp_net::fetch_text(&client, MANIFEST_URL, ncp_net::DEFAULT_MAX_MANIFEST_BYTES)
         .await
         .map_err(|e| e.to_string())?;
-    let sig = ncp_net::fetch_text(
+    let minisig = ncp_net::fetch_text(
         &client,
-        MANIFEST_SIG_URL,
+        MANIFEST_MINISIG_URL,
         ncp_net::DEFAULT_MAX_MANIFEST_BYTES,
     )
     .await
     .map_err(|e| e.to_string())?;
+    let slh_dsa = ncp_net::fetch_text(
+        &client,
+        MANIFEST_SLH_DSA_URL,
+        ncp_net::DEFAULT_MAX_MANIFEST_BYTES,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let signatures = ManifestSignatures { minisig, slh_dsa };
 
     // The current launcher version arms the min-launcher gate.
     let current_version = Version::parse(env!("CARGO_PKG_VERSION"))
@@ -133,8 +161,8 @@ async fn fetch_verify_at(path: &Path) -> Result<(Ut99Manifest, LauncherState), S
     apply_manifest(
         path,
         json.as_bytes(),
-        &sig,
-        &public_key(),
+        &signatures,
+        &keys,
         Utc::now(),
         &current_version,
     )
@@ -156,8 +184,8 @@ async fn fetch_verify_at(path: &Path) -> Result<(Ut99Manifest, LauncherState), S
 fn apply_manifest(
     path: &Path,
     json: &[u8],
-    sig: &str,
-    public_key: &PublicKey,
+    signatures: &ManifestSignatures,
+    trust_root: &TrustRoot,
     now: DateTime<Utc>,
     launcher_version: &Version,
 ) -> Result<(Ut99Manifest, LauncherState), String> {
@@ -170,12 +198,12 @@ fn apply_manifest(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
 
-    // Verify signature-first, then all invariants, against the UT99 key. The
-    // floor just read arms the replay/downgrade defense.
+    // Verify both signatures first, then all invariants, against the UT99
+    // keys. The floor just read arms the replay/downgrade defense.
     let manifest = Ut99Manifest::load_and_verify(
         json,
-        sig,
-        public_key,
+        signatures,
+        trust_root,
         now,
         launcher_version,
         state.ut99.highest_manifest_sequence,
@@ -369,16 +397,39 @@ pub async fn ut99_manifest_status(app: AppHandle) -> Result<Ut99ManifestStatus, 
 mod tests {
     use std::io::Cursor;
 
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use fips205::slh_dsa_sha2_256s as slh;
+    use fips205::traits::{SerDes, Signer};
     use minisign::{sign, KeyPair, PublicKeyBox, SignatureBox};
     use ncp_host::InstalledBuild;
+    use ncp_manifest::slh_dsa;
 
     use super::*;
 
-    /// The compiled-in key must parse as a minisign public key, so a bad edit
-    /// to the constant fails CI rather than the field.
+    /// What the two key constants hold until the release keys are made.
+    const PLACEHOLDER: &str = "SET_BY_INTEGRATOR_BEFORE_MERGE";
+
+    /// The release keys must be filled in, and must parse, before this tab
+    /// ships: a build without them refuses every manifest.
     #[test]
-    fn public_key_parses() {
-        let _ = public_key();
+    fn production_keys_are_set() {
+        assert_ne!(
+            PUBLIC_KEY_B64, PLACEHOLDER,
+            "make the UT99 manifest keys and fill in PUBLIC_KEY_B64"
+        );
+        assert_ne!(
+            SLH_DSA_PUBLIC_KEY_B64, PLACEHOLDER,
+            "make the UT99 manifest keys and fill in SLH_DSA_PUBLIC_KEY_B64"
+        );
+        trust_root().expect("the compiled-in UT99 keys must parse");
+    }
+
+    /// Neither publisher can sign for the other game.
+    #[test]
+    fn the_ut99_keys_are_not_the_ut4_keys() {
+        assert_ne!(PUBLIC_KEY_B64, crate::trust_root::PUBLIC_KEY_B64);
+        assert!(!crate::trust_root::SLH_DSA_PUBLIC_KEYS_B64.contains(&SLH_DSA_PUBLIC_KEY_B64));
     }
 
     /// A manifest shaped like the first real one: stable 469e (32-bit only),
@@ -646,39 +697,66 @@ mod tests {
 
     // ---------- applying a fetched manifest to the state file ----------
 
-    /// A throwaway signing key, made the way the manifest crate's tests make
-    /// theirs (Ed25519; the verifier also takes the SLH-DSA of the real key).
+    /// Throwaway keys of both kinds, made the way the manifest crate's tests
+    /// make theirs.
     struct TestKeys {
         keypair: KeyPair,
-        public: PublicKey,
+        slh_secret: slh::PrivateKey,
+        trust: TrustRoot,
     }
 
     fn fresh_keys() -> TestKeys {
         let keypair = KeyPair::generate_unencrypted_keypair().expect("keypair generation");
         let pk_box: PublicKeyBox = keypair.pk.to_box().expect("pk to box");
-        let public = PublicKey::decode(&pk_box.to_string()).expect("pubkey round trip");
-        TestKeys { keypair, public }
+        let minisign = PublicKey::decode(&pk_box.to_string()).expect("pubkey round trip");
+        let (slh_public, slh_secret) =
+            slh::try_keygen_with_rng(&mut rand_core::OsRng).expect("slh-dsa keygen");
+        let slh_public = SlhDsaPublicKey::from_base64(&STANDARD.encode(slh_public.into_bytes()))
+            .expect("slh-dsa key round trip");
+        TestKeys {
+            keypair,
+            slh_secret,
+            trust: TrustRoot {
+                minisign,
+                slh_dsa: vec![slh_public],
+            },
+        }
     }
 
-    /// The test manifest at `sequence`, serialised and signed: what a fetch
-    /// returns.
-    fn fetched(keys: &TestKeys, sequence: u64) -> (Vec<u8>, String) {
+    /// The test manifest at `sequence`, serialised and signed both ways: what
+    /// a fetch returns.
+    fn fetched(keys: &TestKeys, sequence: u64) -> (Vec<u8>, ManifestSignatures) {
         let mut m = manifest();
         m.sequence = sequence;
         let json = serde_json::to_vec(&m).unwrap();
-        let sig: SignatureBox = sign(None, &keys.keypair.sk, Cursor::new(&json), None, None)
+        let minisig: SignatureBox = sign(None, &keys.keypair.sk, Cursor::new(&json), None, None)
             .expect("signing should not fail");
-        (json, sig.into_string())
+        let slh_sig = keys
+            .slh_secret
+            .try_sign_with_rng(&mut rand_core::OsRng, &json, slh_dsa::CONTEXT, true)
+            .expect("slh-dsa signing should not fail");
+        let signatures = ManifestSignatures {
+            minisig: minisig.into_string(),
+            slh_dsa: format!("{}\n{}\n", slh_dsa::ALGORITHM, STANDARD.encode(slh_sig)),
+        };
+        (json, signatures)
     }
 
     fn apply(
         path: &Path,
         keys: &TestKeys,
-        (json, sig): &(Vec<u8>, String),
+        (json, signatures): &(Vec<u8>, ManifestSignatures),
     ) -> Result<(Ut99Manifest, LauncherState), String> {
         // Inside the test manifest's validity window.
         let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
-        apply_manifest(path, json, sig, &keys.public, now, &Version::new(1, 0, 0))
+        apply_manifest(
+            path,
+            json,
+            signatures,
+            &keys.trust,
+            now,
+            &Version::new(1, 0, 0),
+        )
     }
 
     fn on_disk(path: &Path) -> LauncherState {
@@ -762,6 +840,37 @@ mod tests {
         expected.ut99.highest_manifest_sequence = 3;
         assert_eq!(on_disk(&path), expected);
         assert_eq!(returned, expected);
+    }
+
+    /// A manifest with either signature made by another key is refused and
+    /// leaves the state file exactly as it was: the floor does not move.
+    #[test]
+    fn a_manifest_failing_either_signature_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let before = br#"{"ut99":{"highest_manifest_sequence":3}}"#;
+        std::fs::write(&path, before).unwrap();
+        let keys = fresh_keys();
+        let (json, good) = fetched(&keys, 9);
+        // The same bytes, signed by someone else's keys.
+        let (_, theirs) = fetched(&fresh_keys(), 9);
+
+        for signatures in [
+            ManifestSignatures {
+                minisig: theirs.minisig.clone(),
+                ..good.clone()
+            },
+            ManifestSignatures {
+                slh_dsa: theirs.slh_dsa.clone(),
+                ..good.clone()
+            },
+        ] {
+            assert!(apply(&path, &keys, &(json.clone(), signatures)).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        // The pair as published still applies.
+        let (m, _) = apply(&path, &keys, &(json, good)).unwrap();
+        assert_eq!(m.sequence, 9);
     }
 }
 
