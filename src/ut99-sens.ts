@@ -68,6 +68,11 @@ const mouse = {
   cm: "",
   ut4Sensitivity: "",
   ut4Fov: "",
+  // The player has typed in the DPI / distance box. Until then the boxes
+  // show what the game has now (remembered DPI, current turn at that DPI);
+  // after it, nothing but the player changes them.
+  dpiTyped: false,
+  cmTyped: false,
   // A change from this window is running.
   busy: false,
   // The tab disables its controls (an install or another change runs).
@@ -99,6 +104,29 @@ function escape(value: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+// Put `value` in the input `id` (when drawn), so the box shows what is kept.
+function setBox(id: string, value: string): void {
+  const el = document.getElementById(id) as HTMLInputElement | null;
+  if (el && el.value !== value) el.value = value;
+}
+
+// Take what the boxes show as what is kept, so a change sends exactly the
+// values on screen.
+function readBoxes(): void {
+  const box = (id: string): string | null => (document.getElementById(id) as HTMLInputElement | null)?.value ?? null;
+  mouse.dpi = box("ut99-dpi") ?? mouse.dpi;
+  mouse.cm = box("ut99-cm360") ?? mouse.cm;
+  mouse.ut4Sensitivity = box("ut99-ut4-sens") ?? mouse.ut4Sensitivity;
+  mouse.ut4Fov = box("ut99-ut4-fov") ?? mouse.ut4Fov;
+}
+
+// Drop `source`'s After line (and its preview on the way) while its fields
+// change, so it never describes values the boxes no longer show.
+function staleAfter(source: Source): void {
+  ++previewGen[source];
+  mouse.after[source] = "";
 }
 
 function warn(text: string): string {
@@ -152,6 +180,10 @@ export function initUt99Mouse(): void {
     const t = ev.target as HTMLInputElement | null;
     if (t?.id === "ut99-dpi") {
       mouse.dpi = t.value;
+      mouse.dpiTyped = true;
+      staleAfter("cm");
+      staleAfter("ut4");
+      drawMouseParts();
       // The DPI changes the Now line and both After lines.
       afterTyping("dpi", () => {
         void readNow();
@@ -161,11 +193,16 @@ export function initUt99Mouse(): void {
     }
     if (t?.id === "ut99-cm360") {
       mouse.cm = t.value;
+      mouse.cmTyped = true;
+      staleAfter("cm");
+      drawMouseParts();
       afterTyping("cm", () => void preview("cm"));
     }
     if (t?.id === "ut99-ut4-sens" || t?.id === "ut99-ut4-fov") {
       if (t.id === "ut99-ut4-sens") mouse.ut4Sensitivity = t.value;
       else mouse.ut4Fov = t.value;
+      staleAfter("ut4");
+      drawMouseParts();
       afterTyping("ut4", () => void preview("ut4"));
     }
   });
@@ -270,12 +307,23 @@ async function readNow(): Promise<void> {
   drawMouseParts();
 }
 
+// Keep a status. Boxes the player has not typed in show the remembered DPI
+// and the game's current turn at the DPI; a new distance there redoes its
+// After line.
 function keep(s: Ut99MouseStatus): void {
   mouse.status = s;
-  // The first time, fill in the remembered DPI and the current turn.
-  if (mouse.dpi.trim() === "" && s.dpi !== null) mouse.dpi = String(s.dpi);
+  if (!mouse.dpiTyped && mouse.dpi.trim() === "" && s.dpi !== null) {
+    mouse.dpi = String(s.dpi);
+    setBox("ut99-dpi", mouse.dpi);
+  }
+  if (mouse.cmTyped) return;
   const cm = s.now?.cm360;
-  if (mouse.cm.trim() === "" && cm != null) mouse.cm = cm.toFixed(2);
+  const shown = cm != null ? cm.toFixed(2) : "";
+  if (shown === mouse.cm) return;
+  mouse.cm = shown;
+  setBox("ut99-cm360", shown);
+  staleAfter("cm");
+  void preview("cm");
 }
 
 // Ask what `source`'s button would write now and show it as its After line.
@@ -445,6 +493,7 @@ function drawMouseParts(): void {
 // (and drops previews still on their way) until the player types again.
 async function change(source: Source): Promise<void> {
   if (mouse.busy) return;
+  readBoxes();
   const req = request(source);
   if (typeof req === "string") {
     mouse.message = `<span class="warn">${escape(req)}</span>`;
