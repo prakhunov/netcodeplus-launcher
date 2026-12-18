@@ -41,7 +41,7 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
-use super::preset::{is_device_name, persist_noclobber};
+use super::preset::{is_device_name, persist_noclobber, persist_replace};
 
 /// Schema version of [`ContentIndex`] this launcher understands.
 pub const INDEX_SCHEMA_VERSION: u32 = 1;
@@ -142,7 +142,22 @@ pub struct Group {
     /// Leagues whose map pools it holds. Display only.
     #[serde(default)]
     pub leagues: Vec<String>,
+    /// A mod's group (RT's aim trainer): the files that are in this group
+    /// only are the mod's own and may carry [`ContentFile::replaces`]. Maps,
+    /// server packages and a file a mod shares with other groups never do.
+    #[serde(rename = "mod", default, skip_serializing_if = "std::ops::Not::not")]
+    pub mod_group: bool,
+    /// The release its files come from (`v1.3.0`), shown by the tab; at
+    /// most [`MAX_VERSION_LEN`] letters, digits, dots and dashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
+
+/// The longest [`Group::version`].
+pub const MAX_VERSION_LEN: usize = 32;
+
+/// The most earlier copies one entry may name in [`ContentFile::replaces`].
+pub const MAX_REPLACES: usize = 20;
 
 /// One file to place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +180,40 @@ pub struct ContentFile {
     /// Queues and leagues that use it. Display only.
     #[serde(default)]
     pub needed_by: Vec<String>,
+    /// Earlier copies PG published under this path, each with the release
+    /// it came in. Only on a mod's own file (exactly one group, a mod
+    /// group). A file in the game with one of these digests is PG's own old
+    /// copy and may be replaced (see [`place`]); any other file there stays.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<Earlier>,
+}
+
+/// One earlier copy of a mod's file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Earlier {
+    /// SHA-256 of the earlier copy.
+    pub sha256: Sha256Digest,
+    /// The release it came in (as [`Group::version`]), when that release
+    /// named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl ContentFile {
+    /// Whether `digest` is one of the earlier copies PG published here.
+    #[must_use]
+    pub fn is_earlier(&self, digest: &Sha256Digest) -> bool {
+        self.replaces.iter().any(|e| e.sha256 == *digest)
+    }
+}
+
+/// Whether `v` is a valid version: 1 to [`MAX_VERSION_LEN`] letters,
+/// digits, dots and dashes.
+fn version_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= MAX_VERSION_LEN
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 impl ContentFile {
@@ -370,7 +419,11 @@ fn refuse(what: impl Into<String>, rule: &'static str) -> ContentError {
 /// - each file and its zip at most [`MAX_FILE_BYTES`], all files together at
 ///   most [`MAX_TOTAL_BYTES`];
 /// - the download is HTTPS;
-/// - each entry is in at least one group, and only in groups the index has.
+/// - each entry is in at least one group, and only in groups the index has;
+/// - a group's `version` is 1 to [`MAX_VERSION_LEN`] letters, digits, dots
+///   and dashes;
+/// - `replaces` only on an entry whose groups are all mod groups (`mod`),
+///   at most [`MAX_REPLACES`] digests, none twice, never the entry's own.
 ///
 /// # Errors
 ///
@@ -386,12 +439,22 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
         return Err(refuse("files", "the list has too many entries"));
     }
     let mut group_ids = HashSet::new();
+    let mut mod_groups = HashSet::new();
     for group in &index.groups {
         if group.id.is_empty() {
             return Err(refuse("groups", "a group has no id"));
         }
         if !group_ids.insert(group.id.as_str()) {
             return Err(refuse(group.id.clone(), "the group id appears twice"));
+        }
+        if group.version.as_deref().is_some_and(|v| !version_ok(v)) {
+            return Err(refuse(
+                group.id.clone(),
+                "the version must be letters, digits, dots and dashes",
+            ));
+        }
+        if group.mod_group {
+            mod_groups.insert(group.id.as_str());
         }
     }
     let stock_names: HashSet<String> = stock
@@ -452,6 +515,25 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
                 what(),
                 "the file is in a group the list does not have",
             ));
+        }
+        if !file.replaces.is_empty() {
+            if !matches!(file.groups.as_slice(), [g] if mod_groups.contains(g.as_str())) {
+                return Err(refuse(
+                    what(),
+                    "only a mod's own files (one group, a mod's) replace earlier copies",
+                ));
+            }
+            let digests: HashSet<_> = file.replaces.iter().map(|e| e.sha256).collect();
+            if file.replaces.len() > MAX_REPLACES
+                || digests.contains(&file.sha256)
+                || digests.len() != file.replaces.len()
+                || file
+                    .replaces
+                    .iter()
+                    .any(|e| e.version.as_deref().is_some_and(|v| !version_ok(v)))
+            {
+                return Err(refuse(what(), "the earlier copies are not a valid list"));
+            }
         }
     }
     for text in texts {
@@ -769,37 +851,71 @@ fn holds(path: &Path, file: &ContentFile) -> Result<bool, ContentError> {
     Ok(len == file.size_bytes && sha256_of(path)? == file.sha256)
 }
 
+/// Whether the file at `path` is an earlier copy of `file` PG published
+/// ([`ContentFile::replaces`]), which may be replaced.
+fn is_earlier_copy(path: &Path, file: &ContentFile) -> Result<bool, ContentError> {
+    Ok(!file.replaces.is_empty() && file.is_earlier(&sha256_of(path)?))
+}
+
 /// Where every file of `index` stands, in index order.
+///
+/// A mod is updated all or nothing: when one of its own files is in the
+/// game with bytes PG never published there (the player changed it), none
+/// of its earlier copies is replaced, so the old release stays as it was.
 fn survey(index: &ContentIndex, layout: Layout<'_>) -> Result<Vec<Standing>, ContentError> {
     let mut game = Listing::default();
     let mut previous = Listing::default();
     let mut out = Vec::with_capacity(index.files.len());
+    let mut earlier = Vec::with_capacity(index.files.len());
     for file in &index.files {
-        let standing = if let Some(path) = game.file(layout.game, &file.path)? {
-            if holds(&path, file)? {
-                Standing::InGame
-            } else {
-                Standing::Other
+        let (standing, old) = match game.file(layout.game, &file.path)? {
+            Some(path) if holds(&path, file)? => (Standing::InGame, false),
+            // PG's own old copy: fetched and replaced like a missing file.
+            Some(path) if is_earlier_copy(&path, file)? => {
+                (not_in_game(file, layout, &mut previous)?, true)
             }
-        } else {
-            let zip = layout.cache.join(file.zip_name());
-            if fs::metadata(&zip).is_ok_and(|m| m.len() == file.download.size_bytes) {
-                Standing::Ready(Source::Zip(zip))
-            } else {
-                match layout.previous {
-                    Some(tree) => match previous.file(tree, &file.path)? {
-                        Some(path) if holds(&path, file)? => {
-                            Standing::Ready(Source::Previous(path))
-                        }
-                        _ => Standing::Missing,
-                    },
-                    None => Standing::Missing,
-                }
-            }
+            Some(_) => (Standing::Other, false),
+            None => (not_in_game(file, layout, &mut previous)?, false),
         };
         out.push(standing);
+        earlier.push(old);
+    }
+    for group in index.groups.iter().filter(|g| g.mod_group) {
+        let own = |f: &ContentFile| matches!(f.groups.as_slice(), [g] if *g == group.id);
+        let changed = index
+            .files
+            .iter()
+            .zip(&out)
+            .any(|(f, s)| own(f) && *s == Standing::Other);
+        if changed {
+            for (i, file) in index.files.iter().enumerate() {
+                if own(file) && earlier[i] {
+                    out[i] = Standing::Other;
+                }
+            }
+        }
     }
     Ok(out)
+}
+
+/// Where a file stands that the game lacks (or has an earlier copy of):
+/// here without a download, or to be downloaded.
+fn not_in_game(
+    file: &ContentFile,
+    layout: Layout<'_>,
+    previous: &mut Listing,
+) -> Result<Standing, ContentError> {
+    let zip = layout.cache.join(file.zip_name());
+    if fs::metadata(&zip).is_ok_and(|m| m.len() == file.download.size_bytes) {
+        return Ok(Standing::Ready(Source::Zip(zip)));
+    }
+    Ok(match layout.previous {
+        Some(tree) => match previous.file(tree, &file.path)? {
+            Some(path) if holds(&path, file)? => Standing::Ready(Source::Previous(path)),
+            _ => Standing::Missing,
+        },
+        None => Standing::Missing,
+    })
 }
 
 // ---- status ----------------------------------------------------------------
@@ -1356,6 +1472,15 @@ fn place_one(
             return Ok(Err("the package is not the build the list names".into()));
         }
     }
+    // PG's own earlier copy is replaced in one step (the temporary file is
+    // renamed over it); any other file there stays.
+    if let Some(old) = find_file(game, &file.path)? {
+        if is_earlier_copy(&old, file)? {
+            return persist_replace(tmp, &old)
+                .map(Ok)
+                .map_err(io_error("replace file", &old));
+        }
+    }
     let target = folder.join(name);
     match persist_noclobber(tmp, &target) {
         Ok(()) => Ok(Ok(())),
@@ -1518,6 +1643,7 @@ mod tests {
             },
             groups: vec!["ictf".into()],
             needed_by: vec!["ictf-all".into()],
+            replaces: vec![],
         };
         Item { entry, zip, plain }
     }
@@ -1533,6 +1659,8 @@ mod tests {
                     always: true,
                     queues: vec![],
                     leagues: vec![],
+                    mod_group: false,
+                    version: None,
                 },
                 Group {
                     id: "ictf".into(),
@@ -1540,6 +1668,8 @@ mod tests {
                     always: false,
                     queues: vec!["ictf-all".into()],
                     leagues: vec![],
+                    mod_group: false,
+                    version: None,
                 },
             ],
             files: items.iter().map(|i| i.entry.clone()).collect(),
@@ -2749,6 +2879,7 @@ mod tests {
             },
             groups: vec!["aimtrainer".into()],
             needed_by: vec!["mod:aimtrainer".into()],
+            replaces: vec![],
         };
         Item {
             entry,
@@ -2758,13 +2889,23 @@ mod tests {
     }
 
     fn trainer_items() -> Vec<Item> {
-        let mut u = item("System/AimTrainer.u", 40);
+        trainer_release("v1.3.0", 40)
+    }
+
+    /// One release of the trainer: its own files (group `aimtrainer` only),
+    /// with bytes that differ per `tag` and `n`.
+    fn trainer_release(tag: &str, n: u32) -> Vec<Item> {
+        let mut u = item("System/AimTrainer.u", n);
         u.entry.groups = vec!["aimtrainer".into()];
+        let mut map = item("Maps/DM-AimRange.unr", n + 100);
+        map.entry.groups = vec!["aimtrainer".into()];
+        let body = |path: &str| format!("{tag} {path}\r\n").into_bytes();
         vec![
             u,
-            text("System/AimTrainer.int", b"[Public]\r\n"),
-            text("System/AimTrainerMoves.ini", b"[AimTrainer.ATMoves]\r\n"),
-            text("Help/AimTrainer-LICENSE.txt", b"MIT License\n"),
+            text("System/AimTrainer.int", &body("int")),
+            text("System/AimTrainerMoves.ini", &body("moves")),
+            text("Help/AimTrainer-LICENSE.txt", &body("licence")),
+            map,
         ]
     }
 
@@ -2776,6 +2917,8 @@ mod tests {
             always: false,
             queues: vec![],
             leagues: vec![],
+            mod_group: true,
+            version: Some("v1.3.0".into()),
         });
         index
     }
@@ -2939,5 +3082,310 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    // ---- mod updates -----------------------------------------------------------
+
+    /// The index of release `new` that names `old` (release `old_tag`) as
+    /// the earlier copies, file by file.
+    fn update_index(old: &[Item], old_tag: &str, new: &[Item], new_tag: &str) -> ContentIndex {
+        let mut index = trainer_index(new);
+        index.groups.last_mut().unwrap().version = Some(new_tag.into());
+        for (f, o) in index.files.iter_mut().zip(old) {
+            if f.sha256 != o.entry.sha256 {
+                f.replaces = vec![Earlier {
+                    sha256: o.entry.sha256,
+                    version: Some(old_tag.into()),
+                }];
+            }
+        }
+        index
+    }
+
+    fn install(s: &Setup, items: &[Item]) {
+        for i in items {
+            let path = s.game().join(&i.entry.path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &i.plain).unwrap();
+        }
+    }
+
+    fn trainer(index: &ContentIndex, s: &Setup) -> crate::ut99::aimtrainer::Trainer {
+        use crate::ut99::aimtrainer::{group_files, state, DigestCache};
+        state(&group_files(index), &s.game(), &mut DigestCache::default()).unwrap()
+    }
+
+    #[test]
+    fn pgs_earlier_release_is_replaced_and_the_new_one_is_ready() {
+        use crate::ut99::aimtrainer::{version, Trainer};
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        check_rules(&index, &stock()).unwrap();
+        let s = Setup::new();
+        install(&s, &old);
+        // The complete old release still starts until it is replaced.
+        assert_eq!(trainer(&index, &s), Trainer::Older("v1.3.0".into()));
+        let refs: Vec<&Item> = new.iter().collect();
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert!(p.totals.other.is_empty(), "{:?}", p.totals.other);
+        for i in &new {
+            assert_eq!(
+                fs::read(s.game().join(&i.entry.path)).unwrap(),
+                i.plain,
+                "{}",
+                i.entry.path
+            );
+        }
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
+        assert_eq!(version(&index).as_deref(), Some("v1.4.0"));
+        assert!(tree(&s.game()).iter().all(|f| !f.contains(TEMP_MARK)));
+    }
+
+    #[test]
+    fn one_customised_file_keeps_the_whole_old_release_and_it_still_starts_as_it_was() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        fs::write(s.game().join("System/AimTrainerMoves.ini"), b"my moves").unwrap();
+        let refs: Vec<&Item> = new.iter().collect();
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert!(p.placed.is_empty(), "{:?}", p.placed);
+        for i in old
+            .iter()
+            .filter(|i| i.entry.path != "System/AimTrainerMoves.ini")
+        {
+            assert_eq!(
+                fs::read(s.game().join(&i.entry.path)).unwrap(),
+                i.plain,
+                "{}",
+                i.entry.path
+            );
+        }
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainerMoves.ini")).unwrap(),
+            b"my moves"
+        );
+        assert_eq!(p.totals.other.len(), new.len());
+        assert_eq!(trainer(&index, &s), Trainer::Differs);
+    }
+
+    #[test]
+    fn a_mix_of_two_releases_is_updating_not_ready() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (v12, v13, v14) = (
+            trainer_release("v1.2.0", 20),
+            trainer_release("v1.3.0", 40),
+            trainer_release("v1.4.0", 60),
+        );
+        let mut index = update_index(&v13, "v1.3.0", &v14, "v1.4.0");
+        for (f, o) in index.files.iter_mut().zip(&v12) {
+            f.replaces.push(Earlier {
+                sha256: o.entry.sha256,
+                version: Some("v1.2.0".into()),
+            });
+        }
+        check_rules(&index, &stock()).unwrap();
+        let s = Setup::new();
+        install(&s, &v13);
+        install(&s, &v12[..1]);
+        assert_eq!(trainer(&index, &s), Trainer::Updating);
+        // Half of the new release in (a round that stopped): still updating.
+        let s = Setup::new();
+        install(&s, &v13);
+        install(&s, &v14[..2]);
+        assert_eq!(trainer(&index, &s), Trainer::Updating);
+    }
+
+    #[test]
+    fn a_file_unchanged_since_the_old_release_counts_for_it() {
+        use crate::ut99::aimtrainer::Trainer;
+        let old = trainer_release("v1.3.0", 40);
+        let mut new = trainer_release("v1.4.0", 60);
+        // The licence did not change between the two releases.
+        new[3] = text("Help/AimTrainer-LICENSE.txt", &old[3].plain);
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        assert!(index.files[3].replaces.is_empty());
+        let s = Setup::new();
+        install(&s, &old);
+        assert_eq!(trainer(&index, &s), Trainer::Older("v1.3.0".into()));
+    }
+
+    #[test]
+    fn a_shared_file_with_other_bytes_is_never_touched() {
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let mut atropos = item("Textures/Atropos.utx", 80);
+        atropos.entry.groups = vec!["aimtrainer".into(), "ictf".into()];
+        let mut index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        index.files.push(atropos.entry.clone());
+        check_rules(&index, &stock()).unwrap();
+        let s = Setup::new();
+        install(&s, &old);
+        fs::create_dir_all(s.game().join("Textures")).unwrap();
+        fs::write(s.game().join("Textures/Atropos.utx"), b"their atropos").unwrap();
+        let mut refs: Vec<&Item> = new.iter().collect();
+        refs.push(&atropos);
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert_eq!(p.totals.other, vec!["Textures/Atropos.utx".to_string()]);
+        assert_eq!(
+            fs::read(s.game().join("Textures/Atropos.utx")).unwrap(),
+            b"their atropos"
+        );
+        // Even naming its bytes as an earlier copy refuses the whole list.
+        index.files.last_mut().unwrap().replaces = vec![Earlier {
+            sha256: sha(b"their atropos"),
+            version: None,
+        }];
+        assert_eq!(
+            rule_of(&index),
+            "only a mod's own files (one group, a mod's) replace earlier copies"
+        );
+    }
+
+    #[test]
+    fn replaces_only_on_a_mods_own_file_and_versions_are_plain() {
+        let earlier = |b: &[u8], v: Option<&str>| Earlier {
+            sha256: sha(b),
+            version: v.map(str::to_string),
+        };
+        // A map of a map group.
+        let mut index = good_index();
+        index.files[0].replaces = vec![earlier(b"old", None)];
+        assert_eq!(
+            rule_of(&index),
+            "only a mod's own files (one group, a mod's) replace earlier copies"
+        );
+        let base = trainer_index(&trainer_items());
+        let with = |change: &dyn Fn(&mut ContentIndex)| {
+            let mut index = base.clone();
+            change(&mut index);
+            check_rules(&index, &stock())
+        };
+        assert!(with(&|i| i.files[0].replaces = vec![earlier(b"old", Some("v1.2.0"))]).is_ok());
+        let invalid = "the earlier copies are not a valid list";
+        let own_sha = base.files[0].sha256;
+        let lists = [
+            (
+                "own digest",
+                vec![Earlier {
+                    sha256: own_sha,
+                    version: None,
+                }],
+            ),
+            (
+                "twice",
+                vec![earlier(b"a", None), earlier(b"a", Some("v1"))],
+            ),
+            (
+                "too many",
+                (0..=MAX_REPLACES)
+                    .map(|n| earlier(n.to_string().as_bytes(), None))
+                    .collect(),
+            ),
+            ("bad version", vec![earlier(b"a", Some("v1 beta"))]),
+        ];
+        for (what, list) in lists {
+            match with(&|i| i.files[0].replaces = list.clone()) {
+                Err(ContentError::Refused { rule, .. }) => assert_eq!(rule, invalid, "{what}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+        // A mod group's file that is also in a map group.
+        let two = with(&|i| {
+            i.files[0].groups.push("ictf".into());
+            i.files[0].replaces = vec![earlier(b"old", None)];
+        });
+        assert!(matches!(
+            two,
+            Err(ContentError::Refused {
+                rule: "only a mod's own files (one group, a mod's) replace earlier copies",
+                ..
+            })
+        ));
+        // The group's version.
+        let long = "x".repeat(MAX_VERSION_LEN + 1);
+        for bad in ["", "v1.3.0 beta", "v1_3", "ü1", long.as_str()] {
+            let r = with(&|i| i.groups.last_mut().unwrap().version = Some(bad.into()));
+            assert!(
+                matches!(
+                    r,
+                    Err(ContentError::Refused {
+                        rule: "the version must be letters, digits, dots and dashes",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+        let longest = "x".repeat(MAX_VERSION_LEN);
+        for ok in ["v1.3.0", "1.0-rc2", longest.as_str()] {
+            assert!(
+                with(&|i| i.groups.last_mut().unwrap().version = Some(ok.into())).is_ok(),
+                "{ok}"
+            );
+        }
+        assert!(with(&|i| i.groups.last_mut().unwrap().version = None).is_ok());
+    }
+
+    #[test]
+    fn an_index_with_version_and_earlier_copies_reads_and_round_trips() {
+        let old = trainer_release("v1.3.0", 40);
+        let index = update_index(&old, "v1.3.0", &trainer_release("v1.4.0", 60), "v1.4.0");
+        let json = serde_json::to_value(&index).unwrap();
+        let group = json["groups"].as_array().unwrap().last().unwrap();
+        assert_eq!(group["mod"], true);
+        assert_eq!(group["version"], "v1.4.0");
+        assert_eq!(json["files"][0]["replaces"][0]["version"], "v1.3.0");
+        // Map groups carry neither field.
+        assert!(
+            json["groups"][0].get("mod").is_none() && json["groups"][0].get("version").is_none()
+        );
+        let bytes = serde_json::to_vec(&index).unwrap();
+        assert_eq!(
+            verify_index(&descriptor(&bytes), &bytes, &stock()).unwrap(),
+            index
+        );
+    }
+
+    #[test]
+    fn a_crash_mid_replace_leaves_the_old_or_the_new_file_never_a_half_one() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        // A crash after the temporary file was written, before the rename:
+        // the real name still holds the old copy.
+        let half = s
+            .game()
+            .join(format!("System/AimTrainer.u{TEMP_MARK}crash"));
+        fs::write(&half, &new[0].plain[..10]).unwrap();
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainer.u")).unwrap(),
+            old[0].plain
+        );
+        assert_eq!(trainer(&index, &s), Trainer::Older("v1.3.0".into()));
+        // A copy that fails its check is never renamed over the old one.
+        let mut bad = index.clone();
+        bad.files[0].sha256 = sha(b"not what the zip holds");
+        let refs: Vec<&Item> = new.iter().collect();
+        let (_, p) = sync(&s, &bad, &mut FakeHost::serving(&refs));
+        assert_eq!(p.failed.len(), 1, "{:?}", p.failed);
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainer.u")).unwrap(),
+            old[0].plain
+        );
+        assert!(!half.exists());
+        // The next round finishes it.
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainer.u")).unwrap(),
+            new[0].plain
+        );
+        assert!(tree(&s.game()).iter().all(|f| !f.contains(TEMP_MARK)));
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
     }
 }

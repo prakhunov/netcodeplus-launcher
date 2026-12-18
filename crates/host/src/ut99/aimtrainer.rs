@@ -2,9 +2,11 @@
 //! index names them, and how it is started.
 //!
 //! The files come with PG's maps (the index's group [`GROUP`]); placing never
-//! overwrites a file of the same name with other bytes, so an older or mixed
-//! set can have every name in place. The trainer counts as there only when
-//! every file of the group is in the game with the bytes the index names.
+//! overwrites a file of the same name with other bytes, except PG's own
+//! earlier copy of a trainer file ([`ContentFile::replaces`]), and then only
+//! when no trainer file is the player's own. The trainer can be started when
+//! the game holds one complete PG release of it: the current one, or an
+//! earlier one that the next placing replaces.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -13,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use ncp_manifest::Sha256Digest;
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::content::{find_file, ContentError, ContentFile, ContentIndex};
@@ -34,15 +35,21 @@ pub const FILES: [&str; 4] = [
 pub const START: &str = "DM-AimRange?game=AimTrainer.ATGame";
 
 /// Where the trainer stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Trainer {
-    /// Every file of the group is in the game with PG's bytes.
+    /// Every file of the group is in the game with PG's current bytes.
     Ready,
+    /// The game holds the complete earlier release named here; the current
+    /// one replaces it when the game is closed. The trainer still starts.
+    Older(String),
     /// The index has no trainer, or a file is not in the game (yet).
     Absent,
-    /// A file is in the game with other bytes; PG's copy is never placed
-    /// over it.
+    /// Files are PG's copies of more than one release, or of an earlier one
+    /// with files missing or of no named release; none is the player's own.
+    /// The current release replaces them when the game is closed.
+    Updating,
+    /// A file is in the game with bytes PG never published there; it is
+    /// never replaced, nor is any other trainer file.
     Differs,
 }
 
@@ -82,9 +89,28 @@ pub fn group_files(index: &ContentIndex) -> Vec<ContentFile> {
         .collect()
 }
 
+/// The release of the trainer the index names (its group's `version`).
+#[must_use]
+pub fn version(index: &ContentIndex) -> Option<String> {
+    index
+        .groups
+        .iter()
+        .find(|g| g.id == GROUP)
+        .and_then(|g| g.version.clone())
+}
+
+/// What the game holds at one path of the group.
+enum Held {
+    Missing,
+    Current,
+    /// An earlier PG copy, with the release it came in.
+    Earlier(Option<String>),
+}
+
 /// Where the trainer stands in the game folder `game`, for the group's
-/// entries `files` ([`group_files`]). Size first; a file of the right size is
-/// hashed once and then only when it changes ([`DigestCache`]).
+/// entries `files` ([`group_files`]). A file is hashed once, and then only
+/// when its size or time of change is new ([`DigestCache`]); one whose size
+/// is wrong and that has no earlier copies is not read at all.
 ///
 /// # Errors
 ///
@@ -98,10 +124,10 @@ pub fn state(
     if !FILES.iter().all(|f| listed(f)) {
         return Ok(Trainer::Absent);
     }
-    let mut missing = false;
+    let mut held = Vec::with_capacity(files.len());
     for file in files {
         let Some(path) = find_file(game, &file.path)? else {
-            missing = true;
+            held.push(Held::Missing);
             continue;
         };
         let read = |e| ContentError::Io {
@@ -110,15 +136,44 @@ pub fn state(
             source: e,
         };
         let meta = fs::metadata(&path).map_err(read)?;
-        if meta.len() != file.size_bytes || cache.digest(&path, &meta).map_err(read)? != file.sha256
-        {
+        if meta.len() != file.size_bytes && file.replaces.is_empty() {
+            return Ok(Trainer::Differs);
+        }
+        let digest = cache.digest(&path, &meta).map_err(read)?;
+        if digest == file.sha256 {
+            held.push(Held::Current);
+        } else if let Some(e) = file.replaces.iter().find(|e| e.sha256 == digest) {
+            held.push(Held::Earlier(e.version.clone()));
+        } else {
             return Ok(Trainer::Differs);
         }
     }
-    Ok(if missing {
-        Trainer::Absent
-    } else {
-        Trainer::Ready
+    let first_earlier = held.iter().find_map(|h| match h {
+        Held::Earlier(v) => Some(v),
+        Held::Missing | Held::Current => None,
+    });
+    let Some(release) = first_earlier else {
+        return Ok(if held.iter().any(|h| matches!(h, Held::Missing)) {
+            Trainer::Absent
+        } else {
+            Trainer::Ready
+        });
+    };
+    // One complete earlier release `r`: each file is its copy of `r`, or
+    // the current bytes where `r` names no other copy (unchanged since).
+    let complete = |r: &str| {
+        files.iter().zip(&held).all(|(file, h)| match h {
+            Held::Missing => false,
+            Held::Earlier(v) => v.as_deref() == Some(r),
+            Held::Current => !file
+                .replaces
+                .iter()
+                .any(|e| e.version.as_deref() == Some(r)),
+        })
+    };
+    Ok(match release {
+        Some(r) if complete(r) => Trainer::Older(r.clone()),
+        _ => Trainer::Updating,
     })
 }
 
@@ -142,6 +197,7 @@ mod tests {
             },
             groups: vec![GROUP.into()],
             needed_by: vec!["mod:aimtrainer".into()],
+            replaces: vec![],
         }
     }
 

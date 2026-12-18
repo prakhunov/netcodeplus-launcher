@@ -11,11 +11,13 @@ import { listen } from "@tauri-apps/api/event";
 // Mirrors src-tauri ut99::aimtrainer::Ut99AimTrainer.
 interface Ut99AimTrainer {
   ready: boolean;
+  version: string | null;
   line: string;
+  problem: boolean;
 }
 
 const trainer = {
-  status: { ready: false, line: "" } as Ut99AimTrainer,
+  status: { ready: false, version: null, line: "", problem: false } as Ut99AimTrainer,
   // Play is off (e.g. the Visual C++ runtime is missing).
   disabled: false,
   // A start from this button is running.
@@ -40,9 +42,11 @@ function inner(): string {
     ? `<div class="game-install-actions"><button type="button" data-ut99-aim="play"${
         trainer.disabled || trainer.starting ? " disabled" : ""
       }>Aim trainer</button></div>
-      <div class="src">Made by RT (MIT licence). Practise your aim offline.</div>`
+      <div class="src">${
+        s.version ? `Aim trainer ${escape(s.version)}. ` : ""
+      }Made by RT (MIT licence). Practise your aim offline.</div>`
     : "";
-  const line = s.line ? `<div class="warn">${escape(s.line)}</div>` : "";
+  const line = s.line ? `<div class="${s.problem ? "warn" : "src"}">${escape(s.line)}</div>` : "";
   return button + line + trainer.message;
 }
 
@@ -66,7 +70,7 @@ export async function refreshUt99AimTrainer(): Promise<void> {
     trainer.status = s;
   } catch {
     if (mine !== asked) return;
-    trainer.status = { ready: false, line: "" };
+    trainer.status = { ready: false, version: null, line: "", problem: false };
   }
   redraw();
 }

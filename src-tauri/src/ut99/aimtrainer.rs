@@ -1,7 +1,8 @@
 //! UT99 tab: the "Aim trainer" button. RT's aim trainer comes with PG's maps
-//! ([`ncp_host::ut99::aimtrainer`]); the button shows when every file of it
-//! is in the game with PG's bytes, and starts the game the way Play does
-//! ([`start_game`]), on the trainer's map and game type.
+//! ([`ncp_host::ut99::aimtrainer`]); the button shows when the game holds
+//! one complete PG release of it, and starts the game the way Play does
+//! ([`start_game`]), on the trainer's map and game type. The release shown
+//! comes from the verified index.
 
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
@@ -29,45 +30,76 @@ const DIFFERS: &str =
 /// The refusal when the files are not (or no longer) all there.
 const NOT_READY: &str = "The aim trainer isn't in your game yet. It comes with PG's maps.";
 
+/// The refusal while an update is half done.
+const UPDATING: &str =
+    "The aim trainer is being updated. It finishes while the game is closed; try again then.";
+
 /// What the tab shows for the trainer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Ut99AimTrainer {
-    /// Every file is in the game with PG's bytes: show the button.
+    /// The game holds a complete PG release: show the button.
     pub ready: bool,
-    /// One line instead of the button; empty shows nothing.
+    /// The release the button starts, when the index names it.
+    pub version: Option<String>,
+    /// One more line; empty shows nothing.
     pub line: String,
+    /// `line` is a problem (shown as a warning).
+    pub problem: bool,
 }
 
-/// Where the trainer stands in the game folder `game`, from the last
-/// verified index.
-fn trainer_state(game: &Path) -> Trainer {
-    let files = with_index(|index| index.map(aimtrainer::group_files));
-    let Some(files) = files else {
-        return Trainer::Absent;
+/// Where the trainer stands in the game folder `game`, and the release the
+/// last verified index names.
+fn trainer_state(game: &Path) -> (Trainer, Option<String>) {
+    let found =
+        with_index(|index| index.map(|i| (aimtrainer::group_files(i), aimtrainer::version(i))));
+    let Some((files, version)) = found else {
+        return (Trainer::Absent, None);
     };
     let mut digests = DIGESTS.lock().unwrap_or_else(PoisonError::into_inner);
     // A file that can't be read counts as not there.
-    aimtrainer::state(
+    let state = aimtrainer::state(
         &files,
         game,
         digests.get_or_insert_with(DigestCache::default),
     )
-    .unwrap_or(Trainer::Absent)
+    .unwrap_or(Trainer::Absent);
+    (state, version)
 }
 
-fn view_of(state: Trainer) -> Ut99AimTrainer {
-    Ut99AimTrainer {
-        ready: state == Trainer::Ready,
-        line: if state == Trainer::Differs {
-            DIFFERS.into()
-        } else {
-            String::new()
-        },
+fn view_of(state: &Trainer, current: Option<&str>) -> Ut99AimTrainer {
+    let view = |ready, version: Option<&str>, line: String, problem| Ut99AimTrainer {
+        ready,
+        version: version.map(str::to_string),
+        line,
+        problem,
+    };
+    match state {
+        Trainer::Ready => view(true, current, String::new(), false),
+        Trainer::Older(installed) => view(
+            true,
+            Some(installed),
+            match current {
+                Some(v) => format!("{v} is ready to replace it when the game is closed."),
+                None => "A newer version replaces it when the game is closed.".into(),
+            },
+            false,
+        ),
+        Trainer::Updating => view(
+            false,
+            None,
+            match current {
+                Some(v) => format!("Aim trainer: updating to {v}."),
+                None => "Aim trainer: updating.".into(),
+            },
+            false,
+        ),
+        Trainer::Absent => view(false, None, String::new(), false),
+        Trainer::Differs => view(false, None, DIFFERS.into(), true),
     }
 }
 
 /// The check right before the start: refused while the game runs, and
-/// unless every file is there with PG's bytes.
+/// unless the game holds a complete PG release.
 fn ready_to_start(
     game: &Path,
     running: impl FnOnce() -> bool,
@@ -77,23 +109,27 @@ fn ready_to_start(
         return Err(GAME_RUNNING.into());
     }
     match state(game) {
-        Trainer::Ready => Ok(()),
+        Trainer::Ready | Trainer::Older(_) => Ok(()),
         Trainer::Absent => Err(NOT_READY.into()),
+        Trainer::Updating => Err(UPDATING.into()),
         Trainer::Differs => Err(DIFFERS.into()),
     }
 }
 
-/// Whether the button shows. Reads the trainer's files from disk (each
-/// hashed once, then only when it changes); no network.
+/// Whether the button shows, and which release. Reads the trainer's files
+/// from disk (each hashed once, then only when it changes); no network.
 #[tauri::command]
 pub async fn ut99_aimtrainer_status(app: AppHandle) -> Result<Ut99AimTrainer, String> {
     let path = state_path(&app)?;
     let Some(root) = read_state(&path)?.ut99.install_path else {
-        return Ok(view_of(Trainer::Absent));
+        return Ok(view_of(&Trainer::Absent, None));
     };
-    tauri::async_runtime::spawn_blocking(move || view_of(trainer_state(&game_dir(&root))))
-        .await
-        .map_err(|e| format!("the aim trainer check failed to run: {e}"))
+    tauri::async_runtime::spawn_blocking(move || {
+        let (state, version) = trainer_state(&game_dir(&root));
+        view_of(&state, version.as_deref())
+    })
+    .await
+    .map_err(|e| format!("the aim trainer check failed to run: {e}"))
 }
 
 /// Start the game on the aim trainer, as Play does, with
@@ -101,7 +137,7 @@ pub async fn ut99_aimtrainer_status(app: AppHandle) -> Result<Ut99AimTrainer, St
 #[tauri::command]
 pub async fn ut99_aimtrainer_launch(app: AppHandle) -> Result<(), String> {
     start_game(&app, &[START], |game| {
-        ready_to_start(game, game_running, trainer_state)
+        ready_to_start(game, game_running, |g| trainer_state(g).0)
     })
     .await
 }
@@ -140,11 +176,19 @@ mod tests {
     }
 
     #[test]
-    fn refused_unless_every_file_is_pgs() {
+    fn an_older_complete_release_starts_and_others_are_refused() {
         let game = Path::new("game");
+        assert_eq!(
+            ready_to_start(game, || false, |_| Trainer::Older("v1.3.0".into())),
+            Ok(())
+        );
         assert_eq!(
             ready_to_start(game, || false, |_| Trainer::Absent),
             Err(NOT_READY.to_string())
+        );
+        assert_eq!(
+            ready_to_start(game, || false, |_| Trainer::Updating),
+            Err(UPDATING.to_string())
         );
         assert_eq!(
             ready_to_start(game, || false, |_| Trainer::Differs),
@@ -153,23 +197,29 @@ mod tests {
     }
 
     #[test]
-    fn the_button_shows_only_when_ready_and_a_difference_says_one_line() {
+    fn the_version_is_shown_only_for_the_release_the_game_holds() {
+        let ready = view_of(&Trainer::Ready, Some("v1.4.0"));
+        assert!(ready.ready);
+        assert_eq!(ready.version.as_deref(), Some("v1.4.0"));
+        assert!(ready.line.is_empty());
+        // No version in the index: none shown.
+        assert_eq!(view_of(&Trainer::Ready, None).version, None);
+        let older = view_of(&Trainer::Older("v1.3.0".into()), Some("v1.4.0"));
+        assert!(older.ready);
+        assert_eq!(older.version.as_deref(), Some("v1.3.0"));
         assert_eq!(
-            view_of(Trainer::Ready),
-            Ut99AimTrainer {
-                ready: true,
-                line: String::new()
-            }
+            older.line,
+            "v1.4.0 is ready to replace it when the game is closed."
         );
-        assert_eq!(
-            view_of(Trainer::Absent),
-            Ut99AimTrainer {
-                ready: false,
-                line: String::new()
-            }
-        );
-        let differs = view_of(Trainer::Differs);
-        assert!(!differs.ready);
+        let updating = view_of(&Trainer::Updating, Some("v1.4.0"));
+        assert!(!updating.ready && !updating.problem);
+        assert_eq!(updating.version, None);
+        assert_eq!(updating.line, "Aim trainer: updating to v1.4.0.");
+        let differs = view_of(&Trainer::Differs, Some("v1.4.0"));
+        assert!(!differs.ready && differs.problem);
+        assert_eq!(differs.version, None);
         assert_eq!(differs.line, DIFFERS);
+        let absent = view_of(&Trainer::Absent, Some("v1.4.0"));
+        assert!(!absent.ready && absent.line.is_empty() && absent.version.is_none());
     }
 }
