@@ -36,6 +36,7 @@ use tauri::AppHandle;
 use crate::commands::state_path;
 
 pub mod aimtrainer;
+pub mod check;
 pub mod content;
 pub mod help;
 pub mod install;

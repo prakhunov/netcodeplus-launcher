@@ -371,7 +371,11 @@ pub enum Flag {
 /// as PG recommends.
 #[must_use]
 pub fn check(list: &[Checked], files: &PlayerFiles, client: Client) -> Vec<Flag> {
-    let settings = files.game.as_ref().map(GameSettings::read).unwrap_or_default();
+    let settings = files
+        .game
+        .as_ref()
+        .map(GameSettings::read)
+        .unwrap_or_default();
     let renderer = settings.offered_renderer();
     let mut flags = Vec::new();
     if renderer.is_none() {
@@ -432,10 +436,7 @@ fn applies(c: &Checked, renderer: Option<&Renderer>, client: Client) -> bool {
 /// A renderer's own settings section: one the tab offers, or any other
 /// whose class is a render device.
 fn is_renderer_section(section: &str) -> bool {
-    tune::renderer(section).is_some()
-        || section
-            .to_ascii_lowercase()
-            .ends_with("renderdevice")
+    tune::renderer(section).is_some() || section.to_ascii_lowercase().ends_with("renderdevice")
 }
 
 /// Whether the game reads `a` and `b` as the same value (see the module
@@ -662,9 +663,24 @@ mod tests {
 
     fn renderer_list() -> Vec<Checked> {
         vec![
-            checked(SettingsFile::UnrealTournament, "D3D11Drv.D3D11RenderDevice", "UseVSync", "False"),
-            checked(SettingsFile::UnrealTournament, "VulkanDrv.VulkanRenderDevice", "UseVSync", "False"),
-            checked(SettingsFile::UnrealTournament, "GlideDrv.GlideRenderDevice", "UseVSync", "False"),
+            checked(
+                SettingsFile::UnrealTournament,
+                "D3D11Drv.D3D11RenderDevice",
+                "UseVSync",
+                "False",
+            ),
+            checked(
+                SettingsFile::UnrealTournament,
+                "VulkanDrv.VulkanRenderDevice",
+                "UseVSync",
+                "False",
+            ),
+            checked(
+                SettingsFile::UnrealTournament,
+                "GlideDrv.GlideRenderDevice",
+                "UseVSync",
+                "False",
+            ),
         ]
     }
 
@@ -687,7 +703,10 @@ mod tests {
              [GlideDrv.GlideRenderDevice]\r\nUseVSync=True\r\n"
         ));
         let flags = check(&renderer_list(), &files, Client::Windows);
-        assert_eq!(keys(&flags), ["differs [D3D11Drv.D3D11RenderDevice] UseVSync"]);
+        assert_eq!(
+            keys(&flags),
+            ["differs [D3D11Drv.D3D11RenderDevice] UseVSync"]
+        );
         assert_eq!(
             flags[0],
             Flag::Differs {
@@ -740,8 +759,18 @@ mod tests {
     #[test]
     fn client_sections_apply_on_their_own_system_only() {
         let list = [
-            checked(SettingsFile::UnrealTournament, "WinDrv.WindowsClient", "UseRawHIDInput", "True"),
-            checked(SettingsFile::UnrealTournament, "SDLDrv.SDLClient", "MouseInputMode", "SDL3_INPUT_RawInput"),
+            checked(
+                SettingsFile::UnrealTournament,
+                "WinDrv.WindowsClient",
+                "UseRawHIDInput",
+                "True",
+            ),
+            checked(
+                SettingsFile::UnrealTournament,
+                "SDLDrv.SDLClient",
+                "MouseInputMode",
+                "SDL3_INPUT_RawInput",
+            ),
         ];
         let files = game(&format!(
             "{D3D11}[WinDrv.WindowsClient]\r\nUseRawHIDInput=False\r\n\
@@ -761,9 +790,24 @@ mod tests {
     #[test]
     fn a_missing_key_is_flagged_only_when_the_game_s_own_value_is_known_and_differs() {
         let mut list = vec![
-            checked(SettingsFile::User, "Engine.PlayerPawn", "MouseSmoothThreshold", "0.000000"),
-            checked(SettingsFile::User, "Engine.PlayerPawn", "bNoMouseSmoothing", "True"),
-            checked(SettingsFile::User, "Engine.PlayerPawn", "bAlwaysMouseLook", "True"),
+            checked(
+                SettingsFile::User,
+                "Engine.PlayerPawn",
+                "MouseSmoothThreshold",
+                "0.000000",
+            ),
+            checked(
+                SettingsFile::User,
+                "Engine.PlayerPawn",
+                "bNoMouseSmoothing",
+                "True",
+            ),
+            checked(
+                SettingsFile::User,
+                "Engine.PlayerPawn",
+                "bAlwaysMouseLook",
+                "True",
+            ),
         ];
         list[0].game_default = Some("0.070000".into());
         list[2].game_default = Some("True".into());
@@ -797,7 +841,12 @@ mod tests {
 
     #[test]
     fn a_repeated_key_is_flagged_when_any_of_its_values_differs() {
-        let list = [checked(SettingsFile::InstaGibPlus, "ClientSettings", "bNoSmoothing", "True")];
+        let list = [checked(
+            SettingsFile::InstaGibPlus,
+            "ClientSettings",
+            "bNoSmoothing",
+            "True",
+        )];
         let files = PlayerFiles {
             game: Some(IniDoc::parse(D3D11.as_bytes())),
             user: None,
@@ -811,7 +860,9 @@ mod tests {
             "{flags:?}"
         );
         let files = PlayerFiles {
-            instagibplus: Some(IniDoc::parse(b"[clientsettings]\r\nBNOSMOOTHING = TRUE\r\n")),
+            instagibplus: Some(IniDoc::parse(
+                b"[clientsettings]\r\nBNOSMOOTHING = TRUE\r\n",
+            )),
             ..files
         };
         assert!(check(&list, &files, Client::Windows).is_empty());
@@ -820,7 +871,11 @@ mod tests {
     #[test]
     fn files_load_from_the_system_folder_and_a_missing_one_is_none() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("User.ini"), "[Engine.PlayerPawn]\r\nBob=0\r\n").unwrap();
+        fs::write(
+            dir.path().join("User.ini"),
+            "[Engine.PlayerPawn]\r\nBob=0\r\n",
+        )
+        .unwrap();
         let files = PlayerFiles::load(dir.path()).unwrap();
         assert!(files.game.is_none() && files.instagibplus.is_none());
         assert_eq!(

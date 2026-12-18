@@ -444,7 +444,10 @@ fn manifest_with_a_settings_index_carries_it_per_build() {
     assert_eq!(loaded.build_by_tag("v469e").unwrap().tag, "v469e");
     assert_eq!(loaded.build_by_tag("v469f-rc8"), None);
     let json = serde_json::to_value(&manifest).unwrap();
-    assert_eq!(json["testing"]["preset_settings"]["url"], index.url.as_str());
+    assert_eq!(
+        json["testing"]["preset_settings"]["url"],
+        index.url.as_str()
+    );
     assert!(json["stable"].get("preset_settings").is_none());
 }
 

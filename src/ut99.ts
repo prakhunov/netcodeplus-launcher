@@ -10,6 +10,7 @@ import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { initUt99Help } from "./ut99-help";
 import { aimTrainerHtml, initUt99AimTrainer, refreshUt99AimTrainer, resetUt99AimTrainer } from "./ut99-aimtrainer";
+import { refreshUt99SettingsCheck, resetUt99SettingsCheck, settingsCheckHtml } from "./ut99-check";
 import { contentHtml, initUt99Content, resetUt99Content, syncUt99Content } from "./ut99-content";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse } from "./ut99-sens";
 
@@ -255,6 +256,7 @@ function keepRecovered(s: Ut99Status): void {
 function treeChanged(): void {
   resetUt99AimTrainer();
   void resetUt99Content();
+  resetUt99SettingsCheck();
 }
 
 // Counts refreshes, so one that was overtaken by a newer one drops its
@@ -279,6 +281,7 @@ async function refreshUt99(): Promise<void> {
     keepRecovered(s);
     void refreshUt99Mouse();
     void refreshUt99AimTrainer();
+    if (s.installed) void refreshUt99SettingsCheck();
   } catch (err) {
     if (mine !== ut99Refresh) return;
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;
@@ -472,6 +475,7 @@ function drawUt99(): void {
       ${recovered}
       ${settingsHtml(s)}
       ${mouseHtml(s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting)}
+      ${settingsCheckHtml()}
     </div>
     ${msg}
     ${optionsHtml(s, false)}`;
@@ -717,7 +721,11 @@ async function changeUt99Setting(command: string, args: Record<string, unknown>)
     ut99.changingSetting = false;
   }
   if (overtaken) await refreshUt99();
-  else drawUt99();
+  else {
+    drawUt99();
+    // The renderer picks which renderer's settings are checked.
+    void refreshUt99SettingsCheck();
+  }
 }
 
 async function setUt99Renderer(id: string): Promise<void> {
