@@ -50,11 +50,12 @@ pub mod mouse;
 
 /// The UT99 manifest's minisign (Ed25519) public key, base64: the second line
 /// of the `.pub` file.
-pub const PUBLIC_KEY_B64: &str = "SET_BY_INTEGRATOR_BEFORE_MERGE";
+pub const PUBLIC_KEY_B64: &str = "RWQx9fyXNuDqxVyZxpTHTlfHKp5GNce2X0IxEwUl+sCEjz7lNzuoLjGc";
 
 /// The UT99 manifest's SLH-DSA-SHA2-256s public key: base64 of the raw 64
 /// bytes.
-pub const SLH_DSA_PUBLIC_KEY_B64: &str = "SET_BY_INTEGRATOR_BEFORE_MERGE";
+pub const SLH_DSA_PUBLIC_KEY_B64: &str =
+    "/gRdJKYoAWTm0A5Gqyu3B8nEgR7ziHxrjnmL14INpY16+C2SYOpwHVLs+lZAAFssQmeTnztWthVNYdxGwxEyBA==";
 
 /// Where the signed UT99 manifest and its two detached signatures live.
 ///
