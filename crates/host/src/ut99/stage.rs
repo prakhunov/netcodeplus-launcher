@@ -76,6 +76,20 @@ pub const IMAGE_DIRS: [&str; 7] = [
     "Maps", "Music", "Sounds", "Textures", "System", "Help", "Web",
 ];
 
+/// SHA-256 of the one CD image a tree is built from: the UT GOTY CD
+/// (`UT_GOTY_CD1.iso`, 649 633 792 bytes). The image never changes, so its
+/// digest is fixed here and the signed manifest only names where to download
+/// it. An install refuses an image with any other digest before downloading
+/// it, so nothing of another image is ever extracted ([`image_approved`]).
+/// The patch archive is not listed here: it is named by the manifest alone.
+pub const APPROVED_IMAGE: &str = "e184984ca88f001c5ddd52035d76cd64e266e26c74975161b5ed72366c74704f";
+
+/// Whether `digest` is [`APPROVED_IMAGE`].
+#[must_use]
+pub fn image_approved(digest: &Sha256Digest) -> bool {
+    Sha256Digest::from_hex(APPROVED_IMAGE).is_ok_and(|approved| approved == *digest)
+}
+
 /// Files directly in the image's `System` that are not copied
 /// (`skip.txt:31-32`), lower case.
 const SKIPPED_SYSTEM_FILES: [&str; 2] = ["unrealtournament.ini", "user.ini"];
@@ -1150,6 +1164,27 @@ mod tests {
         args.get(1).is_some_and(|arg| arg == "..\\Maps\\*.uz")
     }
 
+    /// The names stored in `dir` that equal `name` ignoring ASCII case, as
+    /// spelled on disk.
+    fn names_like(dir: &Path, name: &str) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|found| found.eq_ignore_ascii_case(name))
+            .collect()
+    }
+
+    #[test]
+    fn only_the_goty_cd_image_is_approved() {
+        let goty = Sha256Digest::from_hex(APPROVED_IMAGE).unwrap();
+        assert!(image_approved(&goty));
+        assert!(!image_approved(&Sha256Digest::from_bytes([7; 32])));
+        // A different image with the same leading bytes is still refused.
+        let mut near = *goty.as_bytes();
+        near[31] ^= 1;
+        assert!(!image_approved(&Sha256Digest::from_bytes(near)));
+    }
+
     #[test]
     fn finished_tree_holds_image_and_patch_files_and_decompressed_maps() {
         let fx = Fixture::new(&sample_patch());
@@ -1166,7 +1201,10 @@ mod tests {
         assert_eq!(fx.read("System/Core.int"), b"patch core int");
         assert_eq!(fx.read("SystemLocalized/fr/Core.frt"), b"patch core frt");
         assert_eq!(fx.read("Textures/LadrStatic.utx"), b"patch texture");
-        assert!(!fx.dest.join("textures").exists());
+        // One such folder, spelled as the image spells it. Compared by the
+        // names stored on disk: a case-insensitive file system would find a
+        // `textures` path either way.
+        assert_eq!(names_like(&fx.dest, "textures"), ["Textures"]);
         assert_eq!(fx.read("Web/inc/footer.inc"), b"patch web");
         assert_eq!(fx.read("LICENSE.md"), b"license");
         // Maps decompressed into `Maps`, nothing left behind.
