@@ -19,6 +19,7 @@ import {
 } from "./ut99-check";
 import { contentHtml, initUt99Content, resetUt99Content, syncUt99Content } from "./ut99-content";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse } from "./ut99-sens";
+import { initUt99Scale } from "./ut99-scale";
 import "./ut99.css";
 
 // Mirrors ncp_manifest::ut99::Arch (kebab-case).
@@ -211,6 +212,7 @@ export async function initUt99(): Promise<void> {
   const enabled = await invoke<boolean>("ut99_enabled").catch(() => false);
   if (!enabled || ut99Wired) return;
   ut99Wired = true;
+  initUt99Scale();
   initUt99Mouse();
   initUt99AimTrainer();
   initUt99SettingsCheck();
