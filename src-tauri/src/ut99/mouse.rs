@@ -20,7 +20,9 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 
 use ncp_host::sens;
-use ncp_host::ut99::mouse::{sensitivity_edit, Ut99Mouse};
+use ncp_host::ut99::ini::IniDoc;
+use ncp_host::ut99::mouse::{sensitivity_edit, turn_speed, Ut99Mouse};
+use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::switch::game_dir;
 use ncp_host::ut99::tune;
 use serde::Serialize;
@@ -55,6 +57,9 @@ pub struct Ut99MouseStatus {
     pub now: Option<Ut99MouseNow>,
     /// Why the turn can't be worked out, for the player.
     pub problem: Option<String>,
+    /// The mouse speed (`MouseX`'s `Speed=`) when it can be read, also when
+    /// something else stops the turn from being worked out.
+    pub speed: Option<f64>,
 }
 
 /// The installed game's turn, read from its `User.ini` just now.
@@ -68,9 +73,33 @@ pub struct Ut99MouseNow {
     pub cm360: Option<f64>,
     /// The DPI `cm360` is for: the one asked about, else the remembered one.
     pub dpi: Option<u32>,
-    /// Up and down turn at another speed than left and right (`MouseY`'s
-    /// `Speed=` differs). The row sets left and right; the ratio stays.
-    pub look_speed_differs: bool,
+    /// The mouse speed: `Speed=` of `MouseX`.
+    pub speed: f64,
+    /// Up and down, when they turn at another rate than left and right:
+    /// `MouseY`'s speed and their cm/360 at `dpi` (`None` without a DPI or a
+    /// sensitivity). The row sets left and right; the ratio stays.
+    pub look: Option<Ut99MouseLook>,
+}
+
+/// Up and down, when `MouseY`'s speed differs from `MouseX`'s.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Ut99MouseLook {
+    /// `MouseY`'s speed (negative when inverted this way).
+    pub speed: f64,
+    /// cm/360 of up and down at the DPI of the line it belongs to.
+    pub cm360: Option<f64>,
+}
+
+impl Ut99MouseLook {
+    /// Up and down for `m` at `dpi`; `None` when they turn like left and
+    /// right.
+    fn of(m: &Ut99Mouse, dpi: Option<u32>) -> Option<Self> {
+        let speed = m.look_speed.filter(|_| m.look_speed_differs())?;
+        Some(Self {
+            speed,
+            cm360: dpi.and_then(|d| m.look_cm360(f64::from(d)).ok().flatten()),
+        })
+    }
 }
 
 /// What a change did.
@@ -155,21 +184,30 @@ fn mouse_status(state_file: &Path, dpi: Option<u32>) -> Result<Ut99MouseStatus, 
         dpi: remembered,
         now: None,
         problem: None,
+        speed: None,
     };
     let Some(system) = installed_system(state_file)? else {
         return Ok(status);
     };
-    match Ut99Mouse::load(&system) {
-        Err(e) => status.problem = Some(format!("Couldn't read your User.ini ({e}).")),
-        Ok(Err(e)) => status.problem = Some(e.to_string()),
-        Ok(Ok(m)) => {
+    let doc = match IniDoc::load(&system.join(SettingsFile::User.name())) {
+        Ok(doc) => doc,
+        Err(e) => {
+            status.problem = Some(format!("Couldn't read your User.ini ({e})."));
+            return Ok(status);
+        }
+    };
+    status.speed = turn_speed(&doc).ok();
+    match Ut99Mouse::read(&doc) {
+        Err(e) => status.problem = Some(e.to_string()),
+        Ok(m) => {
             let dpi = dpi.filter(|d| DPI.contains(d)).or(remembered);
             status.now = Some(Ut99MouseNow {
                 sensitivity: m.sensitivity,
                 fov: m.fov,
                 cm360: dpi.and_then(|d| m.cm360(f64::from(d)).ok().flatten()),
                 dpi,
-                look_speed_differs: m.look_speed_differs(),
+                speed: m.turn_speed,
+                look: Ut99MouseLook::of(&m, dpi),
             });
         }
     }
@@ -215,29 +253,41 @@ impl Plan {
         self.now.holds(self.new)
     }
 
-    /// cm/360 at the target's DPI of the written value, rounded as the game
-    /// keeps it; `None` without a DPI.
-    fn cm360(&self) -> Option<f64> {
-        let written = Ut99Mouse {
+    /// The file's values with the written sensitivity, rounded as the game
+    /// keeps it.
+    fn written(&self) -> Ut99Mouse {
+        Ut99Mouse {
             sensitivity: self.text().parse().ok(),
             ..self.now
-        };
-        written.cm360(f64::from(self.target.dpi()?)).ok().flatten()
+        }
     }
 
-    /// "1.248845: 44.38 cm/360 at 1600 DPI, field of view 110", with "the
-    /// same turn as in UT4" for a UT4 target.
+    /// cm/360 at the target's DPI of the written value; `None` without a
+    /// DPI.
+    fn cm360(&self) -> Option<f64> {
+        self.written()
+            .cm360(f64::from(self.target.dpi()?))
+            .ok()
+            .flatten()
+    }
+
+    /// "1.248845: 44.38 cm/360 at 1600 DPI, mouse speed 1, field of view
+    /// 110", with "the same turn as in UT4" for a UT4 target.
     fn summary(&self) -> String {
+        let speed = self.now.turn_speed;
         let fov = self.now.fov;
         let turn = match (self.cm360(), self.target.dpi()) {
-            (Some(cm), Some(dpi)) => format!("{cm:.2} cm/360 at {dpi} DPI, field of view {fov}"),
-            _ => format!("field of view {fov}"),
+            (Some(cm), Some(dpi)) => format!("{cm:.2} cm/360 at {dpi} DPI, "),
+            _ => String::new(),
         };
         let same_as_ut4 = match self.target {
             Target::Ut4 { .. } => " the same turn as in UT4,",
             Target::Cm360 { .. } => "",
         };
-        format!("{}:{same_as_ut4} {turn}", self.text())
+        format!(
+            "{}:{same_as_ut4} {turn}mouse speed {speed}, field of view {fov}",
+            self.text()
+        )
     }
 }
 
@@ -299,6 +349,11 @@ pub struct Ut99MouseAfter {
     pub dpi: Option<u32>,
     /// The field of view read from `User.ini` just now.
     pub fov: f64,
+    /// The mouse speed read from `User.ini` just now.
+    pub speed: f64,
+    /// Up and down with the written value, when they turn at another rate
+    /// than left and right.
+    pub look: Option<Ut99MouseLook>,
     /// `User.ini` already holds this value: the change would write nothing.
     pub unchanged: bool,
 }
@@ -328,6 +383,8 @@ fn preview(state_file: &Path, target: Target) -> Result<Ut99MousePreview, String
                 cm360: plan.cm360(),
                 dpi: target.dpi(),
                 fov: plan.now.fov,
+                speed: plan.now.turn_speed,
+                look: Ut99MouseLook::of(&plan.written(), target.dpi()),
                 unchanged: plan.unchanged(),
             }),
             refused: None,
@@ -466,7 +523,7 @@ mod tests {
         // smaller by 101 / 110.
         assert_eq!(
             msg,
-            "Sensitivity set to 1.248845: 44.38 cm/360 at 1600 DPI, field of view 110."
+            "Sensitivity set to 1.248845: 44.38 cm/360 at 1600 DPI, mouse speed 1, field of view 110."
         );
         assert_eq!(
             fs::read_to_string(&ini).unwrap(),
@@ -526,7 +583,7 @@ mod tests {
         let msg = set_mouse(&state_file, ut4(None), || false).unwrap();
         assert_eq!(
             msg,
-            "Sensitivity set to 1.248845: the same turn as in UT4, field of view 110."
+            "Sensitivity set to 1.248845: the same turn as in UT4, mouse speed 1, field of view 110."
         );
         assert!(fs::read_to_string(&ini)
             .unwrap()
@@ -535,7 +592,7 @@ mod tests {
         let msg = set_mouse(&state_file, ut4(Some(1600)), || false).unwrap();
         assert_eq!(
             msg,
-            "Your sensitivity is already 1.248845: the same turn as in UT4, 44.38 cm/360 at 1600 DPI, field of view 110. Nothing changed."
+            "Your sensitivity is already 1.248845: the same turn as in UT4, 44.38 cm/360 at 1600 DPI, mouse speed 1, field of view 110. Nothing changed."
         );
         assert_eq!(mouse_status(&state_file, None).unwrap().dpi, Some(1600));
     }
@@ -573,6 +630,8 @@ mod tests {
         let s = mouse_status(&state_file, Some(800)).unwrap();
         assert_eq!(s.now, None);
         assert!(s.problem.unwrap().contains("Hor+"));
+        // The mouse speed is still shown.
+        assert_eq!(s.speed, Some(1.0));
         let err = set_mouse(&state_file, cm(800, 30.0), || false).unwrap_err();
         assert!(err.contains("Hor+"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), hor);
@@ -667,5 +726,28 @@ mod tests {
         let p = preview(&state_file, cm(800, 30.0)).unwrap();
         assert_eq!(p.refused.as_deref(), Some(NOT_INSTALLED));
         assert!(!state_file.exists());
+    }
+
+    #[test]
+    fn up_and_down_are_shown_when_mouse_y_has_another_speed() {
+        let (_dir, state_file, _ini) = installed_with(USER_INI);
+        let s = mouse_status(&state_file, Some(800)).unwrap();
+        assert_eq!(s.now.unwrap().look, None);
+
+        let slow = USER_INI.replace("aMouseY Speed=1.0", "aMouseY Speed=0.8");
+        let (_dir, state_file, _ini) = installed_with(&slow);
+        let s = mouse_status(&state_file, Some(800)).unwrap();
+        assert_eq!(s.speed, Some(1.0));
+        let now = s.now.unwrap();
+        assert_eq!(now.speed, 1.0);
+        let look = now.look.unwrap();
+        assert_eq!(look.speed, 0.8);
+        assert!((look.cm360.unwrap() - now.cm360.unwrap() / 0.8).abs() < 1e-9);
+
+        // The After line's up and down is for the value that would be written.
+        let after = preview(&state_file, cm(800, 30.0)).unwrap().after.unwrap();
+        assert_eq!(after.speed, 1.0);
+        let look = after.look.unwrap();
+        assert!((look.cm360.unwrap() - 30.0 / 0.8).abs() < 0.01);
     }
 }

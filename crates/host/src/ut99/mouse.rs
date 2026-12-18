@@ -84,7 +84,9 @@ pub enum MouseError {
     },
 
     /// The `Axis aMouseX` command has no `Speed=`.
-    #[error("Your mouse binding MouseX={binding} has no Speed= value, so the turn can't be worked out. Add Speed=1 to that line in User.ini.")]
+    #[error(
+        "Your mouse binding MouseX={binding} has no Speed= value, so the turn can't be worked out."
+    )]
     NoSpeed {
         /// The `MouseX` binding as written.
         binding: String,
@@ -103,9 +105,10 @@ pub struct Ut99Mouse {
     pub sensitivity: Option<f64>,
     /// `DesiredFOV`, the field of view the mouse scaling uses.
     pub fov: f64,
-    /// `Speed=` of the `Axis aMouseX` binding.
+    /// Mouse speed: `Speed=` of the `Axis aMouseX` binding ([`turn_speed`]).
     pub turn_speed: f64,
-    /// `Speed=` of the `Axis aMouseY` binding, when it has one.
+    /// `Speed=` of the `Axis aMouseY` binding, when it has one
+    /// ([`look_speed`]). Negative when up and down are inverted this way.
     pub look_speed: Option<f64>,
 }
 
@@ -143,27 +146,8 @@ impl Ut99Mouse {
             }
         }
         let fov = sens::Quantity::Fov.check(fov)?;
-        let binding = doc
-            .get(INPUT, "MouseX")
-            .ok_or(MouseError::Missing { key: "MouseX" })?
-            .trim_ascii();
-        let turn_speed = match axis_speed(binding, "aMouseX") {
-            AxisSpeed::Speed(v) => sens::Quantity::AxisSpeed.check(v)?,
-            AxisSpeed::NoSpeed => {
-                return Err(MouseError::NoSpeed {
-                    binding: binding.to_string(),
-                })
-            }
-            AxisSpeed::NotOnce => {
-                return Err(MouseError::NoTurnBinding {
-                    binding: binding.to_string(),
-                })
-            }
-        };
-        let look_speed = match doc.get(INPUT, "MouseY").map(|b| axis_speed(b, "aMouseY")) {
-            Some(AxisSpeed::Speed(v)) => Some(v),
-            _ => None,
-        };
+        let turn_speed = turn_speed(doc)?;
+        let look_speed = look_speed(doc);
         Ok(Self {
             sensitivity: number(PLAYER_PAWN, SENSITIVITY)?,
             fov,
@@ -193,6 +177,20 @@ impl Ut99Mouse {
             .transpose()
     }
 
+    /// The cm/360 at `dpi` of up and down (pitch, scaled like the turn but by
+    /// `MouseY`'s speed): `None` without a `MouseSensitivity` or a `MouseY`
+    /// speed. Inverted (negative) speeds count by their size.
+    ///
+    /// # Errors
+    ///
+    /// [`SensError`] for a value out of range.
+    pub fn look_cm360(&self, dpi: f64) -> Result<Option<f64>, SensError> {
+        match (self.sensitivity, self.look_speed) {
+            (Some(s), Some(look)) => sens::ut99_cm360(s, dpi, self.fov, look.abs()).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// The `MouseSensitivity` that gives `cm360` at `dpi`.
     ///
     /// # Errors
@@ -216,11 +214,13 @@ impl Ut99Mouse {
         sens::ut4_to_ut99(ut4_sensitivity, ut4_fov, self.fov, self.turn_speed)
     }
 
-    /// `MouseY` has a speed of its own that differs from `MouseX`'s, so up
-    /// and down turn at another rate than left and right.
+    /// `MouseY` has a speed of its own that differs from `MouseX`'s in size,
+    /// so up and down turn at another rate than left and right. (Only its
+    /// sign differing means inverted, not a different rate.)
     #[must_use]
     pub fn look_speed_differs(&self) -> bool {
-        self.look_speed.is_some_and(|v| v != self.turn_speed)
+        self.look_speed
+            .is_some_and(|v| v.abs() != self.turn_speed.abs())
     }
 
     /// Writing `sensitivity` changes nothing: the file already holds that
@@ -230,6 +230,44 @@ impl Ut99Mouse {
         self.sensitivity.is_some_and(|s| {
             sens::ut99_sensitivity_text(s) == sens::ut99_sensitivity_text(sensitivity)
         })
+    }
+}
+
+/// The mouse speed: the `Speed=` of the one `Axis aMouseX` command bound to
+/// `MouseX` in `[Engine.Input]` (section, key, `Axis`, `aMouseX` and `Speed=`
+/// with ASCII case ignored; commands separated by `|`).
+///
+/// # Errors
+///
+/// [`MouseError::Missing`] without a `MouseX` key, [`MouseError::NoSpeed`]
+/// for an `Axis aMouseX` without a readable `Speed=` (the engine's default
+/// for that is in its native code, which is not public),
+/// [`MouseError::NoTurnBinding`] for none or several `Axis aMouseX`, and
+/// [`MouseError::Range`] for a speed outside
+/// [`sens::Quantity::AxisSpeed`]'s range (0 and negative included).
+pub fn turn_speed(doc: &IniDoc) -> Result<f64, MouseError> {
+    let binding = doc
+        .get(INPUT, "MouseX")
+        .ok_or(MouseError::Missing { key: "MouseX" })?
+        .trim_ascii();
+    match axis_speed(binding, "aMouseX") {
+        AxisSpeed::Speed(v) => Ok(sens::Quantity::AxisSpeed.check(v)?),
+        AxisSpeed::NoSpeed => Err(MouseError::NoSpeed {
+            binding: binding.to_string(),
+        }),
+        AxisSpeed::NotOnce => Err(MouseError::NoTurnBinding {
+            binding: binding.to_string(),
+        }),
+    }
+}
+
+/// The up and down speed: the `Speed=` of the one `Axis aMouseY` command
+/// bound to `MouseY` in `[Engine.Input]`; `None` when there is none.
+#[must_use]
+pub fn look_speed(doc: &IniDoc) -> Option<f64> {
+    match axis_speed(doc.get(INPUT, "MouseY")?, "aMouseY") {
+        AxisSpeed::Speed(v) => Some(v),
+        AxisSpeed::NoSpeed | AxisSpeed::NotOnce => None,
     }
 }
 
@@ -440,5 +478,107 @@ mod tests {
         // (sens.alde.dev's `ze`), the same as this file.
         let s = m.sensitivity_from_ut4(0.557_251_9, 104.0).unwrap();
         assert!(m.holds(s));
+    }
+
+    /// Lines copied from the 469f RC7 patch's own `System/DefUser.ini` (the
+    /// file the game makes `User.ini` from; LF, as shipped): the mouse
+    /// bindings with their neighbours and the whole `[Engine.PlayerPawn]`.
+    /// The stock file has no `MouseSensitivity`, `DesiredFOV`, `DefaultFOV`
+    /// or `FOVFix`: the game uses the class defaults (`PlayerPawn.uc`
+    /// defaultproperties: 3, 90, 90 and 2) until it saves them.
+    const STOCK_DEFUSER: &str = "[Engine.Input]\nAliases[2]=(Command=\"Axis aBaseY  Speed=+300.0\",Alias=MoveForward)\nAliases[3]=(Command=\"Axis aBaseY  Speed=-300.0\",Alias=MoveBackward)\nRightBracket=InventoryNext\nMouseX=Axis aMouseX Speed=6.0\nMouseY=Axis aMouseY Speed=6.0\nMouseW=\nNone=\nJoyV=Axis aLookUp speed=-3\n\n[Engine.PlayerPawn]\nWeaponPriority[0]=Translocator\nWeaponPriority[1]=ChainSaw\nWeaponPriority[2]=ImpactHammer\nWeaponPriority[3]=enforcer\nWeaponPriority[4]=doubleenforcer\nWeaponPriority[5]=ShockRifle\nWeaponPriority[6]=ut_biorifle\nWeaponPriority[7]=PulseGun\nWeaponPriority[8]=SniperRifle\nWeaponPriority[9]=ripper\nWeaponPriority[10]=minigun2\nWeaponPriority[11]=UT_FlakCannon\nWeaponPriority[12]=UT_Eightball\nWeaponPriority[13]=WarheadLauncher\nWeaponPriority[14]=None\nWeaponPriority[15]=None\nWeaponPriority[16]=None\nWeaponPriority[17]=None\nWeaponPriority[18]=None\nWeaponPriority[19]=None\nbMaxMouseSmoothing=False\nbNoMouseSmoothing=True\nDodgeClickTime=0.250000\n\n[Engine.HUD]\n";
+
+    /// [`STOCK_DEFUSER`] after the game saved its class defaults, with the
+    /// field of view mode switched to Stretch (`FOVFix=0`).
+    fn stock_saved() -> String {
+        STOCK_DEFUSER.replace(
+            "DodgeClickTime=0.250000\n",
+            "DodgeClickTime=0.250000\nDesiredFOV=90.000000\nDefaultFOV=90.000000\nMouseSensitivity=3.000000\nFOVFix=0\n",
+        )
+    }
+
+    #[test]
+    fn the_stock_file_s_mouse_speed_is_six() {
+        let doc = IniDoc::parse(STOCK_DEFUSER.as_bytes());
+        assert_eq!(turn_speed(&doc), Ok(6.0));
+        assert_eq!(look_speed(&doc), Some(6.0));
+        // As shipped, the field of view mode is the class default, Hor+.
+        assert_eq!(read(STOCK_DEFUSER), Err(MouseError::HorPlus));
+    }
+
+    #[test]
+    fn the_stock_values_give_their_turn_and_a_set_follows_speed_six() {
+        let m = read(&stock_saved()).unwrap();
+        assert_eq!(
+            (m.sensitivity, m.fov, m.turn_speed, m.look_speed),
+            (Some(3.0), 90.0, 6.0, Some(6.0))
+        );
+        assert!(!m.look_speed_differs());
+        // Sensitivity 3, speed 6, FOV 90: 7.53 cm/360 at 800 DPI.
+        assert!(close(m.cm360(800.0).unwrap().unwrap(), 7.526_679, 1e-6));
+        assert_eq!(m.look_cm360(800.0), m.cm360(800.0));
+        // sens.alde.dev's own `Ne` for 400 DPI, FOV 90, speed 6, 25 cm:
+        // 1.806403. At speed 1 it would be six times that.
+        let s = m.sensitivity_for(25.0, 400.0).unwrap();
+        assert_eq!(sens::ut99_sensitivity_text(s), "1.806403");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("User.ini"), stock_saved()).unwrap();
+        tune::apply(dir.path(), &[sensitivity_edit(s)]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("User.ini")).unwrap(),
+            stock_saved().replace("MouseSensitivity=3.000000", "MouseSensitivity=1.806403")
+        );
+    }
+
+    #[test]
+    fn old_files_spell_the_binding_in_many_ways() {
+        for line in [
+            "MouseX=Axis aMouseX Speed=6",
+            "MouseX=Axis aMouseX speed=6.0",
+            "MouseX=Axis aMouseX SPEED=+6.0",
+            "MouseX=  Axis   aMouseX   Speed=6.0  ",
+            "MouseX=Axis aMouseX Speed=6.0 | Something",
+            "MouseX=Count bXAxis | Axis aMouseX Speed=6.0",
+            "mousex=Axis aMouseX Speed=6.0",
+            "MOUSEX=axis AMOUSEX Speed=6.0",
+        ] {
+            let ini = stock_saved().replace("MouseX=Axis aMouseX Speed=6.0", line);
+            assert_eq!(read(&ini).map(|m| m.turn_speed), Ok(6.0), "{line}");
+        }
+        let lower = stock_saved().replace("[Engine.Input]", "[engine.input]");
+        assert_eq!(read(&lower).map(|m| m.turn_speed), Ok(6.0));
+    }
+
+    #[test]
+    fn a_binding_without_a_speed_is_refused_and_named() {
+        let ini = stock_saved().replace("MouseX=Axis aMouseX Speed=6.0", "MouseX=Axis aMouseX");
+        let err = read(&ini).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Your mouse binding MouseX=Axis aMouseX has no Speed= value, so the turn can't be worked out."
+        );
+        assert_eq!(turn_speed(&IniDoc::parse(ini.as_bytes())), Err(err));
+    }
+
+    #[test]
+    fn up_and_down_follow_mouse_y_s_speed() {
+        // Inverted by a negative speed: the same rate, not a different one.
+        let inverted =
+            read(&stock_saved().replace("aMouseY Speed=6.0", "aMouseY Speed=-6.0")).unwrap();
+        assert!(!inverted.look_speed_differs());
+        assert_eq!(inverted.look_cm360(800.0), inverted.cm360(800.0));
+        // Slower up and down: a longer distance for a full turn.
+        let slow = read(&stock_saved().replace("aMouseY Speed=6.0", "aMouseY Speed=4.8")).unwrap();
+        assert!(slow.look_speed_differs());
+        let (lr, ud) = (
+            slow.cm360(800.0).unwrap().unwrap(),
+            slow.look_cm360(800.0).unwrap().unwrap(),
+        );
+        assert!(close(ud, lr * 6.0 / 4.8, 1e-12));
+        // No MouseY speed: nothing to say about up and down.
+        let none =
+            read(&stock_saved().replace("MouseY=Axis aMouseY Speed=6.0", "MouseY=")).unwrap();
+        assert_eq!(none.look_cm360(800.0), Ok(None));
     }
 }

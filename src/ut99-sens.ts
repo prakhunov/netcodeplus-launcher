@@ -10,13 +10,21 @@
 
 import { invoke } from "@tauri-apps/api/core";
 
+// Mirrors src-tauri ut99::mouse::Ut99MouseLook: up and down, when MouseY's
+// mouse speed differs from MouseX's.
+interface Ut99MouseLook {
+  speed: number;
+  cm360: number | null;
+}
+
 // Mirrors src-tauri ut99::mouse::Ut99MouseNow.
 interface Ut99MouseNow {
   sensitivity: number | null;
   fov: number;
   cm360: number | null;
   dpi: number | null;
-  look_speed_differs: boolean;
+  speed: number;
+  look: Ut99MouseLook | null;
 }
 
 // Mirrors src-tauri ut99::mouse::Ut99MouseStatus.
@@ -24,6 +32,7 @@ interface Ut99MouseStatus {
   dpi: number | null;
   now: Ut99MouseNow | null;
   problem: string | null;
+  speed: number | null;
 }
 
 // Mirrors src-tauri ut99::mouse::Ut99MouseChange.
@@ -39,6 +48,8 @@ interface Ut99MousePreview {
     cm360: number | null;
     dpi: number | null;
     fov: number;
+    speed: number;
+    look: Ut99MouseLook | null;
     unchanged: boolean;
   } | null;
   refused: string | null;
@@ -207,6 +218,14 @@ async function preview(source: Source): Promise<void> {
   drawMouseParts();
 }
 
+// "Up and down: 37.50 cm for a full turn, because their mouse speed is
+// 0.8." for MouseY's own speed; empty when it has none.
+function lookHtml(look: Ut99MouseLook | null): string {
+  if (!look) return "";
+  const turn = look.cm360 !== null ? `${look.cm360.toFixed(2)} cm for a full turn` : "a different turn";
+  return `<div class="src">${escape(`Up and down: ${turn}, because their mouse speed is ${look.speed}.`)}</div>`;
+}
+
 // The After line for a preview.
 function afterHtml(source: Source, p: Ut99MousePreview): string {
   if (p.refused !== null || p.after === null) return warn(p.refused ?? "");
@@ -218,31 +237,32 @@ function afterHtml(source: Source, p: Ut99MousePreview): string {
         ? "After: no change. Your sensitivity already turns the same as in UT4."
         : "After: no change. Your sensitivity already gives this turn.";
   else {
-    const values = `(sensitivity ${a.sensitivity}, field of view ${a.fov})`;
+    const values = `(sensitivity ${a.sensitivity}, mouse speed ${a.speed}, field of view ${a.fov})`;
     const cm = a.cm360 !== null && a.dpi !== null ? `${a.cm360.toFixed(2)} cm for a full turn at ${a.dpi} DPI` : null;
     if (source === "cm") text = `After: ${cm ?? "the turn you typed"} ${values}.`;
     else text = cm ? `After: ${cm}, the same as in UT4 ${values}.` : `After: the same turn as in UT4 ${values}.`;
   }
-  return `<div class="src">${escape(text)}</div>`;
+  return `<div class="src">${escape(text)}</div>${a.unchanged ? "" : lookHtml(a.look)}`;
 }
 
-// What the game has now, read from its User.ini.
+// What the game has now, read from its User.ini. When the turn can't be
+// worked out, why, and the mouse speed when it could be read.
 function nowHtml(): string {
   const s = mouse.status;
   if (!s) return "";
-  if (s.problem) return warn(s.problem);
+  if (s.problem)
+    return `${warn(s.problem)}${
+      s.speed !== null ? `<div class="src">${escape(`Your mouse speed is ${s.speed}.`)}</div>` : ""
+    }`;
   const now = s.now;
   if (!now) return "";
-  const fov = `field of view ${now.fov}`;
+  const values = `mouse speed ${now.speed}, field of view ${now.fov}`;
   let line: string;
-  if (now.sensitivity === null) line = `Your game has no mouse sensitivity set yet (${fov}).`;
+  if (now.sensitivity === null) line = `Your game has no mouse sensitivity set yet (${values}).`;
   else if (now.cm360 !== null && now.dpi !== null)
-    line = `Now: ${now.cm360.toFixed(2)} cm for a full turn at ${now.dpi} DPI (sensitivity ${now.sensitivity}, ${fov}).`;
-  else line = `Now: sensitivity ${now.sensitivity} at ${fov}. Type your DPI to see it in cm.`;
-  const look = now.look_speed_differs
-    ? `<div class="src">In your settings, up and down turn at another speed than left and right. This sets left and right; up and down change with it.</div>`
-    : "";
-  return `<div class="src">${escape(line)}</div>${look}`;
+    line = `Now: ${now.cm360.toFixed(2)} cm for a full turn at ${now.dpi} DPI (sensitivity ${now.sensitivity}, ${values}).`;
+  else line = `Now: sensitivity ${now.sensitivity}, ${values}. Type your DPI to see it in cm.`;
+  return `<div class="src">${escape(line)}</div>${lookHtml(now.look)}`;
 }
 
 // The mouse row, shown with the installed game. `disabled` is the tab's own
@@ -263,7 +283,7 @@ export function mouseHtml(disabled: boolean): string {
       </div>
       <div id="ut99-mouse-now">${nowHtml()}</div>
       <div id="ut99-mouse-after-cm">${mouse.after.cm}</div>
-      <div class="src">Your field of view changes how far you turn. If you change it in the game, set this again.</div>
+      <div class="src">Your field of view and mouse speed change how far you turn. If you change them, set this again. Mouse speed is the Speed= number of MouseX under [Engine.Input] in your User.ini (MouseY for up and down).</div>
       <div class="controls ut99-mouse-row">
         <label>UT4 sensitivity<input id="ut99-ut4-sens" type="number" min="0.05" max="10" step="0.01" value="${escape(
           mouse.ut4Sensitivity,
