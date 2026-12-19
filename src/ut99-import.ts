@@ -11,6 +11,7 @@
 
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 
+import { groupBox, picksOf, selectedText, setGroup } from "./ut99-import-pick";
 import { invoke } from "./ut99-log";
 import "./ut99-import.css";
 
@@ -57,6 +58,10 @@ interface Preview {
 
 // Mirrors src-tauri ut99::import::Ut99LastImport, part of the tab's status.
 export interface Ut99LastImport {
+  // Sent back with Undo: it refuses when the import or its files differ
+  // from what the question was asked about.
+  folder: string;
+  basis: string;
   source: string;
   at: string;
   settings: number;
@@ -231,11 +236,18 @@ function previewHtml(p: Preview): string {
   const unread = p.unread.map((u) => `<div class="warn">${escape(u)}</div>`).join("");
   const groups = p.groups
     .map((g) => {
-      const ids = g.rows.map((r) => r.id);
-      const on = ids.filter((id) => imp.ticked.has(id)).length;
-      const box = `<input type="checkbox" data-ut99-import-group="${escape(g.group)}"${on === ids.length ? " checked" : ""}${dis} />`;
+      const state = groupBox(
+        g.rows.map((r) => r.id),
+        imp.ticked,
+      );
+      // A group with some rows ticked sends those rows: its box shows that
+      // (drawn mixed by markMixed), with the count beside it.
+      const mark = state.state === "all" ? " checked" : state.state === "some" ? ` data-ut99-import-mixed aria-checked="mixed"` : "";
+      const box = `<input type="checkbox" data-ut99-import-group="${escape(g.group)}"${mark}${dis} />`;
+      const count = selectedText(state);
       const summary =
-        g.group === "mouse" ? mouseSummary(g.rows) : changes(g.rows.reduce((n, r) => n + r.entries.length, 0));
+        (g.group === "mouse" ? mouseSummary(g.rows) : changes(g.rows.reduce((n, r) => n + r.entries.length, 0))) +
+        (count ? `, ${count}` : "");
       const isOpen = imp.open.has(g.group);
       const body = isOpen
         ? `<div class="ut99-import-head src"><span>Setting</span><span>This install</span><span>Folder you picked</span><span>After import</span></div>
@@ -265,9 +277,7 @@ function previewHtml(p: Preview): string {
     ? `<div class="ut99-row"><span class="src">Your demos and screenshots stay in the folder you picked.</span>
         <button type="button" class="link-btn" data-ut99-import="source">Open the folder</button></div>`
     : "";
-  const n = rows(p)
-    .filter((r) => imp.ticked.has(r.id))
-    .reduce((sum, r) => sum + r.entries.length, 0);
+  const n = picksOf(p.groups, imp.ticked).reduce((sum, r) => sum + r.entries.length, 0);
   const actions = p.groups.length
     ? `<div class="src">Before importing, the launcher keeps a copy of your current settings files, so you can undo it.</div>
        <div class="ut99-row ut99-import-actions">
@@ -320,7 +330,16 @@ export function importHtml(last: Ut99LastImport | null, disabled: boolean): stri
   imp.last = last;
   imp.tabBusy = disabled;
   const wide = imp.preview ? " ut99-import-open" : "";
+  // The tab puts the returned markup in place right after this call.
+  queueMicrotask(markMixed);
   return `<div id="ut99-import" class="ut99-card${wide}">${inner()}</div>`;
+}
+
+// A box's mixed look can only be set on the element, not in markup.
+function markMixed(): void {
+  document
+    .querySelectorAll<HTMLInputElement>("#ut99-import input[data-ut99-import-mixed]")
+    .forEach((box) => (box.indeterminate = true));
 }
 
 function redraw(): void {
@@ -328,6 +347,21 @@ function redraw(): void {
   if (!el) return;
   el.classList.toggle("ut99-import-open", imp.preview !== null);
   el.innerHTML = inner();
+  markMixed();
+}
+
+// The tab's status read again, handed to the tab, and its import kept here.
+// `null` when it can't be read.
+async function refreshStatus(): Promise<Ut99LastImport | null | undefined> {
+  try {
+    const status = await invoke<ImportStatus>("ut99_status");
+    imp.last = status.last_import;
+    onChanged(status);
+    return status.last_import;
+  } catch (err) {
+    console.error("ut99 status after the import failed:", err);
+    return undefined;
+  }
 }
 
 // Ask for the other folder, then read it. Also called from the message
@@ -370,10 +404,9 @@ async function scan(): Promise<void> {
 async function apply(): Promise<void> {
   const p = imp.preview;
   if (!p || !imp.path || imp.busy) return;
-  const picks = rows(p)
-    .filter((r) => imp.ticked.has(r.id))
-    .map((r) => ({ id: r.id, entries: r.entries }));
+  const picks = picksOf(p.groups, imp.ticked);
   if (picks.length === 0) return;
+  const before = imp.last?.folder ?? null;
   imp.busy = true;
   imp.message = "";
   redraw();
@@ -390,6 +423,10 @@ async function apply(): Promise<void> {
     onChanged(done.status);
   } catch (err) {
     imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    // An import that stopped after it changed a settings file is the
+    // latest now: the list is out of date and Undo is offered.
+    const now = await refreshStatus();
+    if (now !== undefined && (now?.folder ?? null) !== before) imp.preview = null;
   } finally {
     imp.busy = false;
   }
@@ -397,18 +434,39 @@ async function apply(): Promise<void> {
 }
 
 async function undo(): Promise<void> {
-  const last = imp.last;
-  if (!last || imp.busy) return;
-  const body = last.changed_since
-    ? "You played or changed settings after the import. Undo puts your settings files back as they were before it, so those changes go too. Your current files are kept as dated copies."
-    : `Put your settings back as they were before the import of ${when(last.at)}?`;
-  const ok = await confirm(body, { title: "Undo the import", kind: "warning", okLabel: "Undo", cancelLabel: "Cancel" });
-  if (!ok) return;
+  if (!imp.last || imp.busy) return;
   imp.busy = true;
   imp.message = "";
   redraw();
+  // The question is about the files as they are now, not as the tab last
+  // saw them: a change made since in this window goes too.
+  const last = await refreshStatus();
+  if (!last?.can_undo) {
+    imp.busy = false;
+    imp.message =
+      last === undefined
+        ? `<span class="warn">Couldn't check your settings files. Click <strong>Undo the import</strong> again.</span>`
+        : `<span class="warn">There's no import to undo.</span>`;
+    redraw();
+    return;
+  }
+  const body = last.changed_since
+    ? "You played or changed settings after the import. Undo puts your settings files back as they were before it, so those changes go too. Your current files are kept as dated copies."
+    : `Put your settings back as they were before the import of ${when(last.at)}?`;
+  const ok = await confirm(body, {
+    title: "Undo the import",
+    kind: "warning",
+    okLabel: "Undo",
+    cancelLabel: "Cancel",
+  });
+  if (!ok) {
+    imp.busy = false;
+    redraw();
+    return;
+  }
   try {
-    const r = await invoke<Undone<ImportStatus>>("ut99_import_undo");
+    // Refused when the import or its files changed after the question.
+    const r = await invoke<Undone<ImportStatus>>("ut99_import_undo", { folder: last.folder, basis: last.basis });
     const kept = r.backups.length
       ? ` Your current files were kept as ${list(r.backups.map((b) => `<code>${escape(b)}</code>`))}.`
       : "";
@@ -418,6 +476,7 @@ async function undo(): Promise<void> {
     onChanged(r.status);
   } catch (err) {
     imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    await refreshStatus();
   } finally {
     imp.busy = false;
   }
@@ -427,10 +486,11 @@ async function undo(): Promise<void> {
 function toggleGroup(group: string, on: boolean): void {
   const g = imp.preview?.groups.find((x) => x.group === group);
   if (!g) return;
-  for (const r of g.rows) {
-    if (on) imp.ticked.add(r.id);
-    else imp.ticked.delete(r.id);
-  }
+  imp.ticked = setGroup(
+    g.rows.map((r) => r.id),
+    imp.ticked,
+    on,
+  );
   redraw();
 }
 

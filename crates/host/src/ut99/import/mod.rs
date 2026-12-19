@@ -32,6 +32,8 @@ use thiserror::Error;
 use crate::fs_util::annotate;
 
 pub mod apply;
+mod dest;
+pub mod latest;
 pub mod look;
 pub mod package;
 pub mod plan;
@@ -39,6 +41,8 @@ pub mod policy;
 pub mod read;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_apply;
 #[cfg(test)]
 mod tests_plan;
 pub mod undo;
