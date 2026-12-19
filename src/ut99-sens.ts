@@ -10,14 +10,16 @@
 // it together with the sensitivity. A change that rests on a box the player
 // did not type in (the field of view, or the distance shown at a DPI) sends
 // the basis that box was filled from; the backend refuses it when User.ini
-// changed since (the player changed it in the game), and the boxes are read
-// again. Opening the editor reads the file again, and Apply waits while a
-// read is on its way, so it never sends a box that is about to change. The
-// card shows a short summary of what the game has now; "Adjust sensitivity"
-// and "Match my UT4 sensitivity" open the editor below it, one way (and its
-// fields) at a time; the field of view is shared by both. While they type,
-// an "After" line shows what Apply would write, asked from the same backend
-// code (a preview that writes nothing).
+// changed since (in the game, by a settings import or by a restore of PG's
+// User.ini), and the boxes are read again. Opening the editor reads the
+// file again, and Apply waits while a read is on its way, so it never sends
+// a box that is about to change. The card shows a short summary of what the
+// game has now; "Adjust sensitivity" and "Match my UT4 sensitivity" open the
+// editor below it, one way (and its fields) at a time; the field of view is
+// shared by both. While they type, an "After" line shows what Apply would
+// write, asked from the same backend code (a preview that writes nothing).
+// When a setting the turn formula does not model is on (mouse smoothing,
+// acceleration), every distance says "about" and the summary says why.
 
 import { invoke } from "./ut99-log";
 import "./ut99-sens.css";
@@ -37,6 +39,8 @@ interface Ut99MouseNow {
   dpi: number | null;
   speed: number;
   look: Ut99MouseLook | null;
+  // Why the turn is only approximate, one sentence each; empty when exact.
+  inexact: string[];
 }
 
 // Mirrors src-tauri ut99::mouse::Ut99MouseBasis: what the boxes the player
@@ -71,6 +75,7 @@ interface Ut99MousePreview {
     speed: number;
     look: Ut99MouseLook | null;
     unchanged: boolean;
+    approximate: boolean;
   } | null;
   refused: string | null;
 }
@@ -449,9 +454,10 @@ async function preview(source: Source): Promise<void> {
 
 // "Up and down: 37.50 cm for a full turn (vertical mouse speed 0.8)." for
 // MouseY's own speed; empty when it has none.
-function lookHtml(look: Ut99MouseLook | null): string {
+function lookHtml(look: Ut99MouseLook | null, approximate: boolean): string {
   if (!look) return "";
-  const turn = look.cm360 !== null ? `${look.cm360.toFixed(2)} cm for a full turn` : "a different turn";
+  const about = approximate ? "about " : "";
+  const turn = look.cm360 !== null ? `${about}${look.cm360.toFixed(2)} cm for a full turn` : "a different turn";
   return `<div class="src">${escape(`Up and down: ${turn} (vertical mouse speed ${look.speed}).`)}</div>`;
 }
 
@@ -467,11 +473,16 @@ function afterHtml(source: Source, p: Ut99MousePreview): string {
         : "After: no change. Your sensitivity already gives this turn.";
   else {
     const values = `(sensitivity ${a.sensitivity}, mouse speed ${a.speed}, field of view ${a.fov})`;
-    const cm = a.cm360 !== null && a.dpi !== null ? `${a.cm360.toFixed(2)} cm for a full turn at ${a.dpi} DPI` : null;
+    const about = a.approximate ? "about " : "";
+    const cm =
+      a.cm360 !== null && a.dpi !== null ? `${about}${a.cm360.toFixed(2)} cm for a full turn at ${a.dpi} DPI` : null;
     if (source === "cm") text = `After: ${cm ?? "the turn you typed"} ${values}.`;
-    else text = cm ? `After: ${cm}, the same as in UT4 ${values}.` : `After: the same turn as in UT4 ${values}.`;
+    else
+      text = cm
+        ? `After: ${cm}, ${about}the same as in UT4 ${values}.`
+        : `After: ${about}the same turn as in UT4 ${values}.`;
   }
-  return `<div class="src">${escape(text)}</div>${a.unchanged ? "" : lookHtml(a.look)}`;
+  return `<div class="src">${escape(text)}</div>${a.unchanged ? "" : lookHtml(a.look, a.approximate)}`;
 }
 
 // Label/value pairs of the summary.
@@ -483,32 +494,39 @@ function statsHtml(rows: [string, string][]): string {
 
 // Up and down against left and right: the same unless MouseY has its own
 // mouse speed.
-function verticalText(look: Ut99MouseLook | null): string {
+function verticalText(look: Ut99MouseLook | null, approximate: boolean): string {
   if (!look) return "Same as horizontal";
-  return look.cm360 !== null ? `${look.cm360.toFixed(2)} cm / 360° (speed ${look.speed})` : `Speed ${look.speed}`;
+  return look.cm360 !== null
+    ? `${approximate ? "about " : ""}${look.cm360.toFixed(2)} cm / 360° (speed ${look.speed})`
+    : `Speed ${look.speed}`;
 }
 
 // The summary of what the game has now, read from its User.ini: the turn
-// in cm at the DPI when known, then its values. When the turn can't be
-// worked out, why, and the mouse speed when it could be read.
+// in cm at the DPI when known ("about" and why when it is approximate), then
+// its values. When the turn can't be worked out, why, and the mouse speed
+// when it could be read.
 function nowHtml(): string {
   const s = mouse.status;
   if (!s) return "";
   if (s.problem) return `${warn(s.problem)}${s.speed !== null ? statsHtml([["Mouse speed", String(s.speed)]]) : ""}`;
   const now = s.now;
   if (!now) return "";
+  const approximate = now.inexact.length > 0;
   let turn: string;
   if (now.sensitivity === null) turn = `<div class="ut99-sens-turn"><span class="ut99-sens-none">No sensitivity set yet</span></div>`;
   else if (now.cm360 !== null && now.dpi !== null)
-    turn = `<div class="ut99-sens-turn"><span class="ut99-sens-cm">${now.cm360.toFixed(
+    turn = `<div class="ut99-sens-turn">${
+      approximate ? `<span class="ut99-sens-unit">about</span>` : ""
+    }<span class="ut99-sens-cm">${now.cm360.toFixed(
       2,
     )}</span><span class="ut99-sens-unit">cm / 360°</span><span class="ut99-sens-dpi">at ${now.dpi} DPI</span></div>`;
   else turn = `<div class="ut99-sens-turn src">Enter your DPI under Adjust sensitivity to see cm / 360°.</div>`;
-  return `${turn}${statsHtml([
+  const why = now.inexact.map((w) => `<div class="src">${escape(w)}</div>`).join("");
+  return `${turn}${why}${statsHtml([
     ["Sensitivity", now.sensitivity === null ? "Not set" : String(now.sensitivity)],
     ["Field of view", String(now.fov)],
     ["Mouse speed", String(now.speed)],
-    ["Vertical", verticalText(now.look)],
+    ["Vertical", verticalText(now.look, approximate)],
   ])}`;
 }
 

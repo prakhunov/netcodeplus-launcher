@@ -10,7 +10,9 @@
 //!   A missing `DesiredFOV` is refused, never assumed.
 //! - `DefaultFOV` of the same section: the game sets `DesiredFOV` to it when
 //!   the player spawns (`PlayerPawn.PostBeginPlay`), so a file where the two
-//!   differ is refused.
+//!   differ is refused. A missing `DefaultFOV` is refused too: the game then
+//!   spawns with its built-in field of view (99 in the 469d SDK), not the
+//!   file's `DesiredFOV`. The game writes the key when it closes.
 //! - `FOVFix` of the same section: with any value but 0 ("Hor+"), the game
 //!   recomputes `DesiredFOV` from `DesiredNarrowFOV` and the window's shape
 //!   whenever the window size changes, so the file's value need not be the
@@ -21,6 +23,11 @@
 //!   native code, which is not public, so a binding without one is refused.
 //!   `MouseY`'s speed only tilts the view up and down; it is read to tell the
 //!   player when it differs, and never changed.
+//!
+//! Some settings change the turn in ways the cm/360 formula does not model
+//! ([`inexact`]); the turn is then still worked out, and shown as
+//! approximate with the reason. They are not refused: the sensitivity is
+//! still the base of the turn, and the player may want them.
 
 use std::io;
 use std::path::Path;
@@ -29,7 +36,7 @@ use thiserror::Error;
 
 use super::ini::IniDoc;
 use super::preset::SettingsFile;
-use super::tune::{Edit, When};
+use super::tune::{self, Edit, GameSettings, When};
 use crate::sens::{self, SensError};
 
 /// The player's own settings section.
@@ -141,14 +148,14 @@ impl Ut99Mouse {
         }
         let fov =
             number(PLAYER_PAWN, "DesiredFOV")?.ok_or(MouseError::Missing { key: "DesiredFOV" })?;
-        if let Some(default) = number(PLAYER_PAWN, "DefaultFOV")? {
-            // Both are written with six decimals.
-            if (default - fov).abs() > 0.000_001 {
-                return Err(MouseError::FovDisagrees {
-                    desired: fov,
-                    default,
-                });
-            }
+        let default =
+            number(PLAYER_PAWN, "DefaultFOV")?.ok_or(MouseError::Missing { key: "DefaultFOV" })?;
+        // Both are written with six decimals.
+        if (default - fov).abs() > 0.000_001 {
+            return Err(MouseError::FovDisagrees {
+                desired: fov,
+                default,
+            });
         }
         let fov = sens::Quantity::Fov.check(fov)?;
         let turn_speed = turn_speed(doc)?;
@@ -343,6 +350,144 @@ pub fn fov_edits(fov: f64) -> [Edit<'static>; 3] {
         key,
         value: fov_text(fov),
     })
+}
+
+/// Why a worked-out turn is only approximate. The messages are for the
+/// player, one sentence each.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum Inexact {
+    /// `bNoMouseSmoothing` of `[Engine.PlayerPawn]` is not on. The game then
+    /// averages each mouse movement with the one before and drops what is
+    /// left over when the mouse stops (`PlayerPawn.PlayerInput`), so the turn
+    /// is not a fixed amount per count. Missing is the class default, on.
+    #[error("Mouse smoothing is not turned off in your User.ini (bNoMouseSmoothing={value}), so your real turn can be a little different.")]
+    Smoothing {
+        /// The value as written.
+        value: String,
+    },
+
+    /// The acceleration of the mouse input in use is not off.
+    #[error("Mouse acceleration is not turned off in your UnrealTournament.ini ({key}={value}), so your real turn can change with how fast you move the mouse.")]
+    Acceleration {
+        /// The key.
+        key: &'static str,
+        /// The value as written.
+        value: String,
+    },
+
+    /// The game reads the desktop's pointer, whose speed and acceleration
+    /// are set outside the game's files.
+    #[error("Your game reads the mouse through your desktop's pointer ({key}={value} in UnrealTournament.ini), so its pointer speed and acceleration change your real turn.")]
+    Pointer {
+        /// The key.
+        key: &'static str,
+        /// The value as written.
+        value: String,
+    },
+
+    /// A key that decides how the game reads the mouse is missing or not
+    /// `True` or `False`. Its built-in value is in the engine's native code,
+    /// which is not public.
+    #[error("Your UnrealTournament.ini has no readable {key}, so the launcher can't tell whether mouse acceleration changes your real turn.")]
+    InputUnknown {
+        /// The key.
+        key: &'static str,
+    },
+
+    /// `UnrealTournament.ini` can't be read.
+    #[error("Your UnrealTournament.ini can't be read, so the launcher can't tell whether mouse acceleration changes your real turn.")]
+    GameIniUnreadable,
+}
+
+/// What makes the turn of `user` (the parsed `User.ini` in the folder
+/// `system`) only approximate, reading `UnrealTournament.ini` from `system`
+/// now. Empty when the cm/360 formula is the whole story.
+#[must_use]
+pub fn inexact(system: &Path, user: &IniDoc) -> Vec<Inexact> {
+    let game = IniDoc::load(&system.join(SettingsFile::UnrealTournament.name())).ok();
+    inexact_in(user, game.as_ref())
+}
+
+/// [`inexact`] for parsed files; `game` is `None` when
+/// `UnrealTournament.ini` can't be read.
+///
+/// - Smoothing: only `bNoMouseSmoothing` counts; with it on, the game skips
+///   all smoothing, `bMaxMouseSmoothing` included.
+/// - Input, in the client section the game reads
+///   ([`GameSettings::client_section`]). Windows: raw input
+///   (`UseRawHIDInput`) with `RawEnhancedPointerPrecision`, else DirectInput
+///   (`UseDirectInput`) with `DirectEnhancedPointerPrecision`, else the
+///   desktop's pointer. SDL: `MouseInputMode` other than
+///   `SDL3_INPUT_RawInput` reads the desktop's pointer.
+fn inexact_in(user: &IniDoc, game: Option<&IniDoc>) -> Vec<Inexact> {
+    let mut found = Vec::new();
+    if let Some(value) = user.get(PLAYER_PAWN, "bNoMouseSmoothing") {
+        if config_bool(value) != Some(true) {
+            found.push(Inexact::Smoothing {
+                value: value.trim_ascii().to_string(),
+            });
+        }
+    }
+    let Some(game) = game else {
+        found.push(Inexact::GameIniUnreadable);
+        return found;
+    };
+    let section = GameSettings::read(game).client_section();
+    let value = |key| game.get(section, key).map(|v| v.trim_ascii().to_string());
+    let switch = |key: &'static str| match value(key) {
+        Some(v) => config_bool(&v)
+            .map(|on| (on, v))
+            .ok_or(Inexact::InputUnknown { key }),
+        None => Err(Inexact::InputUnknown { key }),
+    };
+    let input = if section == tune::SDL_CLIENT {
+        match value("MouseInputMode") {
+            None => Some(Inexact::InputUnknown {
+                key: "MouseInputMode",
+            }),
+            Some(v) if v.eq_ignore_ascii_case("SDL3_INPUT_RawInput") => None,
+            Some(v) => Some(Inexact::Pointer {
+                key: "MouseInputMode",
+                value: v,
+            }),
+        }
+    } else {
+        let accel = |key: &'static str| match switch(key) {
+            Ok((false, _)) => None,
+            Ok((true, value)) => Some(Inexact::Acceleration { key, value }),
+            Err(e) => Some(e),
+        };
+        match switch("UseRawHIDInput") {
+            Err(e) => Some(e),
+            Ok((true, _)) => accel("RawEnhancedPointerPrecision"),
+            Ok((false, raw)) => match switch("UseDirectInput") {
+                Err(e) => Some(e),
+                Ok((true, _)) => accel("DirectEnhancedPointerPrecision"),
+                Ok((false, _)) => Some(Inexact::Pointer {
+                    key: "UseRawHIDInput",
+                    value: raw,
+                }),
+            },
+        }
+    };
+    found.extend(input);
+    found
+}
+
+/// A config `bool` as the engine reads one (ASCII case ignored); `None` for
+/// anything else.
+fn config_bool(value: &str) -> Option<bool> {
+    let v = value.trim_ascii();
+    ["True", "Yes", "On", "1"]
+        .iter()
+        .any(|w| v.eq_ignore_ascii_case(w))
+        .then_some(true)
+        .or_else(|| {
+            ["False", "No", "Off", "0"]
+                .iter()
+                .any(|w| v.eq_ignore_ascii_case(w))
+                .then_some(false)
+        })
 }
 
 #[cfg(test)]
@@ -606,5 +751,167 @@ mod tests {
         let none =
             read(&stock_saved().replace("MouseY=Axis aMouseY Speed=6.0", "MouseY=")).unwrap();
         assert_eq!(none.look_cm360(800.0), Ok(None));
+    }
+
+    /// The game spawns with `DefaultFOV`, so without it the file's
+    /// `DesiredFOV` is not the field of view in play: refused, with the way
+    /// to get the key written.
+    #[test]
+    fn a_missing_default_fov_is_refused() {
+        let err = read(&USER_INI.replace("DefaultFOV=101.000000\r\n", "")).unwrap_err();
+        assert_eq!(err, MouseError::Missing { key: "DefaultFOV" });
+        assert_eq!(
+            err.to_string(),
+            "Your User.ini has no DefaultFOV. Start the game once, close it, then try again."
+        );
+    }
+
+    /// The input lines of the preset's `UnrealTournament.ini`: raw input
+    /// without acceleration in both client sections, the Windows one in use.
+    const GAME_INI: &str = "[Engine.Engine]\r\nViewportManager=WinDrv.WindowsClient\r\n\r\n[WinDrv.WindowsClient]\r\nUseRawHIDInput=True\r\nUseDirectInput=False\r\nNoEnhancedPointerPrecision=True\r\nRawEnhancedPointerPrecision=False\r\nDirectEnhancedPointerPrecision=False\r\n\r\n[SDLDrv.SDLClient]\r\nMouseInputMode=SDL3_INPUT_RawInput\r\n";
+
+    fn inexact_of(user: &str, game: Option<&str>) -> Vec<Inexact> {
+        let game = game.map(|g| IniDoc::parse(g.as_bytes()));
+        inexact_in(&IniDoc::parse(user.as_bytes()), game.as_ref())
+    }
+
+    #[test]
+    fn the_preset_s_input_gives_an_exact_turn() {
+        assert_eq!(inexact_of(USER_INI, Some(GAME_INI)), []);
+        // A missing bNoMouseSmoothing is the class default, on; with it on,
+        // the strongest smoothing mode is never reached.
+        let no_key = USER_INI.replace("bNoMouseSmoothing=True\r\n", "");
+        assert_eq!(inexact_of(&no_key, Some(GAME_INI)), []);
+        let max_ignored = USER_INI.replace("bMaxMouseSmoothing=False", "bMaxMouseSmoothing=True");
+        assert_eq!(inexact_of(&max_ignored, Some(GAME_INI)), []);
+        // The Linux game's raw input.
+        let sdl = GAME_INI.replace(
+            "ViewportManager=WinDrv.WindowsClient",
+            "ViewportManager=SDLDrv.SDLClient",
+        );
+        assert_eq!(inexact_of(USER_INI, Some(&sdl)), []);
+    }
+
+    #[test]
+    fn mouse_smoothing_makes_the_turn_approximate() {
+        let on = USER_INI.replace("bNoMouseSmoothing=True", "bNoMouseSmoothing=False");
+        let found = inexact_of(&on, Some(GAME_INI));
+        assert_eq!(
+            found,
+            [Inexact::Smoothing {
+                value: "False".into()
+            }]
+        );
+        assert_eq!(
+            found[0].to_string(),
+            "Mouse smoothing is not turned off in your User.ini (bNoMouseSmoothing=False), so your real turn can be a little different."
+        );
+        // The turn itself is still worked out.
+        assert!(read(&on).is_ok());
+    }
+
+    #[test]
+    fn acceleration_and_the_desktop_pointer_make_the_turn_approximate() {
+        let one = |game: &str| {
+            let found = inexact_of(USER_INI, Some(game));
+            assert_eq!(found.len(), 1, "{found:?}");
+            found.into_iter().next().unwrap()
+        };
+        let raw_accel = GAME_INI.replace(
+            "RawEnhancedPointerPrecision=False",
+            "RawEnhancedPointerPrecision=True",
+        );
+        let found = one(&raw_accel);
+        assert_eq!(
+            found,
+            Inexact::Acceleration {
+                key: "RawEnhancedPointerPrecision",
+                value: "True".into()
+            }
+        );
+        assert_eq!(
+            found.to_string(),
+            "Mouse acceleration is not turned off in your UnrealTournament.ini (RawEnhancedPointerPrecision=True), so your real turn can change with how fast you move the mouse."
+        );
+        // DirectInput's own acceleration counts only with raw input off.
+        let direct = GAME_INI
+            .replace("UseRawHIDInput=True", "UseRawHIDInput=False")
+            .replace("UseDirectInput=False", "UseDirectInput=True");
+        assert_eq!(inexact_of(USER_INI, Some(&direct)), []);
+        assert_eq!(
+            one(&direct.replace(
+                "DirectEnhancedPointerPrecision=False",
+                "DirectEnhancedPointerPrecision=True"
+            )),
+            Inexact::Acceleration {
+                key: "DirectEnhancedPointerPrecision",
+                value: "True".into()
+            }
+        );
+        assert_eq!(
+            inexact_of(
+                USER_INI,
+                Some(&raw_accel.replace("UseRawHIDInput=True", "UseRawHIDInput=False"))
+            ),
+            [Inexact::Pointer {
+                key: "UseRawHIDInput",
+                value: "False".into()
+            }]
+        );
+        let pointer = one(&GAME_INI.replace("UseRawHIDInput=True", "UseRawHIDInput=False"));
+        assert_eq!(
+            pointer.to_string(),
+            "Your game reads the mouse through your desktop's pointer (UseRawHIDInput=False in UnrealTournament.ini), so its pointer speed and acceleration change your real turn."
+        );
+        let sdl_desktop = GAME_INI
+            .replace(
+                "ViewportManager=WinDrv.WindowsClient",
+                "ViewportManager=SDLDrv.SDLClient",
+            )
+            .replace("SDL3_INPUT_RawInput", "SDL3_INPUT_Standard");
+        assert_eq!(
+            one(&sdl_desktop),
+            Inexact::Pointer {
+                key: "MouseInputMode",
+                value: "SDL3_INPUT_Standard".into()
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_input_settings_make_the_turn_approximate() {
+        assert_eq!(
+            inexact_of(
+                USER_INI,
+                Some(&GAME_INI.replace("UseRawHIDInput=True\r\n", ""))
+            ),
+            [Inexact::InputUnknown {
+                key: "UseRawHIDInput"
+            }]
+        );
+        assert_eq!(
+            inexact_of(
+                USER_INI,
+                Some(&GAME_INI.replace(
+                    "RawEnhancedPointerPrecision=False",
+                    "RawEnhancedPointerPrecision=maybe"
+                ))
+            ),
+            [Inexact::InputUnknown {
+                key: "RawEnhancedPointerPrecision"
+            }]
+        );
+        let found = inexact_of(USER_INI, None);
+        assert_eq!(found, [Inexact::GameIniUnreadable]);
+        assert_eq!(
+            found[0].to_string(),
+            "Your UnrealTournament.ini can't be read, so the launcher can't tell whether mouse acceleration changes your real turn."
+        );
+        // Read from the folder: a missing file is one that can't be read.
+        let dir = tempfile::tempdir().unwrap();
+        let user = IniDoc::parse(USER_INI.as_bytes());
+        assert_eq!(inexact(dir.path(), &user), [Inexact::GameIniUnreadable]);
+        std::fs::write(dir.path().join("UnrealTournament.ini"), GAME_INI).unwrap();
+        assert_eq!(inexact(dir.path(), &user), []);
     }
 }

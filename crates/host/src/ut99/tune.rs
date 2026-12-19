@@ -43,7 +43,7 @@ const WINDOWS_CLIENT: &str = "WinDrv.WindowsClient";
 
 /// The Linux and macOS game's window section. Written when the file has it,
 /// so the two keep the same resolution.
-const SDL_CLIENT: &str = "SDLDrv.SDLClient";
+pub const SDL_CLIENT: &str = "SDLDrv.SDLClient";
 
 /// A refresh rate under this is not written: `RefreshRate=0` stays, which
 /// makes the renderer take the desktop's current rate.
@@ -163,6 +163,18 @@ pub enum TuneError {
         source: io::Error,
     },
 
+    /// The file is not in the game's `System` folder. One key alone does
+    /// not make a settings file the game reads as the player expects, so
+    /// nothing is created: the player is sent to the per-file restore, which
+    /// writes PG's whole file.
+    #[error(
+        "{file} is missing. To add PG's, click Advanced options, Restore PG settings, {file}."
+    )]
+    MissingFile {
+        /// The file's name.
+        file: &'static str,
+    },
+
     /// The file's text does not decode ([`IniDoc::is_undecodable`]), so
     /// nothing in it can be read or kept. Its bytes are left as they are.
     #[error("{file} is damaged and can't be read")]
@@ -181,9 +193,10 @@ pub enum TuneError {
 ///
 /// # Errors
 ///
-/// [`TuneError::Io`] when the folder is a link or a file can't be read or
-/// written, [`TuneError::MissingSection`] and [`TuneError::Ini`] as
-/// [`edit_doc`].
+/// [`TuneError::MissingFile`] when a file an edit is for is not there (no
+/// file is created), [`TuneError::Io`] when the folder is a link or a file
+/// can't be read or written, [`TuneError::MissingSection`] and
+/// [`TuneError::Ini`] as [`edit_doc`].
 pub fn apply(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
     super::links::plain_folder(system).map_err(|source| TuneError::Io {
         action: "use folder",
@@ -199,10 +212,16 @@ pub fn apply(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
     let mut changed = Vec::with_capacity(files.len());
     for file in files {
         let path = system.join(file.name());
-        let mut doc = IniDoc::load(&path).map_err(|source| TuneError::Io {
-            action: "read",
-            path: path.clone(),
-            source,
+        let mut doc = IniDoc::load(&path).map_err(|source| {
+            if source.kind() == io::ErrorKind::NotFound {
+                TuneError::MissingFile { file: file.name() }
+            } else {
+                TuneError::Io {
+                    action: "read",
+                    path: path.clone(),
+                    source,
+                }
+            }
         })?;
         let before = doc.clone();
         edit_doc(&mut doc, edits.iter().filter(|e| e.file == file))?;
@@ -386,18 +405,33 @@ impl GameSettings {
             .is_some_and(|v| v.eq_ignore_ascii_case("Enable"))
     }
 
-    /// The game's own frame rate cap, from the client section the game
-    /// reads (`[SDLDrv.SDLClient]` when `ViewportManager` names it, else
-    /// `[WinDrv.WindowsClient]`), rounded to whole frames; `None` for no cap
-    /// (0, absent, or not a positive number).
+    /// The client section the game reads its window and input settings
+    /// from: `[SDLDrv.SDLClient]` when `ViewportManager` names it, else
+    /// `[WinDrv.WindowsClient]`.
     #[must_use]
-    pub fn frame_rate_limit(&self) -> Option<u32> {
-        let sdl = self
+    pub fn client_section(&self) -> &'static str {
+        if self
             .viewport_manager
             .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case(SDL_CLIENT));
-        let [windows, sdl_value] = &self.frame_rate_limits;
-        let value = if sdl { sdl_value } else { windows };
+            .is_some_and(|v| v.eq_ignore_ascii_case(SDL_CLIENT))
+        {
+            SDL_CLIENT
+        } else {
+            WINDOWS_CLIENT
+        }
+    }
+
+    /// The game's own frame rate cap, from the client section the game
+    /// reads ([`Self::client_section`]), rounded to whole frames; `None` for
+    /// no cap (0, absent, or not a positive number).
+    #[must_use]
+    pub fn frame_rate_limit(&self) -> Option<u32> {
+        let [windows, sdl] = &self.frame_rate_limits;
+        let value = if self.client_section() == SDL_CLIENT {
+            sdl
+        } else {
+            windows
+        };
         let limit = value.as_deref()?.parse::<f64>().ok()?.round();
         // `as` saturates: a cap above u32 is one no one reaches anyway.
         (limit.is_finite() && limit >= 1.0).then_some(limit as u32)
@@ -610,14 +644,69 @@ VkExclusiveFullscreen=True\r\n";
         assert_eq!(game_ini(&dir), without_sdl);
     }
 
+    /// A file the game lacks is never created from one key: the error sends
+    /// the player to the per-file restore, and no file appears.
     #[test]
-    fn a_missing_file_is_an_error() {
+    fn a_missing_file_is_refused_and_offers_the_restore() {
         let dir = tempfile::tempdir().unwrap();
         let err = apply(dir.path(), &[hrtf_edit(true)]).unwrap_err();
         assert!(
-            matches!(err, TuneError::Io { action: "read", .. }),
+            matches!(
+                err,
+                TuneError::MissingFile {
+                    file: "UnrealTournament.ini"
+                }
+            ),
             "{err:?}"
         );
+        assert_eq!(
+            err.to_string(),
+            "UnrealTournament.ini is missing. To add PG's, click Advanced options, Restore PG settings, UnrealTournament.ini."
+        );
+        assert!(!dir.path().join("UnrealTournament.ini").exists());
+    }
+
+    /// The settings check flags a setting of a file the game lacks when PG
+    /// knows the game's own value for it. "Use PG's value" writes it the way
+    /// the tab does (section added when missing); that write can't repair a
+    /// missing file, so its message names the restore for that file, and
+    /// the other files stay as they were.
+    #[test]
+    fn a_flag_on_a_missing_file_leads_to_the_restore() {
+        use super::super::check::{self, Checked, Client, Flag, PlayerFiles};
+        let dir = system_with(GAME);
+        let checked = Checked {
+            file: SettingsFile::InstaGibPlus,
+            section: "ClientSettings".into(),
+            key: "bUseOldMouseInput".into(),
+            value: "False".into(),
+            comment: vec!["Newer mouse handling.".into()],
+            game_default: Some("True".into()),
+        };
+        let files = PlayerFiles::load(dir.path()).unwrap();
+        let flags = check::check(std::slice::from_ref(&checked), &files, Client::Windows);
+        assert!(
+            flags.iter().any(|f| matches!(
+                f,
+                Flag::NotSet { file: "InstaGibPlus.ini", key, .. } if key == "bUseOldMouseInput"
+            )),
+            "{flags:?}"
+        );
+        let use_pg = Edit {
+            file: checked.file,
+            section: &checked.section,
+            when: When::AddSection,
+            key: &checked.key,
+            value: checked.value.clone(),
+        };
+        let err = apply(dir.path(), &[use_pg, hrtf_edit(false)]).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("Restore PG settings, InstaGibPlus.ini"),
+            "{text}"
+        );
+        assert!(!dir.path().join("InstaGibPlus.ini").exists());
+        assert_eq!(game_ini(&dir), GAME);
     }
 
     #[test]
