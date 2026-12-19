@@ -21,6 +21,7 @@ ut99 = [
     "ncp-manifest/ut99",
     "dep:hadris-iso",
     "dep:chrono",
+    "dep:md-5",
     "windows-sys/Win32_Graphics_Gdi",
 ]
 
@@ -55,6 +56,9 @@ sha2 = { workspace = true }
 # Directory tree of the UT99 GOTY CD image (`ut99::iso`). Only the parsing;
 # name checks, extent bounds and the file copy stay in our code.
 hadris-iso = { workspace = true, optional = true }
+# Looks an old install's renderer binary up in ACE's file list, which lists
+# builds by MD5 (`ut99::import::look`). Identification only.
+md-5 = { workspace = true, optional = true }
 
 # .lnk parsing is only used on Windows (desktop-shortcut detection);
 # other targets fall back to directory probing + the folder picker.

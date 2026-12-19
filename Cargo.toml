@@ -97,6 +97,12 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 webpki-roots = "1"
 sha2 = "0.10"
+# MD5 of an old UT99 install's renderer binary (host crate,
+# `ut99::import::look`): ACE's public file list names game builds by MD5 only,
+# and that is how the settings import tells which renderer build it is reading.
+# Identification, not security. Same RustCrypto family and `digest` version as
+# sha2 above, so it adds this one crate.
+md-5 = { version = "0.10", default-features = false }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "fs", "io-util"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 url = "2"
