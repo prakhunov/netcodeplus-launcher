@@ -96,6 +96,22 @@ pub(super) fn metadata_client(timeout: Duration) -> Result<ncp_net::Client, ncp_
     })
 }
 
+/// What the tab says when a metadata request (the manifest, a signature, an
+/// index) got no complete answer within its deadline. The client reports a
+/// body that stopped arriving as "error decoding response body", which says
+/// nothing to a player.
+pub(crate) const TIMED_OUT: &str =
+    "PG's files didn't answer in time. Click Check for updates to try again.";
+
+/// The tab's text for a failed metadata request: [`TIMED_OUT`] when it ran
+/// out of time, the client's own words otherwise.
+pub(super) fn metadata_error(e: ncp_net::NetError) -> String {
+    match &e {
+        ncp_net::NetError::Http(http) if http.is_timeout() => TIMED_OUT.into(),
+        _ => e.to_string(),
+    }
+}
+
 /// The UT99 trust root: both compiled-in keys.
 ///
 /// A key that does not parse is an error, not a panic, so a build without
@@ -159,13 +175,13 @@ async fn fetch_verify_from(
     let client = metadata_client(timeout).map_err(|e| e.to_string())?;
     let json = ncp_net::fetch_text(&client, manifest_url, ncp_net::DEFAULT_MAX_MANIFEST_BYTES)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(metadata_error)?;
     let minisig = ncp_net::fetch_text(&client, minisig_url, ncp_net::DEFAULT_MAX_MANIFEST_BYTES)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(metadata_error)?;
     let slh_dsa = ncp_net::fetch_text(&client, slh_dsa_url, ncp_net::DEFAULT_MAX_MANIFEST_BYTES)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(metadata_error)?;
     let signatures = ManifestSignatures { minisig, slh_dsa };
 
     // The current launcher version arms the min-launcher gate.
@@ -282,6 +298,12 @@ pub struct Ut99ManifestStatus {
     /// architecture, to a re-issued archive of the same release, or to a tag
     /// this launcher cannot read is a plain "switch", whatever caused it.
     pub newer: bool,
+    /// What Update brings of PG's maps and files for the installed game, as
+    /// the check found it; `None` with no game the launcher built installed,
+    /// or when they could not be checked ([`Self::files_error`]).
+    pub files: Option<content::Ut99Files>,
+    /// Why PG's files could not be checked, in plain words for the tab.
+    pub files_error: Option<String>,
 }
 
 /// Build the UI summary from a verified manifest and the UT99 state.
@@ -335,6 +357,8 @@ fn status(
         }),
         up_to_date,
         newer,
+        files: None,
+        files_error: None,
     }
 }
 
@@ -380,34 +404,45 @@ pub(crate) fn machine_64bit() -> bool {
     cfg!(target_pointer_width = "64")
 }
 
-/// Fetch and verify the signed UT99 manifest and summarise it for the UT99 tab.
+/// The tab's one check: fetch and verify the signed UT99 manifest, summarise
+/// it for the UT99 tab and, with a game installed, survey PG's maps and
+/// files against the index it names ([`content::check_files`]). Runs only
+/// when the tab is opened or refreshed and on Check for updates; never on a
+/// timer.
 ///
-/// Any verification failure or transport error is surfaced as a stringified
-/// error — the manifest is never partially trusted.
+/// Any verification failure or transport error of the manifest is surfaced
+/// as a stringified error — the manifest is never partially trusted. PG's
+/// files failing to be checked is reported in
+/// [`Ut99ManifestStatus::files_error`] instead: the game build's answer
+/// stands without it.
 ///
 /// The content part of the fresh-install sizes may fetch the content index,
-/// but only while nothing is installed (and the build has an archive here):
-/// with an install, only a size already known for that index is used (a
-/// content round verifies it soon after the launcher starts), so a refresh
-/// of an installed tab never waits on it.
+/// but only while nothing is installed (and the build has an archive here);
+/// with an install the index the files check verified is used.
 #[tauri::command]
 pub async fn ut99_manifest_status(app: AppHandle) -> Result<Ut99ManifestStatus, String> {
     let (manifest, state) = fetch_verify(&app).await?;
     let machine_64bit = machine_64bit();
     let selected =
         manifest.select_build(state.testing_channel, machine_64bit && !state.prefer_32bit);
+    let (files, files_error) = if state.installed_build.is_some() {
+        match content::check_files(&state::path(&app)?, manifest.content.as_ref()).await {
+            Ok(files) => (files, None),
+            Err(e) => (None, Some(e)),
+        }
+    } else {
+        (None, None)
+    };
     let may_fetch = selected.is_some() && state.installed_build.is_none();
     let content = content::fresh_install_bytes(manifest.content.as_ref(), may_fetch).await;
     let system_runtime = selected
         .filter(|sel| sel.arch == Arch::WindowsAmd64)
         .and_then(|_| install::system_runtime());
-    Ok(status(
-        &manifest,
-        &state,
-        machine_64bit,
-        system_runtime,
-        content,
-    ))
+    Ok(Ut99ManifestStatus {
+        files,
+        files_error,
+        ..status(&manifest, &state, machine_64bit, system_runtime, content)
+    })
 }
 
 #[cfg(test)]
@@ -956,6 +991,7 @@ mod tests {
         });
         let error = result.expect_err("a stalled manifest is an error");
         println!("after {took:?}: {error}");
+        assert_eq!(error, TIMED_OUT);
         assert!(took >= deadline, "gave up after {took:?}");
         // The first request stalled; the check ended there and wrote nothing.
         assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);

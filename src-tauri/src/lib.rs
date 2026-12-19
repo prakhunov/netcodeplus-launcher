@@ -267,14 +267,6 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::check::ut99_settings_use_pg_all,
             #[cfg(feature = "ut99")]
-            ut99::content::ut99_content_status,
-            #[cfg(feature = "ut99")]
-            ut99::content::ut99_content_sync,
-            #[cfg(feature = "ut99")]
-            ut99::content::ut99_content_start,
-            #[cfg(feature = "ut99")]
-            ut99::content::ut99_content_reset,
-            #[cfg(feature = "ut99")]
             ut99::aimtrainer::ut99_aimtrainer_status,
             #[cfg(feature = "ut99")]
             ut99::aimtrainer::ut99_aimtrainer_launch,

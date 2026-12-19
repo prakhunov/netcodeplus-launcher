@@ -3,10 +3,10 @@
 // "Aim trainer" under Play, shown only when the backend (src-tauri
 // ut99::aimtrainer) says every file of RT's aim trainer is in the game with
 // PG's bytes; the tab never guesses from the maps list. The trainer comes
-// with PG's maps, so the status is asked again whenever their line changes.
+// with PG's maps, so the status is asked again on every refresh of the tab
+// (after an Install or Update, too).
 
 import { invoke } from "./ut99-log";
-import { listen } from "@tauri-apps/api/event";
 
 // Mirrors src-tauri ut99::aimtrainer::Ut99AimTrainer.
 interface Ut99AimTrainer {
@@ -74,7 +74,7 @@ export async function refreshUt99AimTrainer(): Promise<void> {
 }
 
 // The installed tree changed: drop the old tree's answer at once (and any
-// still on its way). It is asked again once the new tree's maps line settles.
+// still on its way). It is asked again by the next refresh of the tab.
 export function resetUt99AimTrainer(): void {
   asked++;
   trainer.status = { ready: false, version: null, line: "", problem: false };
@@ -98,7 +98,7 @@ async function startTrainer(): Promise<void> {
   await refreshUt99AimTrainer();
 }
 
-// Wires the button and follows the maps line. Called once at launcher start.
+// Wires the button. Called once at launcher start.
 export function initUt99AimTrainer(): void {
   if (wired) return;
   wired = true;
@@ -106,9 +106,5 @@ export function initUt99AimTrainer(): void {
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ut99-aim]");
     if (!btn || btn.disabled) return;
     void startTrainer();
-  });
-  // Not during a download (its progress is reported often); once it settles.
-  void listen<{ busy: boolean }>("ut99-content", (e) => {
-    if (!e.payload.busy) void refreshUt99AimTrainer();
   });
 }

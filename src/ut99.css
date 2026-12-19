@@ -138,7 +138,7 @@
 }
 .ut99-health { font-size: 13px; gap: 12px 24px; }
 #ut99-panel [data-ut99="folder"] { order: 1; margin-left: auto; }
-#ut99-content:has(.game-progress), #ut99-check:has(.ut99-recommendations) { flex-basis: 100%; order: 2; }
+#ut99-check:has(.ut99-recommendations) { flex-basis: 100%; order: 2; }
 .ut99-recommendations { background: color-mix(in srgb, var(--orange) 6%, transparent); padding: 14px; border-radius: 6px; }
 .ut99-recommendations ul { list-style: none; padding: 0; margin: 10px 0; }
 .ut99-recommendations li { padding: 10px 0; border-top: 1px solid var(--hub-sep); }

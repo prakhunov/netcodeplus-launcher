@@ -21,7 +21,6 @@ import {
   resetUt99SettingsCheck,
   settingsCheckHtml,
 } from "./ut99-check";
-import { contentHtml, initUt99Content, resetUt99Content, syncUt99Content } from "./ut99-content";
 import { importHtml, initUt99Import, resetUt99Import, type Ut99LastImport } from "./ut99-import";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse, resetUt99Mouse } from "./ut99-sens";
 import { initUt99Scale } from "./ut99-scale";
@@ -43,7 +42,12 @@ interface Ut99Status {
   can_revert: boolean;
   kept_files: number;
   vc_runtime_missing: boolean;
+  // The Visual C++ runtime files next to the game (Wine) are not all there:
+  // Play refuses until Update puts them there. Read fresh.
+  runtime_files_missing: boolean;
   runtime_note: string | null;
+  // Set only by the Install or Update that could not bring all of PG's files.
+  files_note: string | null;
   recovered: string | null;
   settings: Ut99Settings | null;
   // The frame rate note at the top for the installed game: cap it in the
@@ -107,6 +111,10 @@ interface Ut99ManifestStatus {
   } | null;
   up_to_date: boolean;
   newer: boolean;
+  // What Update brings of PG's files for the installed game; null with none
+  // installed or when they could not be checked (files_error).
+  files: { files: number; bytes: number; note: string } | null;
+  files_error: string | null;
 }
 
 interface Ut99Progress {
@@ -135,6 +143,9 @@ const ut99 = {
   installing: false,
   // That install is a Reinstall.
   reinstalling: false,
+  // That install is an Update whose build is current: it only puts back
+  // what is missing (PG's files, the runtime files), with no steps to show.
+  repairing: false,
   // A settings reset started from this window is running.
   resetting: false,
   // The Visual C++ runtime install started from this window is running.
@@ -203,6 +214,8 @@ function phaseLabel(phase: string): string {
       return "Downloading the Visual C++ runtime";
     case "runtime_files":
       return "Downloading the Visual C++ runtime files";
+    case "content":
+      return "Downloading PG's maps and files";
     default:
       return "Working";
   }
@@ -210,13 +223,15 @@ function phaseLabel(phase: string): string {
 
 // The runtime runs before the build (on a Windows without it) and after the
 // switch (its files next to the game): before the point of no return it is
-// part of setting up the game, after it part of finishing.
+// part of setting up the game, after it part of finishing. PG's maps and
+// files are the last step.
 function progressSteps(p: Ut99Progress | null): string {
   const phase = p?.phase ?? "";
   const runtime = ["runtime", "runtime_files"].includes(phase);
-  const step = phase === "switch" || (runtime && p?.cancellable === false) ? 2
+  const step = phase === "content" ? 3
+    : phase === "switch" || (runtime && p?.cancellable === false) ? 2
     : runtime || ["copy_image", "unpack_patch", "decompress_maps", "preset"].includes(phase) ? 1 : 0;
-  return ["Download &amp; verify", "Set up game", "Finish"].map((label, i) =>
+  return ["Download &amp; verify", "Set up game", "Finish", "PG maps &amp; files"].map((label, i) =>
     `<span${step === i ? ' aria-current="step"' : ""}>${i + 1}. ${label}</span>`).join("");
 }
 
@@ -270,7 +285,6 @@ export async function initUt99(): Promise<void> {
   const nav = document.getElementById("nav-ut99");
   if (nav) nav.style.display = "";
   initUt99Help();
-  void initUt99Content();
   // The bar and label are re-created on every render, so the listener stays
   // attached and only touches them when they exist.
   await listen<Ut99Progress>("ut99-progress", (e) => {
@@ -298,6 +312,7 @@ export async function initUt99(): Promise<void> {
     const action = btn.dataset.ut99;
     if (action === "install") return void installUt99(false);
     if (action === "update") return void installUt99(true);
+    if (action === "check") return void refreshUt99();
     if (action === "cancel") return void cancelUt99();
     if (action === "pick") return void pickUt99Folder();
     if (action === "play") return void launchUt99();
@@ -357,11 +372,10 @@ function keepRecovered(s: Ut99Status): void {
   }
 }
 
-// The installed tree is another one now: what the maps line, the aim
-// trainer, the settings check and the mouse row said was about the old one.
+// The installed tree is another one now: what the aim trainer, the settings
+// check and the mouse row said was about the old one.
 function treeChanged(): void {
   resetUt99AimTrainer();
-  void resetUt99Content();
   resetUt99SettingsCheck();
   resetUt99Import();
   resetUt99Mouse();
@@ -418,8 +432,6 @@ async function refreshUt99(): Promise<void> {
   ut99.manifestError = error;
   ut99.manifestLoading = false;
   drawUt99();
-  // After the manifest check, which the round then reuses.
-  if (ut99.status?.installed) syncUt99Content();
 }
 
 // Build and architecture are separate from the download estimate.
@@ -450,7 +462,7 @@ function downloadHtml(): string {
       ${row("PG maps &amp; add-ons", content)}
       ${row(content === null ? "Before maps &amp; add-ons" : "Total", total)}
     </dl>
-    <div class="src">Cached files can reduce the download. Maps and add-ons download after setup.</div>
+    <div class="src">Cached files can reduce the download. PG's maps and add-ons are the last step of the install.</div>
   </section>`;
 }
 
@@ -460,6 +472,41 @@ function downloadHtml(): string {
 // whether the player's boxes or a change on our side caused it.
 function isSwitch(): boolean {
   return !ut99.manifest?.newer;
+}
+
+// The one answer of the check: the game build, PG's files and the runtime
+// files. "Up to date" only when all three are; otherwise what Update brings,
+// in plain words, with the Update button. Check for updates asks again.
+function updateHtml(s: Ut99Status): string {
+  const m = ut99.manifest;
+  const check = `<button type="button" class="link-btn" data-ut99="check">Check for updates</button>`;
+  if (ut99.manifestLoading && !m) return `<div class="ut99-update ut99-checking">Checking for updates…</div>`;
+  const parts: string[] = [];
+  const problems: string[] = [];
+  if (ut99.manifestError !== null) {
+    problems.push(`Couldn't check for updates: ${ut99.manifestError}`);
+  } else if (m && !m.selected) {
+    problems.push("No build fits this computer right now. Try the other options below.");
+  } else if (m?.selected && !m.up_to_date) {
+    const build = `OldUnreal ${m.selected.tag} (${size(m.selected.size_bytes)})`;
+    parts.push(isSwitch() ? `a switch to ${build}, ${archLabel(m.selected.arch)}` : build);
+  }
+  if (m?.files && m.files.files > 0) {
+    const files = `${m.files.files} PG file${m.files.files === 1 ? "" : "s"}`;
+    parts.push(m.files.bytes > 0 ? `${files}, ${size(m.files.bytes)}` : files);
+  }
+  if (m?.files_error) problems.push(m.files_error);
+  if (s.runtime_files_missing) parts.push("the Visual C++ runtime files");
+  const answer =
+    parts.length > 0
+      ? `<div class="warn">Update available: ${escape(parts.join("; "))}.
+      <button type="button" data-ut99="update">Update</button></div>`
+      : problems.length === 0 && m?.up_to_date
+      ? `<div class="ok">✓ Up to date</div>`
+      : "";
+  const lines = problems.map((p) => `<div class="warn">${escape(p)}</div>`).join("");
+  const note = m?.files?.note ? `<div class="src">${escape(m.files.note)}</div>` : "";
+  return `<div class="ut99-update">${answer}${lines}${note}${check}</div>`;
 }
 
 // Almost nobody needs these: there is one approved build. They stay folded
@@ -542,13 +589,12 @@ function drawUt99(): void {
     panel.innerHTML = `
       <div class="ut99-card">
         <h3>${ut99.reinstalling ? "Reinstalling UT99" : s.installed ? "Updating UT99" : "Installing UT99"}</h3>
-        <div id="ut99-steps">${progressSteps(ut99.progress)}</div>
+        ${ut99.repairing ? "" : `<div id="ut99-steps">${progressSteps(ut99.progress)}</div>`}
         <div class="game-progress"><div id="ut99-progress-bar" class="game-progress-bar" style="width:${progressPct(
           ut99.progress,
         )}%"></div></div>
         <div class="ut99-row"><span id="ut99-progress-label">${escape(progressText(ut99.progress))}</span>
           <span id="ut99-cancel">${cancelHtml()}</span></div>
-        <div class="src">PG maps and add-ons download automatically after setup.</div>
       </div>
       ${msg}
       ${optionsHtml(s, true)}`;
@@ -596,24 +642,7 @@ function drawUt99(): void {
     return;
   }
 
-  const m = ut99.manifest;
-  let update = "";
-  if (ut99.manifestError !== null) {
-    update = `<div class="warn">Couldn't check for updates: ${escape(ut99.manifestError)}</div>`;
-  } else if (ut99.manifestLoading && !m) {
-    update = `<div class="ut99-checking">Checking for updates…</div>`;
-  } else if (m && !m.selected) {
-    update = `<div class="warn">No build fits this computer right now. Try the other options below.</div>`;
-  } else if (m?.selected && !m.up_to_date) {
-    const build = `${selectedLine()} · ${size(m.selected.size_bytes)} patch`;
-    update = isSwitch()
-      ? `<div class="warn">Your install is on another build than the one selected: ${build}.
-      <button type="button" data-ut99="update">Switch</button></div>`
-      : `<div class="warn">Update available: ${build}.
-      <button type="button" data-ut99="update">Update</button></div>`;
-  } else if (m?.up_to_date) {
-    update = `<div class="ok">✓ Game up to date</div>`;
-  }
+  const update = updateHtml(s);
   const kept =
     s.kept_files > 0
       ? `<div class="src">${s.kept_files} file${s.kept_files === 1 ? "" : "s"} of yours clashed with the new build, so ${
@@ -623,24 +652,26 @@ function drawUt99(): void {
   const runtime = s.vc_runtime_missing
     ? `<div class="ut99-blocker">UT99 needs Microsoft Visual C++ 14.44 or newer.
       <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install runtime</button></div>`
+    : s.runtime_files_missing
+    ? `<div class="ut99-blocker">The Visual C++ runtime files are missing from the game folder. Click Update to put them back.</div>`
     : "";
+  const blocked = s.vc_runtime_missing || s.runtime_files_missing;
   panel.innerHTML = `
     ${frameNoteHtml(s)}
     ${oldIniNoteHtml(true)}
     <div class="ut99-card ut99-overview">
       <div class="ut99-row ut99-launch">
         <div>
-          <h3>${s.vc_runtime_missing ? "Setup required" : "Ready to play"}</h3>
+          <h3>${blocked ? "Setup required" : "Ready to play"}</h3>
           <div class="src">OldUnreal ${escape(s.installed.tag)} · ${archLabel(s.installed.arch)}</div>
         </div>
-        ${aimTrainerHtml(s.vc_runtime_missing)}
-        <button type="button" class="ut99-primary" data-ut99="play"${s.vc_runtime_missing ? " disabled" : ""}>Play UT99</button>
+        ${aimTrainerHtml(blocked)}
+        <button type="button" class="ut99-primary" data-ut99="play"${blocked ? " disabled" : ""}>Play UT99</button>
       </div>
       ${runtime}
       ${msg}
       <div class="ut99-row ut99-health">
         ${update}
-        ${contentHtml()}
         <button type="button" class="link-btn" data-ut99="folder">Open folder</button>
         ${settingsCheckHtml()}
       </div>
@@ -748,10 +779,13 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
     if (!ok) return;
   }
   // Worked out now: the manifest answer is cleared while the install runs.
+  // An Update whose build is current only puts back what is missing.
+  const repairing = isUpdate && !reinstall && !!ut99.manifest?.up_to_date;
   const done = reinstall ? "Reinstalled" : !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
   const what = reinstall ? "Reinstall" : !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
   ut99.installing = true;
   ut99.reinstalling = reinstall;
+  ut99.repairing = repairing;
   ut99.cancelRequested = false;
   ut99.progress = null;
   ut99.message = "";
@@ -761,23 +795,29 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
       ? await invoke<Ut99Status>("ut99_reinstall")
       : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
     keepRecovered(s);
-    treeChanged();
+    if (!repairing) treeChanged();
+    const notes = [s.runtime_note, s.files_note].filter((n): n is string => !!n);
     ut99.message = s.adopted
       ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
+      : repairing
+      ? notes.length > 0 ? "" : `<span class="ok">✓ Updated.</span>`
       : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
     if (!isUpdate && !reinstall && !s.adopted && s.installed) {
       ut99.message += ` Have settings in another UT99? <button type="button" class="link-btn" data-ut99-import="pick">Bring them over</button>`;
     }
-    if (s.runtime_note) ut99.message += ` <span class="warn">${escape(s.runtime_note)}</span>`;
+    for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
   } catch (err) {
     // Only the backend's own "cancelled" is a cancel; any other error is
     // shown as it is, also after a Cancel click.
-    ut99.message = String(err) === "cancelled"
-      ? `<span class="warn">${what} cancelled. The game you have wasn't changed. What was already downloaded stays in the install folder, so the next try picks up from there.</span>`
-      : `<span class="warn">${escape(String(err))}</span>`;
+    ut99.message = String(err) !== "cancelled"
+      ? `<span class="warn">${escape(String(err))}</span>`
+      : repairing
+      ? `<span class="warn">Update cancelled. What was already downloaded stays in the install folder, so the next Update picks up from there.</span>`
+      : `<span class="warn">${what} cancelled. The game you have wasn't changed. What was already downloaded stays in the install folder, so the next try picks up from there.</span>`;
   } finally {
     ut99.installing = false;
     ut99.reinstalling = false;
+    ut99.repairing = false;
     ut99.cancelRequested = false;
     ut99.progress = null;
   }

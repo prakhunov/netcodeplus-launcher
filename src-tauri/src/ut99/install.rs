@@ -252,10 +252,17 @@ pub struct Ut99Status {
     /// [`ut99_install_vc_runtime`] has run. Always `false` off Windows, and
     /// under Wine, where the runtime's files go next to the game instead.
     pub vc_runtime_missing: bool,
-    /// One sentence when the install just done could not put the Visual C++
-    /// runtime's files next to the game (only ever set by the call that
-    /// tried); the game tries again before it starts.
+    /// The installed build is the 64-bit one, its Visual C++ runtime files
+    /// belong next to the game (Wine) and are not all there: Play refuses
+    /// until Update puts them there. Read from disk for every status.
+    pub runtime_files_missing: bool,
+    /// One sentence when the install or Update just done could not put the
+    /// Visual C++ runtime's files next to the game (only ever set by the
+    /// call that tried).
     pub runtime_note: Option<String>,
+    /// One sentence when the install or Update just done could not bring
+    /// all of PG's maps and files (only ever set by the call that tried).
+    pub files_note: Option<String>,
     /// One sentence when this call finished or undid a switch that was
     /// interrupted.
     pub recovered: Option<String>,
@@ -880,7 +887,9 @@ fn build_status(
         can_revert,
         kept_files,
         vc_runtime_missing: state.installed_build.is_some() && vc_runtime == Remedy::Installer,
+        runtime_files_missing: state.installed_build.is_some() && vc_runtime == Remedy::GameFiles,
         runtime_note: None,
+        files_note: None,
         recovered,
         settings: None,
         frame_cap_note: None,
@@ -1444,6 +1453,9 @@ pub fn ut99_cancel() -> bool {
         return false;
     }
     CANCEL.store(true, Ordering::Relaxed);
+    // An Update that only repairs is cancellable while it fetches PG's
+    // files: their download stops at once too.
+    super::content::stop_step();
     true
 }
 
@@ -1668,6 +1680,16 @@ async fn install(
     let installing = Installing::start();
     let state_file = state::path(&app)?;
     let (manifest, state) = fetch_verify(&app).await?;
+    if !reinstall && repair_only(&state, &manifest) {
+        let (runtime_note, files_note) = repair(&app, &state_file, &manifest).await?;
+        // Released first: the status reports a running install as "busy".
+        drop(installing);
+        drop(slot);
+        let mut status = current_status(&state_file, None)?;
+        status.runtime_note = runtime_note;
+        status.files_note = files_note;
+        return Ok(status);
+    }
     // The image never changes: one with another digest is not even
     // downloaded, so nothing of it is ever extracted.
     if !image_approved(&manifest.base_game.sha256) {
@@ -1935,12 +1957,121 @@ async fn install(
             }
         }
     }
+    // PG's maps and files, the last step of the bar. When they can't all be
+    // had, the game just installed stands and the tab says what to click.
+    let files_note = files_step(&app, &state_file, &root, manifest.content.as_ref())
+        .await
+        .unwrap_or_else(Some);
     // Released first: the status reports a running install as "busy".
     drop(installing);
     drop(slot);
     let mut status = current_status(&state_file, None)?;
     status.runtime_note = runtime_note;
+    status.files_note = files_note;
     Ok(status)
+}
+
+/// Bring PG's maps and files into the game at `root`
+/// ([`super::content::update_files`]), on the tab's progress bar, for an
+/// install or Update that holds the install slot. `Ok` with the sentence for
+/// the tab when they are not all in (the game stands either way); `Err` only
+/// for the player's cancel.
+async fn files_step(
+    app: &AppHandle,
+    state_file: &Path,
+    root: &Path,
+    entry: Option<&Artifact>,
+) -> Result<Option<String>, String> {
+    emit(app, "content", 0, 0);
+    let app_p = app.clone();
+    let done = super::content::update_files(
+        state_file,
+        root,
+        entry,
+        move |p: &ncp_host::ut99::content::Progress| {
+            emit(&app_p, "content", p.bytes_done, p.bytes_total);
+        },
+        || CANCEL.load(Ordering::Relaxed),
+    )
+    .await;
+    match done {
+        Ok(totals) => Ok(super::content::after_update(&totals)),
+        Err(e) if e == "cancelled" => Err(e),
+        Err(e) => {
+            tracing::warn!(error = %e, "PG files not all in the game");
+            Ok(Some(e))
+        }
+    }
+}
+
+/// What an Update that only repairs says while the game runs.
+const REPAIR_WHILE_OPEN: &str =
+    "Close Unreal Tournament first — Update puts files into the game folder.";
+
+/// What an Update says when the install changed between the check and the
+/// click (an interrupted switch was finished meanwhile).
+const CHANGED_SINCE_CHECK: &str = "Your install changed. Click Check for updates.";
+
+/// Whether an Update only repairs: the recorded install is one the launcher
+/// built (or one it is switching) and its build is the one the manifest
+/// selects for this player. Then no tree is built or switched.
+fn repair_only(state: &Ut99State, manifest: &Ut99Manifest) -> bool {
+    let allow_64bit = machine_64bit() && !state.prefer_32bit;
+    let current = manifest
+        .select_build(state.testing_channel, allow_64bit)
+        .zip(state.installed_build.as_ref())
+        .is_some_and(|(sel, build)| sel.artifact.sha256 == build.sha256);
+    current
+        && state.install_path.as_deref().is_some_and(|root| {
+            matches!(
+                owner::check(root),
+                Ok(Owned::Installed(_) | Owned::Switching)
+            )
+        })
+}
+
+/// An Update whose game build already is the selected one ([`repair_only`]):
+/// put back what is missing next to the build, the Visual C++ runtime files
+/// where they belong next to the game and PG's maps and files, under the
+/// install slot the caller holds, without building or switching any tree.
+/// Returns the runtime and files sentences for the tab; `Err` when the
+/// Update could not start, or for the player's cancel.
+async fn repair(
+    app: &AppHandle,
+    state_file: &Path,
+    manifest: &Ut99Manifest,
+) -> Result<(Option<String>, Option<String>), String> {
+    let (root, record) = installed_root(state_file)?;
+    // Finishing an interrupted switch may have put another build in place.
+    let state = state::read(state_file)?;
+    if !repair_only(&state, manifest) {
+        return Err(CHANGED_SINCE_CHECK.into());
+    }
+    if game_running_in(&root) {
+        return Err(REPAIR_WHILE_OPEN.into());
+    }
+    tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 update: the build is current, only what is missing is put back");
+    let game = game_dir(&root);
+    let runtime_note = match runtime_remedy(&game, record.arch, system_runtime()) {
+        Remedy::GameFiles => {
+            let downloads = root.join(DOWNLOADS);
+            std::fs::create_dir_all(&downloads)
+                .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+            let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+            match place_runtime_files(app, manifest, &downloads, &client, &game).await {
+                Ok(()) => None,
+                Err(e) if e == "cancelled" => return Err(e),
+                Err(e) => {
+                    tracing::warn!(error = %e, "VC runtime files not placed");
+                    Some(e)
+                }
+            }
+        }
+        // The installer has a button of its own: Windows asks for permission.
+        Remedy::Nothing | Remedy::Installer => None,
+    };
+    let files_note = files_step(app, state_file, &root, manifest.content.as_ref()).await?;
+    Ok((runtime_note, files_note))
 }
 
 /// Clear the way for a new build at `game.new` in `root` and note that the
@@ -2538,7 +2669,7 @@ pub(super) async fn start_game(
     // A failure here only costs the demo, so it is ignored: it must not stop
     // the game.
     std::fs::create_dir_all(game.join("Demos")).ok();
-    super::content::place_before_play(app, &root, &slot);
+    super::content::place_before_play(&root, &slot);
     // A damaged settings file stops the start: its forced settings can't be
     // kept.
     super::check::enforce_installed(&game, "before Play", || game_running_in(&root))?;

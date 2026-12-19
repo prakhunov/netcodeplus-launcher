@@ -536,7 +536,7 @@ pub(super) async fn index_for_build(
             Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
                 Err(IndexError::TooLarge { max: limit }.to_string())
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(super::metadata_error(e)),
         }
     })
     .await

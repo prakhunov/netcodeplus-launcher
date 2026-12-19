@@ -33,7 +33,7 @@
 //! - [`help`]: checking the downloaded help for the tab against the signed
 //!   manifest.
 //! - [`content`]: PG's maps and server packages, named by the signed content
-//!   index, downloaded in the background and placed into the game's normal
+//!   index, downloaded into the launcher's cache and placed into the game's normal
 //!   folders while it is closed.
 //! - [`mouse`]: the mouse values of `User.ini` that decide how far the view
 //!   turns, and the edit that sets the sensitivity.
