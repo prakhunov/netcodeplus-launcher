@@ -418,7 +418,7 @@ impl PlayerFiles {
 }
 
 /// One thing the settings check found.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Flag {
     /// The player's file has the setting with another value than PG's.

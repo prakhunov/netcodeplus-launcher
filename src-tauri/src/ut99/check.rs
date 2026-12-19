@@ -11,7 +11,8 @@
 //!   slot held, game closed. Everything a write depends on (which tree and
 //!   build are installed, their index, the ini files) is read under the
 //!   slot; when the tree, build or index is not the one the tab's flags came
-//!   from ([`Ut99SettingsCheck::basis`]), nothing is written.
+//!   from, or the flags are not the ones it showed
+//!   ([`Ut99SettingsCheck::basis`]), nothing is written.
 //! - The required settings ([`ncp_host::ut99::force`]): kept by the launcher
 //!   itself, with the game closed, right before Play starts the game
 //!   ([`enforce_installed`], called by Play) and whenever the tab checks the
@@ -49,10 +50,11 @@ pub struct Ut99SettingsCheck {
     /// What the launcher set since the tab last asked, to keep the settings
     /// PG's servers require; `None` when it set nothing.
     pub enforced: Option<Ut99Enforced>,
-    /// What the flags were worked out for: the installed tree, its build
-    /// and the index. The tab sends it back with "Use PG's value", which
-    /// writes nothing when it no longer matches. `None` when nothing was
-    /// checked.
+    /// What the flags were worked out for and what they are: the installed
+    /// tree, its build and the index ([`basis`]), and every flag as shown
+    /// ([`shown_basis`]). The tab sends it back with "Use PG's value",
+    /// which writes nothing when it no longer matches. `None` when nothing
+    /// was checked.
     pub basis: Option<String>,
     /// A short note for the player about a "Use PG's value" that wrote
     /// nothing.
@@ -82,6 +84,10 @@ impl Ut99SettingsCheck {
 
 /// The note when the install changed between the flags and "Use PG's value".
 const INSTALL_CHANGED: &str = "Your install changed. Check again.";
+
+/// The note when the settings differ from the list the tab showed (the
+/// game saved its settings, a renderer was picked, a file was edited).
+const SETTINGS_CHANGED: &str = "Your settings changed since the check. Check again.";
 
 /// The last index read this session: its digest, its build tag and what the
 /// launcher reads from it.
@@ -266,9 +272,17 @@ fn file_id(_meta: &std::fs::Metadata) -> u64 {
     0
 }
 
-/// The check of the game in `root` against `index`, files read now; `basis`
-/// is what it is about.
-fn check_now(root: &Path, index: &Index, basis: String) -> Result<Ut99SettingsCheck, String> {
+/// The basis of a check about `about` ([`basis`]) that found `flags`: a
+/// "Use PG's value" is bound to exactly the list the tab showed.
+fn shown_basis(about: &str, flags: &[Flag]) -> String {
+    let mut hasher = DefaultHasher::new();
+    flags.hash(&mut hasher);
+    format!("{about}-{:016x}", hasher.finish())
+}
+
+/// The check of the game in `root` against `index`, files read now; `about`
+/// is what it is about ([`basis`]).
+fn check_now(root: &Path, index: &Index, about: String) -> Result<Ut99SettingsCheck, String> {
     let files = PlayerFiles::load(&game_dir(root).join("System"))
         .map_err(|e| format!("couldn't read your settings files ({e})"))?;
     // A damaged file reads as empty: it would look like it matches.
@@ -292,6 +306,7 @@ fn check_now(root: &Path, index: &Index, basis: String) -> Result<Ut99SettingsCh
         flags = flags.len(),
         "settings check"
     );
+    let basis = shown_basis(&about, &flags);
     Ok(Ut99SettingsCheck {
         flags,
         unavailable: None,
@@ -433,25 +448,26 @@ fn fixable(flags: &[Flag]) -> Vec<UsePg<'_>> {
 
 /// Which settings "Use PG's value" sets.
 enum Pick<'a> {
-    /// The one setting the index names in this file, section and key.
+    /// The one listed setting in this file, section and key.
     One {
         file: &'a str,
         section: &'a str,
         key: &'a str,
     },
-    /// Every setting the check lists now.
+    /// Every setting the check listed.
     All,
 }
 
 /// "Use PG's value" for `pick`, all of it under the install slot the caller
 /// holds: finish an interrupted switch, read which tree and build are
 /// installed, take the index this session read for that build (`index_for`),
-/// and compare with `asked`, the basis of the flags the tab showed. When the
-/// tree, the build or the index is another one now, nothing is written: the
-/// answer is a fresh check with [`INSTALL_CHANGED`]. Otherwise the ini files
-/// are read now, the settings worked out from them, written with the game
-/// closed (a key the file lacks is added to its section, a section it lacks
-/// too) and each write logged; the answer is the check after it.
+/// check the ini files again and compare with `asked`, the basis of the
+/// flags the tab showed. When the tree, the build, the index or any flag is
+/// not what the tab showed, nothing is written: the answer is the fresh
+/// check with [`INSTALL_CHANGED`] or [`SETTINGS_CHANGED`]. Otherwise the
+/// listed settings are written with the game closed (a key the file lacks
+/// is added to its section, a section it lacks too) and each write logged;
+/// the answer is the check after it.
 fn use_pg_held(
     state_file: &Path,
     asked: &str,
@@ -465,38 +481,41 @@ fn use_pg_held(
         .ok_or(NOT_INSTALLED)?
         .tag;
     let (digest, index) = index_for(&tag).ok_or("Check your settings again first.")?;
-    let now = basis(&root, &tag, &digest);
-    let check = check_now(&root, &index, now.clone())?;
+    let about = basis(&root, &tag, &digest);
+    let check = check_now(&root, &index, about.clone())?;
     // A damaged file: nothing is written, the check says why.
     if check.unavailable.is_some() {
         return Ok(check);
     }
-    if now != asked {
-        tracing::info!("settings check: install changed since the flags; nothing written");
+    let asked_about = asked.split_once('-').map_or(asked, |(a, _)| a);
+    let changed = if asked_about != about {
+        Some(INSTALL_CHANGED)
+    } else if check.basis.as_deref() != Some(asked) {
+        Some(SETTINGS_CHANGED)
+    } else {
+        None
+    };
+    if let Some(note) = changed {
+        tracing::info!(
+            note,
+            "settings check: not what the tab showed; nothing written"
+        );
         return Ok(Ut99SettingsCheck {
-            note: Some(INSTALL_CHANGED.to_string()),
+            note: Some(note.to_string()),
             ..check
         });
     }
-    let settings: Vec<UsePg<'_>> = match pick {
-        Pick::All => fixable(&check.flags),
-        Pick::One { file, section, key } => {
-            let checked = index
-                .checked
-                .iter()
-                .find(|c| {
-                    c.file.name() == *file
-                        && c.section.eq_ignore_ascii_case(section)
-                        && c.key.eq_ignore_ascii_case(key)
-                })
-                .ok_or("That setting isn't one PG checks.")?;
-            vec![UsePg {
-                file: checked.file,
-                section: &checked.section,
-                key: &checked.key,
-                value: &checked.value,
-            }]
-        }
+    let listed = fixable(&check.flags);
+    let settings: Vec<&UsePg<'_>> = match pick {
+        Pick::All => listed.iter().collect(),
+        Pick::One { file, section, key } => vec![listed
+            .iter()
+            .find(|s| {
+                s.file.name() == *file
+                    && s.section.eq_ignore_ascii_case(section)
+                    && s.key.eq_ignore_ascii_case(key)
+            })
+            .ok_or("That setting isn't on the list. Check again.")?],
     };
     if settings.is_empty() {
         return Ok(check);
@@ -529,7 +548,7 @@ fn use_pg_held(
             "settings check: PG's value set"
         );
     }
-    check_now(&root, &index, now)
+    check_now(&root, &index, about)
 }
 
 /// The index this session read for the build `tag`, with its digest.
@@ -839,6 +858,65 @@ mod tests {
                 .unwrap()
                 .ends_with("[Engine.Player]\r\nConfiguredInternetSpeed=100000\r\n")
         );
+    }
+
+    /// The list changed between the check and the click (the game saved its
+    /// settings, say): neither "all" nor one setting writes anything, and
+    /// the answer is the new list to confirm.
+    #[test]
+    fn a_list_that_changed_since_the_check_gets_no_write() {
+        let one_flag = USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True");
+        let (_dir, state_file, root) = installed_game(GAME, &one_flag, None);
+        let index = two_flags();
+        let seen = shown(&root, &index);
+        assert_eq!(seen.flags.len(), 1);
+        let asked = seen.basis.unwrap();
+        fs::write(game_dir(&root).join("System/User.ini"), USER).unwrap();
+        let still_listed = Pick::One {
+            file: "User.ini",
+            section: "Engine.PlayerPawn",
+            key: "bMaxMouseSmoothing",
+        };
+        for pick in [Pick::All, still_listed] {
+            let answer =
+                use_pg_held(&state_file, &asked, &pick, session(&index), || false).unwrap();
+            assert_eq!(answer.note.as_deref(), Some(SETTINGS_CHANGED));
+            assert_eq!(answer.flags.len(), 2);
+            assert_eq!(user_ini(&root), USER);
+        }
+        // A value that changed, with the same settings listed, is refused too.
+        let asked = shown(&root, &index).basis.unwrap();
+        fs::write(
+            game_dir(&root).join("System/User.ini"),
+            USER.replace("bMaxMouseSmoothing=True", "bMaxMouseSmoothing=2"),
+        )
+        .unwrap();
+        let answer =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap();
+        assert_eq!(answer.note.as_deref(), Some(SETTINGS_CHANGED));
+        // The list as shown now is written whole.
+        let asked = answer.basis.unwrap();
+        let after =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap();
+        assert_eq!((after.flags.len(), after.note), (0, None));
+    }
+
+    /// One setting is written only while the list the tab showed has it.
+    #[test]
+    fn a_setting_that_is_not_listed_gets_no_write() {
+        let one_flag = USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True");
+        let (_dir, state_file, root) = installed_game(GAME, &one_flag, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        let not_listed = Pick::One {
+            file: "User.ini",
+            section: "Engine.PlayerPawn",
+            key: "bNoMouseSmoothing",
+        };
+        let err =
+            use_pg_held(&state_file, &asked, &not_listed, session(&index), || false).unwrap_err();
+        assert_eq!(err, "That setting isn't on the list. Check again.");
+        assert_eq!(user_ini(&root), one_flag);
     }
 
     #[test]
