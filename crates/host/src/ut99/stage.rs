@@ -441,6 +441,13 @@ fn ensure_empty(dest: &Path) -> Result<(), StageError> {
 /// Unpack every entry of the patch archive `patch` over `tree`, read through
 /// the handle its digest is checked on. Every name and compression method is
 /// checked before anything is written.
+///
+/// What it writes is bounded by the archive's own listing: the archive is
+/// the signed one (digest checked on the handle read), every entry lands
+/// inside the tree ([`is_safe_entry`], [`joined_is_within`]), and the `zip`
+/// reader fails an entry as soon as it unpacks past the uncompressed size
+/// the archive lists for it, so the sum of those sizes (`total`) is the most
+/// that can be written.
 fn unpack_patch(
     tree: &mut Tree,
     patch: &PatchArchive<'_>,
@@ -1663,6 +1670,53 @@ mod tests {
         );
         assert!(!fx.tmp.path().join("escaped.txt").exists());
         assert!(!fx.dest.join("System/UCC.exe").exists());
+        assert!(!fx.dest.join(RECORD_FILE).exists());
+    }
+
+    /// An entry whose compressed data unpacks to more than the archive lists
+    /// for it stops at the listed size: unpacking writes at most what the
+    /// listing adds up to.
+    #[test]
+    fn a_patch_entry_unpacking_past_its_listed_size_is_refused() {
+        const LISTED: u32 = 1000;
+        let big = vec![0u8; 1 << 20];
+        let mut entries: Vec<(&str, &[u8])> = vec![("Big.dat", &big)];
+        entries.extend(sample_patch());
+        let fx = Fixture::new(&entries);
+        // Rewrite the entry's uncompressed size in its local header (offset
+        // 22) and its central directory record (offset 24).
+        let mut zip = fs::read(&fx.patch).unwrap();
+        let at = |zip: &[u8], signature: &[u8; 4], name_at: usize| {
+            zip.windows(4)
+                .enumerate()
+                .find(|&(i, w)| {
+                    w == signature
+                        && zip
+                            .get(i + name_at..)
+                            .is_some_and(|rest| rest.starts_with(b"Big.dat"))
+                })
+                .unwrap()
+                .0
+        };
+        let local = at(&zip, b"PK\x03\x04", 30);
+        zip[local + 22..local + 26].copy_from_slice(&LISTED.to_le_bytes());
+        let central = at(&zip, b"PK\x01\x02", 46);
+        zip[central + 24..central + 28].copy_from_slice(&LISTED.to_le_bytes());
+        fs::write(&fx.patch, &zip).unwrap();
+
+        let err = fx.stage(&mut fake_ucc).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                StageError::Io {
+                    action: "unpack patch file",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        let written = fs::metadata(fx.dest.join("Big.dat")).unwrap().len();
+        assert!(written <= u64::from(LISTED), "{written}");
         assert!(!fx.dest.join(RECORD_FILE).exists());
     }
 
