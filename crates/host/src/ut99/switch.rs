@@ -80,6 +80,19 @@ const RETIRED: &str = "game.retired";
 /// File name of the journal in the install root.
 const JOURNAL_FILE: &str = "switch-journal.json";
 
+/// File the launcher writes into the install root before it starts building
+/// a tree at `game.new` ([`begin_staging`]), and removes once that tree has
+/// a record or is gone.
+const STAGING_MARK: &str = "game.new.made-by-the-launcher";
+
+/// File the launcher writes into the install root before it moves a tree to
+/// `game.retired`, and removes once that tree is deleted or moved back.
+const RETIRING_MARK: &str = "game.retired.made-by-the-launcher";
+
+/// What the marks say to a player who opens one.
+const MARK_TEXT: &[u8] =
+    b"The launcher made the folder this file is named after, and deletes it when it is done with it.\r\n";
+
 /// The tree the game runs from: `<root>/game`.
 #[must_use]
 pub fn game_dir(root: &Path) -> PathBuf {
@@ -115,10 +128,81 @@ pub fn kept_dir(root: &Path) -> PathBuf {
 /// here before it is deleted, so one that is only partly deleted never sits
 /// where the launcher moves a tree into place or goes back to. One found here
 /// is deleted by the next [`switch`], [`revert`], [`discard_old`] or
-/// [`discard_staged`], once its demos and screenshots are out of it.
+/// [`discard_staged`], once its demos and screenshots are out of it, and only
+/// when [`retiring_mark`] says the launcher put it there.
 #[must_use]
 pub fn retired_dir(root: &Path) -> PathBuf {
     root.join(RETIRED)
+}
+
+/// The proof that `game.new` is a tree the launcher started building:
+/// `<root>/game.new.made-by-the-launcher`, written before the build creates
+/// the folder, so a build that stops part-way still has it. A tree with a
+/// valid [`BuildRecord`] needs none.
+#[must_use]
+pub fn staging_mark(root: &Path) -> PathBuf {
+    root.join(STAGING_MARK)
+}
+
+/// The proof that `game.retired` is a tree the launcher moved there to delete
+/// it: `<root>/game.retired.made-by-the-launcher`, written before the move
+/// and removed only once the tree is deleted, so it outlives a deletion that
+/// stops part-way.
+#[must_use]
+pub fn retiring_mark(root: &Path) -> PathBuf {
+    root.join(RETIRING_MARK)
+}
+
+/// Note that the launcher is about to build a tree at [`staging_dir`]
+/// ([`staging_mark`]): call it right before the build creates the folder.
+/// The note is on disk before this returns.
+///
+/// # Errors
+///
+/// Any I/O error writing it, annotated with its path.
+pub fn begin_staging(root: &Path) -> io::Result<()> {
+    write_mark(&staging_mark(root))
+}
+
+/// Write the mark file at `path`, flushed with its folder.
+fn write_mark(path: &Path) -> io::Result<()> {
+    let mut file = fs::File::create(path).map_err(|e| annotate(e, "write mark", path))?;
+    file.write_all(MARK_TEXT)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| annotate(e, "write mark", path))?;
+    path.parent().map_or(Ok(()), sync_dir)
+}
+
+/// Remove the mark file at `path`; a missing one is fine. A failure leaves a
+/// mark without its folder, which the next operation removes, so it is
+/// logged.
+fn remove_mark(path: &Path) {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            tracing::warn!("{}", annotate(e, "remove mark", path));
+        }
+        _ => {}
+    }
+}
+
+/// Whether the mark file at `path` is there (a file, not a link).
+fn has_mark(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+/// Refuse to delete the tree at `tree` (`game.new` under `root`) unless the
+/// launcher built it: a valid [`BuildRecord`], or [`staging_mark`] for a
+/// build that has none yet.
+fn staged_by_launcher(root: &Path, tree: &Path) -> Result<(), SwitchError> {
+    if BuildRecord::load(tree).is_ok() || has_mark(&staging_mark(root)) {
+        Ok(())
+    } else {
+        Err(SwitchError::Refused {
+            path: tree.to_path_buf(),
+            reason: "the launcher didn't build it, so it was left as it is; move or rename it, then try again"
+                .to_string(),
+        })
+    }
 }
 
 /// Where a [`switch`] or [`revert`] keeps its plan while it runs:
@@ -447,16 +531,20 @@ where
 /// by [`revert`]) before a new one is built in its place. A missing
 /// `game.new` is not an error.
 ///
-/// Its demos and screenshots are moved first: into the game in use when that
-/// is one the launcher installed, else into [`kept_dir`]. The tree is then
-/// renamed to [`retired_dir`] and deleted there, so one only partly deleted is
-/// never taken for a staged build.
+/// Only a tree the launcher built is touched: one with a valid record, or
+/// one [`staging_mark`] says it started. Its demos and screenshots are moved
+/// first: into the game in use when that is one the launcher installed, else
+/// into [`kept_dir`]. The tree is then renamed to [`retired_dir`] and deleted
+/// there, so one only partly deleted is never taken for a staged build. A
+/// tree left at [`retired_dir`] by an earlier deletion goes first, and only
+/// when [`retiring_mark`] says the launcher put it there.
 ///
 /// # Errors
 ///
 /// [`SwitchError::Interrupted`] while a journal is pending, and
-/// [`SwitchError::Refused`] when the install root is not a full path or
-/// `game.new` is a link or a file, before anything is touched;
+/// [`SwitchError::Refused`] when the install root is not a full path,
+/// `game.new` is a link or a file, or `game.new` or `game.retired` is not one
+/// the launcher made (naming that folder), before anything is touched;
 /// [`SwitchError::Salvage`] when a demo or screenshot can't be moved, in
 /// which case the tree is not deleted; [`SwitchError::Discard`] for any other
 /// I/O error.
@@ -468,10 +556,14 @@ pub fn discard_staged(root: &Path) -> Result<(), SwitchError> {
     let staging = staging_dir(root);
     let mut rename = rename_with_retry;
     if !exists(&staging).map_err(SwitchError::Discard)? {
+        remove_mark(&staging_mark(root));
         return clear_retired(root, live, &mut rename);
     }
     plain_dir(&staging)?;
-    retire(root, &staging, live, &mut rename)
+    staged_by_launcher(root, &staging)?;
+    retire(root, &staging, live, &mut rename)?;
+    remove_mark(&staging_mark(root));
+    Ok(())
 }
 
 /// What [`recover`] did.
@@ -682,6 +774,11 @@ where
         path: incoming.to_path_buf(),
         source,
     })?;
+    // A tree moving into place has its record, which is all the proof of it
+    // needed from here on.
+    if operation == Operation::Switch {
+        remove_mark(&staging_mark(root));
+    }
     match fs::symlink_metadata(game) {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -717,6 +814,11 @@ where
     let leftover = exists(outgoing).map_err(SwitchError::NotStarted)?;
     if leftover {
         plain_dir(outgoing)?;
+        // Going back retires a build staged since: only one the launcher
+        // built.
+        if operation == Operation::Revert {
+            staged_by_launcher(root, outgoing)?;
+        }
         salvage(root, outgoing, Some(game), &mut rename)?;
     }
     // A clean tree gets only the player's demos and screenshots, on its way
@@ -745,6 +847,9 @@ where
     match move_trees(root, &trees, leftover, &plan.moves, &mut done, &mut rename) {
         Ok(()) => {
             finish(root, game, &mut rename);
+            // Any build staged before is gone or in use, or is the tree just
+            // moved aside, which has its record.
+            remove_mark(&staging_mark(root));
             let kept_root = kept_dir(root);
             let kept: Vec<KeptFile> = plan
                 .moves
@@ -766,6 +871,9 @@ where
         }
         Err(error) => {
             let error = roll_back(error, &trees, done, &mut rename);
+            if !trees.retired.exists() {
+                remove_mark(&retiring_mark(root));
+            }
             // Undone, the journal has nothing left to say; not undone, it lets
             // `recover` finish the job.
             if matches!(
@@ -795,6 +903,7 @@ where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
     if leftover {
+        write_mark(&retiring_mark(root))?;
         rename(&trees.outgoing, &trees.retired)
             .map_err(|e| annotate(e, "move the previous build away", &trees.outgoing))?;
         done.retired = true;
@@ -1343,6 +1452,10 @@ where
             tracing::warn!("{e}");
         }
     }
+    // A tree undone back into place is no longer waiting to be deleted.
+    if !trees.retired.exists() {
+        remove_mark(&retiring_mark(root));
+    }
     Ok(if forward {
         Recovery::Finished(operation)
     } else {
@@ -1456,24 +1569,40 @@ where
 {
     clear_retired(root, live, rename)?;
     salvage(root, tree, live, rename)?;
-    rename(tree, &retired_dir(root))
-        .map_err(|e| SwitchError::Discard(annotate(e, "move it away to delete it", tree)))?;
+    write_mark(&retiring_mark(root)).map_err(SwitchError::Discard)?;
+    rename(tree, &retired_dir(root)).map_err(|e| {
+        remove_mark(&retiring_mark(root));
+        SwitchError::Discard(annotate(e, "move it away to delete it", tree))
+    })?;
     clear_retired(root, live, rename)
 }
 
 /// Delete the tree at [`retired_dir`], if one is there, once its demos and
-/// screenshots are out of it (see [`salvage`]).
+/// screenshots are out of it (see [`salvage`]). Only a tree [`retiring_mark`]
+/// says the launcher moved there is touched; any other is refused, left as
+/// it is. With no tree there, a mark left behind is removed.
 fn clear_retired<F>(root: &Path, live: Option<&Path>, rename: &mut F) -> Result<(), SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
     let retired = retired_dir(root);
+    let mark = retiring_mark(root);
     if !exists(&retired).map_err(SwitchError::Discard)? {
+        remove_mark(&mark);
         return Ok(());
     }
     plain_dir(&retired)?;
+    if !has_mark(&mark) {
+        return Err(SwitchError::Refused {
+            path: retired,
+            reason: "the launcher didn't put it there, so it was left as it is; move or rename it, then try again"
+                .to_string(),
+        });
+    }
     salvage(root, &retired, live, rename)?;
-    remove_tree(&retired).map_err(SwitchError::Discard)
+    remove_tree(&retired).map_err(SwitchError::Discard)?;
+    remove_mark(&mark);
+    Ok(())
 }
 
 /// Refuse `path` unless it is a folder itself: not a file, and not a link to
@@ -3366,6 +3495,8 @@ mod tests {
     fn deleting_an_unfinished_build_with_no_game_keeps_its_demos_aside() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
+        // The build stopped part-way: no record yet, only the launcher's note.
+        begin_staging(root).unwrap();
         put(&staging_dir(root), "System/Core.dll", "half unpacked");
         put(
             &staging_dir(root),
@@ -3533,7 +3664,9 @@ mod tests {
         let root = root.path();
         switched(root);
         // As a deletion stopped part-way leaves it: a record, some of the
-        // build's files and a demo and a screenshot of the player's.
+        // build's files and a demo and a screenshot of the player's, and the
+        // launcher's note that it moved the tree there.
+        write_mark(&retiring_mark(root)).unwrap();
         build(&retired_dir(root), "v469d", &["System/Core.dll"], &[]);
         let left = demo_and_screenshot("v469d", 4);
         put_files(&retired_dir(root), &left);
@@ -3546,12 +3679,129 @@ mod tests {
         assert_in_game_once(root, &left, "went back");
 
         // Deleting the previous build finishes one too.
+        write_mark(&retiring_mark(root)).unwrap();
         build(&retired_dir(root), "v469c", &["System/Core.dll"], &[]);
         let more = demo_and_screenshot("v469c", 5);
         put_files(&retired_dir(root), &more);
         discard_old(root).unwrap();
         assert!(!retired_dir(root).exists());
+        assert!(!retiring_mark(root).exists());
         assert_in_game_once(root, &[left, more].concat(), "deleted");
+    }
+
+    // ---- game.new and game.retired: only the launcher's are deleted ----
+
+    /// A folder of someone else's under a name the launcher deletes.
+    fn foreign(tree: &Path) -> Vec<(String, String)> {
+        let files = vec![
+            ("MyBackup.dat".to_string(), "backup".to_string()),
+            ("Demos/mine.dem".to_string(), "a demo of mine".to_string()),
+        ];
+        put_files(tree, &files);
+        files
+    }
+
+    #[test]
+    fn a_foreign_game_new_is_left_byte_for_byte_and_named() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        switched(root);
+        foreign(&staging_dir(root));
+        let before = snapshot(root);
+        let err = discard_staged(root).unwrap_err();
+        assert!(
+            matches!(&err, SwitchError::Refused { path, .. } if *path == staging_dir(root)),
+            "{err}"
+        );
+        assert!(err.to_string().contains("didn't build it"), "{err}");
+        // Going back would retire it: refused too.
+        let err = revert(root).unwrap_err();
+        assert!(matches!(err, SwitchError::Refused { .. }), "{err}");
+        assert_eq!(snapshot(root), before);
+    }
+
+    #[test]
+    fn a_foreign_game_retired_is_left_byte_for_byte_and_named() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        switched(root);
+        foreign(&retired_dir(root));
+        let before = snapshot(root);
+        for err in [
+            discard_staged(root).unwrap_err(),
+            discard_old(root).unwrap_err(),
+            revert(root).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&err, SwitchError::Refused { path, .. } if *path == retired_dir(root)),
+                "{err}"
+            );
+            assert!(err.to_string().contains("didn't put it there"), "{err}");
+        }
+        assert_eq!(snapshot(root), before);
+    }
+
+    #[test]
+    fn a_build_that_stopped_part_way_is_cleaned_by_the_launchers_note() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        switched(root);
+        begin_staging(root).unwrap();
+        put(&staging_dir(root), "System/Core.dll", "half unpacked");
+        let left = demo_and_screenshot("half", 6);
+        put_files(&staging_dir(root), &left);
+        discard_staged(root).unwrap();
+        assert!(!staging_dir(root).exists());
+        assert!(!staging_mark(root).exists());
+        assert_in_game_once(root, &left, "deleted the unfinished build");
+    }
+
+    #[test]
+    fn a_staged_build_with_its_record_needs_no_note() {
+        // An install of an earlier launcher: a complete build at game.new,
+        // with its record and no note.
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        installed(root);
+        assert!(!staging_mark(root).exists());
+        discard_staged(root).unwrap();
+        assert!(!staging_dir(root).exists());
+    }
+
+    #[test]
+    fn a_note_without_its_folder_vouches_for_nothing_later() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        switched(root);
+        // Killed after writing the notes, before either folder was made.
+        begin_staging(root).unwrap();
+        write_mark(&retiring_mark(root)).unwrap();
+        discard_staged(root).unwrap();
+        assert!(!staging_mark(root).exists());
+        assert!(!retiring_mark(root).exists());
+        // A folder of someone else's put there afterwards is not ours.
+        foreign(&staging_dir(root));
+        foreign(&retired_dir(root));
+        let before = snapshot(root);
+        assert!(discard_staged(root).is_err());
+        assert_eq!(snapshot(root), before);
+    }
+
+    #[test]
+    fn an_update_leaves_no_note_behind() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        switched(root);
+        let old = BuildRecord::load(&old_dir(root)).unwrap();
+        // A new build staged as an install does it, then switched in; the
+        // build it replaces in game.old is retired on the way.
+        begin_staging(root).unwrap();
+        build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
+        assert_ne!(old.tag, "v469g");
+        switch(root).unwrap();
+        assert!(!staging_mark(root).exists());
+        assert!(!retiring_mark(root).exists());
+        assert!(!retired_dir(root).exists());
     }
 
     // ---- deleting only what the launcher made ----

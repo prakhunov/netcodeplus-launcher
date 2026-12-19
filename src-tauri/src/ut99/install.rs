@@ -79,8 +79,9 @@ use ncp_host::ut99::stage::{
     image_approved, stage, PatchArchive, ProcessRunner, StagePhase, UccRunner,
 };
 use ncp_host::ut99::switch::{
-    discard_old, game_dir, journal_path, kept_dir, old_dir, recover, retired_dir, revert,
-    staging_dir, switch, Operation, Recovery,
+    begin_staging, discard_old, discard_staged, game_dir, journal_path, kept_dir, old_dir, recover,
+    retired_dir, retiring_mark, revert, staging_dir, staging_mark, switch, Operation, Recovery,
+    SwitchError,
 };
 use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
 use ncp_host::ut99::vcruntime::{self, Remedy, RuntimeState};
@@ -369,10 +370,15 @@ fn per_user_base(local_app_data: Option<OsString>, profile: Option<OsString>) ->
 
 /// Whether `name` is something an earlier, unfinished attempt of a fresh
 /// install leaves in the root (a partial download, a partial build, a tree
-/// whose deletion stopped part-way). It counts as such only in a root the
-/// launcher made ([`check_fresh_root`]).
-fn is_own_leftover(name: &std::ffi::OsStr) -> bool {
+/// whose deletion stopped part-way: folders), or one of the files that say
+/// the launcher made such a tree (`file`). It counts as such only in a root
+/// the launcher made ([`check_fresh_root`]).
+fn is_own_leftover(name: &std::ffi::OsStr, file: bool) -> bool {
     let root = Path::new("");
+    if file {
+        return Some(name) == staging_mark(root).file_name()
+            || Some(name) == retiring_mark(root).file_name();
+    }
     name == DOWNLOADS
         || Some(name) == staging_dir(root).file_name()
         || Some(name) == retired_dir(root).file_name()
@@ -431,8 +437,10 @@ fn check_fresh_root(root: &Path) -> Result<(), String> {
                 let entry = entry.map_err(|e| e.to_string())?;
                 // The entry's own type: a link to a folder is not a folder.
                 let leftover = owned
-                    && is_own_leftover(&entry.file_name())
-                    && entry.file_type().is_ok_and(|t| t.is_dir());
+                    && entry.file_type().is_ok_and(|t| {
+                        (t.is_dir() || t.is_file())
+                            && is_own_leftover(&entry.file_name(), t.is_file())
+                    });
                 if !leftover {
                     return Err(
                         "that folder isn't empty — pick an empty folder (or a new one) for UT99"
@@ -1411,12 +1419,7 @@ async fn install(
         let root = root_bg;
         recover_owned(&root)?;
         let staging = staging_dir(&root);
-        if staging.exists() {
-            // Never deleted where it stands, and never with a demo or
-            // screenshot still in it.
-            ncp_host::ut99::switch::discard_staged(&root)
-                .map_err(|e| format!("couldn't clear the previous unfinished build: {e}"))?;
-        }
+        clear_for_staging(&root)?;
         check_space(
             ncp_host::disk::available_space(&root),
             tree.saturating_add(HEADROOM),
@@ -1526,6 +1529,22 @@ async fn install(
     let mut status = current_status(&state_file, None)?;
     status.runtime_note = runtime_note;
     Ok(status)
+}
+
+/// Clear the way for a new build at `game.new` in `root` and note that the
+/// launcher starts one there. An earlier build is deleted only when the
+/// launcher built it ([`discard_staged`]), never where it stands, and never
+/// with a demo or screenshot still in it; the same for a tree left waiting
+/// to be deleted. A folder of someone else's under either name stops the
+/// install with a message naming it, left as it is. From the note on, a
+/// build that stops part-way is still known as the launcher's.
+fn clear_for_staging(root: &Path) -> Result<(), String> {
+    discard_staged(root).map_err(|e| match e {
+        SwitchError::Refused { .. } => e.to_string(),
+        other => format!("couldn't clear the previous unfinished build: {other}"),
+    })?;
+    begin_staging(root)
+        .map_err(|e| format!("couldn't prepare the new build ({e}). Nothing was changed."))
 }
 
 /// A mirror that failed part-way leaves a partial that another mirror must not
@@ -3146,6 +3165,66 @@ mod tests {
         let edits = tune::renderer_edits("VulkanDrv.VulkanRenderDevice").unwrap();
         assert!(write_installed(&state_file, &edits, || false).is_err());
         assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
+    }
+
+    /// An update in a valid root that finds someone else's `game.new` or
+    /// `game.retired` leaves it byte for byte and says which folder.
+    #[test]
+    fn an_update_leaves_a_foreign_game_new_or_game_retired_and_names_it() {
+        for tree in [staging_dir, retired_dir] {
+            let (_dir, state_file, _) = installed_with(GAME_INI);
+            let root = state::read(&state_file).unwrap().install_path.unwrap();
+            let theirs = tree(&root);
+            fs::create_dir_all(theirs.join("Demos")).unwrap();
+            fs::write(theirs.join("MyBackup.dat"), b"backup").unwrap();
+            fs::write(theirs.join("Demos").join("mine.dem"), b"demo").unwrap();
+            let before = snapshot(&root);
+            let err = clear_for_staging(&root).unwrap_err();
+            assert!(err.contains(&theirs.display().to_string()), "{err}");
+            assert!(err.contains("move or rename it"), "{err}");
+            assert_eq!(snapshot(&root), before);
+        }
+    }
+
+    /// The launcher's own trees are still cleared: a build that stopped
+    /// part-way (only its note), a tree whose deletion stopped part-way, and
+    /// a complete build an earlier launcher staged (its record); their demos
+    /// go into the game first.
+    #[test]
+    fn an_update_clears_the_launchers_own_unfinished_trees() {
+        let (_dir, state_file, _) = installed_with(GAME_INI);
+        let root = state::read(&state_file).unwrap().install_path.unwrap();
+        let demo = |tree: &Path, name: &str| {
+            fs::create_dir_all(tree.join("Demos")).unwrap();
+            fs::write(tree.join("Demos").join(name), name).unwrap();
+        };
+        // Killed while building, and killed while deleting an older tree.
+        begin_staging(&root).unwrap();
+        demo(&staging_dir(&root), "staged.dem");
+        fs::write(retiring_mark(&root), b"note").unwrap();
+        demo(&retired_dir(&root), "retired.dem");
+        clear_for_staging(&root).unwrap();
+        assert!(!staging_dir(&root).exists());
+        assert!(!retired_dir(&root).exists());
+        assert!(!retiring_mark(&root).exists());
+        assert!(staging_mark(&root).is_file(), "noted for the new build");
+        let game = game_dir(&root);
+        assert_eq!(
+            fs::read(game.join("Demos/staged.dem")).unwrap(),
+            b"staged.dem"
+        );
+        assert_eq!(
+            fs::read(game.join("Demos/retired.dem")).unwrap(),
+            b"retired.dem"
+        );
+
+        // A complete build an earlier launcher staged, without a note.
+        fs::remove_file(staging_mark(&root)).unwrap();
+        demo(&staging_dir(&root), "kept.dem");
+        record(&[]).save(&staging_dir(&root)).unwrap();
+        clear_for_staging(&root).unwrap();
+        assert!(!staging_dir(&root).exists());
+        assert!(game.join("Demos/kept.dem").is_file());
     }
 
     #[test]
