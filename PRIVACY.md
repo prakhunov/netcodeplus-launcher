@@ -25,14 +25,22 @@ you can verify every claim here against the code.
 - **`ut99-state.json`** (only in builds with the UT99 tab) — a plain-text JSON
   file next to `state.json`. It holds what the UT99 tab remembers: the UT99
   install folder, the testing and 32-bit choices, the installed build, the
-  UT99 update bookkeeping (manifest sequence floor) and the mouse DPI you
-  typed. It is **local only**.
+  UT99 update bookkeeping (manifest sequence floor), the mouse DPI you
+  typed, and which folder of your UT99 install holds the copies made before
+  the last settings import. It is **local only**.
+- **Settings from another UT99** (only in builds with the UT99 tab) — when
+  you pick another UT99 folder, the launcher reads its settings files on this
+  computer only and sends nothing. That folder is only read. Before an
+  import, copies of the settings files it changes are kept in your UT99
+  install (`game/LauncherImport`), for Undo.
 - **`ut99.log`** (only in builds with the UT99 tab) — a plain-text log next to
   `state.json`, with one older file `ut99.old.log`. It records what the UT99
   tab did and what failed: file names inside your UT99 install, download
-  addresses, error texts, and the settings the tab changed. It is **local
-  only**: the launcher never uploads it. You send it yourself, if you want,
-  when you report a problem. Values of passwords and tokens are masked.
+  addresses, error texts, and the settings the tab changed. For a settings
+  import it records counts, file names and the folders, never the values.
+  It is **local only**: the launcher never uploads it. You send it yourself,
+  if you want, when you report a problem. Values of passwords and tokens are
+  masked.
 
 To clear local data: **Sign out** in the launcher (deletes the refresh token and
 cached account info), **unlink** your ut4stats profile / clear your PUG token in

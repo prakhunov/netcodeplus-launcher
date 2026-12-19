@@ -302,13 +302,17 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 /// The bytes of the regular file at `path`, read through one handle, at
-/// most [`MAX_FILE_BYTES`].
+/// most [`MAX_FILE_BYTES`]. Anything else is refused before it is opened (a
+/// pipe would block the open) and again through the handle.
 fn read_limited(path: &Path) -> Result<Vec<u8>, Unread> {
     let failed = |e: io::Error| Unread::Failed(e.to_string());
+    let not_a_file = || Unread::Failed("it isn't a file".into());
+    if !fs::metadata(path).map_err(failed)?.is_file() {
+        return Err(not_a_file());
+    }
     let file = File::open(path).map_err(failed)?;
-    let meta = file.metadata().map_err(failed)?;
-    if !meta.is_file() {
-        return Err(Unread::Failed("it isn't a file".into()));
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(not_a_file());
     }
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
