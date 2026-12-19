@@ -93,29 +93,62 @@ const INSTALL_CHANGED: &str = "Your install changed. Check again.";
 /// game saved its settings, a renderer was picked, a file was edited).
 const SETTINGS_CHANGED: &str = "Your settings changed since the check. Check again.";
 
-/// The settings index this session read: its digest, the build tag and the
-/// preset digest it was checked against, and what the launcher reads from
-/// it.
-struct Kept {
+/// The refusal when a newer manifest withdrew or replaced the settings list
+/// while it was downloading.
+const OVERTAKEN: &str = "PG's settings list changed while it was downloading. Try again.";
+
+/// A settings list a manifest names: the index digest, the build tag and
+/// the digest of the preset it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct List {
     digest: Sha256Digest,
     tag: String,
     preset: Option<Sha256Digest>,
+}
+
+impl List {
+    /// The list `manifest` names for each of its builds, the way
+    /// [`Ut99Manifest::build_by_tag`] finds a build.
+    fn named_by(manifest: &Ut99Manifest) -> Vec<Self> {
+        [Some(&manifest.stable), manifest.testing.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|b| manifest.build_by_tag(&b.tag))
+            .filter_map(|build| {
+                build.preset_settings.as_ref().map(|entry| Self {
+                    digest: entry.sha256,
+                    tag: build.tag.clone(),
+                    preset: build.preset.as_ref().map(|p| p.sha256),
+                })
+            })
+            .collect()
+    }
+
+    fn is(&self, digest: &Sha256Digest, tag: &str, preset: Option<&Sha256Digest>) -> bool {
+        self.digest == *digest && self.tag == tag && self.preset.as_ref() == preset
+    }
+}
+
+/// The settings index this session read and what the launcher reads from
+/// it.
+struct Kept {
+    list: List,
     index: Arc<Index>,
 }
 
-/// The settings index this session read, and the sequence of the newest
-/// verified manifest the check has seen.
+/// The settings index this session read, and the newest verified manifest
+/// seen: its sequence and the lists it names.
 ///
 /// The index is kept only while the newest manifest still names it for its
 /// build with the same preset: a newer manifest that names another index or
 /// preset for that build, or none, or drops the build, drops it at once
-/// ([`IndexCache::note`]). An index read under a manifest older than the
-/// newest seen is not kept ([`IndexCache::put`]), so a download that ends
-/// after a newer manifest withdrew its index can't bring it back. Without a
+/// ([`IndexCache::note`]). Every verified manifest is noted, whichever
+/// command fetched it ([`note_manifest`]). A download the newest manifest no
+/// longer names is neither kept nor used ([`IndexCache::put`]). Without a
 /// newer manifest (offline) the kept index stays usable.
 struct IndexCache {
     kept: Option<Kept>,
-    newest: Option<u64>,
+    newest: Option<(u64, Vec<List>)>,
 }
 
 impl IndexCache {
@@ -138,7 +171,7 @@ impl IndexCache {
     ) -> Option<Arc<Index>> {
         self.kept
             .as_ref()
-            .filter(|k| k.digest == *digest && k.tag == tag && k.preset.as_ref() == preset)
+            .filter(|k| k.list.is(digest, tag, preset))
             .map(|k| Arc::clone(&k.index))
     }
 
@@ -146,8 +179,8 @@ impl IndexCache {
     fn for_tag(&self, tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
         self.kept
             .as_ref()
-            .filter(|k| k.tag == tag)
-            .map(|k| (k.digest, Arc::clone(&k.index)))
+            .filter(|k| k.list.tag == tag)
+            .map(|k| (k.list.digest, Arc::clone(&k.index)))
     }
 
     /// A verified manifest was read. One older than the newest seen changes
@@ -155,51 +188,52 @@ impl IndexCache {
     /// unless this manifest names it, with the same preset, for the build it
     /// was read for.
     fn note(&mut self, manifest: &Ut99Manifest) {
-        if self.newest.is_some_and(|newest| newest > manifest.sequence) {
+        if self
+            .newest
+            .as_ref()
+            .is_some_and(|(newest, _)| *newest > manifest.sequence)
+        {
             return;
         }
-        self.newest = Some(manifest.sequence);
-        let still_named = self.kept.as_ref().is_some_and(|k| {
-            manifest.build_by_tag(&k.tag).is_some_and(|build| {
-                build
-                    .preset_settings
-                    .as_ref()
-                    .is_some_and(|entry| entry.sha256 == k.digest)
-                    && build.preset.as_ref().map(|p| p.sha256) == k.preset
-            })
-        });
-        if !still_named {
+        let named = List::named_by(manifest);
+        if self.kept.as_ref().is_some_and(|k| !named.contains(&k.list)) {
             self.kept = None;
         }
+        self.newest = Some((manifest.sequence, named));
     }
 
-    /// Keep `index`, read from the index with `digest` that the manifest
-    /// with `sequence` names for the build `tag` and the preset `preset`, in
-    /// place of any other; not kept when a newer manifest has been seen
-    /// since. Returned either way, for the call that read it.
-    fn put(
-        &mut self,
-        sequence: u64,
-        digest: Sha256Digest,
-        tag: &str,
-        preset: Option<Sha256Digest>,
-        index: Index,
-    ) -> Arc<Index> {
-        let index = Arc::new(index);
-        if self.newest.is_none_or(|newest| newest <= sequence) {
-            self.newest = Some(sequence);
-            self.kept = Some(Kept {
-                digest,
-                tag: tag.to_string(),
-                preset,
-                index: Arc::clone(&index),
-            });
+    /// Keep `index`, read from `list`, in place of any other, and return it.
+    /// `None`, nothing kept, when the newest manifest seen no longer names
+    /// `list`: it was withdrawn or replaced while it downloaded. A newer
+    /// manifest that still names it changes nothing.
+    fn put(&mut self, list: List, index: Index) -> Option<Arc<Index>> {
+        if self
+            .newest
+            .as_ref()
+            .is_some_and(|(_, named)| !named.contains(&list))
+        {
+            return None;
         }
-        index
+        let index = Arc::new(index);
+        self.kept = Some(Kept {
+            list,
+            index: Arc::clone(&index),
+        });
+        Some(index)
     }
 }
 
 static INDEX: Mutex<IndexCache> = Mutex::new(IndexCache::new());
+
+/// Note a manifest just verified, by any command ([`super::fetch_verify`]):
+/// a newer one that withdraws or replaces the session's settings list drops
+/// it ([`IndexCache::note`]).
+pub(super) fn note_manifest(manifest: &Ut99Manifest) {
+    INDEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(manifest);
+}
 
 /// What the launcher set to keep the required settings and the tab has not
 /// shown yet, with the tree it was set in: shown only while that tree is
@@ -484,7 +518,9 @@ async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
 ///
 /// # Errors
 ///
-/// The manifest or the index can't be fetched or verified.
+/// The manifest or the index can't be fetched or verified, or a newer
+/// manifest withdrew or replaced the index while it downloaded
+/// ([`OVERTAKEN`]).
 pub(super) async fn index_for_build(
     app: &AppHandle,
     tag: &str,
@@ -539,13 +575,19 @@ where
             check::verify(entry, &bytes).map_err(|e| e.to_string())?;
             let index =
                 check::parse_index(&bytes, tag, preset.as_ref()).map_err(|e| e.to_string())?;
-            cache.lock().unwrap_or_else(PoisonError::into_inner).put(
-                manifest.sequence,
-                entry.sha256,
-                tag,
+            let list = List {
+                digest: entry.sha256,
+                tag: tag.to_string(),
                 preset,
-                index,
-            )
+            };
+            let kept = cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .put(list, index);
+            kept.ok_or_else(|| {
+                tracing::info!("settings list withdrawn or replaced while it downloaded");
+                OVERTAKEN.to_string()
+            })?
         }
     };
     Ok(Some((entry.sha256, index)))
@@ -781,7 +823,14 @@ mod tests {
         let tag = "v469f-rc7";
         let mut cache = IndexCache::new();
         assert!(cache.get(&a, tag, Some(&p)).is_none() && cache.for_tag(tag).is_none());
-        cache.put(1, a, tag, Some(p), index("bNoMouseSmoothing"));
+        let list = |digest, preset| List {
+            digest,
+            tag: tag.to_string(),
+            preset,
+        };
+        cache
+            .put(list(a, Some(p)), index("bNoMouseSmoothing"))
+            .unwrap();
         assert_eq!(
             cache.get(&a, tag, Some(&p)).unwrap().checked[0].key,
             "bNoMouseSmoothing"
@@ -795,7 +844,7 @@ mod tests {
         assert_eq!(cache.for_tag(tag).unwrap().0, a);
         assert!(cache.for_tag("v469e").is_none());
         // A new index replaces the old one.
-        cache.put(1, b, tag, None, index("bAlwaysMouseLook"));
+        cache.put(list(b, None), index("bAlwaysMouseLook")).unwrap();
         assert!(cache.get(&a, tag, Some(&p)).is_none());
         assert_eq!(
             cache.get(&b, tag, None).unwrap().checked[0].key,
@@ -1010,68 +1059,103 @@ mod tests {
         assert!(warm(&cache).is_none());
     }
 
-    /// A download that ends after a newer manifest withdrew its list
-    /// answers the call that started it, but is not kept for later ones.
+    /// A download that ends after a newer manifest withdrew or replaced its
+    /// list fails for the call that started it and is not kept. A newer
+    /// manifest that still names the same list changes nothing: the
+    /// download is used and kept.
     #[test]
-    fn a_download_that_ends_after_a_withdrawal_is_not_kept() {
+    fn a_download_overtaken_by_a_newer_manifest_fails_and_is_not_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let p = Sha256Digest::from_bytes([3; 32]);
+        let (p, q) = (
+            Sha256Digest::from_bytes([3; 32]),
+            Sha256Digest::from_bytes([4; 32]),
+        );
         let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
-        let cache = Mutex::new(IndexCache::new());
-        let withdrawn = manifest(6, None, Some(p));
-        let late = |_: String, _: u64| {
-            // Another lookup verifies the newer manifest meanwhile.
-            cache.lock().unwrap().note(&withdrawn);
-            std::future::ready(Ok(bytes.clone()))
-        };
-        let found = cold(&cache, &manifest(5, Some(&entry), Some(p)), late)
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.0, entry.sha256);
-        assert!(warm(&cache).is_none());
+        let (_, other_entry) = published(dir.path(), &p, "bAlwaysMouseLook");
+        let started = manifest(5, Some(&entry), Some(p));
+        for (newer, kept) in [
+            (manifest(6, None, Some(p)), false),
+            (manifest(6, Some(&entry), Some(q)), false),
+            (manifest(6, Some(&other_entry), Some(p)), false),
+            (manifest(6, Some(&entry), Some(p)), true),
+        ] {
+            let cache = Mutex::new(IndexCache::new());
+            let late = |_: String, _: u64| {
+                // Another command verifies the newer manifest meanwhile.
+                cache.lock().unwrap().note(&newer);
+                std::future::ready(Ok(bytes.clone()))
+            };
+            let answer = cold(&cache, &started, late);
+            if kept {
+                assert_eq!(answer.unwrap().unwrap().0, entry.sha256);
+                assert_eq!(warm(&cache).unwrap().0, entry.sha256);
+            } else {
+                assert_eq!(answer.unwrap_err(), OVERTAKEN);
+                assert!(warm(&cache).is_none());
+            }
+        }
     }
 
     /// Serialises the tests that use the session's index ([`INDEX`]).
     static SESSION: Mutex<()> = Mutex::new(());
 
-    /// "Use PG's value" after a newer manifest withdrew the list the tab
-    /// showed writes nothing: the session's index (the one the import's
-    /// Apply also takes) is gone.
+    /// "Use PG's value" after a newer manifest, verified by any command
+    /// ([`note_manifest`], as `fetch_verify` calls it), withdrew or replaced
+    /// the list the tab showed writes nothing: the session's index (the one
+    /// the import's Apply also takes) is gone. A newer manifest that names
+    /// the same list keeps it, and the write goes through.
     #[test]
-    fn a_stale_apply_after_a_withdrawal_writes_nothing() {
+    fn a_stale_apply_after_a_newer_manifest_writes_nothing() {
         let _serial = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
-        *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = IndexCache::new();
         let dir = tempfile::tempdir().unwrap();
-        let p = Sha256Digest::from_bytes([3; 32]);
+        let (p, q) = (
+            Sha256Digest::from_bytes([3; 32]),
+            Sha256Digest::from_bytes([4; 32]),
+        );
         let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
         let calls = AtomicUsize::new(0);
-        let (_game, state_file, root) = installed_game(GAME, USER, None);
+        for (newer, writes) in [
+            (manifest(6, None, Some(p)), false),
+            (manifest(6, Some(&entry), Some(q)), false),
+            (manifest(6, Some(&entry), Some(p)), true),
+        ] {
+            *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = IndexCache::new();
+            let (_game, state_file, root) = installed_game(GAME, USER, None);
+            let (digest, index) = cold(
+                &INDEX,
+                &manifest(5, Some(&entry), Some(p)),
+                serve(&bytes, &calls),
+            )
+            .unwrap()
+            .unwrap();
+            let shown = check_now(&root, &index, basis(&root, TAG, &digest)).unwrap();
+            assert_eq!(shown.flags.len(), 1);
+            let asked = shown.basis.unwrap();
 
-        let (digest, index) = cold(
-            &INDEX,
-            &manifest(5, Some(&entry), Some(p)),
-            serve(&bytes, &calls),
-        )
-        .unwrap()
-        .unwrap();
-        let shown = check_now(&root, &index, basis(&root, TAG, &digest)).unwrap();
-        assert_eq!(shown.flags.len(), 1);
-        let asked = shown.basis.unwrap();
-
-        cold(&INDEX, &manifest(6, None, Some(p)), serve(&bytes, &calls)).unwrap();
-        assert!(session_index(TAG).is_none());
-        for pick in [
-            Pick::All,
-            Pick::One {
+            note_manifest(&newer);
+            assert_eq!(session_index(TAG).is_some(), writes);
+            let one = Pick::One {
                 file: "User.ini",
                 section: "Engine.PlayerPawn",
                 key: "bNoMouseSmoothing",
-            },
-        ] {
-            let err = use_pg_held(&state_file, &asked, &pick, session_index, || false).unwrap_err();
-            assert_eq!(err, "Check your settings again first.");
+            };
+            if writes {
+                let after =
+                    use_pg_held(&state_file, &asked, &one, session_index, || false).unwrap();
+                assert_eq!(after.flags, []);
+                assert_eq!(
+                    user_ini(&root),
+                    USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True")
+                );
+            } else {
+                for pick in [Pick::All, one] {
+                    let err = use_pg_held(&state_file, &asked, &pick, session_index, || false)
+                        .unwrap_err();
+                    assert_eq!(err, "Check your settings again first.");
+                }
+                assert_eq!(user_ini(&root), USER);
+            }
         }
-        assert_eq!(user_ini(&root), USER);
         *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = IndexCache::new();
     }
 
