@@ -2662,9 +2662,9 @@ fn unpack(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::io::Write;
 
     use tempfile::TempDir;
 

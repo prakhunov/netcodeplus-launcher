@@ -50,6 +50,7 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
+use super::boundary::Closed;
 use super::commit;
 use super::record::{BuildRecord, RECORD_FILE};
 use super::tune::{self, PcSettings, TuneError};
@@ -309,7 +310,7 @@ impl SettingsFile {
     }
 }
 
-/// What [`reset_file`] did.
+/// What [`commit_reset`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reset {
     /// The dated copy of the file that was replaced; `None` when the game
@@ -323,41 +324,39 @@ pub struct Reset {
     pub kept: Vec<String>,
 }
 
-/// Replace the one settings file `file` in the game tree at `tree` with the
-/// preset's, produced the way a first install writes it: the preset at
-/// `archive` (checked against `sha256` and every rule of [`apply`]) is
-/// unpacked into a scratch folder beside the tree, this PC's values `pc` are
-/// written into [`GAME_INI`] ([`tune::pc_edits`]), and only `file` and the
-/// preset's packages are taken from there.
-///
-/// Every package (`Textures/*.utx`, `Sounds/*.uax`) of the preset the tree
-/// lacks is placed first, the way [`apply`] places it, so the new file never
-/// names a package that is missing. A package of that name already there is
-/// never replaced: with the same bytes it is left alone, with other bytes it
-/// is reported in [`Reset::kept`]. Packages the preset no longer has stay.
-///
-/// The file in use (found under any spelling) is then copied beside itself
-/// as `<name>.backup-<stamp>.ini`, or `<name>.backup-<stamp>-2.ini` and up
-/// when that is taken, so no backup is ever overwritten; the game reads no
-/// file of that name. Then the new file replaces it in one step. When the
-/// tree has no such file yet, it is written with no backup. `stamp` is the
-/// local time as `YYYYMMDD-HHMMSS`.
+/// The preset unpacked and checked for one settings file, waiting in a
+/// scratch folder beside the game for [`commit_reset`]. Dropped, the scratch
+/// folder is deleted.
+pub struct PreparedReset {
+    scratch: tempfile::TempDir,
+    file: SettingsFile,
+    /// The settings file in the scratch folder.
+    source: PathBuf,
+    /// What [`apply`] wrote there.
+    written: Vec<String>,
+}
+
+/// The first half of putting the one settings file `file` of the game at
+/// `tree` back to the preset's, with nothing in the game changed: the
+/// preset at `archive` (checked against `sha256` and every rule of
+/// [`apply`]) is unpacked into a scratch folder of the launcher's beside the
+/// tree (the install root, refused when it is a link), and this PC's values
+/// `pc` are written into [`GAME_INI`] there ([`tune::pc_edits`]), so the
+/// file is produced the way a first install writes it.
 ///
 /// # Errors
 ///
 /// Every error of [`apply`], [`PresetError::Tune`], and
-/// [`PresetError::Missing`] when the preset has no such file, all before the
-/// tree is touched; [`PresetError::Io`] while writing. A failure while
-/// placing a package leaves the settings file as it was.
-pub fn reset_file(
+/// [`PresetError::Missing`] when the preset has no such file.
+pub fn prepare_reset(
     archive: &Path,
     sha256: &Sha256Digest,
     tree: &Path,
     file: SettingsFile,
     pc: &PcSettings,
-    stamp: &str,
-) -> Result<Reset, PresetError> {
+) -> Result<PreparedReset, PresetError> {
     let scratch_parent = tree.parent().unwrap_or(tree);
+    super::links::plain_folder(scratch_parent).map_err(io_error("use folder", scratch_parent))?;
     let scratch = tempfile::Builder::new()
         .prefix(".preset-reset")
         .tempdir_in(scratch_parent)
@@ -375,22 +374,56 @@ pub fn reset_file(
     if file == SettingsFile::UnrealTournament {
         write_pc_settings(&source, pc)?;
     }
+    Ok(PreparedReset {
+        file,
+        source,
+        written: applied.written,
+        scratch,
+    })
+}
 
-    let (placed, kept) = place_packages(scratch.path(), &applied.written, tree)?;
+/// The second half, inside the boundary: replace the settings file of the
+/// game in use with the one [`prepare_reset`] made.
+///
+/// Every package (`Textures/*.utx`, `Sounds/*.uax`) of the preset the game
+/// lacks is placed first, the way [`apply`] places it, so the new file never
+/// names a package that is missing. A package of that name already there is
+/// never replaced: with the same bytes it is left alone, with other bytes it
+/// is reported in [`Reset::kept`]. Packages the preset no longer has stay.
+///
+/// The file in use (found under any spelling) is then copied beside itself
+/// as `<name>.backup-<stamp>.ini`, or `<name>.backup-<stamp>-2.ini` and up
+/// when that is taken, so no backup is ever overwritten; the game reads no
+/// file of that name. Then the new file replaces it in one step
+/// ([`commit::replace_atomic`]). When the game has no such file yet, it is
+/// written with no backup. `stamp` is the local time as `YYYYMMDD-HHMMSS`.
+///
+/// # Errors
+///
+/// [`PresetError::Io`] while writing. A failure while placing a package
+/// leaves the settings file as it was.
+pub fn commit_reset(
+    inside: &Closed<'_>,
+    prepared: &PreparedReset,
+    stamp: &str,
+) -> Result<Reset, PresetError> {
+    let tree = inside.game();
+    let file = prepared.file;
+    let (placed, kept) = place_packages(inside, prepared.scratch.path(), &prepared.written)?;
 
-    let system = Folder::open(tree, 0)?;
+    let system = Folder::open(&tree, 0)?;
     let existing = system
         .files
         .contains(&file.name().to_ascii_lowercase())
         .then(|| spelled_in(&system.path, file.name()))
         .transpose()?;
-    let tmp = copy_to_temp(&source, &system.path)?;
+    let tmp = copy_to_temp(&prepared.source, &system.path)?;
     let backup = match &existing {
         Some(current) => Some(write_backup(current, &system.path, file, stamp)?),
         None => None,
     };
     let target = existing.unwrap_or_else(|| system.path.join(file.name()));
-    commit::persist_over(tmp, &target).map_err(io_error("place file", &target))?;
+    commit::replace_atomic(inside, tmp, &target).map_err(io_error("place file", &target))?;
     Ok(Reset {
         backup,
         placed,
@@ -399,14 +432,17 @@ pub fn reset_file(
 }
 
 /// Copy every package among `written` (paths [`apply`] wrote into `scratch`)
-/// that `tree` lacks into `tree`, each through a temporary file moved into
-/// place without replacing anything. Returns the packages placed (relative
-/// paths) and the file names of those the tree has with other bytes.
+/// that the game in use lacks into it, each through a temporary file moved
+/// into place without replacing anything ([`commit::place_new`]). Returns
+/// the packages placed (relative paths) and the file names of those the
+/// game has with other bytes.
 fn place_packages(
+    inside: &Closed<'_>,
     scratch: &Path,
     written: &[String],
-    tree: &Path,
 ) -> Result<(Vec<String>, Vec<String>), PresetError> {
+    let tree = inside.game();
+    let tree = tree.as_path();
     let mut placed = Vec::new();
     let mut kept = Vec::new();
     let mut folders: HashMap<usize, Folder> = HashMap::new();
@@ -430,7 +466,7 @@ fn place_packages(
         if !folder.files.contains(&key) {
             let target = folder.path.join(name);
             let tmp = copy_to_temp(&source, &folder.path)?;
-            match commit::persist_new(tmp, &target) {
+            match commit::place_new(inside, tmp, &target) {
                 Ok(()) => {
                     placed.push(format!("{}/{name}", folder.name));
                     folder.files.insert(key);
@@ -802,11 +838,11 @@ fn io_error<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::time::Duration;
     use super::*;
     use crate::ut99::switch::{game_dir, staging_dir, switch, SwitchError};
     use ncp_manifest::ut99::Arch;
+    use std::io::Write;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     const UT_INI: &[u8] = b"[WinDrv.WindowsClient]\r\n; Fullscreen resolution.\r\nFullscreenViewportX=1920\r\nFullscreenViewportY=1080\r\nFullscreenColorBits=32\r\n\r\n[SDLDrv.SDLClient]\r\nFullscreenViewportX=1920\r\nFullscreenViewportY=1080\r\n";
@@ -1192,6 +1228,22 @@ mod tests {
         }
         let (zip, sha) = preset_zip(dir, &standard_entries());
         (game, zip, sha)
+    }
+
+    /// [`prepare_reset`], then [`commit_reset`] inside a test guard of the
+    /// root above `tree`.
+    fn reset_file(
+        archive: &Path,
+        sha256: &Sha256Digest,
+        tree: &Path,
+        file: SettingsFile,
+        pc: &PcSettings,
+        stamp: &str,
+    ) -> Result<Reset, PresetError> {
+        let prepared = prepare_reset(archive, sha256, tree, file, pc)?;
+        crate::ut99::boundary::testing::guarded(tree.parent().unwrap(), |g| {
+            commit_reset(g, &prepared, stamp)
+        })
     }
 
     fn mine(game: &Path, name: &str) -> String {

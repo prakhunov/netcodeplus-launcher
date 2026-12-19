@@ -535,9 +535,9 @@ pub(crate) mod fixture {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
     use super::fixture::{dll, good, wine};
     use super::*;
+    use std::io::Write;
     use tempfile::TempDir;
     use zip::write::SimpleFileOptions;
     use zip::CompressionMethod;

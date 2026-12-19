@@ -83,10 +83,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ncp_host::ut99::boundary::SlotHeld;
+use ncp_host::ut99::boundary::{self, GameProbe, Ownership, Refused, SlotHeld};
 use ncp_host::ut99::owner::{self, NotOurs, Owned, DOWNLOADS, MARKER};
 use ncp_host::ut99::pc::{self, Display};
-use ncp_host::ut99::preset::{apply_to_staged, reset_file, SettingsFile};
+use ncp_host::ut99::preset::{apply_to_staged, commit_reset, prepare_reset, Reset, SettingsFile};
 use ncp_host::ut99::record::{BuildRecord, SettingsFrom, RECORD_FILE};
 use ncp_host::ut99::stage::{
     image_approved, stage, PatchArchive, ProcessRunner, StagePhase, UccRunner, GAME_EXE,
@@ -126,7 +126,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// stays held until that thread is done with the game folder, even when the
 /// command that claimed it is gone.
 pub(super) struct InstallSlot {
-    _claim: std::sync::Arc<Claim>,
+    claim: std::sync::Arc<Claim>,
 }
 
 /// Releases [`ACTIVE`] when the last handle of a claim goes.
@@ -147,8 +147,15 @@ impl InstallSlot {
             return Err(SLOT_TAKEN.into());
         }
         Ok(Self {
-            _claim: std::sync::Arc::new(Claim),
+            claim: std::sync::Arc::new(Claim),
         })
+    }
+
+    /// Another handle of this claim, for a blocking thread.
+    pub(super) fn share(&self) -> Self {
+        Self {
+            claim: std::sync::Arc::clone(&self.claim),
+        }
     }
 }
 
@@ -2910,9 +2917,8 @@ pub struct Ut99Reset {
 /// `User.ini`) of the installed game back to PG's settings: the preset the
 /// manifest names for the installed build, written as a first install writes
 /// it (this PC's values included), after a dated copy of the file is
-/// kept beside it ([`ncp_host::ut99::preset::reset_file`]). When the preset
-/// can't be downloaded or verified, nothing changes. Emits `ut99-progress`
-/// events.
+/// kept beside it ([`reset_installed`]). When the preset can't be downloaded
+/// or verified, nothing changes. Emits `ut99-progress` events.
 #[tauri::command]
 pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Reset, String> {
     let file = SettingsFile::from_name(&file)
@@ -2953,13 +2959,7 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let archive = download.path.clone();
     let sha256 = preset.sha256;
-    let game = game_dir(&root);
-    // Looked for again: the download took time, and the game can also be
-    // started by hand, which the slot does not see.
-    if game_running_in(&root) {
-        let _ = std::fs::remove_file(&download.path);
-        return Err(GAME_RUNNING.into());
-    }
+    let held = slot.share();
     emit(&app, "preset", 0, 0);
     let reset = tauri::async_runtime::spawn_blocking(move || {
         // Only the game's own file holds this PC's values.
@@ -2968,14 +2968,20 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
         } else {
             PcSettings::default()
         };
-        reset_file(&archive, &sha256, &game, file, &pc, &stamp)
+        reset_installed(
+            &root,
+            &held,
+            &game_running_in,
+            (&archive, &sha256),
+            file,
+            &pc,
+            &stamp,
+        )
     })
     .await;
     // Fetched again for the next reset; the install's own copy is pruned too.
     let _ = std::fs::remove_file(&download.path);
-    let reset = reset
-        .map_err(|e| format!("the reset step failed to run: {e}"))?
-        .map_err(|e| format!("couldn't reset {}: {e}", file.name()))?;
+    let reset = reset.map_err(|e| format!("the reset step failed to run: {e}"))??;
     tracing::info!(
         file = file.name(),
         backup = ?reset.backup.as_ref().and_then(|p| p.file_name()),
@@ -2991,6 +2997,40 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
         kept: reset.kept,
     })
+}
+
+/// What [`ut99_reset_settings`] does once the preset is downloaded and
+/// verified at `archive`: unpack it and make the file outside the game
+/// ([`prepare_reset`]), then, inside the boundary of `root` (the game closed
+/// by `probe`, the root the launcher's), keep the dated copy and replace the
+/// file ([`commit_reset`]). The game is looked for after the unpacking, not
+/// before: it can be started by hand at any time.
+pub(super) fn reset_installed(
+    root: &Path,
+    slot: &dyn SlotHeld,
+    probe: &dyn GameProbe,
+    (archive, sha256): (&Path, &Sha256Digest),
+    file: SettingsFile,
+    pc: &PcSettings,
+    stamp: &str,
+) -> Result<Reset, String> {
+    let failed =
+        |e: ncp_host::ut99::preset::PresetError| format!("couldn't reset {}: {e}", file.name());
+    let prepared = prepare_reset(archive, sha256, &game_dir(root), file, pc).map_err(failed)?;
+    boundary::with_closed_owned_game(root, slot, probe, Ownership::Installed, |inside| {
+        commit_reset(inside, &prepared, stamp)
+    })
+    .map_err(|e| refused_text(root, &e, GAME_RUNNING))?
+    .map_err(failed)
+}
+
+/// What a command says when the boundary refused it: `running` (its own
+/// sentence) for the game, else the root not proved the launcher's.
+pub(super) fn refused_text(root: &Path, refused: &Refused, running: &str) -> String {
+    match refused {
+        Refused::GameRunning => running.to_string(),
+        Refused::NotOurs(e) => not_ours(root, e),
+    }
 }
 
 /// The refusal a renderer or 3D headphone audio change gives while the game
