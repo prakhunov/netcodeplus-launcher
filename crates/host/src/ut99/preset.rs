@@ -506,7 +506,7 @@ fn spelled_in(dir: &Path, name: &str) -> Result<PathBuf, PresetError> {
 
 /// Copy `current` to a new file `<stem>.backup-<stamp>[-n].ini` in `dir`,
 /// never over an existing one, flushed to disk. Returns its path.
-fn write_backup(
+pub(super) fn write_backup(
     current: &Path,
     dir: &Path,
     file: SettingsFile,
