@@ -18,6 +18,26 @@ const help = {
   loaded: false,
 };
 
+// The heading a caller asked for; scrolled to once the help is on screen.
+let wanted: string | null = null;
+
+// Opens the help, at a heading when `section` names one. A snapshot that has
+// no such heading opens at the top.
+export function openUt99Help(section?: string): void {
+  wanted = section ?? null;
+  if (!help.open) {
+    help.open = true;
+    showView();
+  }
+  if (help.loaded) scrollToWanted();
+  else if (!help.loading) void loadHelp();
+}
+
+function scrollToWanted(): void {
+  if (wanted) document.getElementById(wanted)?.scrollIntoView({ block: "start" });
+  wanted = null;
+}
+
 // Wires the toggle and the help's own links. Called once from initUt99.
 export function initUt99Help(): void {
   document.getElementById("ut99-help-toggle")?.addEventListener("click", () => {
@@ -77,6 +97,7 @@ async function loadHelp(): Promise<void> {
     body.append(content);
     view.replaceChildren(contents(headings), body);
     help.loaded = true;
+    scrollToWanted();
   } catch (err) {
     showState("warn", `Couldn't load the help: ${String(err)}`, true);
   } finally {
