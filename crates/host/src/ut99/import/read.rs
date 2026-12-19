@@ -1,11 +1,17 @@
 //! Reading the settings files of another UT99 folder, the way the game reads
 //! them. The folder is only ever read.
 //!
-//! - The player picks a folder `F`. The three files are looked up in
-//!   `F/System` first, then in `F` itself, matching their names without
-//!   regard to ASCII case. A folder counts as UT99's when it has
+//! - The player picks the UT99 folder `F` itself, the one with `System`
+//!   inside (Banko 2026-12-18: only that folder). The three files are looked
+//!   up in `F/System`, then in `F/System64`, matching names without regard
+//!   to ASCII case. A folder counts as UT99's when it has
 //!   `UnrealTournament.ini`, or a `User.ini` with a `[Botpack.` section.
+//!   A `System` folder picked by itself, or any other folder, is refused
+//!   with a sentence saying which folder to pick.
 //! - `F` must not be the launcher's install root or inside it.
+//! - Everything read from it (these files, packs, the renderer's binary)
+//!   must be inside `F` after links are resolved; a link that leads out of
+//!   it is not followed.
 //! - Each file must be a regular file of at most [`MAX_FILE_BYTES`]. It is
 //!   opened once and read through that handle; the bytes read are what the
 //!   scan's digest covers.
@@ -113,11 +119,14 @@ pub fn as_game_reads(value: &str) -> &str {
 pub struct OldFolder {
     /// The folder the player picked.
     pub picked: PathBuf,
-    /// The folder the files were found in.
+    /// The folder the files were found in (`System` or `System64` of
+    /// `root`).
     pub system: PathBuf,
-    /// The folder holding the game's `Textures`, `Sounds` and `Demos`: the
-    /// parent of `system`.
+    /// The UT99 folder picked, holding the game's `Textures`, `Sounds` and
+    /// `Demos`.
     pub root: PathBuf,
+    /// `root` with links resolved: nothing outside it is read.
+    pub boundary: PathBuf,
     /// The files read, in [`SettingsFile::ALL`] order.
     pub files: Vec<OldFile>,
     /// The files there that were not read, and why.
@@ -137,8 +146,10 @@ impl OldFolder {
 /// Why the other folder can't be used. Nothing was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FolderError {
-    /// No UT99 settings in it.
+    /// Not a UT99 folder.
     NoSettings,
+    /// A `System` folder: its UT99 folder is the one to pick.
+    SystemFolder,
     /// A Linux install, whose settings are in `~/.utpg/System`.
     LinuxInstall,
     /// It is the launcher's own install or inside it.
@@ -153,9 +164,12 @@ impl FolderError {
     pub fn sentence(&self) -> String {
         match self {
             Self::NoSettings => {
-                "That folder has no UT99 settings. Pick your UT99 folder or its System folder.".into()
+                "That folder isn't a UT99 folder. Pick the one that has the System folder inside it.".into()
             }
-            Self::LinuxInstall => "A Linux install keeps its settings in .utpg/System in your home folder. Pick that folder.".into(),
+            Self::SystemFolder => {
+                "Pick the UT99 folder itself, the one that has the System folder inside it.".into()
+            }
+            Self::LinuxInstall => "A Linux install keeps its settings in the .utpg folder in your home folder. Pick that folder.".into(),
             Self::OwnInstall => "That's this launcher's own UT99. Pick your other UT99 folder.".into(),
             Self::Unreadable(reason) => format!("Couldn't read that folder: {reason}."),
         }
@@ -187,7 +201,7 @@ fn resolved(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Read the settings of the folder `picked` (see the module docs).
+/// Read the settings of the UT99 folder `picked` (see the module docs).
 /// `install_root` is the launcher's own install root, which is refused.
 ///
 /// # Errors
@@ -203,13 +217,15 @@ pub fn read_folder(picked: &Path, install_root: &Path) -> Result<OldFolder, Fold
         return Err(FolderError::Unreadable("it isn't a folder".into()));
     }
     let unreadable = |e: io::Error| FolderError::Unreadable(e.to_string());
-    let system_dir = find_in(picked, "System")
-        .map_err(unreadable)?
-        .filter(|p| p.is_dir());
-    let mut candidates: Vec<PathBuf> = system_dir.into_iter().collect();
-    candidates.push(picked.to_path_buf());
-    for dir in candidates {
-        if resolved(&dir).starts_with(&root_real) {
+    for name in ["System", "System64"] {
+        let Some(dir) = find_in(picked, name).map_err(unreadable)? else {
+            continue;
+        };
+        let dir_real = resolved(&dir);
+        if !dir_real.is_dir() || !dir_real.starts_with(&picked_real) {
+            continue;
+        }
+        if dir_real.starts_with(&root_real) {
             return Err(FolderError::OwnInstall);
         }
         let mut found = Vec::new();
@@ -230,7 +246,7 @@ pub fn read_folder(picked: &Path, install_root: &Path) -> Result<OldFolder, Fold
                 hasher.update(b"\0absent\0");
                 continue;
             };
-            match read_limited(path) {
+            match read_limited(path, &picked_real) {
                 Ok(bytes) => {
                     hasher.update((bytes.len() as u64).to_le_bytes());
                     hasher.update(&bytes);
@@ -262,26 +278,20 @@ pub fn read_folder(picked: &Path, install_root: &Path) -> Result<OldFolder, Fold
         if !is_ut99 {
             continue;
         }
-        // `dir` is `picked/System`, or `picked` itself, which may be a
-        // `System` folder; the game's other folders sit beside it.
-        let in_system = dir != picked
-            || dir
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("System"));
-        let root = match dir.parent() {
-            Some(parent) if in_system => parent.to_path_buf(),
-            _ => dir.clone(),
-        };
         return Ok(OldFolder {
             picked: picked.to_path_buf(),
             system: dir,
-            root,
+            root: picked.to_path_buf(),
+            boundary: picked_real,
             files,
             unread,
             digest: hex(&hasher.finalize()),
         });
     }
-    if looks_like_linux(picked) {
+    let has = |name: &str| matches!(find_in(picked, name), Ok(Some(_)));
+    if has("UnrealTournament.ini") || has("User.ini") {
+        Err(FolderError::SystemFolder)
+    } else if looks_like_linux(picked) {
         Err(FolderError::LinuxInstall)
     } else {
         Err(FolderError::NoSettings)
@@ -303,16 +313,23 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The bytes of the regular file at `path`, read through one handle, at
-/// most [`MAX_FILE_BYTES`]. Anything else is refused before it is opened (a
-/// pipe would block the open) and again through the handle.
-fn read_limited(path: &Path) -> Result<Vec<u8>, Unread> {
+/// The bytes of the regular file at `path`, inside `inside` once links are
+/// resolved, read through one handle, at most [`MAX_FILE_BYTES`]. Anything
+/// else is refused before it is opened (a pipe would block the open) and
+/// again through the handle.
+fn read_limited(path: &Path, inside: &Path) -> Result<Vec<u8>, Unread> {
     let failed = |e: io::Error| Unread::Failed(e.to_string());
     let not_a_file = || Unread::Failed("it isn't a file".into());
-    if !fs::metadata(path).map_err(failed)?.is_file() {
+    let real = fs::canonicalize(path).map_err(failed)?;
+    if !real.starts_with(inside) {
+        return Err(Unread::Failed(
+            "it is a link to a file outside the folder you picked".into(),
+        ));
+    }
+    if !fs::metadata(&real).map_err(failed)?.is_file() {
         return Err(not_a_file());
     }
-    let file = File::open(path).map_err(failed)?;
+    let file = File::open(&real).map_err(failed)?;
     if !file.metadata().map_err(failed)?.is_file() {
         return Err(not_a_file());
     }
@@ -399,22 +416,72 @@ mod tests {
     const USER: &str = "[Botpack.ChallengeHUD]\r\nOpacity=10\r\n";
 
     #[test]
-    fn files_are_found_in_system_or_in_the_folder_itself_in_any_case() {
+    fn files_are_found_in_system_in_any_case() {
         let f = folders();
         fs::write(f.old.join("System/USER.INI"), USER).unwrap();
         let read = read_folder(&f.old, &f.install).unwrap();
         assert_eq!(read.files.len(), 1);
         assert_eq!(read.root, f.old);
+        assert_eq!(read.boundary, fs::canonicalize(&f.old).unwrap());
         assert_eq!(
             read.files[0]
                 .get("botpack.challengehud", "OPACITY")
                 .as_deref(),
             Some("10")
         );
-        // Picking the System folder itself works the same.
-        let read = read_folder(&f.old.join("System"), &f.install).unwrap();
-        assert_eq!(read.root, f.old);
-        assert_eq!(read.files.len(), 1);
+    }
+
+    #[test]
+    fn only_the_ut99_folder_itself_may_be_picked() {
+        let f = folders();
+        fs::write(f.old.join("System/User.ini"), USER).unwrap();
+        // Its System folder: the sentence says which folder to pick.
+        let err = read_folder(&f.old.join("System"), &f.install).unwrap_err();
+        assert_eq!(err, FolderError::SystemFolder);
+        assert_eq!(
+            err.sentence(),
+            "Pick the UT99 folder itself, the one that has the System folder inside it."
+        );
+        // A folder above it, or any other folder.
+        let err = read_folder(f.old.parent().unwrap(), &f.install).unwrap_err();
+        assert_eq!(err, FolderError::NoSettings);
+        assert_eq!(
+            err.sentence(),
+            "That folder isn't a UT99 folder. Pick the one that has the System folder inside it."
+        );
+        // A 469f tree with only System64 settings.
+        fs::remove_file(f.old.join("System/User.ini")).unwrap();
+        fs::create_dir(f.old.join("System64")).unwrap();
+        fs::write(f.old.join("System64/User.ini"), USER).unwrap();
+        let read = read_folder(&f.old, &f.install).unwrap();
+        assert!(read.system.ends_with("System64"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_picked_folder_is_not_followed() {
+        let f = folders();
+        let outside = f.old.parent().unwrap().join("elsewhere.ini");
+        fs::write(&outside, "[URL]\r\nMap=Secret\r\n").unwrap();
+        fs::write(f.old.join("System/User.ini"), USER).unwrap();
+        std::os::unix::fs::symlink(&outside, f.old.join("System/UnrealTournament.ini")).unwrap();
+        let read = read_folder(&f.old, &f.install).unwrap();
+        assert!(read.file(SettingsFile::UnrealTournament).is_none());
+        assert!(matches!(
+            read.unread[..],
+            [(SettingsFile::UnrealTournament, Unread::Failed(_))]
+        ));
+        // A System folder that is a link out of it isn't used either.
+        let other = f.old.parent().unwrap().join("OtherSystem");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("User.ini"), USER).unwrap();
+        let linked = f.old.parent().unwrap().join("Linked");
+        fs::create_dir(&linked).unwrap();
+        std::os::unix::fs::symlink(&other, linked.join("System")).unwrap();
+        assert_eq!(
+            read_folder(&linked, &f.install).unwrap_err(),
+            FolderError::NoSettings
+        );
     }
 
     #[test]

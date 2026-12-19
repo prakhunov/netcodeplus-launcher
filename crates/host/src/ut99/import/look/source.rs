@@ -28,10 +28,21 @@ impl Section<'_> {
         self.file.get(self.name, key).map(|v| v.trim().to_string())
     }
 
+    /// A `FLOAT`: a finite number a 32-bit float holds.
     fn number(&self, key: &str) -> Got<f64> {
         self.raw(key)
-            .map(|v| v.parse::<f64>().ok().filter(|n| n.is_finite()).ok_or(Bad))
+            .map(|v| {
+                v.parse::<f64>()
+                    .ok()
+                    .filter(|n| n.is_finite() && n.abs() <= f64::from(f32::MAX))
+                    .ok_or(Bad)
+            })
             .transpose()
+    }
+
+    /// An `INT`: a whole number a 32-bit integer holds.
+    fn int32(&self, key: &str) -> Got<i64> {
+        self.int(key, i64::from(i32::MIN), i64::from(i32::MAX))
     }
 
     fn int(&self, key: &str, lo: i64, hi: i64) -> Got<i64> {
@@ -111,6 +122,15 @@ pub fn read(file: &OldFile, renderer: Renderer, profile: Profile, platform: Plat
             _ => Unit::Absent,
         },
     }
+}
+
+/// The client `Brightness` as written in the old file (the section of
+/// `[Engine.Engine] ViewportManager`, else the Windows client).
+pub fn brightness_raw(file: &OldFile) -> Option<String> {
+    let manager = file
+        .get("Engine.Engine", "ViewportManager")
+        .unwrap_or_else(|| "WinDrv.WindowsClient".into());
+    file.get(manager.trim(), "Brightness")
 }
 
 /// The client `Brightness`: in the section `[Engine.Engine]
@@ -268,7 +288,10 @@ fn tone(
                 s.choice("UseShaderGamma", &["Never", "Non-fullscreen", "Always"]),
                 0,
             )?;
-            let fragment = or(s.flag("UseFragmentProgram"), false)?;
+            // Shader gamma came with 469e; an older Direct3D 9 always uses
+            // the ramp, whatever the file says.
+            let capable = profile != Profile::D3d9Pre469e;
+            let fragment = capable && or(s.flag("UseFragmentProgram"), false)?;
             let shader = fragment
                 && match mode {
                     2 => true,
@@ -284,7 +307,7 @@ fn tone(
                     }
                     _ => false,
                 };
-            let brightness = or(s.int("Brightness", i64::MIN, i64::MAX), 0)?.clamp(-50, 50);
+            let brightness = or(s.int32("Brightness"), 0)?.clamp(-50, 50);
             let k = if b + o > 0.0 {
                 oi.map(|x| (2.5 * (b + o + x)).max(0.0001))
             } else if shader {
@@ -308,6 +331,10 @@ fn tone(
         }
     }
 }
+
+/// The most anisotropic filtering a graphics card does: a request above
+/// it gets this.
+const MAX_AF: i64 = 16;
 
 fn light(s: &Section<'_>, renderer: Renderer) -> Result<Light, Bad> {
     let flag = |key, default| or(s.flag(key), default);
@@ -368,7 +395,7 @@ fn msaa(n: i64) -> Aa {
 }
 
 fn aa(s: &Section<'_>, renderer: Renderer, profile: Profile) -> Result<Aa, Bad> {
-    let samples = |default| or(s.int("NumAASamples", i64::MIN, i64::MAX), default);
+    let samples = |default| or(s.int32("NumAASamples"), default);
     Ok(match renderer {
         Renderer::D3d11 | Renderer::Vulkan => {
             match or(s.choice("AntialiasMode", &["Off", "MSAA_2x", "MSAA_4x"]), 0)? {
@@ -444,12 +471,12 @@ fn filter(s: &Section<'_>, renderer: Renderer, profile: Profile) -> Result<Filte
             off: false,
         },
         Renderer::Icbind => Filter {
-            af: or(s.int("NumAFSamples", i64::MIN, i64::MAX), 16)?.clamp(0, 16) as f64,
+            af: or(s.int32("NumAFSamples"), 16)?.clamp(0, 16) as f64,
             trilinear: true,
             off: false,
         },
         Renderer::OpenGl => {
-            let af = or(s.int("MaxAnisotropy", i64::MIN, i64::MAX), 16)?.max(0) as f64;
+            let af = or(s.int32("MaxAnisotropy"), 16)?.clamp(0, MAX_AF) as f64;
             let no_smooth = flag("ForceNoSmooth", false)?;
             if profile == Profile::OpenGlPre469f {
                 Filter {
@@ -466,7 +493,7 @@ fn filter(s: &Section<'_>, renderer: Renderer, profile: Profile) -> Result<Filte
             }
         }
         Renderer::XOpenGl => {
-            let af = or(s.number("MaxAnisotropy"), 4.0)?.max(0.0);
+            let af = or(s.number("MaxAnisotropy"), 4.0)?.clamp(0.0, MAX_AF as f64);
             Filter {
                 af,
                 // Anisotropic filtering turns blending on.
@@ -475,7 +502,7 @@ fn filter(s: &Section<'_>, renderer: Renderer, profile: Profile) -> Result<Filte
             }
         }
         Renderer::D3d9 => Filter {
-            af: or(s.int("MaxAnisotropy", i64::MIN, i64::MAX), 0)?.max(0) as f64,
+            af: or(s.int32("MaxAnisotropy"), 0)?.clamp(0, MAX_AF) as f64,
             trilinear: flag("UseTrilinear", false)?,
             off: flag("NoFiltering", false)?,
         },

@@ -20,6 +20,10 @@ interface Entry {
   section: string;
   key: string;
   now: string | null;
+  // The value in the old folder's file; null when it has none there (a value
+  // the import works out, or a picture setting of another renderer).
+  old: string | null;
+  // What the import writes.
   yours: string;
 }
 
@@ -158,12 +162,36 @@ const SECTION_NAMES: Record<string, string> = {
   "sdldrv.sdlclient": "Game on Linux",
 };
 
-// A sub-row's name: the key, with where it is when the row has that key
-// more than once (Brightness, GammaOffset, …).
+const CLIENT_SECTIONS = ["windrv.windowsclient", "sdldrv.sdlclient"];
+
+// The game's brightness slider is written into both client sections with
+// the same value; the list shows it once, from the client of the system
+// the launcher runs on.
+const OWN_CLIENT = navigator.userAgent.includes("Windows") ? "windrv.windowsclient" : "sdldrv.sdlclient";
+
+// The sub-rows a row shows: the picture rows show the game's brightness
+// once.
+function shownEntries(r: Row): Entry[] {
+  if (r.group !== "picture") return r.entries;
+  const clients = r.entries.filter((e) => CLIENT_SECTIONS.includes(e.section.toLowerCase()));
+  const keep = clients.find((e) => e.section.toLowerCase() === OWN_CLIENT) ?? clients[0];
+  return r.entries.filter((e) => !clients.includes(e) || e === keep);
+}
+
+// A sub-row's name: a picture setting names its renderer ("XOpenGL:
+// GammaMultiplier"), the game's brightness is "Brightness"; other keys
+// name their renderer only when the row has that key more than once.
 function subName(r: Row, e: Entry): string {
+  const section = e.section.toLowerCase();
+  if (CLIENT_SECTIONS.includes(section) && r.group === "picture") return e.key;
+  const where = SECTION_NAMES[section];
   const repeats = r.entries.filter((x) => x.key === e.key).length > 1;
-  const where = SECTION_NAMES[e.section.toLowerCase()];
-  return repeats && where ? `${where}: ${e.key}` : e.key;
+  return where && (r.group === "picture" || repeats) ? `${where}: ${e.key}` : e.key;
+}
+
+// The old folder's value: an empty cell when it has none.
+function oldCell(e: Entry | undefined, bind: boolean): string {
+  return e?.old == null ? "<span></span>" : `<span>${shown(e.old, bind)}</span>`;
 }
 
 function rowHtml(r: Row, disabled: string): string {
@@ -181,16 +209,18 @@ function rowHtml(r: Row, disabled: string): string {
   if (!r.unit) {
     const e = r.entries[0];
     return `<li class="ut99-import-row"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
-      <span>${shown(e?.now ?? null, bind)}</span><span>${shown(e?.yours ?? "", bind)}</span>${note}${packs}</li>`;
+      <span>${shown(e?.now ?? null, bind)}</span>${oldCell(e, bind)}<span>${shown(e?.yours ?? "", bind)}</span>${note}${packs}</li>`;
   }
-  const inner = r.entries
-    .map(
-      (e) => `<div class="ut99-import-sub"><span>${escape(subName(r, e))}</span><span>${shown(e.now, e.section === "Engine.Input")}</span>
-        <span>${shown(e.yours, e.section === "Engine.Input")}</span></div>`,
-    )
+  const subs = shownEntries(r);
+  const inner = subs
+    .map((e) => {
+      const b = e.section === "Engine.Input";
+      return `<div class="ut99-import-sub"><span>${escape(subName(r, e))}</span><span>${shown(e.now, b)}</span>
+        ${oldCell(e, b)}<span>${shown(e.yours, b)}</span></div>`;
+    })
     .join("");
   return `<li class="ut99-import-row ut99-import-unit"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
-    <span class="src">${changes(r.entries.length)}, together</span>${note}${packs}<div class="ut99-import-subs">${inner}</div></li>`;
+    <span class="src">${changes(subs.length)}, together</span>${note}${packs}<div class="ut99-import-subs">${inner}</div></li>`;
 }
 
 function previewHtml(p: Preview): string {
@@ -208,7 +238,7 @@ function previewHtml(p: Preview): string {
         g.group === "mouse" ? mouseSummary(g.rows) : changes(g.rows.reduce((n, r) => n + r.entries.length, 0));
       const isOpen = imp.open.has(g.group);
       const body = isOpen
-        ? `<div class="ut99-import-head src"><span>Setting</span><span>Now</span><span>Yours</span></div>
+        ? `<div class="ut99-import-head src"><span>Setting</span><span>This install</span><span>Folder you picked</span><span>After import</span></div>
            <ul>${g.rows.map((r) => rowHtml(r, dis)).join("")}</ul>`
         : "";
       const notes = g.notes.map((n) => `<div class="src">${escape(n)}</div>`).join("");
@@ -263,7 +293,7 @@ function idleHtml(): string {
   if (last?.undone) {
     return `<h3>Settings from another UT99</h3>
       <div class="src">You undid the import from <code>${escape(last.source)}</code>. Your settings are as they were before it.</div>
-      <div class="src">Bring your key binds, mouse, name, crosshair, HUD and InstaGibPlus settings from another UT99 folder. That folder is only read.</div>
+      <div class="src">Bring your key binds, mouse, name, crosshair, HUD, InstaGibPlus and picture settings from another UT99 folder: pick the folder that has the System folder inside it. That folder is only read.</div>
       <div class="ut99-row ut99-import-actions">${choose}</div>`;
   }
   if (last) {
@@ -275,7 +305,7 @@ function idleHtml(): string {
       <div class="ut99-row ut99-import-actions">${undo}${choose}</div>`;
   }
   return `<h3>Settings from another UT99</h3>
-    <div class="src">Bring your key binds, mouse, name, crosshair, HUD and InstaGibPlus settings from another UT99 folder. That folder is only read.</div>
+    <div class="src">Bring your key binds, mouse, name, crosshair, HUD, InstaGibPlus and picture settings from another UT99 folder: pick the folder that has the System folder inside it. That folder is only read.</div>
     <div class="ut99-row ut99-import-actions">${choose}</div>`;
 }
 
@@ -306,7 +336,7 @@ export async function pickUt99ImportFolder(): Promise<void> {
   if (imp.busy || imp.scanning) return;
   let dir: string | string[] | null;
   try {
-    dir = await open({ directory: true, multiple: false, title: "Choose your other UT99 folder" });
+    dir = await open({ directory: true, multiple: false, title: "Choose your other UT99 folder, the one that has the System folder inside it" });
   } catch (err) {
     console.error("ut99 import folder dialog failed:", err);
     return;
