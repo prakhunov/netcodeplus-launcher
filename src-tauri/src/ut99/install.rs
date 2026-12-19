@@ -182,6 +182,19 @@ fn commit() -> Result<(), String> {
     Ok(())
 }
 
+/// Run `step` unless a cancel was taken first; no cancel is taken while it
+/// runs. For the steps of an install that change the install folder or the
+/// state before the downloads, after which the install stays cancellable.
+fn unless_cancelled<T>(step: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _gate = CANCEL_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if CANCEL.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    step()
+}
+
 /// Whether a cancel can still stop the running install.
 fn cancellable() -> bool {
     INSTALLING.load(Ordering::Acquire) && !COMMITTED.load(Ordering::Acquire)
@@ -590,11 +603,15 @@ fn prepare_fresh_root(state_file: &Path, root: &Path) -> Result<(), String> {
 
 /// Take over the root at `root`, which [`owner::check`] proved an earlier
 /// install of the launcher made, with its game: finish or undo a switch that
-/// was interrupted there, then record the root and the build in use, with
-/// the boxes that selected it and its preset. Nothing in the tree changes
-/// otherwise.
-fn adopt(state_file: &Path, root: &Path) -> Result<(), String> {
-    recover_owned(root)?;
+/// was interrupted there (only with the game closed, see [`recover_owned`]),
+/// then record the root and the build in use, with the boxes that selected
+/// it and its preset. Nothing in the tree changes otherwise.
+fn adopt(
+    state_file: &Path,
+    root: &Path,
+    game_running: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    recover_owned(root, game_running)?;
     let record = owner::installed(root).map_err(|e| not_ours(root, &e))?;
     state::update(state_file, |s| {
         s.install_path = Some(root.to_path_buf());
@@ -746,7 +763,7 @@ fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
     let text = match recovery {
         Recovery::Nothing => return None,
         Recovery::Finished(Operation::Switch) if clean => {
-            "A Reinstall that was interrupted has been finished. Your demos and screenshots are in the new install. Your settings, maps and other files are still in the previous build, until you delete it."
+            "A Reinstall that was interrupted has been finished. Your demos and screenshots are in the new install. Your settings, maps and other files are still in the previous build. They stay there until you click Delete previous build, or until a later update or Reinstall replaces that build."
         }
         Recovery::Finished(Operation::Switch) => {
             "An update that was interrupted has been finished. Your files were carried over to the new build; any that clashed with it are in the kept folder."
@@ -895,11 +912,56 @@ fn reclaimable(root: &Path) -> u64 {
     tree_bytes(&staging_dir(root)).saturating_add(tree_bytes(&retired_dir(root)))
 }
 
+/// What a command says when a switch that was interrupted is waiting to be
+/// finished and the game is open.
+const PENDING_WHILE_OPEN: &str = "An update of UT99 was interrupted and has to be finished first. Close Unreal Tournament, then try again.";
+
+/// Why [`recover_owned`] did not put an interrupted switch in order.
+#[derive(Debug, PartialEq, Eq)]
+enum RecoverError {
+    /// A switch is pending and the game is open: its trees can't move under
+    /// it.
+    GameOpen,
+    /// Anything else, with its message.
+    Failed(String),
+}
+
+impl From<String> for RecoverError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<RecoverError> for String {
+    fn from(e: RecoverError) -> Self {
+        match e {
+            RecoverError::GameOpen => PENDING_WHILE_OPEN.to_string(),
+            RecoverError::Failed(e) => e,
+        }
+    }
+}
+
 /// Finish or undo a switch that was interrupted at `root` ([`recover`]), once
 /// [`owner::check`] has proved the root the launcher's: a root it can't
 /// prove is refused before anything in it is touched.
-fn recover_owned(root: &Path) -> Result<Recovery, String> {
+///
+/// Every recovery goes through here, and this is where the game must be
+/// closed: recovery moves whole trees and the player's files between them,
+/// and a running game holds files in them open and writes its settings back
+/// when it closes. `game_running` is asked only while a journal is pending,
+/// so a root with nothing to put in order never looks for the game.
+fn recover_owned(
+    root: &Path,
+    game_running: impl FnOnce() -> bool,
+) -> Result<Recovery, RecoverError> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
+    // Anything at the journal's name counts as pending, a broken link
+    // included: `recover` decides what it is, and only with the game closed.
+    let pending = std::fs::symlink_metadata(journal_path(root)).is_ok();
+    if pending && game_running() {
+        tracing::info!(root = %root.display(), "UT99 switch pending; waiting for the game to close");
+        return Err(RecoverError::GameOpen);
+    }
     let recovery = recover(root).map_err(|e| e.to_string())?;
     if recovery != Recovery::Nothing {
         super::content::tree_changed();
@@ -908,10 +970,15 @@ fn recover_owned(root: &Path) -> Result<Recovery, String> {
 }
 
 /// Finish or undo an interrupted switch in `root` ([`recover_owned`], which
-/// proves the root the launcher's first), then make the recorded build match
-/// the tree in use. Returns the sentence for the tab.
-pub(super) fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
-    let recovery = recover_owned(root)?;
+/// proves the root the launcher's first and refuses while the game runs),
+/// then make the recorded build match the tree in use. Returns the sentence
+/// for the tab.
+fn recover_and_sync_with(
+    state_file: &Path,
+    root: &Path,
+    game_running: impl FnOnce() -> bool,
+) -> Result<Option<String>, RecoverError> {
+    let recovery = recover_owned(root, game_running)?;
     let live = owner::installed(root).ok();
     if let Some(live) = &live {
         // After a revert the tree that was left sits where a staged one would.
@@ -926,18 +993,34 @@ pub(super) fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<
     Ok(recovery_sentence(recovery, clean))
 }
 
+/// [`recover_and_sync_with`], looking for the game itself, for tests here
+/// and in the other modules of the tab.
+#[cfg(test)]
+pub(super) fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
+    recover_and_sync_with(state_file, root, game_running).map_err(String::from)
+}
+
 /// What the commands that use the installed game say without one.
 pub(super) const NOT_INSTALLED: &str = "UT99 isn't installed";
 
 /// The root of the installed game, for a command that reads it for use or
 /// writes to it; the caller holds the install slot. A switch that was
-/// interrupted is put in order first ([`recover_and_sync`], which proves the
-/// root the launcher's before it recovers), and the game in use must then be
-/// one the launcher built ([`owner::installed`]). Returns the root and the
-/// game's record.
+/// interrupted is put in order first ([`recover_and_sync_with`], which proves the
+/// root the launcher's before it recovers, and refuses while the game runs),
+/// and the game in use must then be one the launcher built
+/// ([`owner::installed`]). Returns the root and the game's record.
 pub(super) fn installed_root(state_file: &Path) -> Result<(PathBuf, BuildRecord), String> {
+    installed_root_with(state_file, game_running)
+}
+
+/// [`installed_root`], with `game_running` asked whether the game is open
+/// (only while a switch is pending).
+fn installed_root_with(
+    state_file: &Path,
+    game_running: impl FnOnce() -> bool,
+) -> Result<(PathBuf, BuildRecord), String> {
     let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
-    recover_and_sync(state_file, &root)?;
+    recover_and_sync_with(state_file, &root, game_running)?;
     if state::read(state_file)?.installed_build.is_none() {
         return Err(NOT_INSTALLED.into());
     }
@@ -1220,8 +1303,9 @@ impl Download {
 
 /// The UT99 tab's install status. No network. When an install is recorded in
 /// a folder the launcher can prove it made, and nothing else is running, a
-/// switch that was interrupted there is finished or undone first; a folder
-/// it can't prove is left as it is and the status says so.
+/// switch that was interrupted there is finished or undone first, once the
+/// game is closed; a folder it can't prove is left as it is and the status
+/// says so.
 #[tauri::command]
 pub fn ut99_status(app: AppHandle) -> Result<Ut99Status, String> {
     let path = state::path(&app)?;
@@ -1234,13 +1318,29 @@ pub fn ut99_status(app: AppHandle) -> Result<Ut99Status, String> {
             ) =>
         {
             match InstallSlot::claim() {
-                Ok(_slot) => recover_and_sync(&path, &root)?,
+                Ok(_slot) => status_recovery(&path, &root, game_running)?,
                 Err(_) => None,
             }
         }
         _ => None,
     };
     current_status(&path, recovered)
+}
+
+/// The status's recovery in `root` ([`recover_and_sync_with`]); the caller holds
+/// the install slot. While the game runs a pending switch waits: the status
+/// is still shown, and a later one puts the switch in order once the game is
+/// closed.
+fn status_recovery(
+    state_file: &Path,
+    root: &Path,
+    game_running: impl FnOnce() -> bool,
+) -> Result<Option<String>, String> {
+    match recover_and_sync_with(state_file, root, game_running) {
+        Ok(sentence) => Ok(sentence),
+        Err(RecoverError::GameOpen) => Ok(None),
+        Err(RecoverError::Failed(e)) => Err(e),
+    }
 }
 
 /// Save the testing and 32-bit boxes. Takes effect at the next install or
@@ -1264,10 +1364,13 @@ pub fn ut99_set_options(
     current_status(&path, None)
 }
 
-/// Cancel a running install or update. Partial downloads are kept so the next
-/// attempt resumes them; the game in use is not changed. Returns whether the
+/// Cancel a running install or update. The game in use is not changed.
+/// What is already downloaded is kept so the next attempt resumes it; a
+/// first install also keeps the folder it prepared, with its downloads. A
+/// cancel taken before the install chose its folder ends it there: no folder
+/// is taken over, put in order or prepared after it. Returns whether the
 /// cancel was taken: `false` when no install runs or it is past its point of
-/// no return (the switch), after which it finishes.
+/// no return (the switch, or taking over a folder), after which it finishes.
 #[tauri::command]
 pub fn ut99_cancel() -> bool {
     let _gate = CANCEL_GATE
@@ -1325,22 +1428,39 @@ pub async fn ut99_reinstall(app: AppHandle) -> Result<Ut99Status, String> {
     install(app, None, true).await
 }
 
-/// [`ut99_install`], or with `reinstall` [`ut99_reinstall`].
-async fn install(
-    app: AppHandle,
-    path: Option<String>,
-    reinstall: bool,
-) -> Result<Ut99Status, String> {
-    let slot = InstallSlot::claim()?;
-    let installing = Installing::start();
-    let state_file = state::path(&app)?;
-    let (manifest, mut state) = fetch_verify(&app).await?;
-    // The image never changes: one with another digest is not even
-    // downloaded, so nothing of it is ever extracted.
-    if !image_approved(&manifest.base_game.sha256) {
-        return Err(UNKNOWN_IMAGE.into());
-    }
+/// Where [`settle_root`] left an install.
+#[derive(Debug)]
+enum Settled {
+    /// A folder an earlier install of the launcher made was taken over; the
+    /// install is done.
+    Adopted,
+    /// Install or update in `root`, with the state as read after a recovery
+    /// there.
+    Work {
+        root: PathBuf,
+        first_install: bool,
+        state: Ut99State,
+    },
+}
 
+/// Decide where an install works ([`choose_root`]) with `state` from the
+/// manifest's fetch, and do what has to happen there before anything is
+/// downloaded: put an interrupted switch in the recorded root in order, take
+/// over a picked folder an earlier install made, or prepare a fresh root.
+///
+/// The cancel is open from the start of the install, the fetch included, so
+/// each of these steps is ordered against it: a cancel taken first ends the
+/// install with nothing changed, and none is taken while a step runs. Taking
+/// a folder over ends the install, so it is its point of no return
+/// ([`commit`]). Recovery refuses while the game runs ([`recover_owned`]),
+/// and an update or a take-over also waits for the game to close.
+fn settle_root(
+    state_file: &Path,
+    mut state: Ut99State,
+    picked: Option<PathBuf>,
+    reinstall: bool,
+    game_running: impl Fn() -> bool,
+) -> Result<Settled, String> {
     // The recorded root is proved the launcher's before anything touches it,
     // recovery included. A switch finished just before a crash leaves a game
     // the state does not name yet; it is picked up before deciding whether
@@ -1350,29 +1470,34 @@ async fn install(
     if let (Some(root), Some(Ok(Owned::Installed(_) | Owned::Switching))) =
         (&recorded_root, &recorded)
     {
-        recover_and_sync(&state_file, root)?;
-        state = state::read(&state_file)?;
+        unless_cancelled(|| {
+            recover_and_sync_with(state_file, root, &game_running).map_err(String::from)
+        })?;
+        state = state::read(state_file)?;
         recorded = Some(owner::check(root));
     }
 
-    let default = default_root(&default_base());
     let choice = choose_root(
         recorded_root.as_deref().zip(recorded.as_ref()),
-        path.map(PathBuf::from),
-        default,
+        picked,
+        default_root(&default_base()),
     );
-    let (root, first_install) = match choice {
+    match choice {
         RootChoice::Update(root) => {
             if game_running() {
                 return Err("Close Unreal Tournament first — updating replaces its files.".into());
             }
-            (root, false)
+            Ok(Settled::Work {
+                root,
+                first_install: false,
+                state,
+            })
         }
         RootChoice::Fresh(_) | RootChoice::Adopt(_) if reinstall => {
-            return Err(match (&recorded_root, &recorded) {
+            Err(match (&recorded_root, &recorded) {
                 (Some(root), Some(Err(e))) => not_ours(root, e),
                 _ => "UT99 isn't installed yet — install it first.".into(),
-            });
+            })
         }
         RootChoice::Adopt(root) => {
             if game_running() {
@@ -1381,18 +1506,95 @@ async fn install(
                         .into(),
                 );
             }
-            adopt(&state_file, &root)?;
-            // Released first: the status reports a running install as "busy".
-            drop(installing);
-            drop(slot);
-            let mut status = current_status(&state_file, None)?;
-            status.adopted = true;
-            return Ok(status);
+            commit()?;
+            adopt(state_file, &root, &game_running)?;
+            Ok(Settled::Adopted)
         }
         RootChoice::Fresh(root) => {
-            prepare_fresh_root(&state_file, &root)?;
-            (root, true)
+            unless_cancelled(|| prepare_fresh_root(state_file, &root))?;
+            Ok(Settled::Work {
+                root,
+                first_install: true,
+                state,
+            })
         }
+    }
+}
+
+/// What an install says when the game was started while it downloaded or
+/// built, so the new build was not switched in.
+const STARTED_DURING_INSTALL: &str = "Unreal Tournament was started before the new build could be put in place, so your game wasn't changed. Close the game and try again. What was already downloaded is kept.";
+
+/// The build step of an install in `root`, on a thread of its own: put a
+/// pending switch in order ([`recover_owned`]), clear the way for the new
+/// tree ([`clear_for_staging`]), `build` it into the folder it is given,
+/// then pass the point of no return ([`commit`]) and switch it in, calling
+/// `switching` with 0 before and 1 after.
+///
+/// The game can be started by hand at any time, a long download or build
+/// included, so `game_running` is asked again right before the trees move:
+/// before clearing (which moves an earlier build's demos and screenshots into
+/// the game in use) and right before the commit. While it runs nothing is
+/// switched; a built tree waits in `game.new`, and the next attempt clears
+/// it. A start between the last look and the switch can't be seen.
+fn build_and_switch(
+    root: &Path,
+    game_running: impl Fn() -> bool,
+    build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
+    switching: impl Fn(u64),
+) -> Result<BuildRecord, String> {
+    recover_owned(root, &game_running)?;
+    if game_running() {
+        return Err(STARTED_DURING_INSTALL.into());
+    }
+    clear_for_staging(root)?;
+    let record = build(&staging_dir(root))?;
+    if game_running() {
+        return Err(STARTED_DURING_INSTALL.into());
+    }
+    // The point of no return: a cancel that came first stops here, and none
+    // is taken after it.
+    commit()?;
+    switching(0);
+    switch(root).map_err(|e| e.to_string())?;
+    super::content::tree_changed();
+    switching(1);
+    Ok(record)
+}
+
+/// [`ut99_install`], or with `reinstall` [`ut99_reinstall`].
+async fn install(
+    app: AppHandle,
+    path: Option<String>,
+    reinstall: bool,
+) -> Result<Ut99Status, String> {
+    let slot = InstallSlot::claim()?;
+    let installing = Installing::start();
+    let state_file = state::path(&app)?;
+    let (manifest, state) = fetch_verify(&app).await?;
+    // The image never changes: one with another digest is not even
+    // downloaded, so nothing of it is ever extracted.
+    if !image_approved(&manifest.base_game.sha256) {
+        return Err(UNKNOWN_IMAGE.into());
+    }
+    let Settled::Work {
+        root,
+        first_install,
+        state,
+    } = settle_root(
+        &state_file,
+        state,
+        path.map(PathBuf::from),
+        reinstall,
+        game_running,
+    )?
+    else {
+        // Released first: the status reports a running install as "busy".
+        drop(installing);
+        drop(slot);
+        let mut status = current_status(&state_file, None)?;
+        status.adopted = true;
+        return Ok(status);
     };
     let downloads = root.join(DOWNLOADS);
 
@@ -1529,75 +1731,80 @@ async fn install(
     let root_bg = root.clone();
     let handle = tauri::async_runtime::spawn_blocking(move || -> Result<BuildRecord, String> {
         let root = root_bg;
-        recover_owned(&root)?;
-        let staging = staging_dir(&root);
-        clear_for_staging(&root)?;
-        check_space(
-            ncp_host::disk::available_space(&root),
-            tree.saturating_add(HEADROOM),
-            "building UT99",
-        )?;
-        let mut runner = CancellableRunner(ProcessRunner::new());
-        let staged = stage(
-            &image_path,
-            &image_sha256,
-            &PatchArchive {
-                path: &patch_path,
-                tag: &tag,
-                arch,
-                sha256: artifact.sha256,
-                options,
+        // A first install has no game in this root yet: a game started from
+        // another folder holds none of the files the switch moves.
+        let open = || !first_install && game_running();
+        build_and_switch(
+            &root,
+            open,
+            |staging| {
+                check_space(
+                    ncp_host::disk::available_space(&root),
+                    tree.saturating_add(HEADROOM),
+                    "building UT99",
+                )?;
+                let mut runner = CancellableRunner(ProcessRunner::new());
+                let staged = stage(
+                    &image_path,
+                    &image_sha256,
+                    &PatchArchive {
+                        path: &patch_path,
+                        tag: &tag,
+                        arch,
+                        sha256: artifact.sha256,
+                        options,
+                    },
+                    staging,
+                    &mut runner,
+                    |phase, done, total| emit(&app_bg, stage_phase_name(phase), done, total),
+                );
+                // A cancelled build is left in `game.new`; the next attempt
+                // clears it.
+                if CANCEL.load(Ordering::Relaxed) {
+                    return Err("cancelled".into());
+                }
+                let mut record = staged.map_err(|e| {
+                    format!("couldn't build the game: {e}. Nothing was changed and your downloads are kept. Try again.")
+                })?;
+                // Before the switch, so a preset that can't be written never
+                // leaves a game in place without it: the tree's record is
+                // removed with the error, the tree stays unpublished and the
+                // next attempt builds anew.
+                if let Some((preset_path, preset_sha)) = &preset_bg {
+                    emit(&app_bg, "preset", 0, 0);
+                    // Right after the preset lands, before the game ever
+                    // starts. What can't be read keeps the preset's value;
+                    // never an error.
+                    let pc = PcSettings::detect();
+                    record = apply_to_staged(staging, preset_path, preset_sha, &pc)
+                        .map_err(|e| {
+                            format!("couldn't write PG's settings into the new install ({e}). Nothing was installed. Try again.")
+                        })?
+                        .0;
+                }
+                // Where the tree's settings come from, recorded with it.
+                let live = BuildRecord::load(&game_dir(&root)).ok();
+                record.settings_from = Some(new_tree_settings(
+                    first_install || reinstall,
+                    record.preset,
+                    live.as_ref(),
+                    state_preset,
+                ));
+                // A reinstall's tree is clean: the switch carries nothing
+                // into it, and going back from it carries nothing out (see
+                // `ncp_host::ut99::switch`). Recorded in the tree, so it
+                // holds across a crash at any point of the switch.
+                record.clean_install = reinstall;
+                record.save(staging).map_err(|e| {
+                    let _ = std::fs::remove_file(staging.join(RECORD_FILE));
+                    format!(
+                        "couldn't prepare the new install ({e}). Nothing was changed. Try again."
+                    )
+                })?;
+                Ok(record)
             },
-            &staging,
-            &mut runner,
-            |phase, done, total| emit(&app_bg, stage_phase_name(phase), done, total),
-        );
-        // A cancelled build is left in `game.new`; the next attempt clears it.
-        if CANCEL.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        let mut record = staged.map_err(|e| {
-            format!("couldn't build the game: {e}. Nothing was changed and your downloads are kept. Try again.")
-        })?;
-        // Before the switch, so a preset that can't be written never leaves a
-        // game in place without it: the tree's record is removed with the
-        // error, the tree stays unpublished and the next attempt builds anew.
-        if let Some((preset_path, preset_sha)) = &preset_bg {
-            emit(&app_bg, "preset", 0, 0);
-            // Right after the preset lands, before the game ever starts.
-            // What can't be read keeps the preset's value; never an error.
-            let pc = PcSettings::detect();
-            record = apply_to_staged(&staging, preset_path, preset_sha, &pc)
-                .map_err(|e| {
-                    format!("couldn't write PG's settings into the new install ({e}). Nothing was installed. Try again.")
-                })?
-                .0;
-        }
-        // Where the tree's settings come from, recorded with it.
-        let live = BuildRecord::load(&game_dir(&root)).ok();
-        record.settings_from = Some(new_tree_settings(
-            first_install || reinstall,
-            record.preset,
-            live.as_ref(),
-            state_preset,
-        ));
-        // A reinstall's tree is clean: the switch carries nothing into it,
-        // and going back from it carries nothing out (see
-        // `ncp_host::ut99::switch`). Recorded in the tree, so it holds across
-        // a crash at any point of the switch.
-        record.clean_install = reinstall;
-        record.save(&staging).map_err(|e| {
-            let _ = std::fs::remove_file(staging.join(RECORD_FILE));
-            format!("couldn't prepare the new install ({e}). Nothing was changed. Try again.")
-        })?;
-        // The point of no return: a cancel that came first stops here, and
-        // none is taken after it.
-        commit()?;
-        emit(&app_bg, "switch", 0, 1);
-        switch(&root).map_err(|e| e.to_string())?;
-        super::content::tree_changed();
-        emit(&app_bg, "switch", 1, 1);
-        Ok(record)
+            |done| emit(&app_bg, "switch", done, 1),
+        )
     });
     let record = match handle.await {
         Ok(res) => res?,
@@ -1909,7 +2116,7 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     if game_running() {
         return Err("Close Unreal Tournament first — going back replaces its files.".into());
     }
-    recover_owned(&root)?;
+    recover_owned(&root, game_running)?;
     revert(&root).map_err(|e| e.to_string())?;
     super::content::tree_changed();
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
@@ -1925,13 +2132,29 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
 pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(&app)?;
-    let root = state::read(&path)?.install_path.ok_or(NOT_INSTALLED)?;
-    recover_owned(&root)?;
-    discard_old(&root).map_err(|e| e.to_string())?;
-    tracing::info!("UT99 previous build deleted");
+    discard_previous(&path, game_running)?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)
+}
+
+/// What Delete previous build says while the game runs.
+const DISCARD_WHILE_OPEN: &str = "Close Unreal Tournament first — deleting the previous build moves its demos and screenshots into the game you play.";
+
+/// What [`ut99_discard_previous`] does; the caller holds the install slot.
+/// A pending switch is put in order first ([`recover_owned`]). The deletion
+/// moves the previous build's demos and screenshots into the game in use
+/// before it deletes anything, so it waits for the game to close too
+/// (`game_running`).
+fn discard_previous(state_file: &Path, game_running: impl Fn() -> bool) -> Result<(), String> {
+    let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
+    recover_owned(&root, &game_running)?;
+    if game_running() {
+        return Err(DISCARD_WHILE_OPEN.into());
+    }
+    discard_old(&root).map_err(|e| e.to_string())?;
+    tracing::info!("UT99 previous build deleted");
+    Ok(())
 }
 
 /// The settings preset of the installed build `tag`: the one named by the
@@ -2081,8 +2304,14 @@ pub(super) fn write_installed(
     edits: &[Edit],
     game_running: impl FnOnce() -> bool,
 ) -> Result<(), String> {
-    let (root, _) = installed_root(state_file)?;
-    if game_running() {
+    // One look serves both rules: a pending switch is put in order only with
+    // the game closed, and the write needs it closed. Taken when the first
+    // of them asks, which is right before the write when nothing is pending.
+    let mut probe = Some(game_running);
+    let mut running = None;
+    let mut ask = || *running.get_or_insert_with(|| probe.take().is_some_and(|f| f()));
+    let (root, _) = installed_root_with(state_file, &mut ask)?;
+    if ask() {
         return Err(GAME_RUNNING_CHANGE.into());
     }
     tune::apply(&game_dir(&root).join("System"), edits)
@@ -2232,23 +2461,23 @@ pub(super) async fn start_game(
 const PLAY_WHILE_PENDING: &str = "An update of UT99 was interrupted and has to be finished before the game starts. Close Unreal Tournament, then press Play again.";
 
 /// Finish or undo a switch that was interrupted, before the game starts from
-/// the trees it was moving, as the tab's status does ([`recover_and_sync`]).
+/// the trees it was moving, as the tab's status does ([`recover_and_sync_with`]).
 /// The root is proved the launcher's first. The caller holds the install
 /// slot. While a switch is pending, the game must be closed (`game_running`,
-/// asked only then): the trees can't move under it. A recovery that can't be
-/// done stops the start with its reason, so the game never starts from a
-/// half-switched install.
+/// asked only then, by [`recover_owned`]): the trees can't move under it. A
+/// recovery that can't be done stops the start with its reason, so the game
+/// never starts from a half-switched install.
 fn recover_before_play(
     state_file: &Path,
     root: &Path,
     game_running: impl FnOnce() -> bool,
 ) -> Result<(), String> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
-    if journal_path(root).exists() && game_running() {
-        return Err(PLAY_WHILE_PENDING.into());
-    }
-    recover_and_sync(state_file, root).map_err(|e| {
-        format!("UT99 can't start: an update that was interrupted couldn't be finished. {e}")
+    recover_and_sync_with(state_file, root, game_running).map_err(|e| match e {
+        RecoverError::GameOpen => PLAY_WHILE_PENDING.to_string(),
+        RecoverError::Failed(e) => {
+            format!("UT99 can't start: an update that was interrupted couldn't be finished. {e}")
+        }
     })?;
     Ok(())
 }
@@ -2754,11 +2983,22 @@ mod tests {
         }
     }
 
+    /// The cancel flags are process-wide: the tests that drive them take
+    /// turns.
+    static FLAGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn flags() -> std::sync::MutexGuard<'static, ()> {
+        FLAGS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Cancel is taken only before the install's point of no return; once
     /// the switch has begun it is refused, and a cancel that came first stops
     /// the commit.
     #[test]
     fn cancel_is_taken_only_before_the_switch() {
+        let _flags = flags();
         assert!(!ut99_cancel(), "no install runs");
         let installing = Installing::start();
         assert!(cancellable());
@@ -2952,7 +3192,10 @@ mod tests {
         // A fresh root has no game yet: its marker is the proof, and the
         // build step's recovery runs there.
         assert_eq!(owner::check(&root), Ok(Owned::Prepared));
-        assert_eq!(recover_owned(&root), Ok(Recovery::Nothing));
+        assert_eq!(
+            recover_owned(&root, || panic!("looked for the game")),
+            Ok(Recovery::Nothing)
+        );
         switch(&root).unwrap();
         // ... and the state write never happens.
         let mut expected = pending(&root);
@@ -3311,7 +3554,7 @@ mod tests {
             choose(&Ut99State::default(), Some(root.clone()), abs(&dir, "d")),
             RootChoice::Adopt(root.clone())
         );
-        adopt(&state_file, &root).unwrap();
+        adopt(&state_file, &root, || false).unwrap();
         assert_eq!(snapshot(&root), before, "nothing in it changed");
         let state = state::read(&state_file).unwrap();
         assert_eq!(state.install_path.as_deref(), Some(root.as_path()));
@@ -3332,7 +3575,7 @@ mod tests {
             choose(&Ut99State::default(), Some(root.clone()), abs(&dir, "d")),
             RootChoice::Adopt(root.clone())
         );
-        adopt(&state_file, &root).unwrap();
+        adopt(&state_file, &root, || false).unwrap();
         assert!(!journal_path(&root).exists());
         assert!(game_dir(&root).join("System").join("User.ini").is_file());
         let state = state::read(&state_file).unwrap();
@@ -3601,6 +3844,205 @@ mod tests {
         );
         let state = state::read(&state_file).unwrap();
         assert_eq!(state.installed_build.unwrap().sha256, digest(1));
+    }
+
+    /// A game started by hand after a switch was interrupted: the status,
+    /// a setting change, Delete previous build and an update's build step
+    /// leave the journal and both trees alone until it is closed.
+    #[test]
+    fn a_pending_switch_waits_for_the_game_to_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = interrupted_switch(&dir);
+        let trees = snapshot(&root);
+        let state = state::read(&state_file).unwrap();
+
+        assert_eq!(status_recovery(&state_file, &root, || true), Ok(None));
+        let status = current_status(&state_file, None).unwrap();
+        assert!(status.recovered.is_none() && status.refused.is_none());
+        let edits = tune::renderer_edits("VulkanDrv.VulkanRenderDevice").unwrap();
+        assert_eq!(
+            write_installed(&state_file, &edits, || true).unwrap_err(),
+            PENDING_WHILE_OPEN
+        );
+        assert_eq!(
+            installed_root_with(&state_file, || true).unwrap_err(),
+            PENDING_WHILE_OPEN
+        );
+        assert_eq!(
+            discard_previous(&state_file, || true).unwrap_err(),
+            PENDING_WHILE_OPEN
+        );
+        let built_anyway = build_and_switch(
+            &root,
+            || true,
+            |_| panic!("built under the game"),
+            |_| panic!("switched under the game"),
+        );
+        assert_eq!(built_anyway.unwrap_err(), PENDING_WHILE_OPEN);
+
+        assert!(journal_path(&root).exists());
+        assert_eq!(snapshot(&root), trees, "nothing moved");
+        assert_eq!(state::read(&state_file).unwrap(), state);
+
+        // Closed: the next status finishes the switch.
+        let sentence = status_recovery(&state_file, &root, || false).unwrap();
+        assert!(sentence.unwrap().contains("finished"));
+        assert!(!journal_path(&root).exists());
+        assert_eq!(
+            fs::read(game_dir(&root).join("System").join("User.ini")).unwrap(),
+            b"[binds]"
+        );
+        // Nothing pending now: a plain status doesn't look for the game.
+        assert_eq!(
+            status_recovery(&state_file, &root, || panic!("looked for the game")),
+            Ok(None)
+        );
+    }
+
+    /// Delete previous build moves the previous build's demos and screenshots
+    /// into the game in use: it waits for the game to close.
+    #[test]
+    fn delete_previous_build_waits_for_the_game_to_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = interrupted_switch(&dir);
+        status_recovery(&state_file, &root, || false).unwrap();
+        let demo = old_dir(&root).join("Demos").join("match.dem");
+        fs::create_dir_all(demo.parent().unwrap()).unwrap();
+        fs::write(&demo, b"demo").unwrap();
+        fs::create_dir_all(game_dir(&root).join("Demos")).unwrap();
+        let trees = snapshot(&root);
+
+        assert_eq!(
+            discard_previous(&state_file, || true).unwrap_err(),
+            DISCARD_WHILE_OPEN
+        );
+        assert_eq!(snapshot(&root), trees, "nothing moved");
+
+        discard_previous(&state_file, || false).unwrap();
+        assert!(!old_dir(&root).exists());
+        assert_eq!(
+            fs::read(game_dir(&root).join("Demos").join("match.dem")).unwrap(),
+            b"demo"
+        );
+    }
+
+    /// The game is started while an update downloads and builds: the new
+    /// tree is built, but it is not switched in.
+    #[test]
+    fn a_game_started_during_the_build_stops_the_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let live = BuildRecord {
+            sha256: digest(1),
+            ..record(&["System/UnrealTournament.exe"])
+        };
+        built(&game_dir(&root), &live);
+        fs::write(game_dir(&root).join("System").join("User.ini"), b"[mine]").unwrap();
+        let incoming = BuildRecord {
+            sha256: digest(2),
+            ..record(&["System/UnrealTournament.exe"])
+        };
+        let running = std::cell::Cell::new(false);
+
+        let err = build_and_switch(
+            &root,
+            || running.get(),
+            |staging| {
+                built(staging, &incoming);
+                running.set(true);
+                Ok(incoming.clone())
+            },
+            |_| panic!("switched under the game"),
+        )
+        .unwrap_err();
+        assert_eq!(err, STARTED_DURING_INSTALL);
+        assert_eq!(BuildRecord::load(&game_dir(&root)).unwrap(), live);
+        assert_eq!(
+            fs::read(game_dir(&root).join("System").join("User.ini")).unwrap(),
+            b"[mine]"
+        );
+        assert_eq!(BuildRecord::load(&staging_dir(&root)).unwrap(), incoming);
+        assert!(!journal_path(&root).exists());
+        assert!(!old_dir(&root).exists());
+    }
+
+    /// The player clicks Cancel while the install still fetches the signed
+    /// manifest, and picked a folder an earlier install left mid-switch:
+    /// nothing is taken over, put in order or recorded.
+    #[test]
+    fn a_cancel_during_the_fetch_takes_no_folder_over() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = interrupted_switch(&dir);
+        let state_file = abs(&dir, "other").join(STATE_FILE);
+        let trees = snapshot(&root);
+
+        let installing = Installing::start();
+        assert!(ut99_cancel(), "the fetch is still running");
+        let err = settle_root(
+            &state_file,
+            Ut99State::default(),
+            Some(root.clone()),
+            false,
+            || false,
+        )
+        .unwrap_err();
+        drop(installing);
+        assert_eq!(err, "cancelled");
+        assert!(journal_path(&root).exists());
+        assert_eq!(snapshot(&root), trees, "nothing moved");
+        assert!(!state_file.exists(), "no folder was recorded");
+
+        // Without a cancel the same folder is taken over, and a cancel after
+        // that is refused.
+        let installing = Installing::start();
+        let settled = settle_root(
+            &state_file,
+            Ut99State::default(),
+            Some(root.clone()),
+            false,
+            || false,
+        );
+        assert!(matches!(settled, Ok(Settled::Adopted)), "{settled:?}");
+        assert!(!ut99_cancel());
+        drop(installing);
+        assert!(!journal_path(&root).exists());
+        let state = state::read(&state_file).unwrap();
+        assert_eq!(state.install_path.as_deref(), Some(root.as_path()));
+    }
+
+    /// A cancel taken during the fetch also stops a fresh install before its
+    /// folder is made, and an update before the recorded folder's pending
+    /// switch is put in order.
+    #[test]
+    fn a_cancel_during_the_fetch_prepares_and_recovers_nothing() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = abs(&dir, "new").join("UnrealTournament99");
+        let fresh_state = abs(&dir, "fresh").join(STATE_FILE);
+        let installing = Installing::start();
+        assert!(ut99_cancel());
+        let err = settle_root(
+            &fresh_state,
+            Ut99State::default(),
+            Some(fresh.clone()),
+            false,
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(!fresh.exists(), "no folder or marker was made");
+        assert!(!fresh_state.exists(), "no folder was recorded");
+
+        let (root, state_file) = interrupted_switch(&dir);
+        let trees = snapshot(&root);
+        let state = state::read(&state_file).unwrap();
+        let err = settle_root(&state_file, state.clone(), None, false, || false).unwrap_err();
+        drop(installing);
+        assert_eq!(err, "cancelled");
+        assert!(journal_path(&root).exists());
+        assert_eq!(snapshot(&root), trees, "nothing moved");
+        assert_eq!(state::read(&state_file).unwrap(), state);
     }
 
     const GAME_INI: &str = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\nWindowedRenderDevice=D3D11Drv.D3D11RenderDevice\r\nRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\r\n[ALAudio.ALAudioSubsystem]\r\nUseHRTF=Enable\r\n";
