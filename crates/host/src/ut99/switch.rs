@@ -27,6 +27,18 @@
 //! [`kept_dir`] when the game has a file of that name). When that fails, the
 //! tree is not deleted.
 //!
+//! No move of a file of the player's ever replaces a file: the move itself
+//! refuses a name that is taken ([`move_entry`]), whatever the plan said.
+//! Names are compared the way a drive that ignores case may ([`fold`]) when
+//! the moves are planned, and a file that turns up at a destination after
+//! that stops the operation: what it moved is put back (a tree that was to
+//! be deleted is not), and both files stay.
+//!
+//! A tree is deleted only when the launcher can show it made it: a tree in
+//! `game.old` by its [`BuildRecord`], a tree in `game.new` by its record or
+//! by [`staging_mark`]. Anything else under those names stops the operation
+//! before anything changes, and is left as it is.
+//!
 //! A switch moves the tree in use aside, moves the new one into place, then
 //! carries the player's files (everything the old tree's [`BuildRecord`] does
 //! not own) across by renaming them, so a multi-gigabyte `Cache` folder costs
@@ -66,6 +78,7 @@ use thiserror::Error;
 
 use crate::fs_util::{annotate, rename_with_retry};
 use crate::ut99::links;
+use crate::ut99::no_replace;
 use crate::ut99::record::{BuildRecord, RECORD_FILE};
 
 /// Folder names of the three trees under the install root.
@@ -196,8 +209,20 @@ fn nonce() -> String {
     format!("{:016x}{:016x}", half(0), half(1))
 }
 
-/// Write `nonce` into the file at `path`, flushed with its folder.
+/// Write `nonce` into the file at `path`, flushed with its folder. Something
+/// other than a file there (a folder, a link) is refused, never written
+/// through.
 fn write_nonce(path: &Path, nonce: &str) -> io::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_file()) {
+        return Err(annotate(
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "something other than the launcher's mark is there",
+            ),
+            "write mark",
+            path,
+        ));
+    }
     let mut file = fs::File::create(path).map_err(|e| annotate(e, "write mark", path))?;
     file.write_all(nonce.as_bytes())
         .and_then(|()| file.sync_all())
@@ -215,12 +240,34 @@ fn read_nonce(path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
-/// Mark the launcher's own tree at `tree` for `note`: the sentinel inside
-/// first, then the note, with one new nonce.
+/// Mark the launcher's own tree at `tree` for `note`: the note gets the nonce
+/// of the tree's [`sentinel`], which is written first, with a new nonce, only
+/// when the tree has none. A sentinel is never replaced: it may be the proof
+/// an unfinished build at `game.new` has ([`staging_mark`]), which has to
+/// hold again when the tree stays or comes back (a move that fails, an
+/// operation undone).
 fn mark_tree(tree: &Path, note: &Path) -> io::Result<()> {
-    let nonce = nonce();
-    write_nonce(&sentinel(tree), &nonce)?;
+    let nonce = match read_nonce(&sentinel(tree)) {
+        Some(nonce) => nonce,
+        None => {
+            let nonce = nonce();
+            write_nonce(&sentinel(tree), &nonce)?;
+            nonce
+        }
+    };
     write_nonce(note, &nonce)
+}
+
+/// Undo [`mark_tree`] for a tree that is not going to be deleted after all
+/// and is at `tree` (directly under `root`) again: remove the note at
+/// [`retiring_mark`], and the tree's sentinel unless it is what
+/// [`staging_mark`] vouches for the unfinished build at `game.new` with.
+fn unmark(root: &Path, tree: &Path) {
+    remove_mark(&retiring_mark(root));
+    let staging_proof = tree == staging_dir(root).as_path() && vouched(tree, &staging_mark(root));
+    if !staging_proof {
+        remove_mark(&sentinel(tree));
+    }
 }
 
 /// Whether the note at `note` vouches for the tree at `tree`: its sentinel
@@ -259,6 +306,28 @@ fn staged_by_launcher(root: &Path, tree: &Path) -> Result<(), SwitchError> {
                 .to_string(),
         })
     }
+}
+
+/// Whether the tree at [`staging_dir`] under `root` is a build the launcher
+/// started and has not finished: [`staging_mark`] vouches for it (see
+/// [`begin_staging`]). A finished one has its record instead.
+pub(crate) fn unfinished_build(root: &Path) -> bool {
+    vouched(&staging_dir(root), &staging_mark(root))
+}
+
+/// Refuse to delete the tree at `tree` (`game.old`) unless it is a previous
+/// build of the launcher's: a valid [`BuildRecord`], without which its files
+/// can't be told from anyone else's.
+fn previous_build(tree: &Path) -> Result<(), SwitchError> {
+    BuildRecord::load(tree)
+        .map(drop)
+        .map_err(|e| SwitchError::Refused {
+            path: tree.to_path_buf(),
+            reason: format!(
+                "it is not a game build the launcher made ({e}), so it was left as it is; move or \
+                 rename it, then try again"
+            ),
+        })
 }
 
 /// Delete the tree at `tree`, which a note vouches for: everything but the
@@ -502,19 +571,20 @@ pub enum SwitchError {
 /// On a first install (no `game` yet) the staged tree is just renamed into
 /// place. Otherwise `game` becomes `game.old`, `game.new` becomes `game`, and
 /// the player's files are carried from `game.old` into `game`. A `game.old`
-/// left by an earlier switch first gives its demos and screenshots to the
-/// game in use, which carries them on; it is moved to [`retired_dir`] after
-/// the journal is written and deleted only once the switch is done. A switch
-/// that fails or is interrupted puts it back.
+/// left by an earlier switch must be a build the launcher made (a valid
+/// [`BuildRecord`]); it first gives its demos and screenshots to the game in
+/// use, which carries them on, is moved to [`retired_dir`] after the journal
+/// is written, and is deleted only once the switch is done. A switch that
+/// fails or is interrupted puts it back.
 ///
 /// The player's files are every file in the old tree that its build record
 /// does not own, except the record itself and the anti-cheat's files (see
 /// [`is_anti_cheat`]), which the server sends again for the new build. A
 /// player's file never replaces a file of the new build: when the new tree
-/// already has the path (compared without regard to ASCII case), or has a
-/// file where the path needs a folder or a folder where it needs a file, the
-/// player's file is moved into [`kept_dir`] instead (see there for the
-/// layout) and listed in [`SwitchSummary::kept`]. Folders are created as
+/// already has the path (compared without regard to case, see [`fold`]), or
+/// has a file where the path needs a folder or a folder where it needs a
+/// file, the player's file is moved into [`kept_dir`] instead (see there for
+/// the layout) and listed in [`SwitchSummary::kept`]. Folders are created as
 /// needed, spelled like the new tree's folders where it has them; empty
 /// folders are not carried.
 ///
@@ -529,15 +599,16 @@ pub enum SwitchError {
 /// [`SwitchError::Incoming`] when `game.new` has no valid record and
 /// [`SwitchError::Current`] when `game` has none, all before anything is
 /// touched; [`SwitchError::Refused`] when the `game.old` to replace is a link
-/// or a file, and [`SwitchError::Salvage`] or [`SwitchError::Discard`] when
-/// a tree left to delete can't be emptied of demos and screenshots or
-/// deleted, all before the journal is written; [`SwitchError::NotStarted`]
-/// when a step fails before `game` is moved; [`SwitchError::RolledBack`] when
-/// a later step fails and every move was undone;
-/// [`SwitchError::NotRestored`] when undoing failed too, in which case the
-/// journal is kept for [`recover`].
+/// or a file or has no valid build record (naming it, nothing changed), and
+/// [`SwitchError::Salvage`] or [`SwitchError::Discard`] when a tree left to
+/// delete can't be emptied of demos and screenshots or deleted, all before
+/// the journal is written; [`SwitchError::NotStarted`] when a step fails
+/// before `game` is moved; [`SwitchError::RolledBack`] when a later step
+/// fails (a file already at a destination included) and every move was
+/// undone; [`SwitchError::NotRestored`] when undoing failed too, in which
+/// case the journal is kept for [`recover`].
 pub fn switch(root: &Path) -> Result<SwitchSummary, SwitchError> {
-    replace(root, Operation::Switch, rename_with_retry)
+    replace(root, Operation::Switch, move_entry)
 }
 
 /// Go back to the tree at [`old_dir`] when the new build will not start.
@@ -565,7 +636,7 @@ pub fn switch(root: &Path) -> Result<SwitchSummary, SwitchError> {
 /// As [`switch`]; [`SwitchError::Incoming`] names `game.old` (also when there
 /// is none to go back to).
 pub fn revert(root: &Path) -> Result<SwitchSummary, SwitchError> {
-    replace(root, Operation::Revert, rename_with_retry)
+    replace(root, Operation::Revert, move_entry)
 }
 
 /// Delete the tree at [`old_dir`] once the new build has run. A missing
@@ -587,7 +658,7 @@ pub fn revert(root: &Path) -> Result<SwitchSummary, SwitchError> {
 /// which case the tree is not deleted; [`SwitchError::Discard`] for any other
 /// I/O error, annotated with its path.
 pub fn discard_old(root: &Path) -> Result<(), SwitchError> {
-    discard_old_with(root, rename_with_retry)
+    discard_old_with(root, move_entry)
 }
 
 /// [`discard_old`], with `rename` doing every move so tests can make any of
@@ -603,10 +674,7 @@ where
         return clear_retired(root, Some(game.as_path()), &mut rename);
     }
     plain_dir(&old)?;
-    BuildRecord::load(&old).map_err(|e| SwitchError::Refused {
-        path: old.clone(),
-        reason: format!("it is not a game build the launcher made ({e})"),
-    })?;
+    previous_build(&old)?;
     retire(root, &old, Some(game.as_path()), &mut rename)
 }
 
@@ -632,12 +700,20 @@ where
 /// which case the tree is not deleted; [`SwitchError::Discard`] for any other
 /// I/O error.
 pub fn discard_staged(root: &Path) -> Result<(), SwitchError> {
+    discard_staged_with(root, move_entry)
+}
+
+/// [`discard_staged`], with `rename` doing every move so tests can make any
+/// of them fail.
+fn discard_staged_with<F>(root: &Path, mut rename: F) -> Result<(), SwitchError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
     refuse_pending(root)?;
     check_root(root)?;
     let game = launcher_game(root).ok();
     let live = game.as_deref();
     let staging = staging_dir(root);
-    let mut rename = rename_with_retry;
     if !exists(&staging).map_err(SwitchError::Discard)? {
         remove_mark(&staging_mark(root));
         return clear_retired(root, live, &mut rename);
@@ -718,7 +794,7 @@ pub enum Recovery {
 /// fails part-way. The journal is kept in every case, so a later call can try
 /// again.
 pub fn recover(root: &Path) -> Result<Recovery, SwitchError> {
-    recover_with(root, rename_with_retry)
+    recover_with(root, move_entry)
 }
 
 /// The trees a pending journal at `root` names: [`game_dir`] and the two
@@ -823,7 +899,8 @@ impl Trees {
 /// Move the tree `operation` brings in into place at `<root>/game`, keeping
 /// the tree in use where `operation` keeps it and carrying the player's files
 /// across. `rename` does every move, including the ones that undo a failed
-/// switch, so tests can make any of them fail.
+/// switch, so tests can make any of them fail; it must never move a file over
+/// another (see [`move_entry`]).
 fn replace<F>(root: &Path, operation: Operation, rename: F) -> Result<SwitchSummary, SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
@@ -857,14 +934,14 @@ where
         path: incoming.to_path_buf(),
         source,
     })?;
-    // A tree moving into place has its record, which is all the proof of it
-    // needed from here on.
-    if operation == Operation::Switch {
-        remove_mark(&staging_mark(root));
-    }
     match fs::symlink_metadata(game) {
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // A tree moving into place has its record, which is all the
+            // proof of it needed from here on.
+            if operation == Operation::Switch {
+                remove_mark(&staging_mark(root));
+            }
             rename(incoming, game).map_err(|e| {
                 SwitchError::NotStarted(annotate(e, "move the new build into place", incoming))
             })?;
@@ -889,19 +966,29 @@ where
         path: game.to_path_buf(),
         source,
     })?;
-    // A tree an earlier operation did not finish deleting goes first. The
-    // tree in `outgoing` (a previous build, or a build staged since) stays
-    // until this operation is done, but gives its demos and screenshots to
-    // the game in use now, which carries them on with the rest.
-    clear_retired(root, Some(game), &mut rename)?;
+    // The tree in `outgoing` is deleted once this operation is done, so
+    // before anything changes it has to be one the launcher made: a previous
+    // build has its record; a build staged since, which going back retires,
+    // has its record or the launcher's note.
     let leftover = exists(outgoing).map_err(SwitchError::NotStarted)?;
     if leftover {
         plain_dir(outgoing)?;
-        // Going back retires a build staged since: only one the launcher
-        // built.
-        if operation == Operation::Revert {
-            staged_by_launcher(root, outgoing)?;
+        match operation {
+            Operation::Switch => previous_build(outgoing)?,
+            Operation::Revert => staged_by_launcher(root, outgoing)?,
         }
+    }
+    // A tree moving into place has its record, which is all the proof of it
+    // needed from here on.
+    if operation == Operation::Switch {
+        remove_mark(&staging_mark(root));
+    }
+    // A tree an earlier operation did not finish deleting goes first. The
+    // tree in `outgoing` stays until this operation is done, but gives its
+    // demos and screenshots to the game in use now, which carries them on
+    // with the rest.
+    clear_retired(root, Some(game), &mut rename)?;
+    if leftover {
         salvage(root, outgoing, Some(game), &mut rename)?;
     }
     // A clean tree gets only the player's demos and screenshots, on its way
@@ -954,11 +1041,10 @@ where
         }
         Err(error) => {
             let error = roll_back(error, &trees, done, &mut rename);
-            if !trees.retired.exists() {
+            if leftover && !trees.retired.exists() {
                 // A tree marked to be deleted is back where it was: it is
                 // not waiting to be deleted any more.
-                remove_mark(&retiring_mark(root));
-                remove_mark(&sentinel(&trees.outgoing));
+                unmark(root, &trees.outgoing);
             }
             // Undone, the journal has nothing left to say; not undone, it lets
             // `recover` finish the job.
@@ -1087,15 +1173,11 @@ fn plan(
     let new = incoming.map(walk).transpose()?;
     let has_incoming = new.is_some();
     let new = new.unwrap_or_default();
-    let mut new_files: HashSet<String> = new
-        .files
-        .iter()
-        .map(|f| f.key.to_ascii_lowercase())
-        .collect();
+    let mut new_files: HashSet<String> = new.files.iter().map(|f| fold(&f.key)).collect();
     let mut new_dirs: HashMap<String, PathBuf> = new
         .dirs
         .into_iter()
-        .map(|d| (d.key.to_ascii_lowercase(), d.path))
+        .map(|d| (fold(&d.key), d.path))
         .collect();
     let tag = record.map_or("", |record| record.tag.as_str());
     let mut kept = KeptFolders::new(kept_dir(root), tag);
@@ -1141,14 +1223,15 @@ fn plan(
 
 /// The folders in [`kept_dir`] one operation keeps the player's files in, as
 /// described there. Usually one; a file whose path (compared without regard
-/// to ASCII case) is already taken in every folder so far opens the next, so
-/// two of the player's files that differ only in case never share a path.
+/// to case, see [`fold`]) is already taken in every folder so far opens the
+/// next, so two of the player's files that differ only in case never share a
+/// path.
 struct KeptFolders {
     /// [`kept_dir`].
     kept: PathBuf,
     /// The folder names' part before the number.
     stem: String,
-    /// Each folder handed out, with the lowercased paths placed in it.
+    /// Each folder handed out, with the folded paths placed in it.
     folders: Vec<(String, HashSet<String>)>,
     /// The number to try next.
     next: u64,
@@ -1182,7 +1265,7 @@ impl KeptFolders {
     /// Where the file at `relative` (`key` as a `/`-separated string) goes,
     /// relative to [`kept_dir`]: `<folder>/<relative>`.
     fn place(&mut self, relative: &Path, key: &str) -> io::Result<PathBuf> {
-        let lower = key.to_ascii_lowercase();
+        let lower = fold(key);
         for (name, taken) in &mut self.folders {
             if !taken.contains(&lower) {
                 taken.insert(lower);
@@ -1205,9 +1288,10 @@ impl KeptFolders {
 /// Where the file at `relative` goes in the new tree, reusing the spelling of
 /// folders it already has (and of folders earlier files will create), or
 /// `None` when the new tree has something at that path or a file where one
-/// of its folders would be. `files` holds the new tree's files and gains each
-/// destination handed out, so two files that differ only in case (possible on
-/// a case-sensitive file system) are never both sent to the same path.
+/// of its folders would be, names compared by [`fold`]. `files` holds the new
+/// tree's files and gains each destination handed out, so two files that
+/// differ only in case (possible on a case-sensitive file system) are never
+/// both sent to the same path.
 fn destination(
     relative: &Path,
     files: &mut HashSet<String>,
@@ -1215,7 +1299,7 @@ fn destination(
 ) -> Option<PathBuf> {
     let mut components: Vec<String> = relative
         .components()
-        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .map(|c| fold(&c.as_os_str().to_string_lossy()))
         .collect();
     let name = components.pop()?;
     let mut key = String::new();
@@ -1545,10 +1629,15 @@ where
             tracing::warn!("{e}");
         }
     }
+    // As after an operation that is done, the note of a build staged before
+    // goes: that build is in use, deleted, or the tree moved aside, which has
+    // its record. A build staged since keeps the note that vouches for it.
+    if forward && !unfinished_build(root) {
+        remove_mark(&staging_mark(root));
+    }
     // A tree undone back into place is no longer waiting to be deleted.
-    if !trees.retired.exists() {
-        remove_mark(&retiring_mark(root));
-        remove_mark(&sentinel(&trees.outgoing));
+    if journal.retired && !forward && !trees.retired.exists() {
+        unmark(root, &trees.outgoing);
     }
     Ok(if forward {
         Recovery::Finished(operation)
@@ -1655,7 +1744,7 @@ where
     salvage(root, tree, live, rename)?;
     mark_tree(tree, &retiring_mark(root)).map_err(SwitchError::Discard)?;
     rename(tree, &retired_dir(root)).map_err(|e| {
-        remove_mark(&retiring_mark(root));
+        unmark(root, tree);
         SwitchError::Discard(annotate(e, "move it away to delete it", tree))
     })?;
     clear_retired(root, live, rename)
@@ -1759,6 +1848,35 @@ fn exists(path: &Path) -> io::Result<bool> {
             Ok(false)
         }
         Err(e) => Err(annotate(e, "inspect", path)),
+    }
+}
+
+/// `name` as names are compared for a clash: each character's uppercase,
+/// lowercased. Names a drive that ignores case takes for one file then
+/// compare equal (`É` and `é`, `ſ` and `s`, ASCII case). It also joins a few
+/// a given drive may keep apart (`ß` and `ss`), which only sends such a file
+/// to [`kept_dir`] instead of its own path. A drive that differs in some
+/// other way is caught by the move itself, which never replaces a file.
+fn fold(name: &str) -> String {
+    name.chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Every move this module makes, unless a test puts its own in. A folder it
+/// moves is always one of its trees (it carries files, never folders), which
+/// is renamed whole, retried while Windows holds it ([`rename_with_retry`]).
+/// Anything else is one of the player's files, moved only to a free name
+/// ([`no_replace::move_without_replacing`]): a name the plan took for free
+/// can be a file on a drive that compares names differently, or have
+/// appeared since.
+fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
+    let tree = fs::symlink_metadata(from).is_ok_and(|meta| meta.file_type().is_dir());
+    if tree {
+        rename_with_retry(from, to)
+    } else {
+        no_replace::move_without_replacing(from, to)
     }
 }
 
@@ -2186,14 +2304,65 @@ mod tests {
     #[test]
     fn leftover_old_tree_is_replaced() {
         let root = tempfile::tempdir().unwrap();
-        installed(root.path());
-        put(&old_dir(root.path()), "stale.txt", "stale");
-        switch(root.path()).unwrap();
-        let old = old_dir(root.path());
-        assert!(!old.join("stale.txt").exists());
-        assert_eq!(BuildRecord::load(&old).unwrap().tag, "v469e");
-        assert!(!retired_dir(root.path()).exists());
-        assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
+        let root = root.path();
+        installed(root);
+        // The previous build of an earlier update, with its record, and a
+        // demo and a screenshot recorded on it.
+        build(&old_dir(root), "v469d", OLD_OWNED, &[]);
+        let recorded = demo_and_screenshot("v469d", 9);
+        put_files(&old_dir(root), &recorded);
+        switch(root).unwrap();
+        assert_eq!(BuildRecord::load(&old_dir(root)).unwrap().tag, "v469e");
+        assert!(!retired_dir(root).exists());
+        assert!(!retiring_mark(root).exists());
+        assert_in_game_once(root, &recorded, "replaced");
+        assert_moved_aside_holds_only_its_build(root, Operation::Switch);
+    }
+
+    /// A `game.old` the launcher can't show it made: a copy of a game, a
+    /// backup, a demo and a screenshot, and no build record (`record` is
+    /// `None`) or `record` as the record file's content.
+    fn unproven_previous_build(root: &Path, record: Option<&str>) {
+        let old = old_dir(root);
+        put(&old, "System/Core.dll", "a copy of the game");
+        put(&old, "MyBackup.dat", "backup");
+        put_files(&old, &demo_and_screenshot("backup", 8));
+        if let Some(content) = record {
+            put(&old, RECORD_FILE, content);
+        }
+    }
+
+    #[test]
+    fn update_and_reinstall_refuse_a_previous_build_the_launcher_did_not_make() {
+        // Staged as the launcher stages: its note first.
+        let setups: [(&str, fn(&Path)); 2] = [
+            ("update", |root| {
+                begin_staging(root).unwrap();
+                installed(root);
+            }),
+            ("reinstall", |root| {
+                begin_staging(root).unwrap();
+                reinstall_staged(root);
+            }),
+        ];
+        for (name, setup) in setups {
+            for record in [None, Some("not a record"), Some(r#"{"tag":1}"#)] {
+                let root = tempfile::tempdir().unwrap();
+                let root = root.path();
+                setup(root);
+                unproven_previous_build(root, record);
+                let before = snapshot(root);
+                let context = format!("{name}, record {record:?}");
+                let err = switch(root).unwrap_err();
+                assert!(
+                    matches!(&err, SwitchError::Refused { path, .. } if *path == old_dir(root)),
+                    "{context}: {err}"
+                );
+                let named = old_dir(root).display().to_string();
+                assert!(err.to_string().contains(&named), "{context}: {err}");
+                assert_eq!(snapshot(root), before, "{context}");
+            }
+        }
     }
 
     #[test]
@@ -2366,7 +2535,7 @@ mod tests {
         assert_eq!(snapshot(root.path()), before);
     }
 
-    /// `fs::rename`, failing on the given calls (1-based).
+    /// [`move_entry`], failing on the given calls (1-based).
     fn failing_on(calls: &'static [usize]) -> impl FnMut(&Path, &Path) -> io::Result<()> {
         let mut count = 0;
         move |from, to| {
@@ -2374,8 +2543,19 @@ mod tests {
             if calls.contains(&count) {
                 Err(io::Error::other(format!("injected failure #{count}")))
             } else {
-                fs::rename(from, to)
+                move_entry(from, to)
             }
+        }
+    }
+
+    /// [`move_entry`], but right before a move onto `at` a file with
+    /// `content` appears there, as one the player saves at that moment.
+    fn appearing_at(at: PathBuf, content: String) -> impl FnMut(&Path, &Path) -> io::Result<()> {
+        move |from, to| {
+            if to == at.as_path() && !at.exists() {
+                fs::write(&at, &content).unwrap();
+            }
+            move_entry(from, to)
         }
     }
 
@@ -2542,7 +2722,7 @@ mod tests {
     }
 
     fn crash(root: &Path, operation: Operation, crash_at: usize) {
-        crash_with(root, operation, crash_at, |from, to| fs::rename(from, to));
+        crash_with(root, operation, crash_at, move_entry);
     }
 
     /// Run `operation` to the end and put its journal back, as when the
@@ -2552,7 +2732,7 @@ mod tests {
         let mut saved = None;
         replace(root, operation, |from: &Path, to: &Path| {
             saved.get_or_insert_with(|| fs::read(&journal).unwrap());
-            fs::rename(from, to)
+            move_entry(from, to)
         })
         .unwrap();
         fs::write(&journal, saved.unwrap()).unwrap();
@@ -2637,7 +2817,7 @@ mod tests {
         let before = install_snapshot(setup);
         let finished = install_snapshot(|root| {
             setup(root);
-            replace(root, operation, rename_with_retry).unwrap();
+            replace(root, operation, move_entry).unwrap();
         });
         let moves = files.len() + kept.len();
         for crash_at in 1..=moves + 2 {
@@ -3357,7 +3537,7 @@ mod tests {
         let before = install_snapshot(setup);
         let finished = install_snapshot(|root| {
             setup(root);
-            replace(root, operation, rename_with_retry).unwrap();
+            replace(root, operation, move_entry).unwrap();
         });
         let moves = {
             let root = tempfile::tempdir().unwrap();
@@ -3755,7 +3935,7 @@ mod tests {
         update_after_a_reinstall(root);
         let before = snapshot(root);
         let fail = |_: &Journal, _: &Path| Err(io::Error::other("injected failure"));
-        let err = replace_with(root, Operation::Switch, rename_with_retry, fail).unwrap_err();
+        let err = replace_with(root, Operation::Switch, move_entry, fail).unwrap_err();
         assert!(matches!(err, SwitchError::NotStarted(_)), "{err}");
         assert_eq!(snapshot(root), before);
     }
@@ -4034,5 +4214,398 @@ mod tests {
         let err = discard_old(root).unwrap_err();
         assert!(matches!(err, SwitchError::Refused { .. }), "{err}");
         assert_eq!((snapshot(root), snapshot(&target)), before);
+    }
+
+    // ---- a file of the player's is never moved over another ----
+
+    #[test]
+    fn names_are_compared_without_regard_to_case_accented_letters_included() {
+        assert_eq!(fold("Demos/Été.dem"), fold("demos/ÉTÉ.DEM"));
+        assert_eq!(
+            fold("System/Screenshots/Été.png"),
+            fold("system/screenshots/été.png")
+        );
+        assert_eq!(fold("ſ"), fold("S"));
+        assert_eq!(fold("Maps/CTF-Coret.unr"), "maps/ctf-coret.unr");
+        assert_ne!(fold("Demos/Ete.dem"), fold("Demos/Été.dem"));
+    }
+
+    /// A demo and a screenshot named `Été` (`upper`) or `été`: on a drive
+    /// that ignores case the two spellings are one file. Each content says
+    /// where it was made.
+    fn accented_pair(made_on: &str, upper: bool) -> Vec<(String, String)> {
+        let name = if upper { "Été" } else { "été" };
+        [
+            format!("Demos/{name}.dem"),
+            format!("System/Screenshots/{name}.png"),
+        ]
+        .into_iter()
+        .map(|relative| {
+            let content = format!("{relative} recorded on {made_on}");
+            (relative, content)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn deleting_keeps_a_recording_named_like_one_in_the_game_but_for_accented_case() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        switched(root);
+        let left = accented_pair("the previous build", true);
+        let in_game = accented_pair("the game", false);
+        put_files(&old_dir(root), &left);
+        put_files(&game_dir(root), &in_game);
+
+        discard_old(root).unwrap();
+        assert!(!old_dir(root).exists());
+        assert_in_game_once(root, &in_game, "deleted the previous build");
+        assert_kept_once(root, &left, true, "deleted the previous build");
+    }
+
+    #[test]
+    fn a_switch_and_going_back_keep_recordings_named_alike_but_for_accented_case() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        installed(root);
+        build(&old_dir(root), "v469d", OLD_OWNED, &[]);
+        let left = accented_pair("the previous build", true);
+        put_files(&old_dir(root), &left);
+        let in_game = accented_pair("the game", false);
+        put_files(&game_dir(root), &in_game);
+
+        switch(root).unwrap();
+        assert_in_game_once(root, &in_game, "switched");
+        assert_kept_once(root, &left, true, "switched");
+
+        // A build staged since holds recordings by those names too.
+        build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
+        let staged = accented_pair("a build staged since", true);
+        put_files(&staging_dir(root), &staged);
+        revert(root).unwrap();
+        assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
+        assert_in_game_once(root, &in_game, "went back");
+        assert_kept_once(root, &[left, staged].concat(), true, "went back");
+    }
+
+    /// An update whose previous build holds a demo and a screenshot named
+    /// like the game's but for accented case.
+    fn accented_update(root: &Path) {
+        installed(root);
+        build(&old_dir(root), "v469d", OLD_OWNED, &[]);
+        put_files(&old_dir(root), &accented_pair("the previous build", true));
+        put_files(&game_dir(root), &accented_pair("the game", false));
+    }
+
+    #[test]
+    fn an_update_with_recordings_named_alike_killed_at_any_step_keeps_both() {
+        let left = accented_pair("the previous build", true);
+        let in_game = [accented_pair("the game", false), installed_players_files()].concat();
+        // Renames 1 and 2 keep the previous build's demo and screenshot
+        // aside, 3 moves it out of the way, 4 the game aside, 5 the new build
+        // in, and each later one carries a file.
+        let last = 5 + in_game.len();
+        for crash_at in 1..=last {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            accented_update(root);
+            crash(root, Operation::Switch, crash_at);
+            let context = format!("update killed before rename #{crash_at}");
+            let expected = match crash_at {
+                1..=2 => Recovery::Nothing,
+                3..=5 => Recovery::RolledBack(Operation::Switch),
+                _ => Recovery::Finished(Operation::Switch),
+            };
+            assert_eq!(recover(root).unwrap(), expected, "{context}");
+            if !matches!(expected, Recovery::Finished(_)) {
+                switch(root).unwrap();
+            }
+            assert_in_game_once(root, &in_game, &context);
+            assert_kept_once(root, &left, true, &context);
+        }
+    }
+
+    #[test]
+    fn recordings_differing_only_in_accented_case_are_never_carried_to_one_name() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        build(&game_dir(root), "v469e", OLD_OWNED, &[]);
+        let both = [
+            accented_pair("one take", true),
+            accented_pair("another take", false),
+        ]
+        .concat();
+        put_files(&game_dir(root), &both);
+        // Two such names in one folder need a drive that tells them apart.
+        if names(&game_dir(root).join("Demos")).len() < 2 {
+            return;
+        }
+        build(&staging_dir(root), "v469f", NEW_OWNED, &[]);
+        let summary = switch(root).unwrap();
+        assert_eq!((summary.carried, summary.left_behind), (2, 2));
+        assert_each_once(root, &both, "switched");
+    }
+
+    /// The installed old build whose only files of the player's are a demo
+    /// and a screenshot ([`demo_and_screenshot`] `("v469e", 1)`), and a staged
+    /// new one.
+    fn recordings_only(root: &Path) {
+        build(&game_dir(root), "v469e", OLD_OWNED, &[]);
+        put_files(&game_dir(root), &demo_and_screenshot("v469e", 1));
+        build(&staging_dir(root), "v469f", NEW_OWNED, &[]);
+    }
+
+    /// A file the player saves at `relative` at the last moment, with its
+    /// content.
+    fn saved_late(relative: &str) -> (String, String) {
+        (
+            relative.to_string(),
+            format!("{relative} saved at the last moment"),
+        )
+    }
+
+    #[test]
+    fn a_recording_that_appears_where_a_switch_carries_one_is_never_replaced() {
+        let mine = demo_and_screenshot("v469e", 1);
+        for (relative, content) in &mine {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            recordings_only(root);
+            // It appears in the new build after the plan was made, right
+            // before the carry.
+            let late = saved_late(relative);
+            let rename = appearing_at(game_dir(root).join(relative), late.1.clone());
+            let err = replace(root, Operation::Switch, rename).unwrap_err();
+            assert!(
+                matches!(err, SwitchError::RolledBack(_)),
+                "{relative}: {err}"
+            );
+            assert!(
+                err.to_string().contains("already a file"),
+                "{relative}: {err}"
+            );
+            assert!(!journal_path(root).exists(), "{relative}");
+            assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
+            assert_eq!(read(&game_dir(root).join(relative)), *content);
+            assert_eq!(read(&staging_dir(root).join(relative)), late.1);
+            assert_each_once(root, &[mine.clone(), vec![late]].concat(), relative);
+        }
+    }
+
+    #[test]
+    fn a_recording_that_appears_where_deleting_moves_one_is_never_replaced() {
+        for i in 0..2 {
+            // The previous build.
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            switched(root);
+            let left = demo_and_screenshot("left", 3);
+            put_files(&old_dir(root), &left);
+            let (relative, content) = &left[i];
+            let late = saved_late(relative);
+            let rename = appearing_at(game_dir(root).join(relative), late.1.clone());
+            let err = discard_old_with(root, rename).unwrap_err();
+            assert!(
+                matches!(err, SwitchError::Salvage { .. }),
+                "{relative}: {err}"
+            );
+            assert_eq!(BuildRecord::load(&old_dir(root)).unwrap().tag, "v469e");
+            assert_eq!(read(&old_dir(root).join(relative)), *content);
+            assert_eq!(read(&game_dir(root).join(relative)), late.1);
+            let all = [left.clone(), vec![late.clone()]].concat();
+            assert_each_once(root, &all, relative);
+            // Asked again, the game's file stays and the previous build's
+            // goes aside.
+            discard_old(root).unwrap();
+            assert!(!old_dir(root).exists());
+            assert_each_once(root, &all, relative);
+            assert_eq!(read(&game_dir(root).join(relative)), late.1);
+            assert_kept_once(root, &left[i..=i], true, relative);
+
+            // An unfinished build.
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            switched(root);
+            begin_staging(root).unwrap();
+            put(&staging_dir(root), "System/Core.dll", "half unpacked");
+            let half = demo_and_screenshot("half", 6);
+            put_files(&staging_dir(root), &half);
+            let (relative, content) = &half[i];
+            let late = saved_late(relative);
+            let rename = appearing_at(game_dir(root).join(relative), late.1.clone());
+            let err = discard_staged_with(root, rename).unwrap_err();
+            assert!(
+                matches!(err, SwitchError::Salvage { .. }),
+                "{relative}: {err}"
+            );
+            assert!(unfinished_build(root), "{relative}");
+            assert_eq!(read(&staging_dir(root).join(relative)), *content);
+            let all = [half.clone(), vec![late.clone()]].concat();
+            assert_each_once(root, &all, relative);
+            discard_staged(root).unwrap();
+            assert!(!staging_dir(root).exists());
+            assert_each_once(root, &all, relative);
+            assert_eq!(read(&game_dir(root).join(relative)), late.1);
+            assert_kept_once(root, &half[i..=i], true, relative);
+        }
+    }
+
+    #[test]
+    fn a_recording_that_appears_where_a_roll_back_puts_one_back_is_never_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        recordings_only(root);
+        let mine = demo_and_screenshot("v469e", 1);
+        // Calls 1 and 2 move the trees, 3 carries the demo, 4 (the
+        // screenshot) fails, and 5 puts the demo back where, at that moment,
+        // a file of the same name appears.
+        let late = saved_late(&mine[0].0);
+        let at = old_dir(root).join(&late.0);
+        let mut count = 0;
+        let rename = |from: &Path, to: &Path| {
+            count += 1;
+            match count {
+                4 => return Err(io::Error::other("injected failure #4")),
+                5 => fs::write(&at, &late.1).unwrap(),
+                _ => {}
+            }
+            move_entry(from, to)
+        };
+        let err = replace(root, Operation::Switch, rename).unwrap_err();
+        assert!(matches!(err, SwitchError::NotRestored { .. }), "{err}");
+        assert!(journal_path(root).is_file());
+        let all = [mine, vec![late]].concat();
+        assert_each_once(root, &all, "not put back");
+        // Recovery won't choose between the two: nothing changes.
+        let before = snapshot(root);
+        let err = recover(root).unwrap_err();
+        assert!(matches!(err, SwitchError::Unresolved { .. }), "{err}");
+        assert_eq!(snapshot(root), before);
+    }
+
+    #[test]
+    fn a_recording_that_appears_where_recovery_carries_one_is_never_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        recordings_only(root);
+        let mine = demo_and_screenshot("v469e", 1);
+        // Killed once the trees had moved, before anything was carried.
+        crash(root, Operation::Switch, 3);
+        let late = saved_late(&mine[1].0);
+        let rename = appearing_at(game_dir(root).join(&late.0), late.1.clone());
+        let err = recover_with(root, rename).unwrap_err();
+        assert!(matches!(err, SwitchError::NotRecovered { .. }), "{err}");
+        assert!(journal_path(root).is_file());
+        let all = [mine, vec![late]].concat();
+        assert_each_once(root, &all, "recovery stopped");
+        let before = snapshot(root);
+        let err = recover(root).unwrap_err();
+        assert!(matches!(err, SwitchError::Unresolved { .. }), "{err}");
+        assert_eq!(snapshot(root), before);
+    }
+
+    // ---- an unfinished build stays provably the launcher's ----
+
+    /// [`switched`], and a build begun at `game.new` that stopped part-way:
+    /// the launcher's note and some files, no record.
+    fn switched_with_unfinished_build(root: &Path) {
+        switched(root);
+        begin_staging(root).unwrap();
+        put(&staging_dir(root), "System/Core.dll", "half unpacked");
+    }
+
+    #[test]
+    fn an_unfinished_build_whose_move_away_fails_is_deleted_when_tried_again() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        switched_with_unfinished_build(root);
+        let left = demo_and_screenshot("half", 6);
+        put_files(&staging_dir(root), &left);
+        // 1 and 2 move its demo and screenshot into the game; 3, the move to
+        // game.retired, fails as on a file another program holds.
+        let err = discard_staged_with(root, failing_on(&[3])).unwrap_err();
+        assert!(matches!(err, SwitchError::Discard(_)), "{err}");
+        assert_eq!(
+            read(&staging_dir(root).join("System/Core.dll")),
+            "half unpacked"
+        );
+        assert!(unfinished_build(root));
+        assert!(!retiring_mark(root).exists());
+
+        // Tried again once it is free.
+        discard_staged(root).unwrap();
+        assert!(!staging_dir(root).exists());
+        assert!(!staging_mark(root).exists());
+        assert!(!retired_dir(root).exists());
+        assert_in_game_once(root, &left, "deleted the unfinished build");
+    }
+
+    #[test]
+    fn going_back_undone_leaves_an_unfinished_build_the_launchers() {
+        // 1 moves the unfinished build out of the way, 2 the game aside, 3
+        // the old build in, 4 carries the first file.
+        let cases: [&'static [usize]; 4] = [&[1], &[2], &[3], &[4]];
+        for calls in cases {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            switched_with_unfinished_build(root);
+            // Taken here: the launcher's note holds a nonce of this run.
+            let before = snapshot(root);
+            let err = replace(root, Operation::Revert, failing_on(calls)).unwrap_err();
+            assert!(
+                matches!(err, SwitchError::NotStarted(_) | SwitchError::RolledBack(_)),
+                "{calls:?}: {err}"
+            );
+            assert_eq!(snapshot(root), before, "{calls:?}");
+            assert!(unfinished_build(root), "{calls:?}");
+
+            // Going back again works, and deletes it once done.
+            revert(root).unwrap();
+            assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
+            assert_eq!(BuildRecord::load(&staging_dir(root)).unwrap().tag, "v469f");
+            assert!(!retired_dir(root).exists(), "{calls:?}");
+            assert!(!retiring_mark(root).exists(), "{calls:?}");
+            assert!(!staging_mark(root).exists(), "{calls:?}");
+        }
+    }
+
+    #[test]
+    fn going_back_killed_with_an_unfinished_build_is_put_in_order() {
+        let finished = install_snapshot(|root| {
+            switched_with_unfinished_build(root);
+            revert(root).unwrap();
+        });
+        let files = switched_players_files();
+        // 1 moves the unfinished build out of the way, 2 the game aside, 3
+        // the old build in, and each later one carries a file.
+        for crash_at in 1..=3 + files.len() {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            switched_with_unfinished_build(root);
+            // Taken here: the launcher's note holds a nonce of this run.
+            let before = snapshot(root);
+            crash(root, Operation::Revert, crash_at);
+            let context = format!("going back killed before rename #{crash_at}");
+            // Still an install folder the launcher may recover.
+            assert_eq!(
+                crate::ut99::owner::check(root),
+                Ok(crate::ut99::owner::Owned::Switching),
+                "{context}"
+            );
+            let undone = crash_at <= 3;
+            let expected = if undone {
+                Recovery::RolledBack(Operation::Revert)
+            } else {
+                Recovery::Finished(Operation::Revert)
+            };
+            assert_eq!(recover(root).unwrap(), expected, "{context}");
+            if undone {
+                assert_eq!(snapshot(root), before, "{context}");
+                assert!(unfinished_build(root), "{context}");
+                revert(root).unwrap();
+            }
+            assert_in_game_once(root, &files, &context);
+            assert_eq!(snapshot(root), finished, "{context}");
+        }
     }
 }
