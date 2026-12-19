@@ -1649,7 +1649,7 @@ const FOREIGN_OLD_UPDATE: &str = "The folder game.old in your install folder was
 
 /// What a Reinstall says when `game.old` is not a previous build the
 /// launcher made.
-const FOREIGN_OLD_REINSTALL: &str = "The folder game.old in your install folder was not made by the launcher, so it was left as it is. Move it out or rename it, then click Reinstall UT99 again.";
+const FOREIGN_OLD_REINSTALL: &str = "The folder game.old in your install folder was not made by the launcher, so it was left as it is. Move it out or rename it, then click Clean reinstall again.";
 
 /// Refuse an update or reinstall in `root` whose `game.old` is not a previous
 /// build the launcher made ([`check_previous_build`], which only reads). The

@@ -7,7 +7,7 @@
 //!   record took from its final bytes ([`ncp_host::ut99::tree`]), and
 //!   against PG's published file list when the signed manifest offers one
 //!   for the installed build. A tree built before the record held them says
-//!   so and points to Reinstall UT99.
+//!   so and points to Clean reinstall.
 //! - PG's maps and files: the survey of [`super::content`] against the
 //!   verified content index.
 //! - The Visual C++ runtime files next to the 64-bit game, where they
@@ -119,7 +119,7 @@ pub struct Ut99Verify {
 }
 
 /// What Verify says about a tree whose record has no digests of its files.
-pub(super) const NOT_RECORDED: &str = "This install was made by an older launcher, which didn't keep the checksums of the game's files. To get an install that can be checked, click Reinstall UT99.";
+pub(super) const NOT_RECORDED: &str = "This install was made by an older launcher, which didn't keep the checksums of the game's files. To get an install that can be checked, click Clean reinstall.";
 
 /// What Repair says without a Verify that found something.
 const VERIFY_FIRST: &str = "Click Verify first. Repair fixes what Verify found.";
@@ -546,7 +546,7 @@ mod tests {
         let check = tree::check_installed(&game, &old, None, |_, _| {}).unwrap();
         let answer = game_files(&check, false, None);
         assert_eq!(answer.checked, 0);
-        assert!(answer.note.unwrap().contains("click Reinstall UT99"));
+        assert!(answer.note.unwrap().contains("click Clean reinstall"));
     }
 
     #[test]

@@ -605,7 +605,7 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
         <div class="ut99-advanced-row"><code>${escape(s.install_path ?? s.default_install_path)}</code>
           <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${
             ut99.resetting || gameOpen() ? " disabled" : ""
-          }>Reinstall UT99</button></div>`
+          }>Clean reinstall</button></div>`
       : "";
   return `
     <div class="ut99-advanced">
@@ -704,7 +704,7 @@ function drawUt99(): void {
         </section>
         <div class="ut99-row ut99-install">
           <div class="src">Epic Games <button type="button" class="link-btn" data-extlink="${EPIC_TOS_URL}">Terms of Service</button> apply to the use and distribution of the game.</div>
-          <button type="button" class="ut99-primary" data-ut99="install"${canInstall ? "" : " disabled"}>Install UT99</button>
+          <button type="button" class="ut99-primary" data-ut99="install"${canInstall ? "" : " disabled"}>Install</button>
         </div>
       </div>
       ${msg}
@@ -728,7 +728,7 @@ function drawUt99(): void {
     : "";
   const blocked = s.vc_runtime_missing || s.runtime_files_missing;
   const open = gameOpen();
-  const play = ut99.launching ? "Launching…" : s.game_running ? "Playing" : "Play UT99";
+  const play = ut99.launching ? "Launching…" : s.game_running ? "Playing" : "Play";
   // Everything that only works with the game closed is shown off meanwhile.
   const busy = s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting;
   setUt99SettingsCheckLocked(open);
@@ -903,8 +903,8 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
 // use becomes the previous build.
 async function reinstallUt99(): Promise<void> {
   const ok = await confirm(
-    "Reinstall UT99 from scratch with PG's settings?\n\nYour settings and downloaded maps are not carried over to the new install. Your demos and screenshots are.\n\nYour current install is kept as the previous build, so you can go back to it, until you delete it or the next change replaces it.",
-    { title: "Reinstall UT99", kind: "warning", okLabel: "Reinstall", cancelLabel: "Cancel" },
+    "Make a clean install with PG's settings?\n\nYour settings and downloaded maps are not carried over to the new install. Your demos and screenshots are.\n\nYour current install is kept as the previous build, so you can go back to it, until you delete it or the next change replaces it.",
+    { title: "Clean reinstall", kind: "warning", okLabel: "Clean reinstall", cancelLabel: "Cancel" },
   );
   if (!ok) return;
   await installUt99(true, true);

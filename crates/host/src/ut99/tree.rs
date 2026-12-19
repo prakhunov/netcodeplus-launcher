@@ -290,7 +290,7 @@ pub enum GameCheckError {
     /// The tree's record names a path that is not a plain path inside the
     /// game folder, or one path twice: nothing was read.
     #[error(
-        "The record of this install names {path:?}, which is not a file of the game folder ({rule}), so nothing was checked. To get an install that can be checked, click Reinstall UT99."
+        "The record of this install names {path:?}, which is not a file of the game folder ({rule}), so nothing was checked. To get an install that can be checked, click Clean reinstall."
     )]
     BadRecord {
         /// The path as recorded.
@@ -980,7 +980,7 @@ mod tests {
         check_record_paths(record)
             .unwrap_err()
             .to_string()
-            .contains("click Reinstall UT99")
+            .contains("click Clean reinstall")
     }
 
     #[cfg(unix)]
