@@ -32,12 +32,16 @@
 //!    `UCC.exe decompress ..\Maps\<name>.unr.uz -nohomedir`, as the
 //!    installer's per-map loop does (`install.php:345-369`). UCC writes each
 //!    `<name>.unr` into `System`, from where it is moved into `Maps`, and the
-//!    `.uz` is then deleted. A `.uz` whose map the patch already ships
-//!    decompressed is never run per map and is just deleted
-//!    (`install.php:354-358`), and any output UCC wrote for it is removed
-//!    from `System`.
-//! 4. Last, the [`BuildRecord`] listing every file is written, which is what
-//!    marks the tree complete.
+//!    `.uz` is then deleted. Only a run that ends successfully counts: what a
+//!    failed run wrote may be cut short (a full disk), so a failed wildcard
+//!    run's outputs are deleted and every map is run on its own, and a map
+//!    whose own run failed stops the build, whatever it wrote. A `.uz` whose
+//!    map the patch already ships decompressed is never run per map and is
+//!    just deleted (`install.php:354-358`), and any output UCC wrote for it
+//!    is removed from `System`.
+//! 4. Last, the tree must hold the game program ([`GAME_EXE`]); then the
+//!    [`BuildRecord`] listing every file is written, which is what marks
+//!    the tree complete.
 //!
 //! UCC writes files of its own while it runs (`System/UnrealTournament.ini`,
 //! `System/User.ini`, `System/UCC.log`, possibly a `Cache` folder). Before
@@ -75,6 +79,10 @@ use crate::zip_safety::{is_safe_entry, joined_is_within};
 pub const IMAGE_DIRS: [&str; 7] = [
     "Maps", "Music", "Sounds", "Textures", "System", "Help", "Web",
 ];
+
+/// The game program, relative to a built tree. Both architectures put it in
+/// `System` (the 64-bit archive replaces the 32-bit files there).
+pub const GAME_EXE: &str = "System/UnrealTournament.exe";
 
 /// SHA-256 of the one CD image a tree is built from: the UT GOTY CD
 /// (`UT_GOTY_CD1.iso`, 649 633 792 bytes). The image never changes, so its
@@ -170,6 +178,10 @@ pub enum StageError {
     /// them with.
     #[error("the tree has no System/UCC.exe to decompress the maps with")]
     MissingUcc,
+
+    /// The tree lacks a file every game needs: the patch did not bring it.
+    #[error("the built tree has no {0}")]
+    Incomplete(&'static str),
 
     /// Running `UCC.exe decompress` on a map failed.
     #[error("UCC.exe decompress {map}: {source}")]
@@ -315,11 +327,12 @@ fn hide_console(command: &mut Command) {
 ///
 /// `dest` must be empty or not exist yet. `runner` runs `UCC.exe` to
 /// decompress the maps: once with a wildcard (469f), then once per map the
-/// wildcard left without output (469e cannot take the wildcard). Unlike the
-/// Windows installer, which keeps the `.uz` of a map that produced no output
-/// (`install.php:365-368`) and carries on, a map still without output after
-/// its own run is an error here: a half-decompressed map set is not a game
-/// worth recording.
+/// wildcard left without output, or for every map when the wildcard run
+/// failed (469e cannot take the wildcard). Unlike the Windows installer,
+/// which keeps the `.uz` of a map that produced no output
+/// (`install.php:365-368`) and carries on, a map without output after its
+/// own run, or whose own run failed, is an error here: a half-decompressed
+/// map set is not a game worth recording.
 ///
 /// `on_progress(phase, done, total)` is called at the start and end of each
 /// phase and, throttled, while it runs.
@@ -332,7 +345,8 @@ fn hide_console(command: &mut Command) {
 /// a patch archive that cannot be unpacked (the last two before anything is
 /// unpacked), [`StageError::Clash`] for a patch file where the tree has a
 /// directory or the reverse, [`StageError::MissingUcc`] and
-/// [`StageError::Decompress`] if the maps cannot be decompressed, and
+/// [`StageError::Decompress`] if the maps cannot be decompressed,
+/// [`StageError::Incomplete`] when the tree lacks [`GAME_EXE`], and
 /// [`StageError::Io`] for any filesystem failure. On error no record is
 /// written.
 pub fn stage(
@@ -356,10 +370,13 @@ pub fn stage(
     let decompressed = decompress_maps(&mut tree, runner, &mut on_progress)?;
     remove_byproducts(dest, &before, &decompressed)?;
 
-    let files = list_files(dest)?
+    let files: BTreeSet<String> = list_files(dest)?
         .into_iter()
         .filter(|path| !path.eq_ignore_ascii_case(RECORD_FILE))
         .collect();
+    if !files.iter().any(|path| path.eq_ignore_ascii_case(GAME_EXE)) {
+        return Err(StageError::Incomplete(GAME_EXE));
+    }
     let record = BuildRecord {
         tag: patch.tag.to_owned(),
         arch: patch.arch,
@@ -508,9 +525,14 @@ fn decompress_maps(
         OsString::from("..\\Maps\\*.uz"),
         OsString::from("-nohomedir"),
     ];
-    // 469e rejects the wildcard, so its error is not fatal: whatever the run
-    // left without output is retried one map at a time below.
-    let _ = runner.run(&ucc, &args, &system);
+    // 469e rejects the wildcard, so its error is not fatal: every map is
+    // then run on its own below. What a failed run left may be cut short,
+    // so none of it is kept.
+    if runner.run(&ucc, &args, &system).is_err() {
+        for (_, output, _, _) in &maps {
+            remove_output(&system.join(output))?;
+        }
+    }
 
     let missing: Vec<usize> = maps
         .iter()
@@ -530,6 +552,10 @@ fn decompress_maps(
             OsString::from("-nohomedir"),
         ];
         failures[index] = runner.run(&ucc, &args, &system).err();
+        // A run that failed counts as having written nothing.
+        if failures[index].is_some() {
+            remove_output(&system.join(&maps[index].1))?;
+        }
         let done = done as u64 + 1;
         on_progress(
             StagePhase::DecompressMaps,
@@ -567,6 +593,16 @@ fn decompress_maps(
     }
     on_progress(StagePhase::DecompressMaps, total, total);
     Ok(decompressed)
+}
+
+/// Delete what UCC wrote at `output`, when anything is there.
+fn remove_output(output: &Path) -> Result<(), StageError> {
+    match fs::remove_file(output) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(io_error("remove the output of a failed UCC run", output)(e))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Delete what UCC left in the tree besides the `decompressed` maps: every
@@ -1366,6 +1402,65 @@ mod tests {
         };
         assert_eq!(map, "Maps/CTF-Face.unr.uz");
         assert_eq!(source.to_string(), "ucc crashed");
+        assert!(!fx.dest.join(RECORD_FILE).exists());
+    }
+
+    #[test]
+    fn what_a_failed_wildcard_run_wrote_is_dropped_and_every_map_runs_again() {
+        let fx = Fixture::new(&sample_patch());
+        let mut per_map: Vec<Vec<OsString>> = Vec::new();
+        fx.stage(&mut |program: &Path, args: &[OsString], cwd: &Path| {
+            if is_wildcard(args) {
+                // Both outputs written, cut short, then the run fails.
+                fs::write(cwd.join("CTF-Face.unr"), b"cut")?;
+                fs::write(cwd.join("DM-Deck16][.unr"), b"cut")?;
+                Err(io::Error::other("disk full"))
+            } else {
+                per_map.push(args.to_vec());
+                fake_ucc_one_map(program, args, cwd)
+            }
+        })
+        .unwrap();
+
+        assert_eq!(per_map.len(), 2);
+        assert_eq!(fx.read("Maps/CTF-Face.unr"), b"decompressed face");
+        assert_eq!(fx.read("Maps/DM-Deck16][.unr"), b"decompressed deck");
+    }
+
+    #[test]
+    fn a_map_whose_own_run_failed_stops_the_build_whatever_it_wrote() {
+        let fx = Fixture::new(&sample_patch());
+        let err = fx
+            .stage(&mut |_: &Path, args: &[OsString], cwd: &Path| {
+                if is_wildcard(args) {
+                    return Err(io::Error::other("Could not open ..\\Maps\\*.uz"));
+                }
+                let name = args[1].to_str().unwrap();
+                let output = name.strip_prefix("..\\Maps\\").unwrap();
+                fs::write(cwd.join(output.strip_suffix(".uz").unwrap()), b"cut")?;
+                Err(io::Error::other("disk full"))
+            })
+            .unwrap_err();
+
+        let StageError::Decompress { map, source } = &err else {
+            panic!("{err}");
+        };
+        assert_eq!(map, "Maps/CTF-Face.unr.uz");
+        assert_eq!(source.to_string(), "disk full");
+        assert!(!fx.dest.join("Maps/CTF-Face.unr").exists());
+        assert!(!fx.dest.join("System/CTF-Face.unr").exists());
+        assert!(!fx.dest.join(RECORD_FILE).exists());
+    }
+
+    #[test]
+    fn a_tree_without_the_game_program_is_not_recorded() {
+        let entries: Vec<_> = sample_patch()
+            .into_iter()
+            .filter(|(name, _)| *name != GAME_EXE)
+            .collect();
+        let fx = Fixture::new(&entries);
+        let err = fx.stage(&mut fake_ucc).unwrap_err();
+        assert!(matches!(err, StageError::Incomplete(GAME_EXE)), "{err}");
         assert!(!fx.dest.join(RECORD_FILE).exists());
     }
 

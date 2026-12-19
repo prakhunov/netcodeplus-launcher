@@ -76,7 +76,7 @@ use ncp_host::ut99::pc::{self, Display};
 use ncp_host::ut99::preset::{apply_to_staged, reset_file, SettingsFile};
 use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
 use ncp_host::ut99::stage::{
-    image_approved, stage, PatchArchive, ProcessRunner, StagePhase, UccRunner,
+    image_approved, stage, PatchArchive, ProcessRunner, StagePhase, UccRunner, GAME_EXE,
 };
 use ncp_host::ut99::switch::{
     begin_staging, discard_old, discard_staged, game_dir, journal_path, kept_dir, old_dir, recover,
@@ -192,11 +192,6 @@ const ROOT_NAME: &str = "UnrealTournament99";
 /// What [`MARKER`] says to a player who opens it.
 const MARKER_TEXT: &str =
     "The launcher made this folder for its UT99 install and keeps its downloads here.\r\n";
-
-/// The game program, relative to a built tree. Both architectures put it in
-/// `System` (the 64-bit 469f archive replaces the 32-bit files there, as
-/// [`ncp_host::ut99::stage`] also expects of `System/UCC.exe`).
-const GAME_EXE: &str = "System/UnrealTournament.exe";
 
 /// Free space kept on top of every estimate.
 const HEADROOM: u64 = 512 * 1024 * 1024;
