@@ -396,6 +396,8 @@ fn place_files_with(
         planned.push((*dll, slot));
     }
 
+    // A `System` that is a link or junction is never written through.
+    super::links::plain_folder(system).map_err(io_error("use folder", system))?;
     fs::create_dir_all(system).map_err(io_error("create folder", system))?;
     let mut unpacked: Vec<(TempPath, PathBuf)> = Vec::with_capacity(planned.len());
     for (dll, (index, size)) in planned {
@@ -729,6 +731,26 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// Repair or Update puts the runtime files back: a `System` folder that
+    /// is a link to another place is not written through.
+    #[cfg(unix)]
+    #[test]
+    fn a_system_folder_linked_elsewhere_gets_no_runtime_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let system = game.join("System");
+        symlink(&outside, &system).unwrap();
+        let (zip, sha) = runtime_zip(dir.path(), &standard(&good()));
+        let err = place(&zip, &sha, &system).unwrap_err();
+        assert!(err.to_string().contains("link or junction"), "{err}");
+        assert!(names_in(&outside).is_empty(), "nothing written outside");
     }
 
     #[test]

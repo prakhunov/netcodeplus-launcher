@@ -214,15 +214,8 @@ pub fn verify_list(
     let mut previous: Option<&str> = None;
     for file in &doc.files {
         let path = file.path.as_str();
-        if path.len() > MAX_PATH_LEN
-            || !is_safe_entry(path)
-            || path.contains('\\')
-            || path.split('/').any(str::is_empty)
-        {
-            return Err(refuse(path, "not a plain relative path"));
-        }
-        if path.eq_ignore_ascii_case(RECORD_FILE) {
-            return Err(refuse(path, "the launcher's own record is not a game file"));
+        if let Err(rule) = check_path(path) {
+            return Err(refuse(path, rule));
         }
         if previous.is_some_and(|p| p >= path) {
             return Err(refuse(path, "the files must be sorted by path, each once"));
@@ -253,6 +246,93 @@ pub fn verify_list(
             })
             .collect(),
     })
+}
+
+/// Windows device names, which name no file in any folder (with any
+/// extension).
+const RESERVED_NAMES: [&str; 22] = [
+    "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
+    "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+];
+
+/// Whether `path` is a path a list or a record may name for a game file: a
+/// relative path of plain names joined by `/`, at most [`MAX_PATH_LEN`]
+/// bytes, no `.` or `..`, no drive, no character Windows refuses, no name
+/// ending in a dot or a space, no device name, and not the launcher's own
+/// record. `Err` with the rule broken.
+fn check_path(path: &str) -> Result<(), &'static str> {
+    if path.len() > MAX_PATH_LEN
+        || !is_safe_entry(path)
+        || path.contains('\\')
+        || path.split('/').any(str::is_empty)
+    {
+        return Err("not a plain relative path");
+    }
+    for part in path.split('/') {
+        if part.ends_with(['.', ' ']) {
+            return Err("a name ends in a dot or a space");
+        }
+        let stem = part.split('.').next().unwrap_or(part).to_ascii_lowercase();
+        if RESERVED_NAMES.contains(&stem.as_str()) {
+            return Err("a name is reserved by Windows");
+        }
+    }
+    if path.eq_ignore_ascii_case(RECORD_FILE) {
+        return Err("the launcher's own record is not a game file");
+    }
+    Ok(())
+}
+
+/// Why [`check_installed`] stopped without an answer. Each reads as one
+/// sentence for the tab.
+#[derive(Debug, Error)]
+pub enum GameCheckError {
+    /// The tree's record names a path that is not a plain path inside the
+    /// game folder, or one path twice: nothing was read.
+    #[error(
+        "The record of this install names {path:?}, which is not a file of the game folder ({rule}), so nothing was checked. To get an install that can be checked, click Reinstall UT99."
+    )]
+    BadRecord {
+        /// The path as recorded.
+        path: String,
+        /// The rule it breaks.
+        rule: &'static str,
+    },
+    /// A folder or file inside the game folder is a link or junction to
+    /// another place: nothing was read through it.
+    #[error(
+        "{} is a link or junction, which the launcher does not read through, so the check stopped. Make it a plain folder or file, then click Verify again.",
+        .0.display()
+    )]
+    Linked(PathBuf),
+    /// A file could not be read.
+    #[error("Couldn't read the game's files: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Refuse a record whose [`BuildRecord::hashes`] names a path that breaks a
+/// rule of [`check_path`], or one path twice ignoring ASCII case. The
+/// record is a file in the game folder anything could have changed, so its
+/// paths are trusted no more than a downloaded list's.
+///
+/// # Errors
+///
+/// [`GameCheckError::BadRecord`] naming the first such path.
+pub fn check_record_paths(record: &BuildRecord) -> Result<(), GameCheckError> {
+    let mut seen = HashSet::with_capacity(record.hashes.len());
+    for path in record.hashes.keys() {
+        check_path(path).map_err(|rule| GameCheckError::BadRecord {
+            path: path.clone(),
+            rule,
+        })?;
+        if !seen.insert(path.to_ascii_lowercase()) {
+            return Err(GameCheckError::BadRecord {
+                path: path.clone(),
+                rule: "it is named twice under another spelling",
+            });
+        }
+    }
+    Ok(())
 }
 
 fn refuse(what: impl Into<String>, rule: &'static str) -> TreeListError {
@@ -462,15 +542,22 @@ impl GameCheck {
 /// player's and are not read. A file with another size than expected is
 /// not hashed. `on_progress(done, total)` counts bytes read.
 ///
+/// The record's paths are checked first ([`check_record_paths`]), and each
+/// file is reached without following a link ([`plain_file`]), so nothing
+/// outside the game folder is ever read.
+///
 /// # Errors
 ///
-/// A file there that can't be read, annotated with its path.
+/// [`GameCheckError::BadRecord`] before anything is read;
+/// [`GameCheckError::Linked`] for a folder or file on the way that is a
+/// link or junction; [`GameCheckError::Io`] for a file that can't be read.
 pub fn check_installed(
     game: &Path,
     record: &BuildRecord,
     list: Option<&TreeList>,
     on_progress: impl FnMut(u64, u64),
-) -> io::Result<GameCheck> {
+) -> Result<GameCheck, GameCheckError> {
+    check_record_paths(record)?;
     // Each file once, by lower-cased path, with what each source expects.
     let mut expected: BTreeMap<String, (String, Vec<FileHash>)> = BTreeMap::new();
     let sources = record
@@ -496,12 +583,11 @@ pub fn check_installed(
         ..GameCheck::default()
     };
     for (path, hashes) in expected.into_values() {
-        let found = find(game, &path)?;
-        let Some(file) = found else {
+        let Some(file) = plain_file(game, &path)? else {
             out.missing.push(path);
             continue;
         };
-        let len = fs::metadata(&file)
+        let len = fs::symlink_metadata(&file)
             .map_err(|e| crate::fs_util::annotate(e, "read", &file))?
             .len();
         if hashes.iter().any(|h| h.size_bytes != len) {
@@ -519,36 +605,69 @@ pub fn check_installed(
     Ok(out)
 }
 
-/// The file at `relative` (`/`-separated) in `tree`, each part spelled any
-/// way, or `None` when there is no file there.
-fn find(tree: &Path, relative: &str) -> io::Result<Option<PathBuf>> {
-    let exact = join(tree, relative);
-    if fs::metadata(&exact).is_ok_and(|m| m.is_file()) {
-        return Ok(Some(exact));
+/// The file at `relative` (`/`-separated plain names, see [`check_path`])
+/// in the folder `tree`, each part spelled any way, reached without
+/// following a link: `None` when there is no file there (a folder where it
+/// belongs counts as none).
+///
+/// Every folder on the way and the file itself are looked at without
+/// following them ([`fs::symlink_metadata`]); a link or, on Windows, a
+/// junction among them stops the walk. Each is looked at right before it is
+/// used: one swapped for a link in that moment is not caught, as in
+/// [`super::links`].
+///
+/// # Errors
+///
+/// [`GameCheckError::Linked`] naming the first link on the way, `tree`
+/// itself included; [`GameCheckError::Io`] for a folder that can't be read.
+pub fn plain_file(tree: &Path, relative: &str) -> Result<Option<PathBuf>, GameCheckError> {
+    if fs::symlink_metadata(tree)
+        .map_err(|e| crate::fs_util::annotate(e, "read folder", tree))?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(GameCheckError::Linked(tree.to_path_buf()));
     }
+    let parts: Vec<&str> = relative.split('/').collect();
     let mut at = tree.to_path_buf();
-    for part in relative.split('/') {
-        let entries = match fs::read_dir(&at) {
-            Ok(entries) => entries,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Ok(None)
-            }
-            Err(e) => return Err(crate::fs_util::annotate(e, "read folder", &at)),
+    for (i, part) in parts.iter().enumerate() {
+        let Some(next) = child(&at, part)? else {
+            return Ok(None);
         };
-        let next = entries
-            .flatten()
-            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part));
-        match next {
-            Some(entry) => at = entry.path(),
-            None => return Ok(None),
+        let kind = fs::symlink_metadata(&next)
+            .map_err(|e| crate::fs_util::annotate(e, "read", &next))?
+            .file_type();
+        if kind.is_symlink() {
+            return Err(GameCheckError::Linked(next));
+        }
+        let last = i + 1 == parts.len();
+        match (last, kind.is_dir(), kind.is_file()) {
+            (false, true, _) | (true, _, true) => at = next,
+            _ => return Ok(None),
         }
     }
-    Ok(fs::metadata(&at).is_ok_and(|m| m.is_file()).then_some(at))
+    Ok(Some(at))
+}
+
+/// The entry `name` of the folder `dir`, as spelled on disk: the exact name
+/// when it is there, else one spelled otherwise ignoring ASCII case. Never
+/// follows a link.
+fn child(dir: &Path, name: &str) -> Result<Option<PathBuf>, GameCheckError> {
+    let exact = dir.join(name);
+    match fs::symlink_metadata(&exact) {
+        Ok(_) => return Ok(Some(exact)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(crate::fs_util::annotate(e, "read", &exact).into()),
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(crate::fs_util::annotate(e, "read folder", dir).into()),
+    };
+    Ok(entries
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|e| e.path()))
 }
 
 #[cfg(test)]
@@ -808,5 +927,100 @@ mod tests {
         assert_eq!(found.changed, ["System/Core.dll"]);
         let none = check_installed(game, &record, None, |_, _| {}).unwrap();
         assert_eq!((none.recorded, none.checked), (false, 0));
+    }
+
+    #[test]
+    fn a_record_naming_a_path_out_of_the_game_folder_is_refused_before_anything_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir_all(game.join("System")).unwrap();
+        fs::create_dir_all(dir.path().join("outside")).unwrap();
+        fs::write(dir.path().join("outside/file"), b"secret").unwrap();
+        fs::write(game.join("System/Core.dll"), b"core").unwrap();
+        for bad in [
+            "../outside/file",
+            "System/../../outside/file",
+            "/etc/passwd",
+            "C:/Windows/win.ini",
+            "System\\Core.dll",
+            "System/CON.dll",
+            "System/Core.dll.",
+            "launcher-build.json",
+        ] {
+            let mut record = record_of(&game, &["System/Core.dll"]);
+            record.hashes.insert(bad.to_string(), hash(6, 1));
+            let read = std::cell::Cell::new(false);
+            let err = check_installed(&game, &record, None, |_, _| read.set(true)).unwrap_err();
+            assert!(
+                matches!(err, GameCheckError::BadRecord { ref path, .. } if path == bad),
+                "{bad}: {err}"
+            );
+            assert!(!read.get(), "{bad}: nothing is read");
+        }
+        // The same path twice under another spelling.
+        let mut record = record_of(&game, &["System/Core.dll"]);
+        record.hashes.insert("system/core.dll".into(), hash(4, 1));
+        assert!(matches!(
+            check_installed(&game, &record, None, |_, _| {}),
+            Err(GameCheckError::BadRecord { .. })
+        ));
+        assert!(err_text_names_reinstall(&record));
+    }
+
+    fn err_text_names_reinstall(record: &BuildRecord) -> bool {
+        check_record_paths(record)
+            .unwrap_err()
+            .to_string()
+            .contains("click Reinstall UT99")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_or_file_linked_out_of_the_game_folder_stops_the_check() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(game.join("Maps")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("Core.dll"), b"core").unwrap();
+        fs::write(game.join("Maps/CTF-Face.unr"), b"face").unwrap();
+        let record = record_of(&game, &["Maps/CTF-Face.unr"]);
+        let record = BuildRecord {
+            hashes: record
+                .hashes
+                .into_iter()
+                .chain([("System/Core.dll".to_string(), hash(4, 1))])
+                .collect(),
+            ..record
+        };
+
+        // A managed folder that is a link to another place.
+        symlink(&outside, game.join("System")).unwrap();
+        let err = check_installed(&game, &record, None, |_, _| {}).unwrap_err();
+        assert!(
+            matches!(&err, GameCheckError::Linked(p) if *p == game.join("System")),
+            "{err}"
+        );
+        assert!(err.to_string().contains("does not read through"), "{err}");
+
+        // A plain folder holding a file that is a link to another place.
+        fs::remove_file(game.join("System")).unwrap();
+        fs::create_dir_all(game.join("System")).unwrap();
+        symlink(outside.join("Core.dll"), game.join("System/Core.dll")).unwrap();
+        let err = check_installed(&game, &record, None, |_, _| {}).unwrap_err();
+        assert!(
+            matches!(&err, GameCheckError::Linked(p) if *p == game.join("System/Core.dll")),
+            "{err}"
+        );
+
+        // The game folder itself.
+        let linked_game = dir.path().join("linked-game");
+        symlink(&game, &linked_game).unwrap();
+        assert!(matches!(
+            check_installed(&linked_game, &record, None, |_, _| {}),
+            Err(GameCheckError::Linked(_))
+        ));
     }
 }
