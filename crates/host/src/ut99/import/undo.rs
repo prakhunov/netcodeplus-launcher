@@ -12,17 +12,31 @@
 //!
 //! Copied packs stay: once their settings are gone they are unused, and the
 //! player may use them by now. Undo needs no network. It is offered for the
-//! latest import that is `writing` or `done`, while the install is still on
-//! the build it was written into.
+//! latest import ([`super::latest`]) that is `writing` or `done`, while the
+//! install is still on the build it was written into.
+//!
+//! The question the player answers names what Undo will do to the files as
+//! they were then; [`Last::basis`] is that state, and [`undo_latest`] does
+//! nothing when the files or the latest import differ from it by the time
+//! it runs. `System`, `LauncherImport` and the snapshot folder must be
+//! plain folders ([`super::dest`]), looked at before anything is read and
+//! again right before the first write.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::read::find_in;
-use super::{snapshot_dir, write_file, Fingerprint, ImportError, Record, State};
+use sha2::{Digest as _, Sha256};
+
+use super::read::{self, find_in};
+use super::{dest, latest};
+use super::{write_file, Fingerprint, ImportError, Record, State};
 use crate::ut99::owner;
 use crate::ut99::preset::{write_backup, SettingsFile};
 use crate::ut99::switch::game_dir;
+
+/// The refusal when the files or the latest import changed after the
+/// player was asked.
+pub const MOVED: &str = "Your settings files changed after you clicked Undo the import, so nothing was undone. Click Undo the import again.";
 
 /// What [`undo`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +50,8 @@ pub struct Undone {
 /// The latest import as the tab shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Last {
+    /// Its snapshot folder's name in `LauncherImport`.
+    pub folder: String,
     /// Its record.
     pub record: Record,
     /// Undo can run: `writing` or `done`, and the install's build is the one
@@ -44,6 +60,8 @@ pub struct Last {
     /// A file it wrote changed since (the game saves its settings when it
     /// closes): Undo then also takes those changes away.
     pub changed_since: bool,
+    /// The files and the import as they are now, for [`undo_latest`].
+    pub basis: String,
 }
 
 fn system_of(root: &Path) -> PathBuf {
@@ -63,27 +81,56 @@ fn current(system: &Path, name: &str) -> Result<Option<(PathBuf, Vec<u8>)>, Impo
     Ok(Some((path, bytes)))
 }
 
+/// What an answer to "Undo?" rests on: the import's folder and state, and
+/// each of its files as it is now (`None`: missing or unreadable).
+fn basis_of(folder: &str, record: &Record, now: &[Option<Fingerprint>]) -> String {
+    let files: String = record
+        .files
+        .iter()
+        .zip(now)
+        .map(|(file, fp)| match fp {
+            Some(fp) => format!("{} {} {}\n", file.name, fp.size, fp.sha256),
+            None => format!("{} absent\n", file.name),
+        })
+        .collect();
+    let text = format!("{folder}\n{:?}\n{files}", record.state);
+    read::hex(&Sha256::digest(text.as_bytes()))
+}
+
 /// The import in the snapshot folder `folder` of the install at `root`, as
 /// the tab shows it; `None` when there is none. Reads only.
 #[must_use]
 pub fn last(root: &Path, folder: &str) -> Option<Last> {
     let build = owner::installed(root).ok()?.tag;
-    let dir = snapshot_dir(&game_dir(root), folder)?;
+    let dir = super::snapshot_dir(&game_dir(root), folder)?;
     let record = Record::load(&dir).ok()?;
     let system = system_of(root);
-    let changed_since = record.files.iter().any(|f| {
-        let now = current(&system, &f.name)
-            .ok()
-            .flatten()
-            .map(|(_, b)| Fingerprint::of(&b));
-        now != f.after
-    });
+    let now: Vec<Option<Fingerprint>> = record
+        .files
+        .iter()
+        .map(|f| {
+            current(&system, &f.name)
+                .ok()
+                .flatten()
+                .map(|(_, b)| Fingerprint::of(&b))
+        })
+        .collect();
+    let changed_since = record.files.iter().zip(&now).any(|(f, n)| *n != f.after);
     let can_undo = record.state != State::Undone && record.build == build;
     Some(Last {
+        basis: basis_of(folder, &record, &now),
+        folder: folder.to_string(),
         record,
         can_undo,
         changed_since,
     })
+}
+
+/// The latest import into the install at `root` ([`super::latest`]), as
+/// the tab shows it; `None` when there is none. Reads only.
+#[must_use]
+pub fn latest(root: &Path) -> Option<Last> {
+    last(root, &latest::folder(&game_dir(root))?)
 }
 
 /// Undo the import in the snapshot folder `folder` of the install at
@@ -95,18 +142,51 @@ pub fn last(root: &Path, folder: &str) -> Option<Last> {
 /// [`ImportError::NotOurs`], [`ImportError::NoImport`] (also for one already
 /// undone), [`ImportError::OtherBuild`], [`ImportError::GameRunning`], and
 /// [`ImportError::Io`] for a copy that is missing or not the bytes the
-/// record names; nothing is written for any of them. [`ImportError::Io`]
-/// while writing.
+/// record names, or a folder that is a link; nothing is written for any of
+/// them. [`ImportError::Io`] while writing.
 pub fn undo(
     root: &Path,
     folder: &str,
     stamp: &str,
     game_closed: &dyn Fn() -> bool,
 ) -> Result<Undone, ImportError> {
+    undo_from(root, folder, None, stamp, game_closed)
+}
+
+/// [`undo`] for the latest import, only when it is still the snapshot
+/// folder `folder` and its files are as [`Last::basis`] `basis` describes:
+/// what the player was asked about.
+///
+/// # Errors
+///
+/// As [`undo`]; [`ImportError::Io`] with [`MOVED`] when the latest import
+/// or its files changed since, with nothing written.
+pub fn undo_latest(
+    root: &Path,
+    folder: &str,
+    basis: &str,
+    stamp: &str,
+    game_closed: &dyn Fn() -> bool,
+) -> Result<Undone, ImportError> {
+    if latest::folder(&game_dir(root)).as_deref() != Some(folder) {
+        return Err(ImportError::Io(MOVED.into()));
+    }
+    undo_from(root, folder, Some(basis), stamp, game_closed)
+}
+
+fn undo_from(
+    root: &Path,
+    folder: &str,
+    basis: Option<&str>,
+    stamp: &str,
+    game_closed: &dyn Fn() -> bool,
+) -> Result<Undone, ImportError> {
     let build = owner::installed(root)
         .map_err(|e| ImportError::NotOurs(e.to_string()))?
         .tag;
-    let dir = snapshot_dir(&game_dir(root), folder).ok_or(ImportError::NoImport)?;
+    let game = game_dir(root);
+    let dir = dest::snapshot(&game, folder)?;
+    let system = dest::checked(&game, "System")?;
     let mut record = Record::load(&dir)?;
     if record.state == State::Undone {
         return Err(ImportError::NoImport);
@@ -114,7 +194,6 @@ pub fn undo(
     if record.build != build {
         return Err(ImportError::OtherBuild);
     }
-    let system = system_of(root);
     // Every copy is read and checked before anything is written.
     let mut work = Vec::new();
     for file in &record.files {
@@ -135,8 +214,22 @@ pub fn undo(
         };
         work.push((kind, copy, current(&system, &file.name)?));
     }
+    if let Some(basis) = basis {
+        let now: Vec<Option<Fingerprint>> = work
+            .iter()
+            .map(|(_, _, now)| now.as_ref().map(|(_, b)| Fingerprint::of(b)))
+            .collect();
+        if basis_of(folder, &record, &now) != basis {
+            return Err(ImportError::Io(MOVED.into()));
+        }
+    }
     if !game_closed() {
         return Err(ImportError::GameRunning);
+    }
+    // Looked at again right before the first write.
+    dest::snapshot(&game, folder)?;
+    if dest::checked(&game, "System")? != system {
+        return Err(ImportError::Io(MOVED.into()));
     }
     let mut done = Undone {
         backups: Vec::new(),

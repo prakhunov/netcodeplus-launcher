@@ -1,0 +1,608 @@
+//! Import and Undo against folders that change under them: a folder
+//! swapped for a link, a settings file saved or made while packs are
+//! copied, a pack that fails, and which import Undo is for afterwards.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use chrono::Utc;
+use ncp_manifest::ut99::Arch;
+use ncp_manifest::Sha256Digest;
+
+use super::apply::{apply_with, Applied, Pick, Request, Steps};
+use super::package::tests::sound_pack;
+use super::plan::{self, Context, Plan, Reserved, Target};
+use super::read::read_folder;
+use super::undo::{latest, undo_latest};
+use super::{ImportError, Record, State, SNAPSHOTS};
+use crate::ut99::check::{Checked, Index, Known};
+use crate::ut99::ini::IniDoc;
+use crate::ut99::preset::SettingsFile;
+use crate::ut99::record::BuildRecord;
+use crate::ut99::switch::game_dir;
+
+const TAG: &str = "v469f-rc7";
+const STAMP: &str = "20261218-140200";
+
+const TARGET_USER: &str = "[Engine.Input]\r\nLeftMouse=Fire\r\nRightMouse=AltFire\r\nF=Feign\r\n\
+    Space=Jump\r\n\r\n[Engine.HUD]\r\nHudMode=0\r\nCrosshair=9\r\n\r\n\
+    [Botpack.ChallengeHUD]\r\nOpacity=16\r\n";
+
+const TARGET_GAME: &str = "[URL]\r\nName=Player\r\n\r\n[Engine.Engine]\r\n\
+    GameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=0.000000\r\n\r\n\
+    [ALAudio.ALAudioSubsystem]\r\nSoundVolume=128\r\nMusicVolume=0\r\n";
+
+const TARGET_IGP: &str = "[ClientSettings]\r\nHitSoundSource=HSSRC_Server\r\nbShowFPS=False\r\n\
+    sHitSound[0]=InstaGibPlusAssets_v2.HitSound\r\nsHitSound[1]=\r\nSelectedHitSound=0\r\n";
+
+/// What the player has in a file the import doesn't know about.
+const THEIRS: &[u8] = b"[ALAudio.ALAudioSubsystem]\r\nSoundVolume=50\r\n";
+
+struct Fx {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+    old: PathBuf,
+    /// The settings index of this install's build, from its files as made.
+    index: Index,
+}
+
+impl Fx {
+    fn game(&self) -> PathBuf {
+        game_dir(&self.root)
+    }
+
+    fn system(&self) -> PathBuf {
+        self.game().join("System")
+    }
+
+    fn read(&self, name: &str) -> Option<Vec<u8>> {
+        fs::read(self.system().join(name)).ok()
+    }
+
+    fn write(&self, name: &str, text: impl AsRef<[u8]>) {
+        fs::write(self.system().join(name), text).unwrap();
+    }
+
+    /// A folder outside the install.
+    fn elsewhere(&self, name: &str) -> PathBuf {
+        let dir = self.dir.path().join("elsewhere").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn plan(&self) -> Plan {
+        let old = read_folder(&self.old, &self.root).unwrap();
+        let target = Target::load(&self.game()).unwrap();
+        let reserved = Reserved::new([]);
+        plan::build(
+            &old,
+            &target,
+            &Context {
+                index: &self.index,
+                reserved: Some(&reserved),
+            },
+        )
+    }
+
+    /// Import every row of `plan` with these writes.
+    fn import_with(
+        &self,
+        plan: &Plan,
+        game_closed: &dyn Fn() -> bool,
+        steps: &mut Steps<'_>,
+    ) -> Result<Applied, ImportError> {
+        let picks: Vec<Pick> = plan
+            .preview
+            .rows()
+            .map(|r| Pick {
+                id: r.id.clone(),
+                entries: r.entries.clone(),
+            })
+            .collect();
+        let reserved = Reserved::new([]);
+        apply_with(
+            &self.root,
+            Request {
+                picked: &self.old,
+                digest: &plan.preview.digest,
+                picks: &picks,
+            },
+            &Context {
+                index: &self.index,
+                reserved: Some(&reserved),
+            },
+            (STAMP, Utc::now()),
+            game_closed,
+            steps,
+        )
+    }
+
+    /// Import every row of `plan`, with the writes the launcher makes.
+    fn import(&self, plan: &Plan) -> Result<Applied, ImportError> {
+        self.import_with(
+            plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
+                write_ini: &mut |path, doc| doc.save(path),
+            },
+        )
+    }
+
+    /// Undo the latest import as the tab does: asked from the status, then
+    /// sent back.
+    fn undo_latest(&self, stamp: &str) -> Result<super::undo::Undone, ImportError> {
+        let shown = latest(&self.root).ok_or(ImportError::NoImport)?;
+        undo_latest(&self.root, &shown.folder, &shown.basis, stamp, &|| true)
+    }
+
+    /// Every file in `System`, sorted, with its bytes.
+    fn system_bytes(&self) -> Vec<(String, Vec<u8>)> {
+        files_in(&self.system())
+    }
+}
+
+fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<(String, Vec<u8>)> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read(e.path()).unwrap_or_default(),
+            )
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// The settings index for the files in `system`: every key, with the
+/// checked marks the preset has.
+fn index_of(system: &Path) -> Index {
+    let mut index = Index::default();
+    for file in SettingsFile::ALL {
+        let Ok(bytes) = fs::read(system.join(file.name())) else {
+            continue;
+        };
+        let doc = IniDoc::parse(&bytes);
+        let sections: Vec<String> = doc.section_names().map(str::to_string).collect();
+        for section in sections {
+            for (key, value) in doc.entries(&section) {
+                index.known.push(Known {
+                    file,
+                    section: section.clone(),
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
+    }
+    index.checked.push(Checked {
+        file: SettingsFile::InstaGibPlus,
+        section: "ClientSettings".into(),
+        key: "bNoSmoothing".into(),
+        value: String::new(),
+        comment: vec![],
+        game_default: None,
+    });
+    index
+}
+
+/// An install the launcher made with all three settings files, and an
+/// other folder whose `User.ini`, `UnrealTournament.ini` and
+/// `InstaGibPlus.ini` each differ from them.
+fn fixture() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("UnrealTournament99");
+    let game = game_dir(&root);
+    for folder in ["System", "Textures", "Sounds", "Maps"] {
+        fs::create_dir_all(game.join(folder)).unwrap();
+    }
+    fs::write(game.join("System/Botpack.u"), b"pkg").unwrap();
+    fs::write(game.join("System/User.ini"), TARGET_USER).unwrap();
+    fs::write(game.join("System/UnrealTournament.ini"), TARGET_GAME).unwrap();
+    fs::write(game.join("System/InstaGibPlus.ini"), TARGET_IGP).unwrap();
+    BuildRecord {
+        tag: TAG.into(),
+        arch: Arch::WindowsAmd64,
+        sha256: Sha256Digest::from_bytes([1; 32]),
+        files: BTreeSet::from(["System/UnrealTournament.exe".to_string()]),
+        options: None,
+        preset: None,
+        clean_install: false,
+        settings_from: None,
+    }
+    .save(&game)
+    .unwrap();
+    let old = dir.path().join("OldUT");
+    for folder in ["System", "Textures", "Sounds"] {
+        fs::create_dir_all(old.join(folder)).unwrap();
+    }
+    fs::write(
+        old.join("System/User.ini"),
+        "[Engine.HUD]\r\nHudMode=2\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=12\r\n",
+    )
+    .unwrap();
+    fs::write(
+        old.join("System/UnrealTournament.ini"),
+        "[ALAudio.ALAudioSubsystem]\r\nSoundVolume=200\r\nMusicVolume=10\r\n",
+    )
+    .unwrap();
+    fs::write(
+        old.join("System/InstaGibPlus.ini"),
+        "[ClientSettings]\r\nbShowFPS=True\r\n",
+    )
+    .unwrap();
+    let index = index_of(&game.join("System"));
+    Fx {
+        dir,
+        root,
+        old,
+        index,
+    }
+}
+
+/// [`fixture`] with a hit sound pack in the other folder that the import
+/// copies into `Sounds`.
+fn with_pack() -> Fx {
+    let fx = fixture();
+    fs::write(fx.old.join("Sounds/MySounds.uax"), sound_pack()).unwrap();
+    fs::write(
+        fx.old.join("System/InstaGibPlus.ini"),
+        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nbShowFPS=True\r\n",
+    )
+    .unwrap();
+    fx
+}
+
+#[cfg(unix)]
+fn link(target: &Path, at: &Path) {
+    std::os::unix::fs::symlink(target, at).unwrap();
+}
+
+fn is_link_refusal(err: &ImportError) -> bool {
+    matches!(err, ImportError::Io(m) | ImportError::Target(m) if m.contains("link"))
+}
+
+// ---- links ---------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn a_system_folder_that_is_a_link_is_refused_by_the_list_and_after_it() {
+    let fx = fixture();
+    let plan = fx.plan();
+    // The install's System is swapped for a link to another install's after
+    // the list was made.
+    let other = fx.elsewhere("OtherUT");
+    fs::rename(fx.system(), other.join("System")).unwrap();
+    link(&other.join("System"), &fx.system());
+    let before = files_in(&other.join("System"));
+    let err = fx.import(&plan).unwrap_err();
+    assert!(is_link_refusal(&err), "{err:?}");
+    assert_eq!(files_in(&other.join("System")), before);
+    assert!(!fx.game().join(SNAPSHOTS).exists());
+    // The list itself refuses it too.
+    let err = Target::load(&fx.game()).unwrap_err();
+    assert!(err.contains("link"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pack_folder_that_is_a_link_is_refused_before_anything_is_written() {
+    let fx = with_pack();
+    let plan = fx.plan();
+    assert_eq!(plan.packs.len(), 1, "the hit sound pack is copied");
+    let before = fx.system_bytes();
+    let other = fx.elsewhere("Sounds");
+    fs::remove_dir(fx.game().join("Sounds")).unwrap();
+    link(&other, &fx.game().join("Sounds"));
+    let err = fx.import(&plan).unwrap_err();
+    assert!(is_link_refusal(&err), "{err:?}");
+    assert!(
+        files_in(&other).is_empty(),
+        "nothing copied through the link"
+    );
+    assert_eq!(fx.system_bytes(), before);
+    assert!(!fx.game().join(SNAPSHOTS).exists());
+    assert!(latest(&fx.root).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_snapshot_folder_that_is_a_link_is_refused_before_anything_is_written() {
+    let fx = fixture();
+    let plan = fx.plan();
+    let before = fx.system_bytes();
+    let other = fx.elsewhere("LauncherImport");
+    link(&other, &fx.game().join(SNAPSHOTS));
+    let err = fx.import(&plan).unwrap_err();
+    assert!(is_link_refusal(&err), "{err:?}");
+    assert!(files_in(&other).is_empty(), "no copy made through the link");
+    assert_eq!(fx.system_bytes(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_refuses_a_link_put_in_after_the_import() {
+    let fx = fixture();
+    let before = fx.system_bytes();
+    fx.import(&fx.plan()).unwrap();
+    let imported = fx.system_bytes();
+
+    // System swapped for a link to another folder.
+    let other = fx.elsewhere("OtherUT");
+    fs::rename(fx.system(), other.join("System")).unwrap();
+    link(&other.join("System"), &fx.system());
+    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    assert!(is_link_refusal(&err), "{err:?}");
+    assert_eq!(files_in(&other.join("System")), imported);
+    fs::remove_file(fx.system()).unwrap();
+    fs::rename(other.join("System"), fx.system()).unwrap();
+
+    // The snapshot folders moved out and linked back.
+    let shown = latest(&fx.root).unwrap();
+    let snapshots = fx.elsewhere("Snapshots");
+    fs::remove_dir(&snapshots).unwrap();
+    fs::rename(fx.game().join(SNAPSHOTS), &snapshots).unwrap();
+    link(&snapshots, &fx.game().join(SNAPSHOTS));
+    let err = undo_latest(
+        &fx.root,
+        &shown.folder,
+        &shown.basis,
+        "20261218-150000",
+        &|| true,
+    )
+    .unwrap_err();
+    assert!(is_link_refusal(&err), "{err:?}");
+    assert_eq!(fx.system_bytes(), imported);
+    assert_eq!(
+        Record::load(&snapshots.join(&shown.folder)).unwrap().state,
+        State::Done
+    );
+    fs::remove_file(fx.game().join(SNAPSHOTS)).unwrap();
+    fs::rename(&snapshots, fx.game().join(SNAPSHOTS)).unwrap();
+
+    // One snapshot folder linked to a copy elsewhere.
+    let copy = fx.elsewhere("Copy");
+    let snapshot = fx.game().join(SNAPSHOTS).join(&shown.folder);
+    for (name, bytes) in files_in(&snapshot) {
+        fs::write(copy.join(name), bytes).unwrap();
+    }
+    let real = fx.dir.path().join("real-snapshot");
+    fs::rename(&snapshot, &real).unwrap();
+    link(&copy, &snapshot);
+    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    assert!(is_link_refusal(&err), "{err:?}");
+    assert_eq!(fx.system_bytes(), imported);
+    assert_eq!(
+        Record::load(&copy).unwrap().state,
+        State::Done,
+        "the copy elsewhere is not marked undone"
+    );
+    fs::remove_file(&snapshot).unwrap();
+    fs::rename(&real, &snapshot).unwrap();
+
+    // Plain folders again: Undo works.
+    fx.undo_latest("20261218-150000").unwrap();
+    let after: Vec<(String, Vec<u8>)> = fx
+        .system_bytes()
+        .into_iter()
+        .filter(|(n, _)| !n.contains(".backup-"))
+        .collect();
+    assert_eq!(after, before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_other_folder_still_imports() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    let set = |path: &Path, bits| fs::set_permissions(path, fs::Permissions::from_mode(bits));
+    for file in ["User.ini", "UnrealTournament.ini", "InstaGibPlus.ini"] {
+        set(&fx.old.join("System").join(file), 0o444).unwrap();
+    }
+    set(&fx.old.join("System"), 0o555).unwrap();
+    set(&fx.old, 0o555).unwrap();
+    let plan = fx.plan();
+    let applied = fx.import(&plan);
+    set(&fx.old, 0o755).unwrap();
+    set(&fx.old.join("System"), 0o755).unwrap();
+    assert_eq!(applied.unwrap().record.files.len(), 3);
+}
+
+// ---- files changed while packs are copied ---------------------------------------
+
+#[test]
+fn a_settings_file_saved_while_packs_are_copied_stops_the_import() {
+    let fx = with_pack();
+    let plan = fx.plan();
+    // An editor saves an unrelated bind while the pack is copied.
+    let edited = TARGET_USER.replace("F=Feign", "F=Fire");
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |dir, target, bytes| {
+                    fx.write("User.ini", &edited);
+                    super::write_file(dir, target, bytes, false)
+                },
+                write_ini: &mut |path, doc| doc.save(path),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, ImportError::Changed);
+    assert_eq!(fx.read("User.ini").unwrap(), edited.as_bytes());
+    assert_eq!(
+        fx.read("UnrealTournament.ini").unwrap(),
+        TARGET_GAME.as_bytes()
+    );
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    // No settings file changed: nothing for Undo.
+    assert!(latest(&fx.root).is_none());
+}
+
+#[test]
+fn a_settings_file_made_while_packs_are_copied_stops_the_import() {
+    let fx = with_pack();
+    fs::remove_file(fx.system().join("UnrealTournament.ini")).unwrap();
+    let plan = fx.plan();
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |dir, target, bytes| {
+                    fx.write("UnrealTournament.ini", THEIRS);
+                    super::write_file(dir, target, bytes, false)
+                },
+                write_ini: &mut |path, doc| doc.save(path),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, ImportError::Changed);
+    assert_eq!(fx.read("UnrealTournament.ini").unwrap(), THEIRS);
+    assert_eq!(fx.read("User.ini").unwrap(), TARGET_USER.as_bytes());
+    assert!(latest(&fx.root).is_none());
+}
+
+#[test]
+fn a_missing_settings_file_is_made_without_replacing_one_that_showed_up() {
+    let fx = fixture();
+    fs::remove_file(fx.system().join("UnrealTournament.ini")).unwrap();
+    let plan = fx.plan();
+    let system = fx.system();
+    // The file shows up after the last check, while InstaGibPlus.ini (first
+    // in file order) is written.
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
+                write_ini: &mut |path, doc| {
+                    if path.ends_with("InstaGibPlus.ini") {
+                        fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
+                    }
+                    doc.save(path)
+                },
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ImportError::Io(_)), "{err:?}");
+    assert_eq!(fx.read("UnrealTournament.ini").unwrap(), THEIRS);
+    assert_eq!(fx.read("User.ini").unwrap(), TARGET_USER.as_bytes());
+    // InstaGibPlus.ini was written, so Undo is for this import, and it keeps
+    // the file that showed up as a dated copy.
+    let shown = latest(&fx.root).unwrap();
+    assert_eq!(shown.record.state, State::Writing);
+    let undone = fx.undo_latest("20261218-150000").unwrap();
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert!(fx.read("UnrealTournament.ini").is_none());
+    assert!(undone
+        .backups
+        .contains(&"UnrealTournament.backup-20261218-150000.ini".to_string()));
+    assert_eq!(
+        fx.read("UnrealTournament.backup-20261218-150000.ini")
+            .unwrap(),
+        THEIRS
+    );
+}
+
+// ---- which import Undo is for -----------------------------------------------------
+
+#[test]
+fn a_failure_on_the_second_file_is_what_undo_finds() {
+    let fx = fixture();
+    let before = fx.system_bytes();
+    let plan = fx.plan();
+    let mut writes = 0;
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
+                write_ini: &mut |path, doc| {
+                    writes += 1;
+                    if writes == 2 {
+                        return Err(io::Error::other("disk full"));
+                    }
+                    doc.save(path)
+                },
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ImportError::Io(_)));
+    assert_ne!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    // Found from the game folder alone.
+    let shown = latest(&fx.root).unwrap();
+    assert_eq!(shown.folder, STAMP);
+    assert!(shown.can_undo && shown.record.state == State::Writing);
+    fx.undo_latest("20261218-150000").unwrap();
+    let after: Vec<(String, Vec<u8>)> = fx
+        .system_bytes()
+        .into_iter()
+        .filter(|(n, _)| !n.contains(".backup-"))
+        .collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_pack_that_fails_leaves_undo_with_the_import_before() {
+    let fx = fixture();
+    // A finished import of the three files.
+    let first = fx.import(&fx.plan()).unwrap();
+    let after_first = fx.system_bytes();
+    // A second one with a pack whose copy fails.
+    fs::write(fx.old.join("Sounds/MySounds.uax"), sound_pack()).unwrap();
+    fs::write(
+        fx.old.join("System/InstaGibPlus.ini"),
+        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nbShowFPS=True\r\n",
+    )
+    .unwrap();
+    let plan = fx.plan();
+    assert_eq!(plan.packs.len(), 1);
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |_, _, _| Err(io::Error::other("disk full")),
+                write_ini: &mut |path, doc| doc.save(path),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, ImportError::Io(m) if m.contains("weren't changed")),
+        "{err:?}"
+    );
+    assert_eq!(fx.system_bytes(), after_first);
+    let shown = latest(&fx.root).unwrap();
+    assert_eq!(shown.folder, first.folder);
+    assert!(shown.can_undo && shown.record.state == State::Done);
+}
+
+#[test]
+fn an_undone_import_is_not_followed_by_the_one_before() {
+    let fx = fixture();
+    let first = fx.import(&fx.plan()).unwrap();
+    fs::write(
+        fx.old.join("System/User.ini"),
+        "[Engine.HUD]\r\nHudMode=3\r\n",
+    )
+    .unwrap();
+    let second = fx.import(&fx.plan()).unwrap();
+    assert_ne!(first.folder, second.folder);
+    fx.undo_latest("20261218-150000").unwrap();
+    let shown = latest(&fx.root).unwrap();
+    assert_eq!(shown.folder, second.folder);
+    assert!(!shown.can_undo && shown.record.state == State::Undone);
+    assert_eq!(
+        fx.undo_latest("20261218-150001").unwrap_err(),
+        ImportError::NoImport
+    );
+}

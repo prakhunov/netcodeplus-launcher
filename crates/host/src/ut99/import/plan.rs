@@ -107,6 +107,10 @@ impl Target {
         let system = find_in(game, "System")
             .map_err(|e| format!("Couldn't read this install's System folder: {e}."))?
             .unwrap_or_else(|| game.join("System"));
+        // The import writes here: a link or junction would carry its writes
+        // into another folder.
+        crate::ut99::links::plain_below(game, &system)
+            .map_err(|e| format!("{e}. Settings can't be brought into this install."))?;
         let mut files = Vec::new();
         for file in SettingsFile::ALL {
             let path = find_in(&system, file.name())
