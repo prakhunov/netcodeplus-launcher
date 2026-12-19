@@ -18,6 +18,8 @@
 //!   finishing a switch that was interrupted.
 //! - [`owner`]: proving an install root is one the launcher made, before
 //!   anything under it is used, recovered or written.
+//! - [`links`]: the folders inside the install the launcher writes into,
+//!   refused when one is a link or junction.
 //! - [`preset`]: writing PG's settings preset into the tree of a first
 //!   install.
 //! - [`vcruntime`]: whether the Visual C++ runtime the 64-bit build needs is
@@ -57,6 +59,7 @@ pub mod help;
 pub mod import;
 pub mod ini;
 pub mod iso;
+pub mod links;
 pub mod mouse;
 pub mod owner;
 pub mod pc;

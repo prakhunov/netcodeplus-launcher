@@ -167,13 +167,20 @@ pub enum TuneError {
 /// read once and written once, and only when something in it changed. Every
 /// file's edits are worked out before any file is written, so an error writes
 /// nothing (a failed write of a second file can still leave the first one
-/// written).
+/// written). A `system` that is a link or junction is refused
+/// ([`super::links`]).
 ///
 /// # Errors
 ///
-/// [`TuneError::Io`] when a file can't be read or written,
-/// [`TuneError::MissingSection`] and [`TuneError::Ini`] as [`edit_doc`].
+/// [`TuneError::Io`] when the folder is a link or a file can't be read or
+/// written, [`TuneError::MissingSection`] and [`TuneError::Ini`] as
+/// [`edit_doc`].
 pub fn apply(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
+    super::links::plain_folder(system).map_err(|source| TuneError::Io {
+        action: "use folder",
+        path: system.to_path_buf(),
+        source,
+    })?;
     let mut files: Vec<SettingsFile> = Vec::new();
     for edit in edits {
         if !files.contains(&edit.file) {

@@ -750,11 +750,8 @@ impl Folder {
                 (wanted.to_owned(), path)
             }
         };
-        if !path.is_dir() {
-            return Err(io_error("use folder", &path)(io::Error::other(
-                "a file of that name is in the way",
-            )));
-        }
+        // A link or junction (or a file) of that name is not written through.
+        super::links::plain_folder(&path).map_err(io_error("use folder", &path))?;
         let mut files = HashSet::new();
         for entry in fs::read_dir(&path).map_err(io_error("read folder", &path))? {
             let entry = entry.map_err(io_error("read folder", &path))?;
@@ -1411,6 +1408,27 @@ mod tests {
             ]
         );
         assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_placed_through_a_linked_folder() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), game.join("Textures")).unwrap();
+        let err = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("link"), "{err}");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert_eq!(mine(&game, "User.ini"), "mine:User.ini");
     }
 
     #[test]

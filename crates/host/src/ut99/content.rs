@@ -43,6 +43,7 @@ use thiserror::Error;
 use zip::CompressionMethod;
 
 use super::preset::{is_device_name, persist_noclobber};
+use super::links;
 use crate::fs_util::rename_with_retry;
 
 /// Schema version of [`ContentIndex`] this launcher understands.
@@ -872,7 +873,9 @@ pub fn find_file(game: &Path, path: &str) -> Result<Option<PathBuf>, ContentErro
     Listing::default().file(game, path)
 }
 
-/// The child folder `name` of `tree` under any spelling of it.
+/// The child folder `name` of `tree` under any spelling of it. A link or
+/// junction of that name is refused ([`links`]): nothing is read or written
+/// through one.
 fn find_folder(tree: &Path, name: &str) -> Result<Option<PathBuf>, ContentError> {
     let entries = match fs::read_dir(tree) {
         Ok(entries) => entries,
@@ -881,13 +884,16 @@ fn find_folder(tree: &Path, name: &str) -> Result<Option<PathBuf>, ContentError>
     };
     for entry in entries {
         let entry = entry.map_err(io_error("read folder", tree))?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(name)
-            && entry.path().is_dir()
-        {
-            return Ok(Some(entry.path()));
+        if !entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(io_error("read folder", tree))?;
+        if file_type.is_dir() {
+            return Ok(Some(path));
+        }
+        if file_type.is_symlink() {
+            links::plain_folder(&path).map_err(io_error("use folder", &path))?;
         }
     }
     Ok(None)
@@ -1156,6 +1162,9 @@ pub fn download(
     on_progress: &mut dyn FnMut(&Progress),
     gate: &mut dyn FnMut() -> Result<Option<PlaceGuard>, ContentError>,
 ) -> Result<Downloaded, ContentError> {
+    // The cache and its parent are the launcher's own folders: never a link.
+    links::plain_below(layout.cache.parent().unwrap_or(layout.cache), layout.cache)
+        .map_err(io_error("use folder", layout.cache))?;
     fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
     let (mut standings, sets) = survey(index, layout)?;
     prune_cache(index, &standings, layout.cache)?;
@@ -1360,6 +1369,12 @@ fn fetch_checked(
     part: &Path,
     report: &mut dyn FnMut(u64),
 ) -> Result<Result<(), String>, ContentError> {
+    // The downloader appends to the partial file: never through a link.
+    if fs::symlink_metadata(part).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io_error("download into", part)(io::Error::other(
+            "it is a link, which the launcher does not write through",
+        )));
+    }
     let mut why = String::new();
     for attempt in 1..=FETCH_ATTEMPTS {
         match fetch.fetch(&file.download.url, file.download.size_bytes, part, report) {
@@ -2527,6 +2542,59 @@ mod tests {
         let index = index_of(&[&map]);
         sync(&s, &index, &mut FakeHost::serving(&[&map]));
         assert_eq!(tree(&s.game()), vec!["maps/CTF-Iztac-PG2.unr"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_a_linked_folder_or_partial_download() {
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let index = index_of(&[&map]);
+        let plenty = |_: &Path| Some(u64::MAX);
+        let never = AtomicBool::new(false);
+        let round = |s: &Setup| {
+            let (game, _, cache) = s.layout();
+            let layout = Layout {
+                game: &game,
+                previous: None,
+                cache: &cache,
+                free_space: &plenty,
+                shared_drive: false,
+            };
+            download(
+                &index,
+                layout,
+                &mut FakeHost::serving(&[&map]),
+                &never,
+                &mut |_| {},
+                &mut open_gate,
+            )
+        };
+
+        // The game's `Maps` is a link to a folder elsewhere.
+        let s = Setup::new();
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), s.game().join("Maps")).unwrap();
+        let err = round(&s).unwrap_err();
+        assert!(err.to_string().contains("link"), "{err}");
+        assert!(tree(outside.path()).is_empty());
+
+        // The download cache is a link.
+        let s = Setup::new();
+        let outside = TempDir::new().unwrap();
+        fs::create_dir_all(s.root.join("downloads")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), s.cache()).unwrap();
+        assert!(round(&s).is_err());
+        assert!(tree(outside.path()).is_empty());
+
+        // A partial download that is a link to a file elsewhere.
+        let s = Setup::new();
+        let outside = TempDir::new().unwrap();
+        let theirs = outside.path().join("theirs.txt");
+        fs::write(&theirs, b"theirs").unwrap();
+        fs::create_dir_all(s.cache()).unwrap();
+        std::os::unix::fs::symlink(&theirs, part_path(&s.cache(), &map.entry)).unwrap();
+        assert!(round(&s).is_err());
+        assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
     }
 
     #[test]
