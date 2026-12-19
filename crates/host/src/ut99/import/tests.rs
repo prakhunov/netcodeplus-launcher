@@ -1969,6 +1969,20 @@ fn real_old_installs_in_counts() {
         }
         println!("   demos or screenshots there: {}", plan.preview.demos);
         for row in plan.preview.rows() {
+            // The picture rows follow the look's own write policy.
+            if row.group == Group::Picture {
+                for e in &row.entries {
+                    assert_eq!(e.file, "UnrealTournament.ini");
+                    assert!(look::write::allowed(&e.section, &e.key), "{}", e.key);
+                }
+                println!(
+                    "   picture row {}: {} settings, {} lines",
+                    row.id,
+                    row.entries.len(),
+                    row.lines.len()
+                );
+                continue;
+            }
             for e in &row.entries {
                 let file = SettingsFile::from_name(&e.file).unwrap();
                 assert_eq!(policy::never(file, &e.section, &e.key), None, "{}", e.key);
@@ -2174,22 +2188,25 @@ fn a_renderer_file_changed_after_the_list_is_refused() {
 #[test]
 fn a_build_that_can_t_be_told_skips_only_the_look() {
     let fx = fixture();
-    // The settings in the folder itself; the renderer in System and
-    // System64, of builds with different formulas.
-    fs::remove_file(fx.old.join("System/UnrealTournament.ini")).unwrap();
-    fs::write(fx.old.join("UnrealTournament.ini"), OLD_LOOK).unwrap();
-    fs::write(fx.old.join("User.ini"), old_user_469e()).unwrap();
+    // The settings in System with no renderer beside them; System64 has a
+    // Windows and a Linux file of it, of builds with different formulas.
+    fx.write_old("UnrealTournament.ini", OLD_LOOK);
+    fx.write_old("User.ini", old_user_469e());
     fs::create_dir_all(fx.old.join("System64")).unwrap();
-    fs::write(fx.old.join("System/D3D11Drv.dll"), OLD_D3D11).unwrap();
-    fs::write(fx.old.join("System64/D3D11Drv.dll"), OTHER_D3D11).unwrap();
+    fs::write(fx.old.join("System64/D3D11Drv.dll"), OLD_D3D11).unwrap();
+    fs::write(fx.old.join("System64/D3D11Drv.so"), OTHER_D3D11).unwrap();
     with_builds(
         vec![
             d3d11_build(OLD_D3D11, OLD_D3D11_MD5, look::model::Profile::Rc7),
-            d3d11_build(
-                OTHER_D3D11,
-                OTHER_D3D11_MD5,
-                look::model::Profile::Rc7NoClampProof,
-            ),
+            look::builds::Build {
+                file: "D3D11DRV.SO",
+                platform: look::model::Platform::Linux,
+                ..d3d11_build(
+                    OTHER_D3D11,
+                    OTHER_D3D11_MD5,
+                    look::model::Profile::Rc7NoClampProof,
+                )
+            },
         ],
         || {
             let plan = plan_of(&fx);
@@ -2231,4 +2248,20 @@ fn an_unknown_renderer_file_says_so_and_the_rest_imports() {
             .contains(&"We can't bring the picture settings over from this install: its renderer isn't one we know.".to_string()));
         import(&fx, &plan, &[]).unwrap();
     });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pack_linked_from_outside_the_picked_folder_is_not_read() {
+    let fx = fixture();
+    fx.write_old("User.ini", crosshair_old(1, &[(0, "MyXHair.Cross")]));
+    let outside = fx.old.parent().unwrap().join("MyXHair.utx");
+    fs::write(&outside, pack(&["Cross"], &[])).unwrap();
+    std::os::unix::fs::symlink(&outside, fx.old.join("Textures/MyXHair.utx")).unwrap();
+    let plan = plan_of(&fx);
+    assert_eq!(
+        left_out(&plan, "unit:crosshairs")[0],
+        "Crosshair 0 is left out: its file MyXHair.utx leads outside the folder you picked, so it isn't copied."
+    );
+    assert!(plan.packs.is_empty());
 }

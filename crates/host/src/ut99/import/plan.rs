@@ -165,7 +165,12 @@ pub struct Entry {
     pub key: String,
     /// This install's value as the game reads it; `None` when not set.
     pub now: Option<String>,
-    /// The other folder's value, written as it is.
+    /// The value as it stands in the other folder's file; `None` when it
+    /// has none there (a value the import works out, or a picture setting
+    /// of another renderer).
+    pub old: Option<String>,
+    /// What the import writes: the other folder's value, or the value the
+    /// import works out from it.
     pub yours: String,
 }
 
@@ -626,6 +631,15 @@ impl Builder<'_> {
             ));
         };
         let name = file_of(&source);
+        // Nothing outside the folder the player picked is read.
+        let Some(source) = fs::canonicalize(&source)
+            .ok()
+            .filter(|real| real.starts_with(&self.old.boundary))
+        else {
+            return Err(format!(
+                "its file {name} leads outside the folder you picked, so it isn't copied."
+            ));
+        };
         if !self.has_object(&source, &object, kind) {
             return Err(format!(
                 "the file {name} in the folder you picked has no {what} named {object_name}."
@@ -919,6 +933,7 @@ impl Builder<'_> {
             section: key.section.to_string(),
             key: key.key.clone(),
             now: self.target.get(key),
+            old: self.old_value(key).map(|(v, _)| v),
             yours,
         }
     }
@@ -1302,7 +1317,7 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
         });
     }
     let prepared = look::prepare_known(old);
-    let picture = look::list(&prepared, target, ctx.index);
+    let picture = look::list(&prepared, old, target, ctx.index);
     if !picture.rows.is_empty() {
         groups.push(GroupView {
             group: Group::Picture,

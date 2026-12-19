@@ -109,6 +109,9 @@ pub enum Profile {
     /// OpenGL before 469f: as RC7, but anti-aliasing is `UseAA` with
     /// `NumAASamples`, and `UseTrilinear` and `NoFiltering` still count.
     OpenGlPre469f,
+    /// Direct3D 9 before 469e: as RC7, but without shader gamma (always the
+    /// gamma ramp; `UseShaderGamma` is not read).
+    D3d9Pre469e,
 }
 
 /// The grey transfer of the source, per colour channel.

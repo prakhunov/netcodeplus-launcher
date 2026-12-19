@@ -30,7 +30,7 @@ use sha2::{Digest as _, Sha256};
 
 use self::builds::Build;
 use self::model::{Look, Platform, Profile, Renderer, Unit};
-use self::write::{never, Out};
+use self::write::Out;
 use super::plan::{Entry, Row, Target};
 use super::policy::{Group, Key};
 use super::read::{find_in, hex, OldFolder};
@@ -93,18 +93,46 @@ pub struct Prepared {
     pub token: String,
 }
 
-/// One file of the active renderer: its build, when known.
-type Candidate = Option<Build>;
+/// One file of the active renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Candidate {
+    /// A build of the table.
+    Known(Build),
+    /// Read, but no build the table knows.
+    Unknown,
+    /// There, but not a regular file of at most [`MAX_BINARY_BYTES`] inside
+    /// the folder it may come from, or not readable.
+    Unusable,
+}
 
 /// `path` resolved, or as given.
 fn resolved(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The files `<package>.dll` and `<package>.so` in `dir`, hashed and looked
-/// up in `table`; `token` gets a line for each. A file that is not a
-/// regular file of at most [`MAX_BINARY_BYTES`] inside `inside`, after
-/// links, is passed over.
+/// The bytes of the file at `path` when it is a regular file of at most
+/// [`MAX_BINARY_BYTES`] whose real path is inside `inside`. Anything else is
+/// refused before it is opened (a pipe would block the open) and again
+/// through the handle.
+fn read_binary(path: &Path, inside: &Path) -> Option<Vec<u8>> {
+    let real = fs::canonicalize(path).ok()?;
+    if !real.starts_with(inside) || !fs::metadata(&real).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let file = fs::File::open(&real).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BINARY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_BINARY_BYTES).then_some(bytes)
+}
+
+/// The files `<package>.dll` and `<package>.so` in `dir`, each hashed and
+/// looked up in `table`, or [`Candidate::Unusable`] (see [`read_binary`]);
+/// `token` gets a line for each.
 fn candidates(
     dir: &Path,
     renderer: Renderer,
@@ -118,85 +146,86 @@ fn candidates(
         let Ok(Some(path)) = find_in(dir, &name) else {
             continue;
         };
-        if !resolved(&path).starts_with(inside) {
-            continue;
-        }
-        let Ok(file) = fs::File::open(&path) else {
-            continue;
-        };
-        if !file.metadata().is_ok_and(|m| m.is_file()) {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if file
-            .take(MAX_BINARY_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.len() as u64 > MAX_BINARY_BYTES
-        {
-            continue;
-        }
-        let md5 = md5::hex(&bytes);
-        let size = bytes.len() as u64;
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let Some(bytes) = read_binary(&path, inside) else {
+            token.push_str(&format!("{}|{file_name}|unusable\n", dir.display()));
+            found.push(Candidate::Unusable);
+            continue;
+        };
+        let md5 = md5::hex(&bytes);
+        let size = bytes.len() as u64;
         token.push_str(&format!("{}|{file_name}|{size}|{md5}\n", dir.display()));
-        let build = table
-            .iter()
-            .find(|b| {
-                b.renderer == renderer
-                    && b.size == size
-                    && b.md5 == md5
-                    && b.file.eq_ignore_ascii_case(&file_name)
-            })
-            .copied();
-        found.push(build);
+        let build = table.iter().find(|b| {
+            b.renderer == renderer
+                && b.size == size
+                && b.md5 == md5
+                && b.file.eq_ignore_ascii_case(&file_name)
+        });
+        found.push(build.map_or(Candidate::Unknown, |b| Candidate::Known(*b)));
     }
     found
 }
 
-/// The one profile of `builds`, or [`Skip::Ambiguous`] when they differ.
-fn one_profile(builds: &[Build]) -> Result<Build, Skip> {
-    let first = *builds.first().ok_or(Skip::Unknown)?;
-    if builds.iter().all(|b| b.profile == first.profile) {
+/// The one build of `found` to read with: [`Skip::Unknown`] when any file
+/// is unusable or none is known, [`Skip::Ambiguous`] when the known ones
+/// use different formulas.
+fn one_profile(found: &[Candidate]) -> Result<Build, Skip> {
+    if found.contains(&Candidate::Unusable) {
+        return Err(Skip::Unknown);
+    }
+    let known: Vec<Build> = found
+        .iter()
+        .filter_map(|c| match c {
+            Candidate::Known(b) => Some(*b),
+            Candidate::Unknown | Candidate::Unusable => None,
+        })
+        .collect();
+    let first = *known.first().ok_or(Skip::Unknown)?;
+    if known.iter().all(|b| b.profile == first.profile) {
         Ok(first)
     } else {
         Err(Skip::Ambiguous)
     }
 }
 
-/// Identify the build of `renderer` for the settings of `old`: the file
-/// next to the settings files decides; without one there, the files in
-/// the game's `System` and `System64` folders, when all those the table
-/// knows use the same formulas.
+/// Identify the build of `renderer` for the settings of `old`.
+///
+/// - A file next to the settings files decides; one that is there but
+///   can't be read or isn't known refuses the look.
+/// - Only when there is none there, the `System` and `System64` folders of
+///   the UT99 folder: all their known files must use the same formulas.
+///
+/// Nothing outside the folder the player picked is read: a link that leads
+/// out of it counts as a file that can't be read.
 fn identify(
     old: &OldFolder,
     renderer: Renderer,
     table: &[Build],
     token: &mut String,
 ) -> Result<Build, Skip> {
-    let inside = resolved(&old.root);
-    let beside = candidates(&old.system, renderer, &inside, table, token);
+    let beside = candidates(&old.system, renderer, &old.boundary, table, token);
     if !beside.is_empty() {
-        let known: Vec<_> = beside.into_iter().flatten().collect();
-        return one_profile(&known);
+        return one_profile(&beside);
     }
     let system = resolved(&old.system);
     let mut others = Vec::new();
     for name in ["System", "System64"] {
-        if let Ok(Some(dir)) = find_in(&old.root, name) {
-            if dir.is_dir() && resolved(&dir) != system {
-                others.extend(candidates(&dir, renderer, &inside, table, token));
-            }
+        let Ok(Some(dir)) = find_in(&old.root, name) else {
+            continue;
+        };
+        let real = resolved(&dir);
+        if !real.is_dir() || !real.starts_with(&old.boundary) || real == system {
+            continue;
         }
+        others.extend(candidates(&dir, renderer, &old.boundary, table, token));
     }
     if others.is_empty() {
         return Err(Skip::NoBinary);
     }
-    let known: Vec<_> = others.into_iter().flatten().collect();
-    one_profile(&known)
+    one_profile(&others)
 }
 
 /// Read the look of `old` (see the module docs), with the builds of
@@ -325,7 +354,7 @@ pub struct Listed {
 /// out whole when any value it writes is one PG checks or requires, one a
 /// built-in rule holds, or one the look never writes.
 #[must_use]
-pub fn list(prepared: &Prepared, target: &Target, index: &Index) -> Listed {
+pub fn list(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index) -> Listed {
     let mut listed = Listed::default();
     let look = match &prepared.outcome {
         None => return listed,
@@ -344,7 +373,7 @@ pub fn list(prepared: &Prepared, target: &Target, index: &Index) -> Listed {
         index.checked.iter().any(|c| is(c.file, &c.section, &c.key))
             || index.forced.iter().any(|c| is(c.file, &c.section, &c.key))
             || crate::ut99::force::governs(SettingsFile::UnrealTournament, section, key)
-            || never(section, key)
+            || !write::allowed(section, key)
     };
     for (id, label, unit) in units(look) {
         let out = match unit {
@@ -377,6 +406,7 @@ pub fn list(prepared: &Prepared, target: &Target, index: &Index) -> Listed {
                     section: s.section.to_string(),
                     key: s.key.to_string(),
                     now,
+                    old: own_value(old, look, s.section, s.key),
                     yours: s.value.clone(),
                 })
             })
@@ -394,7 +424,7 @@ pub fn list(prepared: &Prepared, target: &Target, index: &Index) -> Listed {
             note: None,
             packs: Vec::new(),
             left_out: Vec::new(),
-            lines: out.lines,
+            lines: out.line().into_iter().collect(),
         });
     }
     if !listed.rows.is_empty() {
@@ -404,6 +434,22 @@ pub fn list(prepared: &Prepared, target: &Target, index: &Index) -> Listed {
         ));
     }
     listed
+}
+
+/// The old folder's own value for a picture setting: only the old active
+/// renderer's section, and the client `Brightness` it read.
+fn own_value(old: &OldFolder, look: &Look, section: &str, key: &str) -> Option<String> {
+    let file = old.file(SettingsFile::UnrealTournament)?;
+    if write::CLIENTS
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(section))
+    {
+        return source::brightness_raw(file);
+    }
+    if look.renderer.section().eq_ignore_ascii_case(section) {
+        return file.get(section, key);
+    }
+    None
 }
 
 /// The digest Import is sent back: the settings files' digest, joined with

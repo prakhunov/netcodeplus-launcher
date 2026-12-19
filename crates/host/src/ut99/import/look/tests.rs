@@ -653,10 +653,7 @@ fn saturation_and_grey_formula_go_raw_between_direct3d_11_and_vulkan_only() {
                 assert_eq!(value(&out, r, "Saturation"), None);
             }
             // Saturation is colour only: the grey picture is the same.
-            assert!(!out
-                .lines
-                .iter()
-                .any(|l| l.starts_with("Vulkan") || l.starts_with("Direct3D 11")));
+            assert!(!out.close.iter().any(|(r, _)| *r == VULKAN || *r == D3D11));
         }
     }
 }
@@ -863,7 +860,7 @@ fn lighting_style_per_renderer() {
                 "False",
                 "False",
             ],
-            5,
+            8,
         ),
         (
             World::OneX,
@@ -888,12 +885,37 @@ fn lighting_style_per_renderer() {
         assert_eq!(got.map(Option::unwrap), want, "{world:?} {bright_actors}");
         assert_eq!(value(&out, VULKAN, "LightMode"), Some(want[0]));
         assert_eq!(
-            out.lines.len(),
+            out.close.len(),
             close,
             "{world:?} {bright_actors}: {:?}",
-            out.lines
+            out.close
         );
     }
+    // One line per row, naming the renderers and why.
+    let out = write::light(Light {
+        world: World::TwoX,
+        bright_actors: true,
+    });
+    assert_eq!(
+        out.line().unwrap(),
+        "ICBIND, OpenGL and Direct3D 9 have no setting for brighter players, so players are lit like everything else there."
+    );
+    let out = write::light(Light {
+        world: World::OneX,
+        bright_actors: false,
+    });
+    assert_eq!(
+        out.line().unwrap(),
+        "XOpenGL has no setting for half-bright map lighting, so the map is lit normally there."
+    );
+    assert_eq!(
+        write::light(Light {
+            world: World::TwoX,
+            bright_actors: false
+        })
+        .line(),
+        None
+    );
     // XOpenGL's own names: OneXBlending=True is the others' normal light.
     let l = look(
         XOPENGL,
@@ -1013,7 +1035,7 @@ fn anti_aliasing_counts_per_renderer() {
         );
         assert_eq!(value(&out, XOPENGL, "NumAASamples"), xo, "{a:?}");
         assert_eq!(value(&out, D3D9, "NumAASamples"), d9, "{a:?}");
-        assert_eq!(out.lines.len(), lines, "{a:?}: {:?}", out.lines);
+        assert_eq!(out.close.len(), lines, "{a:?}: {:?}", out.close);
     }
     // ICBIND's own scale comes over as it is.
     let out = write::aa(Aa::Super(1.5));
@@ -1053,7 +1075,7 @@ fn texture_filtering_per_renderer() {
     assert_eq!(value(&out, OPENGL, "MaxAnisotropy"), Some("16"));
     assert_eq!(value(&out, XOPENGL, "MaxAnisotropy"), Some("16.000000"));
     assert_eq!(value(&out, D3D9, "MaxAnisotropy"), Some("16"));
-    assert!(out.lines.is_empty());
+    assert!(out.close.is_empty());
     // Off and no blending: ICBIND and OpenGL can't.
     let out = write::filter(Filter {
         af: 2.5,
@@ -1065,13 +1087,26 @@ fn texture_filtering_per_renderer() {
     assert_eq!(value(&out, XOPENGL, "MaxAnisotropy"), Some("2.500000"));
     assert_eq!(value(&out, D3D9, "UseTrilinear"), Some("False"));
     assert_eq!(
-        out.lines,
-        [
-            "ICBIND: close, not identical.",
-            "OpenGL: close, not identical.",
-            "Direct3D 9: close, not identical."
-        ]
+        out.line().unwrap(),
+        "ICBIND can't turn texture filtering off. \
+         ICBIND and OpenGL always blend between texture detail levels. \
+         ICBIND, OpenGL and Direct3D 9 take only whole numbers for anisotropic filtering, so the closest is used. \
+         XOpenGL always blends between texture detail levels while anisotropic filtering is on."
     );
+    // XOpenGL turns blending on with anisotropic filtering: not exact when
+    // the old renderer had it off; exact when it was on.
+    let out = write::filter(Filter {
+        af: 8.0,
+        trilinear: false,
+        off: false,
+    });
+    assert!(out.close.contains(&(XOPENGL, write::Why::BlendWithAf)));
+    let out = write::filter(Filter {
+        af: 8.0,
+        trilinear: true,
+        off: false,
+    });
+    assert!(out.close.is_empty());
     // Direct3D 11 has no setting: read as its fixed 8x.
     assert_eq!(
         look(D3D11, 0.5, "").filter,
@@ -1256,8 +1291,8 @@ fn with_table<T>(builds: Vec<Build>, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// An old folder `<dir>/Old` with `System` and `System64`, the settings
-/// files in `ini_in` (`System`, `System64` or the folder itself).
+/// An old UT99 folder `<dir>/Old` with `System` and `System64`, the
+/// settings files in `ini_in` (`System` or `System64`).
 fn old_with(
     dir: &Path,
     ini_in: &str,
@@ -1268,13 +1303,8 @@ fn old_with(
     for d in ["System", "System64"] {
         fs::create_dir_all(old.join(d)).unwrap();
     }
-    let ini_dir = if ini_in.is_empty() {
-        old.clone()
-    } else {
-        old.join(ini_in)
-    };
     fs::write(
-        ini_dir.join("UnrealTournament.ini"),
+        old.join(ini_in).join("UnrealTournament.ini"),
         ini(D3D11, 0.5, "GammaOffset=0.3\r\n"),
     )
     .unwrap();
@@ -1296,11 +1326,16 @@ fn found_ident(picked: &Path, install: &Path) -> Result<&'static str, Skip> {
     }
 }
 
+fn install_in(dir: &Path) -> std::path::PathBuf {
+    let install = dir.join("Launcher");
+    fs::create_dir_all(&install).unwrap();
+    install
+}
+
 #[test]
 fn the_binary_beside_the_settings_decides() {
     let dir = tempfile::tempdir().unwrap();
-    let install = dir.path().join("Launcher");
-    fs::create_dir_all(&install).unwrap();
+    let install = install_in(dir.path());
     let table = vec![
         fake(BIN32, "UT v469f - RC7", Profile::Rc7),
         fake(BIN64, "UT v469e - RC2", Profile::Rc7NoClampProof),
@@ -1309,49 +1344,54 @@ fn the_binary_beside_the_settings_decides() {
         // Settings in System: System's binary.
         let old = old_with(dir.path(), "System", Some(BIN32), Some(BIN64));
         assert_eq!(found_ident(&old, &install), Ok("UT v469f - RC7"));
+        // Settings only in System64: System64's binary.
         fs::remove_file(old.join("System/UnrealTournament.ini")).unwrap();
-        // Settings in System64, that folder picked: System64's binary.
         fs::write(
             old.join("System64/UnrealTournament.ini"),
             ini(D3D11, 0.5, ""),
         )
         .unwrap();
-        assert_eq!(
-            found_ident(&old.join("System64"), &install),
-            Ok("UT v469e - RC2")
-        );
+        assert_eq!(found_ident(&old, &install), Ok("UT v469e - RC2"));
     });
 }
 
 #[test]
 fn binaries_of_different_formulas_and_no_binary_beside_the_settings_skip_the_look_only() {
     let dir = tempfile::tempdir().unwrap();
-    let install = dir.path().join("Launcher");
-    fs::create_dir_all(&install).unwrap();
-    // 469f 32-bit in System and 64-bit in System64: one profile, no skip.
-    let same = vec![
-        fake(BIN32, "UT v469f - RC7", Profile::Rc7),
-        fake(BIN64, "UT v469f - RC7 - 64-bit", Profile::Rc7),
-    ];
-    let old = old_with(dir.path(), "", Some(BIN32), Some(BIN64));
-    with_table(same, || {
-        assert!(found_ident(&old, &install).is_ok());
-    });
-    // Different profiles: can't tell.
-    let differ = vec![
-        fake(BIN32, "UT v469f - RC7", Profile::Rc7),
-        fake(BIN64, "UT v469e - RC2", Profile::Rc7NoClampProof),
-    ];
-    with_table(differ, || {
-        assert_eq!(found_ident(&old, &install), Err(Skip::Ambiguous));
-    });
+    let install = install_in(dir.path());
+    // Nothing next to the settings in System; System64 has a Windows and a
+    // Linux file of the renderer.
+    let old = old_with(dir.path(), "System", None, Some(BIN32));
+    fs::write(old.join("System64/D3D11Drv.so"), BIN64).unwrap();
+    let so = |profile| Build {
+        file: "D3D11DRV.SO",
+        platform: Platform::Linux,
+        ..fake(BIN64, "UT v469f - RC7 - Linux amd64", profile)
+    };
+    // The same formulas: no skip.
+    with_table(
+        vec![
+            fake(BIN32, "UT v469f - RC7", Profile::Rc7),
+            so(Profile::Rc7),
+        ],
+        || {
+            assert_eq!(found_ident(&old, &install), Ok("UT v469f - RC7"));
+        },
+    );
+    // Different formulas: can't tell.
+    with_table(
+        vec![
+            fake(BIN32, "UT v469f - RC7", Profile::Rc7),
+            so(Profile::Rc7NoClampProof),
+        ],
+        || assert_eq!(found_ident(&old, &install), Err(Skip::Ambiguous)),
+    );
 }
 
 #[test]
 fn unknown_missing_and_old_renderers() {
     let dir = tempfile::tempdir().unwrap();
-    let install = dir.path().join("Launcher");
-    fs::create_dir_all(&install).unwrap();
+    let install = install_in(dir.path());
     with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
         let old = old_with(dir.path(), "System", Some(b"something else"), None);
         assert_eq!(found_ident(&old, &install), Err(Skip::Unknown));
@@ -1366,21 +1406,52 @@ fn unknown_missing_and_old_renderers() {
     });
 }
 
+#[test]
+fn an_unusable_binary_beside_the_settings_is_not_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    with_table(vec![fake(BIN64, "UT v469f - RC7", Profile::Rc7)], || {
+        // Too large to be a renderer; System64's known file doesn't decide.
+        let old = old_with(dir.path(), "System", None, Some(BIN64));
+        let big = fs::File::create(old.join("System/D3D11Drv.dll")).unwrap();
+        big.set_len(super::MAX_BINARY_BYTES + 1).unwrap();
+        assert_eq!(found_ident(&old, &install), Err(Skip::Unknown));
+    });
+}
+
 #[cfg(unix)]
 #[test]
-fn a_link_that_leaves_the_folder_is_not_hashed() {
+fn a_pipe_named_like_the_renderer_is_not_opened() {
     let dir = tempfile::tempdir().unwrap();
-    let install = dir.path().join("Launcher");
-    fs::create_dir_all(&install).unwrap();
+    let install = install_in(dir.path());
+    let old = old_with(dir.path(), "System", None, None);
+    let made = std::process::Command::new("mkfifo")
+        .arg(old.join("System/D3D11Drv.dll"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+    // Returns at once (opening a pipe would wait for a writer).
+    assert_eq!(found_ident(&old, &install), Err(Skip::Unknown));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_is_followed_only_inside_the_picked_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
     fs::write(dir.path().join("elsewhere.dll"), BIN32).unwrap();
     with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
-        let old = old_with(dir.path(), "System", None, None);
-        std::os::unix::fs::symlink(
-            dir.path().join("elsewhere.dll"),
-            old.join("System/D3D11Drv.dll"),
-        )
-        .unwrap();
-        assert_eq!(found_ident(&old, &install), Err(Skip::NoBinary));
+        let old = old_with(dir.path(), "System", None, Some(BIN32));
+        let link = old.join("System/D3D11Drv.dll");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.dll"), &link).unwrap();
+        // Out of the folder: refused, and System64 doesn't decide instead.
+        assert_eq!(found_ident(&old, &install), Err(Skip::Unknown));
+        // Inside it (a backup folder of the same install): followed.
+        fs::create_dir(old.join("Backup")).unwrap();
+        fs::write(old.join("Backup/D3D11Drv.dll"), BIN32).unwrap();
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(old.join("Backup/D3D11Drv.dll"), &link).unwrap();
+        assert_eq!(found_ident(&old, &install), Ok("UT v469f - RC7"));
     });
 }
 
@@ -1479,7 +1550,7 @@ fn real_installs_in_counts() {
                         Unit::Read(out) => println!(
                             "   {id}: {} values, {} close lines",
                             out.sets.len(),
-                            out.lines.len()
+                            out.close.len()
                         ),
                         Unit::Absent => println!("   {id}: absent"),
                         Unit::Unreadable => println!("   {id}: unreadable"),
@@ -1500,4 +1571,182 @@ fn real_installs_in_counts() {
             }
         }
     }
+}
+
+// ---- review fixes ------------------------------------------------------------
+
+#[test]
+fn direct3d_9_before_469e_always_uses_the_ramp() {
+    let lines = "UseFragmentProgram=True\r\nUseShaderGamma=Always\r\nBrightness=-10\r\n";
+    let read = |profile| {
+        super::source::read(
+            &old_file(&ini(D3D9, 0.5, lines)),
+            D3D9,
+            profile,
+            Platform::Windows,
+        )
+        .tone
+    };
+    // 469e: the shader path with a negative lift is not read.
+    assert_eq!(read(Profile::Rc7), Unit::Unreadable);
+    // 469d: the key means nothing; the ramp clamps the lift.
+    assert!(matches!(read(Profile::D3d9Pre469e), Unit::Read(_)));
+    // And B + GammaOffset <= 0 on the ramp is not read, whatever the key.
+    let off = |profile| {
+        super::source::read(
+            &old_file(&ini(
+                D3D9,
+                0.3,
+                "UseFragmentProgram=True\r\nUseShaderGamma=Always\r\nGammaOffset=-0.3\r\n",
+            )),
+            D3D9,
+            profile,
+            Platform::Windows,
+        )
+        .tone
+    };
+    assert!(matches!(off(Profile::Rc7), Unit::Read(_)));
+    assert_eq!(off(Profile::D3d9Pre469e), Unit::Unreadable);
+    // The table gives 469b-469d Direct3D 9 that profile.
+    assert!(BUILDS
+        .iter()
+        .filter(|b| b.renderer == D3D9)
+        .all(|b| (b.profile == Profile::D3d9Pre469e)
+            == ["469b", "469c", "469d"].iter().any(|v| b.ident.contains(v))));
+}
+
+#[test]
+fn numbers_the_game_s_types_can_t_hold_are_not_read() {
+    // FLOAT: beyond a 32-bit float.
+    assert_eq!(
+        look(XOPENGL, 0.5, "MaxAnisotropy=1e100\r\n").filter,
+        Unit::Unreadable
+    );
+    // Within it, but above what any card does: 16.
+    let Unit::Read(f) = look(XOPENGL, 0.5, "MaxAnisotropy=1e30\r\n").filter else {
+        panic!()
+    };
+    assert!((f.af - 16.0).abs() < 1e-12);
+    assert_eq!(
+        value(&write::filter(f), XOPENGL, "MaxAnisotropy"),
+        Some("16.000000")
+    );
+    // INT: beyond a 32-bit integer.
+    assert_eq!(
+        look(D3D9, 0.5, "MaxAnisotropy=99999999999\r\n").filter,
+        Unit::Unreadable
+    );
+    assert_eq!(
+        look(D3D9, 0.5, "UseAA=True\r\nNumAASamples=4294967296\r\n").aa,
+        Unit::Unreadable
+    );
+    assert_eq!(
+        look(XOPENGL, 0.5, "GammaMultiplier=1e40\r\n").tone,
+        Unit::Unreadable
+    );
+    // Every integer written fits its type.
+    for out in every_out() {
+        for s in &out.sets {
+            if let Ok(n) = s.value.parse::<i64>() {
+                assert!(i32::try_from(n).is_ok(), "{} {}", s.key, s.value);
+            }
+            if let Ok(x) = s.value.parse::<f64>() {
+                assert!(x.abs() <= f64::from(f32::MAX), "{} {}", s.key, s.value);
+            }
+        }
+    }
+}
+
+#[test]
+fn drawing_below_the_screen_resolution_stays_icbind_s() {
+    let out = write::aa(Aa::Below(0.5));
+    assert_eq!(value(&out, ICBIND, "ResolutionScale"), Some("0.500000"));
+    assert_eq!(value(&out, ICBIND, "NumAASamples"), Some("1"));
+    assert_eq!(value(&out, D3D11, "AntialiasMode"), Some("Off"));
+    let closed: Vec<Renderer> = out.close.iter().map(|(r, _)| *r).collect();
+    assert_eq!(closed, [D3D11, VULKAN, OPENGL, XOPENGL, D3D9]);
+    assert_eq!(
+        out.line().unwrap(),
+        "Direct3D 11, Vulkan, OpenGL, XOpenGL and Direct3D 9 can't draw below the screen resolution, so there the game is drawn at full resolution without anti-aliasing."
+    );
+}
+
+#[test]
+fn the_allowed_keys_and_the_never_list_are_disjoint_and_hold_every_write() {
+    for (r, keys) in write::ALLOWED {
+        for key in keys {
+            assert!(!never(r.section(), key), "{} {key}", r.name());
+            assert!(write::allowed(r.section(), key));
+            assert!(!write::NEVER.contains(key), "{key}");
+        }
+    }
+    for client in write::CLIENTS {
+        assert!(write::allowed(client, "Brightness"));
+        assert!(!write::allowed(client, "TextureDetail"));
+    }
+    assert!(!write::allowed(
+        "D3D9Drv.D3D9RenderDevice",
+        "UseShaderGamma"
+    ));
+    assert!(!write::allowed("D3D11Drv.D3D11RenderDevice", "UseVSync"));
+    assert!(!write::allowed("Engine.Engine", "GameRenderDevice"));
+    // Every renderer has its list.
+    assert!(Renderer::ALL
+        .iter()
+        .all(|r| write::ALLOWED.iter().any(|(a, _)| a == r)));
+    for out in every_out() {
+        for s in &out.sets {
+            assert!(
+                write::allowed(s.section, s.key),
+                "[{}] {}",
+                s.section,
+                s.key
+            );
+        }
+    }
+}
+
+#[test]
+fn linux_releases_are_in_the_table() {
+    let b = build_of("VULKANDRV.SO", "cb1e95696102b1e7b2521cfddcca0d2f").unwrap();
+    assert_eq!(b.ident, "UT v469e Linux amd64");
+    assert_eq!(
+        (b.platform, b.arch, b.size),
+        (Platform::Linux, Arch::X64, 5_019_840)
+    );
+    assert_eq!(
+        BUILDS
+            .iter()
+            .filter(|b| b.ident.ends_with("Linux amd64")
+                || b.ident.ends_with("Linux x86")
+                || b.ident.ends_with("Linux arm64"))
+            .filter(|b| !b.ident.contains("RC"))
+            .count(),
+        18
+    );
+    assert_eq!(BUILDS.len(), 257);
+}
+
+#[test]
+fn a_picture_entry_shows_the_old_value_only_for_the_old_renderer_s_own_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
+        let old = old_with(dir.path(), "System", Some(BIN32), None);
+        let folder = read_folder(&old, &install).unwrap();
+        let p = super::prepare_known(&folder);
+        let Some(Ok(l)) = &p.outcome else { panic!() };
+        assert_eq!(
+            super::own_value(&folder, l, D3D11.section(), "GammaOffset").as_deref(),
+            Some("0.3")
+        );
+        assert_eq!(
+            super::own_value(&folder, l, VULKAN.section(), "GammaOffset"),
+            None
+        );
+        assert_eq!(
+            super::own_value(&folder, l, "SDLDrv.SDLClient", "Brightness").as_deref(),
+            Some("0.5")
+        );
+    });
 }

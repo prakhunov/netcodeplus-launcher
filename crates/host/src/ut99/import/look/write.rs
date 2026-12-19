@@ -58,6 +58,122 @@ pub const NEVER: [&str; 39] = [
     "WindowedRenderDevice",
 ];
 
+/// Every key the look may write, by section; the two client sections get
+/// `Brightness` only. [`allowed`] refuses anything else.
+pub const ALLOWED: [(Renderer, &[&str]); 6] = [
+    (
+        Renderer::D3d11,
+        &[
+            "GammaMode",
+            "GammaOffset",
+            "GammaOffsetRed",
+            "GammaOffsetGreen",
+            "GammaOffsetBlue",
+            "LinearBrightness",
+            "Contrast",
+            "Saturation",
+            "GrayFormula",
+            "LightMode",
+            "AntialiasMode",
+            "Bloom",
+            "BloomAmount",
+        ],
+    ),
+    (
+        Renderer::Vulkan,
+        &[
+            "GammaMode",
+            "GammaOffset",
+            "GammaOffsetRed",
+            "GammaOffsetGreen",
+            "GammaOffsetBlue",
+            "LinearBrightness",
+            "Contrast",
+            "Saturation",
+            "GrayFormula",
+            "LightMode",
+            "AntialiasMode",
+            "Bloom",
+            "BloomAmount",
+        ],
+    ),
+    (
+        Renderer::Icbind,
+        &[
+            "GammaMode",
+            "GammaOffset",
+            "GammaOffsetRed",
+            "GammaOffsetGreen",
+            "GammaOffsetBlue",
+            "bOneXLightmaps",
+            "NumAASamples",
+            "ResolutionScale",
+            "NumAFSamples",
+        ],
+    ),
+    (
+        Renderer::OpenGl,
+        &[
+            "UseShaderGamma",
+            "GammaOffset",
+            "GammaOffsetRed",
+            "GammaOffsetGreen",
+            "GammaOffsetBlue",
+            "OneXBlending",
+            "AntiAliasingMode",
+            "NumAASamples",
+            "MaxAnisotropy",
+            "ForceNoSmooth",
+        ],
+    ),
+    (
+        Renderer::XOpenGl,
+        &[
+            "GammaMultiplier",
+            "OneXBlending",
+            "ActorXBlending",
+            "UseAA",
+            "NumAASamples",
+            "MaxAnisotropy",
+            "UseTrilinear",
+            "NoFiltering",
+        ],
+    ),
+    (
+        Renderer::D3d9,
+        &[
+            "GammaOffset",
+            "GammaOffsetRed",
+            "GammaOffsetGreen",
+            "GammaOffsetBlue",
+            "Brightness",
+            "OneXBlending",
+            "UseAA",
+            "NumAASamples",
+            "MaxAnisotropy",
+            "UseTrilinear",
+            "NoFiltering",
+        ],
+    ),
+];
+
+/// Whether the look may write `key` in `section`: a key of [`ALLOWED`] for
+/// that renderer's section, or `Brightness` of a client section, and never
+/// one of [`never`].
+#[must_use]
+pub fn allowed(section: &str, key: &str) -> bool {
+    let listed = if CLIENTS.iter().any(|c| c.eq_ignore_ascii_case(section)) {
+        key.eq_ignore_ascii_case("Brightness")
+    } else {
+        Renderer::from_section(section).is_some_and(|r| {
+            ALLOWED
+                .iter()
+                .any(|(a, keys)| *a == r && keys.iter().any(|k| k.eq_ignore_ascii_case(key)))
+        })
+    };
+    listed && !never(section, key)
+}
+
 /// Whether the look may never write `key` in `section`: a key of
 /// [`NEVER`]; Direct3D 9's `UseShaderGamma` (an extra drawing step); any
 /// client key but `Brightness`; any section but the six renderers' and the
@@ -89,13 +205,106 @@ pub struct Set {
     pub value: String,
 }
 
-/// What a unit writes, and the lines under its row.
+/// Why a renderer can't draw a unit exactly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// The brightness curve is the nearest it has.
+    Curve,
+    /// No setting for brighter players.
+    NoBrightPlayers,
+    /// No half-bright map lighting.
+    NoHalfLight,
+    /// No extra-bright map lighting.
+    NoExtraLight,
+    /// Half-bright map lighting and brighter players don't go together.
+    NoCombine,
+    /// Not that many anti-aliasing samples.
+    Samples,
+    /// Not that kind of anti-aliasing: 4x MSAA instead.
+    Kind,
+    /// Can't draw below the screen resolution.
+    Below,
+    /// Supersamples only at twice the screen resolution.
+    SuperScale,
+    /// Can't turn texture filtering off.
+    FilterOff,
+    /// Always blends between texture detail levels.
+    AlwaysBlend,
+    /// Blends between detail levels whenever anisotropic filtering is on.
+    BlendWithAf,
+    /// Whole numbers only for anisotropic filtering.
+    AfWhole,
+}
+
+impl Why {
+    /// The sentence for the renderers `list` (`many`: more than one).
+    fn sentence(self, list: &str, many: bool) -> String {
+        let (has, does_not, blends) = if many {
+            ("have", "don't", "blend")
+        } else {
+            ("has", "doesn't", "blends")
+        };
+        match self {
+            Self::Curve => format!(
+                "{list} can't match this brightness exactly, so the closest {} is used.",
+                if many { "they have" } else { "it has" }
+            ),
+            Self::NoBrightPlayers => format!(
+                "{list} {has} no setting for brighter players, so players are lit like everything else there."
+            ),
+            Self::NoHalfLight => format!(
+                "{list} {has} no setting for half-bright map lighting, so the map is lit normally there."
+            ),
+            Self::NoExtraLight => format!(
+                "{list} {has} no setting for extra-bright map lighting, so the map is lit normally there."
+            ),
+            Self::NoCombine => format!(
+                "{list} can't combine half-bright map lighting with brighter players, so players are lit like everything else there."
+            ),
+            Self::Samples => format!(
+                "{list} {does_not} offer this many anti-aliasing samples, so the closest number is used."
+            ),
+            Self::Kind => format!(
+                "{list} {does_not} have this kind of anti-aliasing, so 4x MSAA is used."
+            ),
+            Self::Below => format!(
+                "{list} can't draw below the screen resolution, so there the game is drawn at full resolution without anti-aliasing."
+            ),
+            Self::SuperScale => format!(
+                "{list} can only draw at twice the screen resolution, so that is used."
+            ),
+            Self::FilterOff => format!("{list} can't turn texture filtering off."),
+            Self::AlwaysBlend => {
+                format!("{list} always {blends} between texture detail levels.")
+            }
+            Self::BlendWithAf => format!(
+                "{list} always {blends} between texture detail levels while anisotropic filtering is on."
+            ),
+            Self::AfWhole => format!(
+                "{list} {} only whole numbers for anisotropic filtering, so the closest is used.",
+                if many { "take" } else { "takes" }
+            ),
+        }
+    }
+}
+
+/// `A`, `A and B`, `A, B and C`.
+fn names(renderers: &[Renderer]) -> String {
+    let names: Vec<&str> = renderers.iter().map(|r| r.name()).collect();
+    match names.split_last() {
+        None => String::new(),
+        Some((last, [])) => (*last).to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// What a unit writes, and which renderers can't draw it exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Out {
     /// The values, in renderer order.
     pub sets: Vec<Set>,
-    /// One line per renderer whose picture is not the same.
-    pub lines: Vec<String>,
+    /// Each renderer that can't draw it exactly, with why.
+    pub close: Vec<(Renderer, Why)>,
 }
 
 impl Out {
@@ -107,9 +316,35 @@ impl Out {
         });
     }
 
-    fn close(&mut self, r: Renderer) {
-        self.lines
-            .push(format!("{}: close, not identical.", r.name()));
+    fn close(&mut self, r: Renderer, why: Why) {
+        if !self.close.contains(&(r, why)) {
+            self.close.push((r, why));
+        }
+    }
+
+    /// The one line under the unit's row: a sentence per reason, naming
+    /// the renderers it applies to; `None` when every renderer is exact.
+    #[must_use]
+    pub fn line(&self) -> Option<String> {
+        let mut reasons: Vec<Why> = Vec::new();
+        for (_, why) in &self.close {
+            if !reasons.contains(why) {
+                reasons.push(*why);
+            }
+        }
+        let sentences: Vec<String> = reasons
+            .into_iter()
+            .map(|why| {
+                let which: Vec<Renderer> = self
+                    .close
+                    .iter()
+                    .filter(|(_, w)| *w == why)
+                    .map(|(r, _)| *r)
+                    .collect();
+                why.sentence(&names(&which), which.len() > 1)
+            })
+            .collect();
+        (!sentences.is_empty()).then(|| sentences.join(" "))
     }
 }
 
@@ -138,7 +373,7 @@ pub fn tone(t: &Tone) -> Out {
             out.set(w.renderer, key, value.clone());
         }
         if !w.exact() {
-            out.close(w.renderer);
+            out.close(w.renderer, Why::Curve);
         }
     }
     out
@@ -149,8 +384,9 @@ pub fn tone(t: &Tone) -> Out {
 pub fn light(l: Light) -> Out {
     let mut out = Out::default();
     let one = l.world == World::OneX;
+    let four = l.world == World::FourX;
     for r in Renderer::ALL {
-        let exact = match r {
+        match r {
             Renderer::D3d11 | Renderer::Vulkan => {
                 let mode = match (l.world, l.bright_actors) {
                     (World::OneX, _) => "OneXBlending",
@@ -158,26 +394,36 @@ pub fn light(l: Light) -> Out {
                     _ => "Normal",
                 };
                 out.set(r, "LightMode", mode);
-                l.world != World::FourX && !(one && l.bright_actors)
+                if four {
+                    out.close(r, Why::NoExtraLight);
+                }
+                if one && l.bright_actors {
+                    out.close(r, Why::NoCombine);
+                }
             }
-            Renderer::Icbind => {
-                out.set(r, "bOneXLightmaps", flag(one));
-                l.world != World::FourX && !l.bright_actors
-            }
-            Renderer::OpenGl | Renderer::D3d9 => {
-                out.set(r, "OneXBlending", flag(one));
-                l.world != World::FourX && !l.bright_actors
+            Renderer::Icbind | Renderer::OpenGl | Renderer::D3d9 => {
+                let key = if r == Renderer::Icbind {
+                    "bOneXLightmaps"
+                } else {
+                    "OneXBlending"
+                };
+                out.set(r, key, flag(one));
+                if four {
+                    out.close(r, Why::NoExtraLight);
+                }
+                if l.bright_actors {
+                    out.close(r, Why::NoBrightPlayers);
+                }
             }
             // XOpenGL's OneXBlending=True is the others' normal light; it
             // has no half-bright map light.
             Renderer::XOpenGl => {
-                out.set(r, "OneXBlending", flag(l.world != World::FourX));
+                out.set(r, "OneXBlending", flag(!four));
                 out.set(r, "ActorXBlending", flag(!l.bright_actors));
-                !one
+                if one {
+                    out.close(r, Why::NoHalfLight);
+                }
             }
-        };
-        if !exact {
-            out.close(r);
         }
     }
     out
@@ -203,14 +449,18 @@ pub fn aa(a: Aa) -> Out {
             Aa::Msaa(n) => Some(n),
             Aa::PostEdge(_) | Aa::Super(_) => None,
         };
-        let substitute = msaa.is_none()
-            && !matches!(
-                (r, a),
-                (Renderer::OpenGl, Aa::PostEdge(_) | Aa::Super(_))
-                    | (Renderer::Icbind, Aa::Super(_))
-            );
+        let own_kind = matches!(
+            (r, a),
+            (Renderer::OpenGl, Aa::PostEdge(_) | Aa::Super(_)) | (Renderer::Icbind, Aa::Super(_))
+        );
+        if msaa.is_none() && !own_kind {
+            out.close(r, Why::Kind);
+        }
+        // Drawing below the screen resolution is ICBIND's alone.
+        if matches!(a, Aa::Below(_)) && r != Renderer::Icbind {
+            out.close(r, Why::Below);
+        }
         let n = msaa.unwrap_or(4);
-        let mut exact = !substitute;
         match r {
             Renderer::D3d11 | Renderer::Vulkan => {
                 let (mode, got) = match n {
@@ -221,7 +471,9 @@ pub fn aa(a: Aa) -> Out {
                     },
                 };
                 out.set(r, "AntialiasMode", mode);
-                exact &= got == n;
+                if got != n {
+                    out.close(r, Why::Samples);
+                }
             }
             Renderer::Icbind => match a {
                 Aa::Super(s) | Aa::Below(s) => {
@@ -243,14 +495,18 @@ pub fn aa(a: Aa) -> Out {
                 }
                 Aa::Super(s) => {
                     out.set(r, "AntiAliasingMode", "SSAA");
-                    exact = (s - 2.0).abs() < 1e-9;
+                    if (s - 2.0).abs() >= 1e-9 {
+                        out.close(r, Why::SuperScale);
+                    }
                 }
                 _ if n < 2 => out.set(r, "AntiAliasingMode", "Disabled"),
                 _ => {
                     let got = nearest(n, &[2, 4, 8, 16]);
                     out.set(r, "AntiAliasingMode", "MSAA");
                     out.set(r, "NumAASamples", got.to_string());
-                    exact &= got == n;
+                    if got != n {
+                        out.close(r, Why::Samples);
+                    }
                 }
             },
             Renderer::XOpenGl => {
@@ -264,12 +520,11 @@ pub fn aa(a: Aa) -> Out {
                 if n >= 2 {
                     let got = n.min(16);
                     out.set(r, "NumAASamples", got.to_string());
-                    exact &= got == n;
+                    if got != n {
+                        out.close(r, Why::Samples);
+                    }
                 }
             }
-        }
-        if !exact {
-            out.close(r);
         }
     }
     out
@@ -282,33 +537,44 @@ pub fn filter(f: Filter) -> Out {
     let whole = f.af.round();
     let integer = (f.af - whole).abs() < 1e-9;
     for r in Renderer::ALL {
-        let exact = match r {
+        match r {
             Renderer::D3d11 | Renderer::Vulkan => continue,
             Renderer::Icbind => {
                 let got = whole.clamp(1.0, 16.0);
                 out.set(r, "NumAFSamples", format!("{got:.0}"));
-                (got == whole || f.af < 1.0) && integer && f.trilinear && !f.off
+                if f.off {
+                    out.close(r, Why::FilterOff);
+                }
+                if !f.trilinear {
+                    out.close(r, Why::AlwaysBlend);
+                }
             }
             Renderer::OpenGl => {
                 out.set(r, "MaxAnisotropy", format!("{whole:.0}"));
                 out.set(r, "ForceNoSmooth", flag(f.off));
-                integer && f.trilinear
+                if !f.trilinear {
+                    out.close(r, Why::AlwaysBlend);
+                }
             }
             Renderer::XOpenGl => {
                 out.set(r, "MaxAnisotropy", fmt6(f.af));
                 out.set(r, "UseTrilinear", flag(f.trilinear));
                 out.set(r, "NoFiltering", flag(f.off));
-                true
+                // XOpenGL blends detail levels whenever anisotropic
+                // filtering is on (CheckExtensions.cpp).
+                if f.af > 0.0 && !f.trilinear {
+                    out.close(r, Why::BlendWithAf);
+                }
+                continue;
             }
             Renderer::D3d9 => {
                 out.set(r, "MaxAnisotropy", format!("{whole:.0}"));
                 out.set(r, "UseTrilinear", flag(f.trilinear));
                 out.set(r, "NoFiltering", flag(f.off));
-                integer
             }
-        };
-        if !exact {
-            out.close(r);
+        }
+        if !integer {
+            out.close(r, Why::AfWhole);
         }
     }
     out

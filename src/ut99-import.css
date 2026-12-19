@@ -55,7 +55,9 @@
 .ut99-import-row,
 .ut99-import-sub {
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1fr);
+  /* Setting, This install, Folder you picked, After import. Every column
+     can shrink; long values wrap (code: overflow-wrap anywhere). */
+  grid-template-columns: minmax(0, 1.3fr) repeat(3, minmax(0, 1fr));
   gap: 4px 12px;
   align-items: baseline;
 }
@@ -104,7 +106,10 @@
   }
   .ut99-import-row,
   .ut99-import-sub {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .ut99-import-sub > span:first-child {
+    grid-column: 1 / -1;
   }
   .ut99-import-row > label {
     grid-column: 1 / -1;
