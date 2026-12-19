@@ -483,7 +483,7 @@ pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, St
 /// a game the launcher did not build is not written. The caller holds the
 /// install slot. Never fails: what stops it is only logged, and a damaged
 /// file is then reported by the check itself ([`check_now`]).
-fn enforce_held(state_file: &Path, game_running: impl FnOnce(&Path) -> bool) {
+fn enforce_held(state_file: &Path, game_running: impl Fn(&Path) -> bool) {
     let kept = installed_root(state_file).and_then(|(root, _)| {
         enforce_installed(&game_dir(&root), "settings check", || game_running(&root))
     });
@@ -698,7 +698,7 @@ fn use_pg_held(
     asked: &str,
     pick: &Pick<'_>,
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
-    game_running: impl FnOnce(&Path) -> bool,
+    game_running: impl Fn(&Path) -> bool,
 ) -> Result<Ut99SettingsCheck, String> {
     let (root, _) = installed_root(state_file)?;
     let tag = state::read(state_file)?

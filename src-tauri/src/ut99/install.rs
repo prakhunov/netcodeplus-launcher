@@ -161,6 +161,13 @@ impl InstallSlot {
 
 impl SlotHeld for InstallSlot {}
 
+/// The install slot as the functions that document "the caller holds the
+/// install slot" see it ([`installed_root`] and the recovery under it): held by
+/// their caller, which does not pass it down.
+struct CallerHolds;
+
+impl SlotHeld for CallerHolds {}
+
 /// What a command says while another one holds the install slot. The slot
 /// is held by installs and updates, and briefly by placing maps, Play and
 /// every settings change.
@@ -660,11 +667,7 @@ fn prepare_fresh_root(state_file: &Path, root: &Path) -> Result<(), String> {
 /// was interrupted there (only with the game closed, see [`recover_owned`]),
 /// then record the root and the build in use, with the boxes that selected
 /// it and its preset. Nothing in the tree changes otherwise.
-fn adopt(
-    state_file: &Path,
-    root: &Path,
-    game_running: impl FnOnce() -> bool,
-) -> Result<(), String> {
+fn adopt(state_file: &Path, root: &Path, game_running: impl Fn() -> bool) -> Result<(), String> {
     recover_owned(root, game_running)?;
     let record = owner::installed(root).map_err(|e| not_ours(root, &e))?;
     state::update(state_file, |s| {
@@ -1028,19 +1031,35 @@ impl From<RecoverError> for String {
 /// and a running game holds files in them open and writes its settings back
 /// when it closes. `game_running` is asked only while a journal is pending,
 /// so a root with nothing to put in order never looks for the game.
-fn recover_owned(
-    root: &Path,
-    game_running: impl FnOnce() -> bool,
-) -> Result<Recovery, RecoverError> {
+fn recover_owned(root: &Path, game_running: impl Fn() -> bool) -> Result<Recovery, RecoverError> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     // Anything at the journal's name counts as pending, a broken link
     // included: `recover` decides what it is, and only with the game closed.
-    let pending = std::fs::symlink_metadata(journal_path(root)).is_ok();
-    if pending && game_running() {
-        tracing::info!(root = %root.display(), "UT99 switch pending; waiting for the game to close");
-        return Err(RecoverError::GameOpen);
+    // Without one there is nothing to put in order and the game is not
+    // looked for (the status asks this on every refresh).
+    if std::fs::symlink_metadata(journal_path(root)).is_err() {
+        return Ok(Recovery::Nothing);
     }
-    let recovery = recover(root).map_err(|e| e.to_string())?;
+    let probe = |_: &Path| game_running();
+    let recovery = match boundary::with_closed_owned_game(
+        root,
+        &CallerHolds,
+        &probe,
+        Ownership::Root,
+        recover,
+    ) {
+        Ok(done) => done,
+        Err(Refused::GameRunning) => Err(SwitchError::GameRunning),
+        Err(Refused::NotOurs(e)) => return Err(not_ours(root, &e).into()),
+    };
+    let recovery = match recovery {
+        Ok(recovery) => recovery,
+        Err(SwitchError::GameRunning) => {
+            tracing::info!(root = %root.display(), "UT99 switch pending; waiting for the game to close");
+            return Err(RecoverError::GameOpen);
+        }
+        Err(e) => return Err(e.to_string().into()),
+    };
     if recovery != Recovery::Nothing {
         super::content::tree_changed();
     }
@@ -1054,7 +1073,7 @@ fn recover_owned(
 fn recover_and_sync_with(
     state_file: &Path,
     root: &Path,
-    game_running: impl FnOnce() -> bool,
+    game_running: impl Fn() -> bool,
 ) -> Result<Option<String>, RecoverError> {
     let recovery = recover_owned(root, game_running)?;
     let live = owner::installed(root).ok();
@@ -1095,7 +1114,7 @@ pub(super) fn installed_root(state_file: &Path) -> Result<(PathBuf, BuildRecord)
 /// in the recorded root (only while a switch is pending).
 fn installed_root_with(
     state_file: &Path,
-    game_running: impl FnOnce(&Path) -> bool,
+    game_running: impl Fn(&Path) -> bool,
 ) -> Result<(PathBuf, BuildRecord), String> {
     let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
     recover_and_sync_with(state_file, &root, || game_running(&root))?;
@@ -1468,7 +1487,7 @@ pub fn ut99_status(app: AppHandle) -> Result<Ut99Status, String> {
 fn status_recovery(
     state_file: &Path,
     root: &Path,
-    game_running: impl FnOnce() -> bool,
+    game_running: impl Fn() -> bool,
 ) -> Result<Option<String>, String> {
     match recover_and_sync_with(state_file, root, game_running) {
         Ok(sentence) => Ok(sentence),
@@ -1716,7 +1735,8 @@ fn build_and_switch(
         return Err(STARTED_DURING_INSTALL.into());
     }
     previous_build_ours(root, reinstall)?;
-    clear_for_staging(root)?;
+    let probe = |_: &Path| game_running();
+    clear_for_staging(root, &probe)?;
     let record = build(&staging_dir(root))?;
     if game_running() {
         return Err(STARTED_DURING_INSTALL.into());
@@ -1725,7 +1745,12 @@ fn build_and_switch(
     // is taken after it.
     commit()?;
     switching(0);
-    switch(root).map_err(|e| e.to_string())?;
+    boundary::with_closed_owned_game(root, &CallerHolds, &probe, Ownership::Root, switch)
+        .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
+        .map_err(|e| match e {
+            SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
+            other => other.to_string(),
+        })?;
     super::content::tree_changed();
     switching(1);
     Ok(record)
@@ -2541,11 +2566,14 @@ pub(super) async fn repair_game(
 /// to be deleted. A folder of someone else's under either name stops the
 /// install with a message naming it, left as it is. From the note on, a
 /// build that stops part-way is still known as the launcher's.
-fn clear_for_staging(root: &Path) -> Result<(), String> {
-    discard_staged(root).map_err(|e| match e {
-        SwitchError::Refused { .. } => e.to_string(),
-        other => format!("couldn't clear the previous unfinished build: {other}"),
-    })?;
+fn clear_for_staging(root: &Path, probe: &dyn GameProbe) -> Result<(), String> {
+    boundary::with_closed_owned_game(root, &CallerHolds, probe, Ownership::Root, discard_staged)
+        .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
+        .map_err(|e| match e {
+            SwitchError::Refused { .. } => e.to_string(),
+            SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
+            other => format!("couldn't clear the previous unfinished build: {other}"),
+        })?;
     begin_staging(root)
         .map_err(|e| format!("couldn't prepare the new build ({e}). Nothing was changed."))
 }
@@ -2824,10 +2852,15 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     let path = state::path(&app)?;
     let root = state::read(&path)?.install_path.ok_or(NOT_INSTALLED)?;
     if game_running_in(&root) {
-        return Err("Close Unreal Tournament first — going back replaces its files.".into());
+        return Err(REVERT_WHILE_OPEN.into());
     }
     recover_owned(&root, || game_running_in(&root))?;
-    revert(&root).map_err(|e| e.to_string())?;
+    boundary::with_closed_owned_game(&root, &slot, &game_running_in, Ownership::Root, revert)
+        .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
+        .map_err(|e| match e {
+            SwitchError::GameRunning => REVERT_WHILE_OPEN.to_string(),
+            other => other.to_string(),
+        })?;
     super::content::tree_changed();
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     state::update(&path, |s| went_back_to(s, &record))?;
@@ -2842,11 +2875,14 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
 pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(&app)?;
-    discard_previous(&path, game_running_in)?;
+    discard_previous(&path, &slot, game_running_in)?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)
 }
+
+/// What going back says while the game runs.
+const REVERT_WHILE_OPEN: &str = "Close Unreal Tournament first — going back replaces its files.";
 
 /// What Delete previous build says while the game runs.
 const DISCARD_WHILE_OPEN: &str = "Close Unreal Tournament first — deleting the previous build moves its demos and screenshots into the game you play.";
@@ -2856,13 +2892,19 @@ const DISCARD_WHILE_OPEN: &str = "Close Unreal Tournament first — deleting the
 /// moves the previous build's demos and screenshots into the game in use
 /// before it deletes anything, so it waits for the game to close too
 /// (`game_running`).
-fn discard_previous(state_file: &Path, game_running: impl Fn(&Path) -> bool) -> Result<(), String> {
+fn discard_previous(
+    state_file: &Path,
+    slot: &dyn SlotHeld,
+    game_running: impl Fn(&Path) -> bool,
+) -> Result<(), String> {
     let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
     recover_owned(&root, || game_running(&root))?;
-    if game_running(&root) {
-        return Err(DISCARD_WHILE_OPEN.into());
-    }
-    discard_old(&root).map_err(|e| e.to_string())?;
+    boundary::with_closed_owned_game(&root, slot, &game_running, Ownership::Root, discard_old)
+        .map_err(|e| refused_text(&root, &e, DISCARD_WHILE_OPEN))?
+        .map_err(|e| match e {
+            SwitchError::GameRunning => DISCARD_WHILE_OPEN.to_string(),
+            other => other.to_string(),
+        })?;
     tracing::info!("UT99 previous build deleted");
     Ok(())
 }
@@ -3067,17 +3109,22 @@ pub(super) const GAME_RUNNING_CHANGE: &str =
 pub(super) fn write_installed(
     state_file: &Path,
     edits: &[Edit],
-    game_running: impl FnOnce(&Path) -> bool,
+    game_running: impl Fn(&Path) -> bool,
 ) -> Result<(), String> {
     // One look serves both rules: a pending switch is put in order only with
     // the game closed, and the write needs it closed. Taken when the first
     // of them asks, which is right before the write when nothing is pending.
     // Both looks are about the recorded root, the one written to.
-    let mut probe = Some(game_running);
-    let mut running = None;
-    let mut ask =
-        |root: &Path| *running.get_or_insert_with(|| probe.take().is_some_and(|f| f(root)));
-    let (root, _) = installed_root_with(state_file, &mut ask)?;
+    let running = std::cell::Cell::new(None);
+    let ask = |root: &Path| match running.get() {
+        Some(r) => r,
+        None => {
+            let r = game_running(root);
+            running.set(Some(r));
+            r
+        }
+    };
+    let (root, _) = installed_root_with(state_file, ask)?;
     if ask(&root) {
         return Err(GAME_RUNNING_CHANGE.into());
     }
@@ -3251,7 +3298,7 @@ const PLAY_WHILE_PENDING: &str = "An update of UT99 was interrupted and has to b
 fn recover_before_play(
     state_file: &Path,
     root: &Path,
-    game_running: impl FnOnce() -> bool,
+    game_running: impl Fn() -> bool,
 ) -> Result<(), String> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     recover_and_sync_with(state_file, root, game_running).map_err(|e| match e {
@@ -4141,7 +4188,15 @@ mod tests {
             recover_owned(&root, || panic!("looked for the game")),
             Ok(Recovery::Nothing)
         );
-        switch(&root).unwrap();
+        boundary::with_closed_owned_game(
+            &root,
+            &crate::ut99::boundary_tests::Slot,
+            &|_: &Path| false,
+            Ownership::Root,
+            switch,
+        )
+        .unwrap()
+        .unwrap();
         // ... and the state write never happens.
         let mut expected = pending(&root);
         expected.prefer_32bit = true;
@@ -4633,7 +4688,7 @@ mod tests {
             fs::write(theirs.join("MyBackup.dat"), b"backup").unwrap();
             fs::write(theirs.join("Demos").join("mine.dem"), b"demo").unwrap();
             let before = snapshot(&root);
-            let err = clear_for_staging(&root).unwrap_err();
+            let err = clear_for_staging(&root, &|_: &Path| false).unwrap_err();
             assert!(err.contains(&theirs.display().to_string()), "{err}");
             assert!(err.contains("move or rename it"), "{err}");
             assert_eq!(snapshot(&root), before);
@@ -4658,7 +4713,7 @@ mod tests {
         demo(&retired_dir(&root), "retired.dem");
         fs::write(sentinel(&retired_dir(&root)), "nonce").unwrap();
         fs::write(retiring_mark(&root), "nonce").unwrap();
-        clear_for_staging(&root).unwrap();
+        clear_for_staging(&root, &|_: &Path| false).unwrap();
         assert!(!retired_dir(&root).exists());
         assert!(!retiring_mark(&root).exists());
         // Only the new build's folder is left, holding its sentinel alone.
@@ -4679,7 +4734,7 @@ mod tests {
         fs::remove_file(sentinel(&staging_dir(&root))).unwrap();
         demo(&staging_dir(&root), "kept.dem");
         record(&[]).save(&staging_dir(&root)).unwrap();
-        clear_for_staging(&root).unwrap();
+        clear_for_staging(&root, &|_: &Path| false).unwrap();
         assert!(!staging_dir(&root).join("Demos").exists());
         assert!(game.join("Demos/kept.dem").is_file());
     }
@@ -4815,7 +4870,8 @@ mod tests {
             PENDING_WHILE_OPEN
         );
         assert_eq!(
-            discard_previous(&state_file, |_| true).unwrap_err(),
+            discard_previous(&state_file, &crate::ut99::boundary_tests::Slot, |_| true)
+                .unwrap_err(),
             PENDING_WHILE_OPEN
         );
         let built_anyway = build_and_switch(
@@ -4860,12 +4916,13 @@ mod tests {
         let trees = snapshot(&root);
 
         assert_eq!(
-            discard_previous(&state_file, |_| true).unwrap_err(),
+            discard_previous(&state_file, &crate::ut99::boundary_tests::Slot, |_| true)
+                .unwrap_err(),
             DISCARD_WHILE_OPEN
         );
         assert_eq!(snapshot(&root), trees, "nothing moved");
 
-        discard_previous(&state_file, |_| false).unwrap();
+        discard_previous(&state_file, &crate::ut99::boundary_tests::Slot, |_| false).unwrap();
         assert!(!old_dir(&root).exists());
         assert_eq!(
             fs::read(game_dir(&root).join("Demos").join("match.dem")).unwrap(),

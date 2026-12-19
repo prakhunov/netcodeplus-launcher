@@ -1072,7 +1072,7 @@ mod tests {
             "{err:?}"
         );
         assert!(!staging.join(RECORD_FILE).exists());
-        assert!(switch(&root).is_err());
+        assert!(crate::ut99::boundary::testing::guarded(&root, switch).is_err());
     }
 
     /// A complete staged tree in `root` with a record owning one program.
@@ -1111,7 +1111,7 @@ mod tests {
         let ini = fs::read_to_string(staging.join("System/UnrealTournament.ini")).unwrap();
         assert!(ini.contains("FullscreenViewportX=3440\r\nFullscreenViewportY=1440\r\n"));
         assert!(!ini.contains("1920"));
-        switch(&root).unwrap();
+        crate::ut99::boundary::testing::guarded(&root, switch).unwrap();
         assert!(game_dir(&root).join("System/User.ini").is_file());
     }
 
@@ -1147,7 +1147,7 @@ mod tests {
             apply_to_staged(&staging, &zip, &sha, &PcSettings::default()).unwrap_err();
             assert!(!staging.join(RECORD_FILE).exists());
             assert!(!staging.join("System/User.ini").exists());
-            let err = switch(&root).unwrap_err();
+            let err = crate::ut99::boundary::testing::guarded(&root, switch).unwrap_err();
             assert!(matches!(err, SwitchError::Incoming { .. }), "{err:?}");
             assert!(!game_dir(&root).exists());
         }

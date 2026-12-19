@@ -92,6 +92,9 @@ impl std::error::Error for Refused {}
 /// the right to enter it. Built where the slot is held and the root known;
 /// [`Door::enter`] does the checks each time it is entered.
 pub struct Door<'a> {
+    /// Tests of this crate: a door whose checks always pass.
+    #[cfg(test)]
+    unchecked: bool,
     root: &'a Path,
     slot: &'a dyn SlotHeld,
     probe: &'a dyn GameProbe,
@@ -109,6 +112,8 @@ impl<'a> Door<'a> {
         ownership: Ownership,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            unchecked: false,
             root,
             slot,
             probe,
@@ -141,6 +146,10 @@ impl<'a> Door<'a> {
     /// Ownership first, then the game: the checks of [`Self::enter`].
     fn check(&self) -> Result<Owned, Refused> {
         let _held = self.slot;
+        #[cfg(test)]
+        if self.unchecked {
+            return Ok(Owned::Prepared);
+        }
         let owned = match self.ownership {
             Ownership::Installed => owner::installed(self.root).map(Owned::Installed),
             Ownership::Root => owner::check(self.root).and_then(|owned| match owned {
@@ -337,7 +346,10 @@ pub(crate) mod testing {
 
     /// Run `work` with a guard for `root`, no check made.
     pub(crate) fn guarded<T>(root: &Path, work: impl FnOnce(&Closed<'_>) -> T) -> T {
-        let door = Door::new(root, &Slot, &closed, Ownership::Installed);
+        let door = Door {
+            unchecked: true,
+            ..Door::new(root, &Slot, &closed, Ownership::Installed)
+        };
         let owned = owner::installed(root).map_or(Owned::Prepared, Owned::Installed);
         work(&Closed {
             door: &door,
