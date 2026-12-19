@@ -167,18 +167,31 @@ fn repair_sentence(found: &Found) -> Option<String> {
 
 /// The runtime files that belong next to the game at `game`, a build of
 /// `arch`, and are not usable there (`system` from [`system_runtime`]):
-/// none unless the runtime has to come from the game's folder.
-fn runtime_missing(game: &Path, arch: Arch, system: Option<RuntimeState>) -> Vec<String> {
+/// none unless the runtime has to come from the game's folder. The game's
+/// `System` folder and the runtime files in it are first looked at without
+/// following a link ([`tree::plain_file`]); a link stops Verify with the
+/// tab's sentence, nothing read through it.
+fn runtime_missing(
+    game: &Path,
+    arch: Arch,
+    system: Option<RuntimeState>,
+) -> Result<Vec<String>, String> {
+    if arch != Arch::WindowsAmd64 {
+        return Ok(Vec::new());
+    }
+    for dll in vcruntime::DLLS {
+        tree::plain_file(game, &format!("System/{dll}")).map_err(|e| e.to_string())?;
+    }
     if runtime_remedy(game, arch, system) != Remedy::GameFiles {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let found = vcruntime::check(&game.join("System"));
-    vcruntime::DLLS
+    Ok(vcruntime::DLLS
         .iter()
         .zip(found.0)
         .filter(|(_, state)| *state != RuntimeState::Ok)
         .map(|(dll, _)| format!("System\\{dll}"))
-        .collect()
+        .collect())
 }
 
 /// PG's file list for the installed build `record`, when the manifest
@@ -293,7 +306,7 @@ pub async fn ut99_verify(app: AppHandle) -> Result<Ut99Verify, String> {
     })
     .await
     .map_err(|e| format!("the check of the game's files failed to run: {e}"))?
-    .map_err(|e| format!("Couldn't read the game's files: {e}"))?;
+    .map_err(|e| e.to_string())?;
 
     emit(&app, "verify_files", 0, 0);
     let (pg, totals) = match &manifest {
@@ -317,7 +330,7 @@ pub async fn ut99_verify(app: AppHandle) -> Result<Ut99Verify, String> {
         ),
     };
     let runtime = Ut99RuntimeFiles {
-        missing: runtime_missing(&game, record.arch, system_runtime()),
+        missing: runtime_missing(&game, record.arch, system_runtime())?,
     };
     let found = Found {
         tree: content::tree_of_game(&game),
@@ -560,16 +573,60 @@ mod tests {
         fs::create_dir_all(game.join("System")).unwrap();
         // Wine's stand-ins in the system folder: the files belong next to
         // the game, and none is there.
-        let missing = runtime_missing(&game, Arch::WindowsAmd64, Some(RuntimeState::WineBuiltin));
+        let missing =
+            runtime_missing(&game, Arch::WindowsAmd64, Some(RuntimeState::WineBuiltin)).unwrap();
         assert_eq!(
             missing,
             vcruntime::DLLS.map(|d| format!("System\\{d}")).to_vec()
         );
         // The 32-bit build needs none; a good system runtime is enough.
         assert!(
-            runtime_missing(&game, Arch::WindowsX86, Some(RuntimeState::WineBuiltin)).is_empty()
+            runtime_missing(&game, Arch::WindowsX86, Some(RuntimeState::WineBuiltin))
+                .unwrap()
+                .is_empty()
         );
-        assert!(runtime_missing(&game, Arch::WindowsAmd64, Some(RuntimeState::Ok)).is_empty());
+        assert!(
+            runtime_missing(&game, Arch::WindowsAmd64, Some(RuntimeState::Ok))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// The game's `System` folder is a link to another place: Verify stops
+    /// with the tab's sentence and reads nothing through it.
+    #[cfg(unix)]
+    #[test]
+    fn verify_stops_at_a_system_folder_linked_out_of_the_install() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let game = game_dir(dir.path());
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("Core.dll"), b"core").unwrap();
+        symlink(&outside, game.join("System")).unwrap();
+
+        let err = runtime_missing(&game, Arch::WindowsAmd64, Some(RuntimeState::WineBuiltin))
+            .unwrap_err();
+        assert!(err.contains("does not read through"), "{err}");
+        let record = BuildRecord {
+            hashes: [(
+                "System/Core.dll".to_string(),
+                FileHash {
+                    size_bytes: 4,
+                    sha256: Sha256Digest::from_bytes([1; 32]),
+                },
+            )]
+            .into(),
+            ..hashed(&dir.path().join("other"), &[("x", b"x")])
+        };
+        let err = tree::check_installed(&game, &record, None, |_, _| {}).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with(&game.join("System").display().to_string()),
+            "{err}"
+        );
     }
 
     fn manifest_with_tree(tree: Option<&Artifact>) -> Ut99Manifest {
