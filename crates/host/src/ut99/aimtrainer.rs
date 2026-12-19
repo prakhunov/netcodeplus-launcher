@@ -17,7 +17,7 @@ use std::time::SystemTime;
 use ncp_manifest::Sha256Digest;
 use sha2::{Digest, Sha256};
 
-use super::content::{find_file, ContentError, ContentFile, ContentIndex};
+use super::content::{find_file, ContentError, ContentFile, ContentIndex, Earlier};
 
 /// The index group of the trainer's files.
 pub const GROUP: &str = "aimtrainer";
@@ -100,11 +100,11 @@ pub fn version(index: &ContentIndex) -> Option<String> {
 }
 
 /// What the game holds at one path of the group.
-enum Held {
+enum Held<'a> {
     Missing,
     Current,
-    /// An earlier PG copy, with the release it came in.
-    Earlier(Option<String>),
+    /// An earlier PG copy, with the releases that had it.
+    Earlier(&'a Earlier),
 }
 
 /// Where the trainer stands in the game folder `game`, for the group's
@@ -143,38 +143,36 @@ pub fn state(
         if digest == file.sha256 {
             held.push(Held::Current);
         } else if let Some(e) = file.replaces.iter().find(|e| e.sha256 == digest) {
-            held.push(Held::Earlier(e.version.clone()));
+            held.push(Held::Earlier(e));
         } else {
             return Ok(Trainer::Differs);
         }
     }
     let first_earlier = held.iter().find_map(|h| match h {
-        Held::Earlier(v) => Some(v),
+        Held::Earlier(e) => Some(*e),
         Held::Missing | Held::Current => None,
     });
-    let Some(release) = first_earlier else {
+    let Some(first) = first_earlier else {
         return Ok(if held.iter().any(|h| matches!(h, Held::Missing)) {
             Trainer::Absent
         } else {
             Trainer::Ready
         });
     };
-    // One complete earlier release `r`: each file is its copy of `r`, or
-    // the current bytes where `r` names no other copy (unchanged since).
+    // One complete earlier release `r`: each file is a copy release `r`
+    // had, or the current bytes where no earlier copy names `r` (unchanged
+    // since). Only a release that had the first earlier copy can be it.
     let complete = |r: &str| {
         files.iter().zip(&held).all(|(file, h)| match h {
             Held::Missing => false,
-            Held::Earlier(v) => v.as_deref() == Some(r),
-            Held::Current => !file
-                .replaces
-                .iter()
-                .any(|e| e.version.as_deref() == Some(r)),
+            Held::Earlier(e) => e.releases().any(|v| v == r),
+            Held::Current => !file.replaces.iter().any(|e| e.releases().any(|v| v == r)),
         })
     };
-    Ok(match release {
-        Some(r) if complete(r) => Trainer::Older(r.clone()),
-        _ => Trainer::Updating,
-    })
+    Ok(first
+        .releases()
+        .find(|r| complete(r))
+        .map_or(Trainer::Updating, |r| Trainer::Older(r.to_string())))
 }
 
 #[cfg(test)]

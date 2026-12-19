@@ -173,6 +173,9 @@ pub const MAX_VERSION_LEN: usize = 32;
 /// The most earlier copies one entry may name in [`ContentFile::replaces`].
 pub const MAX_REPLACES: usize = 20;
 
+/// The most releases one earlier copy may name in [`Earlier::versions`].
+pub const MAX_RELEASES: usize = 64;
+
 /// One file to place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentFile {
@@ -207,10 +210,28 @@ pub struct ContentFile {
 pub struct Earlier {
     /// SHA-256 of the earlier copy.
     pub sha256: Sha256Digest,
-    /// The release it came in (as [`Group::version`]), when that release
-    /// named one.
+    /// The newest release it came in (as [`Group::version`]), when that
+    /// release named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Every release that had these bytes at this path, newest first; its
+    /// first is [`Self::version`]. Optional: without it only
+    /// [`Self::version`] is known (see [`Self::releases`]), and a launcher
+    /// that does not know the field reads only that.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<String>,
+}
+
+impl Earlier {
+    /// The releases that had these bytes at this path, newest first:
+    /// [`Self::versions`] when the index names them, else
+    /// [`Self::version`].
+    pub fn releases(&self) -> impl Iterator<Item = &str> {
+        self.versions
+            .iter()
+            .map(String::as_str)
+            .chain(self.version.as_deref().filter(|_| self.versions.is_empty()))
+    }
 }
 
 impl ContentFile {
@@ -219,6 +240,26 @@ impl ContentFile {
     pub fn is_earlier(&self, digest: &Sha256Digest) -> bool {
         self.replaces.iter().any(|e| e.sha256 == *digest)
     }
+}
+
+/// Whether the release lists of `replaces` ([`Earlier::versions`]) are
+/// valid for a file of the release `current`: on every entry or on none;
+/// each at most [`MAX_RELEASES`] valid versions, the first being the
+/// entry's [`Earlier::version`]; no release named twice, as one release had
+/// one copy at a path; never `current`, which has the file's own bytes.
+fn releases_ok(replaces: &[Earlier], current: Option<&str>) -> bool {
+    if replaces.iter().all(|e| e.versions.is_empty()) {
+        return true;
+    }
+    let mut named = HashSet::new();
+    replaces.iter().all(|e| {
+        !e.versions.is_empty()
+            && e.versions.len() <= MAX_RELEASES
+            && e.version.as_deref() == e.versions.first().map(String::as_str)
+            && e.versions
+                .iter()
+                .all(|v| version_ok(v) && Some(v.as_str()) != current && named.insert(v.as_str()))
+    })
 }
 
 /// Whether `v` is a valid version: 1 to [`MAX_VERSION_LEN`] letters,
@@ -575,6 +616,11 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
                 ));
             }
             let digests: HashSet<_> = file.replaces.iter().map(|e| e.sha256).collect();
+            let current = index
+                .groups
+                .iter()
+                .find(|g| g.id == file.groups[0])
+                .and_then(|g| g.version.as_deref());
             if file.replaces.len() > MAX_REPLACES
                 || digests.contains(&file.sha256)
                 || digests.len() != file.replaces.len()
@@ -582,6 +628,7 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
                     .replaces
                     .iter()
                     .any(|e| e.version.as_deref().is_some_and(|v| !version_ok(v)))
+                || !releases_ok(&file.replaces, current)
             {
                 return Err(refuse(what(), "the earlier copies are not a valid list"));
             }
@@ -4327,6 +4374,7 @@ mod tests {
                 f.replaces = vec![Earlier {
                     sha256: o.entry.sha256,
                     version: Some(old_tag.into()),
+                    versions: vec![],
                 }];
             }
         }
@@ -4416,6 +4464,7 @@ mod tests {
             f.replaces.push(Earlier {
                 sha256: o.entry.sha256,
                 version: Some("v1.2.0".into()),
+                versions: vec![],
             });
         }
         check_rules(&index, &stock()).unwrap();
@@ -4444,6 +4493,164 @@ mod tests {
         assert_eq!(trainer(&index, &s), Trainer::Older("v1.3.0".into()));
     }
 
+    /// The index of the newest of `releases` (oldest first) with every
+    /// earlier copy, as the publish side builds it: one entry per earlier
+    /// digest, `version` its newest release and, `with_lists`, `versions`
+    /// every release that had it, newest first.
+    fn history_index(releases: &[(&str, &[Item])], with_lists: bool) -> ContentIndex {
+        let (tag, newest) = releases.last().unwrap();
+        let mut index = trainer_index(newest);
+        index.groups.last_mut().unwrap().version = Some((*tag).into());
+        for (k, f) in index.files.iter_mut().enumerate() {
+            for (tag, items) in releases.iter().rev().skip(1) {
+                let digest = items[k].entry.sha256;
+                if digest == f.sha256 {
+                    continue;
+                }
+                match f.replaces.iter_mut().find(|e| e.sha256 == digest) {
+                    Some(e) if with_lists => e.versions.push((*tag).into()),
+                    Some(_) => {}
+                    None => f.replaces.push(Earlier {
+                        sha256: digest,
+                        version: Some((*tag).into()),
+                        versions: if with_lists {
+                            vec![(*tag).into()]
+                        } else {
+                            vec![]
+                        },
+                    }),
+                }
+            }
+        }
+        index
+    }
+
+    /// Three releases where the first two share the package and the map:
+    /// v1 and v2 differ only in their text files, v3 changes everything.
+    fn three_releases() -> [Vec<Item>; 3] {
+        [
+            trainer_release("v1", 40),
+            trainer_release("v2", 40),
+            trainer_release("v3", 60),
+        ]
+    }
+
+    /// The game holding files `take` of each release, by position.
+    fn mixed(s: &Setup, parts: &[(&[Item], &[usize])]) {
+        for (items, take) in parts {
+            for &k in *take {
+                install(s, std::slice::from_ref(&items[k]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_is_matched_on_all_its_files_when_the_list_names_every_release() {
+        use crate::ut99::aimtrainer::Trainer;
+        let [v1, v2, v3] = three_releases();
+        let index = history_index(&[("v1", &v1), ("v2", &v2), ("v3", &v3)], true);
+        check_rules(&index, &stock()).unwrap();
+        assert_eq!(
+            index.files[0].replaces.len(),
+            1,
+            "one entry for the shared bytes"
+        );
+        assert_eq!(index.files[0].replaces[0].versions, ["v2", "v1"]);
+        // Each old release, whole, is that release.
+        for (items, tag) in [(&v1, "v1"), (&v2, "v2")] {
+            let s = Setup::new();
+            install(&s, items);
+            assert_eq!(trainer(&index, &s), Trainer::Older(tag.into()), "{tag}");
+        }
+        let texts: &[usize] = &[1, 2, 3];
+        let packages: &[usize] = &[0, 4];
+        // v3's packages with v1's texts, and v1's (= v2's) packages with
+        // v3's texts: mixes, never a release.
+        for parts in [
+            [(v3.as_slice(), packages), (v1.as_slice(), texts)],
+            [(v1.as_slice(), packages), (v3.as_slice(), texts)],
+        ] {
+            let s = Setup::new();
+            mixed(&s, &parts);
+            assert_eq!(trainer(&index, &s), Trainer::Updating);
+        }
+    }
+
+    #[test]
+    fn an_index_without_release_lists_reads_as_before() {
+        use crate::ut99::aimtrainer::Trainer;
+        let [v1, v2, v3] = three_releases();
+        let index = history_index(&[("v1", &v1), ("v2", &v2), ("v3", &v3)], false);
+        check_rules(&index, &stock()).unwrap();
+        let json = serde_json::to_value(&index).unwrap();
+        assert!(json["files"][0]["replaces"][0].get("versions").is_none());
+        // Each earlier copy names only its newest release, so the shared
+        // package says v2: a whole v1 is not told from a mix, and v3's
+        // packages with v1's texts pass for v1.
+        let s = Setup::new();
+        install(&s, &v1);
+        assert_eq!(trainer(&index, &s), Trainer::Updating);
+        let s = Setup::new();
+        install(&s, &v2);
+        assert_eq!(trainer(&index, &s), Trainer::Older("v2".into()));
+        let s = Setup::new();
+        mixed(
+            &s,
+            &[
+                (v3.as_slice(), &[0, 4][..]),
+                (v1.as_slice(), &[1, 2, 3][..]),
+            ],
+        );
+        assert_eq!(trainer(&index, &s), Trainer::Older("v1".into()));
+    }
+
+    #[test]
+    fn release_lists_are_checked_and_round_trip() {
+        let [v1, v2, v3] = three_releases();
+        let good = history_index(&[("v1", &v1), ("v2", &v2), ("v3", &v3)], true);
+        let bytes = serde_json::to_vec(&good).unwrap();
+        assert_eq!(
+            verify_index(&descriptor(&bytes), &bytes, &stock()).unwrap(),
+            good
+        );
+        let json = serde_json::to_value(&good).unwrap();
+        assert_eq!(
+            json["files"][0]["replaces"][0],
+            serde_json::json!({
+                "sha256": good.files[0].replaces[0].sha256.to_string(),
+                "version": "v2",
+                "versions": ["v2", "v1"],
+            })
+        );
+        let invalid = "the earlier copies are not a valid list";
+        let with = |what: &str, change: &dyn Fn(&mut Vec<Earlier>)| {
+            let mut index = good.clone();
+            change(&mut index.files[1].replaces);
+            match check_rules(&index, &stock()) {
+                Err(ContentError::Refused { rule, .. }) => assert_eq!(rule, invalid, "{what}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        };
+        with("not the version first", &|r| {
+            r[0].version = Some("v1".into())
+        });
+        with("no version", &|r| r[0].version = None);
+        with("one entry without", &|r| r[1].versions.clear());
+        with("a release twice", &|r| r[1].versions.push("v2".into()));
+        with("the current release", &|r| r[1].versions.push("v3".into()));
+        with("a bad name", &|r| r[1].versions.push("v 0".into()));
+        with("too many", &|r| {
+            r[1].versions = (0..=MAX_RELEASES).map(|n| format!("v0.{n}")).collect();
+            r[1].version = Some("v0.0".into());
+        });
+        // On every entry or on none: none is the old form.
+        let mut index = good.clone();
+        for e in &mut index.files[1].replaces {
+            e.versions.clear();
+        }
+        check_rules(&index, &stock()).unwrap();
+    }
+
     #[test]
     fn a_shared_file_with_other_bytes_is_never_touched() {
         let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
@@ -4468,6 +4675,7 @@ mod tests {
         index.files.last_mut().unwrap().replaces = vec![Earlier {
             sha256: sha(b"their atropos"),
             version: None,
+            versions: vec![],
         }];
         assert_eq!(
             rule_of(&index),
@@ -4480,6 +4688,7 @@ mod tests {
         let earlier = |b: &[u8], v: Option<&str>| Earlier {
             sha256: sha(b),
             version: v.map(str::to_string),
+            versions: vec![],
         };
         // A map of a map group.
         let mut index = good_index();
@@ -4503,6 +4712,7 @@ mod tests {
                 vec![Earlier {
                     sha256: own_sha,
                     version: None,
+                    versions: vec![],
                 }],
             ),
             (
