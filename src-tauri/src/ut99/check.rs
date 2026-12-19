@@ -594,6 +594,7 @@ mod tests {
                 game_default: None,
             }],
             forced: vec![],
+            known: vec![],
         }
     }
 
