@@ -832,26 +832,6 @@ mod tests {
         assert_eq!(returned, expected);
     }
 
-    /// The floor an earlier build kept in the launcher's state file still
-    /// counts, and the first floor that moves goes into the tab's own file.
-    #[test]
-    fn the_floor_kept_in_the_old_place_still_counts() {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, launcher) = files(dir.path());
-        std::fs::write(&launcher, br#"{"ut99":{"highest_manifest_sequence":6}}"#).unwrap();
-        let keys = fresh_keys();
-        let err = apply(&path, &keys, &fetched(&keys, 5)).unwrap_err();
-        let too_old = ncp_manifest::Error::SequenceTooOld { got: 5, minimum: 6 };
-        assert_eq!(err, too_old.to_string());
-        assert!(!path.exists());
-        apply(&path, &keys, &fetched(&keys, 9)).unwrap();
-        assert_eq!(on_disk(&path).highest_manifest_sequence, 9);
-        assert_eq!(
-            std::fs::read(&launcher).unwrap(),
-            br#"{"ut99":{"highest_manifest_sequence":6}}"#
-        );
-    }
-
     /// A manifest with either signature made by another key is refused and
     /// leaves the state file exactly as it was: the floor does not move.
     #[test]

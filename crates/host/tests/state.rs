@@ -130,7 +130,6 @@ fn sample_state() -> LauncherState {
         }),
         linux_gpu_accel: Some(true),
         linux_gaming_mode: Some(true),
-        legacy_ut99: Some(serde_json::json!({ "install_path": "D:/Games/PG-UT99" })),
     }
 }
 
@@ -260,40 +259,4 @@ fn default_state_round_trips() {
     let read_back = state::read(&path).unwrap().unwrap();
     assert_eq!(read_back, LauncherState::default());
     assert_eq!(read_back.channel, ncp_host::DEFAULT_CHANNEL);
-}
-
-#[test]
-fn ut99_object_of_any_shape_is_carried_through_unchanged() {
-    // Builds of the UT99 tab before its own state file kept a `ut99` object
-    // here. It must neither stop the file from loading (whatever its shape)
-    // nor be lost by a save, until the tab has taken it over.
-    let tmp = TempDir::new().unwrap();
-    let path = tmp.path().join("installed.json");
-    let ut99 = serde_json::json!({
-        "install_path": 5,
-        "installed_build": "not a build",
-        "added_later": [1, 2],
-    });
-    let file = serde_json::json!({ "channel": "beta", "ut99": ut99 });
-    fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-
-    let mut loaded = state::read(&path).unwrap().unwrap();
-    assert_eq!(loaded.channel, "beta");
-    loaded.launch_windowed = true;
-    state::write(&path, &loaded).unwrap();
-
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(saved["ut99"], ut99);
-    assert_eq!(saved["launch_windowed"], true);
-}
-
-#[test]
-fn state_without_ut99_is_written_without_it() {
-    let tmp = TempDir::new().unwrap();
-    let path = tmp.path().join("installed.json");
-    fs::write(&path, r#"{"channel":"stable","ut99":null}"#).unwrap();
-    let loaded = state::read(&path).unwrap().unwrap();
-    state::write(&path, &loaded).unwrap();
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert!(saved.get("ut99").is_none());
 }

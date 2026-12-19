@@ -26,8 +26,7 @@ you can verify every claim here against the code.
   file next to `state.json`. It holds what the UT99 tab remembers: the UT99
   install folder, the testing and 32-bit choices, the installed build, the
   UT99 update bookkeeping (manifest sequence floor) and the mouse DPI you
-  typed. It is **local only**. Earlier test builds kept the same values in
-  `state.json` under `ut99`; the tab copies them over once.
+  typed. It is **local only**.
 - **`ut99.log`** (only in builds with the UT99 tab) — a plain-text log next to
   `state.json`, with one older file `ut99.old.log`. It records what the UT99
   tab did and what failed: file names inside your UT99 install, download
