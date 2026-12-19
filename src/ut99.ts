@@ -12,6 +12,7 @@ import { initUt99Help } from "./ut99-help";
 import { aimTrainerHtml, initUt99AimTrainer, refreshUt99AimTrainer, resetUt99AimTrainer } from "./ut99-aimtrainer";
 import {
   fpsCapNoteHtml,
+  fpsSetHereNoteHtml,
   initUt99SettingsCheck,
   oldIniNoteHtml,
   refreshUt99SettingsCheck,
@@ -31,7 +32,9 @@ type Ut99Arch = "windows-amd64" | "windows-x86";
 interface Ut99Status {
   install_path: string | null;
   default_install_path: string;
-  installed: { tag: string; arch: Ut99Arch } | null;
+  // weak_frame_limiter: the build is older than 469f RC8, whose own frame
+  // rate limiter is not recommended (decided by the backend from the tag).
+  installed: { tag: string; arch: Ut99Arch; weak_frame_limiter: boolean } | null;
   testing_channel: boolean;
   prefer_32bit: boolean;
   busy: boolean;
@@ -41,6 +44,9 @@ interface Ut99Status {
   runtime_note: string | null;
   recovered: string | null;
   settings: Ut99Settings | null;
+  // The frame rate note at the top for the installed game: cap it in the
+  // graphics driver, or set the game's own limit here; null for none.
+  frame_cap_note: "driver" | "set_here" | null;
   display: Ut99Display | null;
   // Why the recorded install folder is not used (not made by the launcher,
   // or its game is gone); the setup view then offers another folder.
@@ -60,6 +66,8 @@ interface Ut99Settings {
   renderer_offered: boolean;
   renderers: { id: string; label: string }[];
   headphone_audio: boolean;
+  // FrameRateLimit of the client section the game reads; null = no limit.
+  frame_rate_limit: number | null;
 }
 
 // Mirrors ncp_host::ut99::pc::Display. Rates are 0 when Windows doesn't say.
@@ -91,6 +99,8 @@ interface Ut99ManifestStatus {
     tag: string;
     arch: Ut99Arch;
     size_bytes: number;
+    // Older than 469f RC8 (decided by the backend from the tag).
+    weak_frame_limiter: boolean;
     downloads: { base: number; preset: number; runtime: number; content: number | null };
   } | null;
   up_to_date: boolean;
@@ -129,6 +139,9 @@ const ut99 = {
   installingRuntime: false,
   // A renderer or 3D headphone audio change from this window is running.
   changingSetting: false,
+  // What the player typed in the frame rate limit box and has not set yet;
+  // null shows the ini's value.
+  fpsLimitText: null as string | null,
   cancelRequested: false,
   progress: null as Ut99Progress | null,
   // The rarely needed choices (testing, 32-bit, previous build) are shown.
@@ -292,6 +305,13 @@ export async function initUt99(): Promise<void> {
     if (action === "vcruntime") return void installUt99Runtime();
     if (action === "reset") return void resetUt99Settings(btn.dataset.file ?? "");
     if (action === "reinstall") return void reinstallUt99();
+    if (action === "fps-limit") return void setUt99FrameRateLimit();
+    if (action === "fps-focus") {
+      const box = document.getElementById("ut99-fps-limit");
+      box?.scrollIntoView({ block: "center", behavior: "smooth" });
+      box?.focus({ preventScroll: true });
+      return;
+    }
     if (action === "advanced") {
       const body = document.getElementById("ut99-options");
       if (!body) return;
@@ -305,6 +325,17 @@ export async function initUt99(): Promise<void> {
     if (t?.id === "ut99-testing" || t?.id === "ut99-32bit") void setUt99Options();
     if (t?.id === "ut99-renderer") void setUt99Renderer((t as HTMLSelectElement).value);
     if (t?.id === "ut99-hrtf") void setUt99Hrtf((t as HTMLInputElement).checked);
+  });
+  document.getElementById("view-ut99")?.addEventListener("input", (ev) => {
+    const t = ev.target as HTMLInputElement | null;
+    if (t?.id === "ut99-fps-limit") ut99.fpsLimitText = t.value;
+  });
+  document.getElementById("view-ut99")?.addEventListener("keydown", (ev) => {
+    const t = ev.target as HTMLInputElement | null;
+    if (t?.id === "ut99-fps-limit" && ev.key === "Enter" && !t.disabled) {
+      ev.preventDefault();
+      void setUt99FrameRateLimit();
+    }
   });
 }
 
@@ -332,6 +363,17 @@ function treeChanged(): void {
   resetUt99SettingsCheck();
   resetUt99Import();
   resetUt99Mouse();
+  ut99.fpsLimitText = null;
+}
+
+// The frame rate note at the top of the tab. Installed: the backend's pick.
+// Before an install: the driver note unless the build the install would get
+// is known to have a good limiter of its own.
+function frameNoteHtml(s: Ut99Status): string {
+  if (!s.installed) return ut99.manifest?.selected?.weak_frame_limiter === false ? "" : fpsCapNoteHtml();
+  if (s.frame_cap_note === "driver") return fpsCapNoteHtml();
+  if (s.frame_cap_note === "set_here") return fpsSetHereNoteHtml();
+  return "";
 }
 
 // Counts refreshes, so one that was overtaken by a newer one drops its
@@ -519,7 +561,7 @@ function drawUt99(): void {
     const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
     const refused = s.refused ? `<div class="warn">${escape(s.refused)}</div>` : "";
     panel.innerHTML = `
-      ${fpsCapNoteHtml()}
+      ${frameNoteHtml(s)}
       ${oldIniNoteHtml(false)}
       <div class="ut99-card ut99-setup">
         ${refused}
@@ -581,7 +623,7 @@ function drawUt99(): void {
       <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install runtime</button></div>`
     : "";
   panel.innerHTML = `
-    ${fpsCapNoteHtml()}
+    ${frameNoteHtml(s)}
     ${oldIniNoteHtml(true)}
     <div class="ut99-card ut99-overview">
       <div class="ut99-row ut99-launch">
@@ -615,10 +657,10 @@ function drawUt99(): void {
     ${optionsHtml(s, false)}`;
 }
 
-// The renderer and 3D headphone audio, shown with the installed game, plus a
-// notice when the desktop runs below what the monitor can do. Both controls
-// show what the game's ini holds; a value of the player's own is shown as
-// "Custom" and left until they pick an entry.
+// The renderer, 3D headphone audio and frame rate limit, shown with the
+// installed game, plus a notice when the desktop runs below what the monitor
+// can do. The controls show what the game's ini holds; a renderer of the
+// player's own is shown as "Custom" and left until they pick an entry.
 function settingsHtml(s: Ut99Status): string {
   const d = s.display;
   const notice =
@@ -640,6 +682,12 @@ function settingsHtml(s: Ut99Status): string {
         )}</option>`,
     )
     .join("");
+  const limit = ut99.fpsLimitText ?? (set.frame_rate_limit !== null ? String(set.frame_rate_limit) : "");
+  const weak = s.installed?.weak_frame_limiter ?? true;
+  const fpsWarning = weak
+    ? `<div class="warn">⚠ Not recommended on this version of the game. Set the limit in your graphics driver instead.
+      <button type="button" class="link-btn" data-ut99-open-help="cap-your-frame-rate">How to set it</button></div>`
+    : "";
   return `
     <div class="ut99-card ut99-settings">
       <h3>Video &amp; audio</h3>
@@ -649,6 +697,15 @@ function settingsHtml(s: Ut99Status): string {
         set.headphone_audio ? " checked" : ""
       }${dis} /></label>
       <div class="src">Turn off Windows Sonic and other surround effects.</div>
+      <div class="ut99-fps-limit">
+        <label for="ut99-fps-limit">Frame rate limit</label>
+        <input id="ut99-fps-limit" type="number" min="30" max="1000" step="1" inputmode="numeric" placeholder="Off" value="${escape(
+          limit,
+        )}"${dis} />
+        <button type="button" data-ut99="fps-limit"${dis}>Set</button>
+      </div>
+      <div class="src">Frames per second, from 30 to 1000. Leave it empty for no limit.</div>
+      ${fpsWarning}
       ${notice}
     </div>`;
 }
@@ -854,14 +911,16 @@ async function setUt99Options(): Promise<void> {
 // status may have been read before the write, so another refresh follows. A
 // refused write (the game is running) redraws the controls from the status,
 // which still holds the ini's value.
-async function changeUt99Setting(command: string, args: Record<string, unknown>): Promise<void> {
-  if (ut99.changingSetting) return;
+async function changeUt99Setting(command: string, args: Record<string, unknown>): Promise<boolean> {
+  if (ut99.changingSetting) return false;
   ut99.changingSetting = true;
   const mine = ut99Refresh;
   drawUt99();
   let overtaken = false;
+  let written = false;
   try {
     const s = await invoke<Ut99Status>(command, args);
+    written = true;
     overtaken = mine !== ut99Refresh;
     if (!overtaken) {
       keepRecovered(s);
@@ -878,6 +937,7 @@ async function changeUt99Setting(command: string, args: Record<string, unknown>)
     // The renderer picks which renderer's settings are checked.
     void refreshUt99SettingsCheck();
   }
+  return written;
 }
 
 async function setUt99Renderer(id: string): Promise<void> {
@@ -886,4 +946,26 @@ async function setUt99Renderer(id: string): Promise<void> {
 
 async function setUt99Hrtf(enabled: boolean): Promise<void> {
   await changeUt99Setting("ut99_set_hrtf", { enabled });
+}
+
+// Sets the game's own frame rate limit from the box; empty is no limit. The
+// backend refuses what is out of range. A limit that went in shows the ini's
+// value again.
+async function setUt99FrameRateLimit(): Promise<void> {
+  const box = document.getElementById("ut99-fps-limit") as HTMLInputElement | null;
+  const text = (box?.value ?? ut99.fpsLimitText ?? "").trim();
+  ut99.fpsLimitText = text;
+  // A number box gives "" for text that is no number; that must not read
+  // as "no limit".
+  if (box?.validity.badInput) {
+    setMessage(
+      `<span class="warn">Type a frame rate limit from 30 to 1000, or leave it empty for no limit.</span>`,
+    );
+    return;
+  }
+  const limit = text === "" ? null : Number(text);
+  if (await changeUt99Setting("ut99_set_frame_rate_limit", { limit })) {
+    ut99.fpsLimitText = null;
+    drawUt99();
+  }
 }

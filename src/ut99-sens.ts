@@ -1,14 +1,17 @@
 // ---- UT99 tab: mouse sensitivity card ---------------------------------------
 //
 // Sets the installed game's mouse sensitivity from the centimetres a full
-// turn should take at the player's DPI, or from their UT4 sensitivity. The
-// backend (src-tauri ut99::mouse) reads the game's User.ini on every call,
-// so the field of view and mouse speed used are always the file's current
-// ones; this file only keeps what the player typed. The card shows a short
-// summary of what the game has now; "Adjust sensitivity" and "Match my UT4
-// sensitivity" open the editor below it, one way (and its fields) at a time.
-// While they type, an "After" line shows what Apply would write, asked from
-// the same backend code (a preview that writes nothing).
+// turn should take at the player's DPI, or from their UT4 sensitivity, at
+// the field of view in the editor. The backend (src-tauri ut99::mouse) reads
+// the game's User.ini on every call, so the mouse speed used is always the
+// file's current one; this file only keeps what the player typed. The field
+// of view box shows the file's until the player types in it; Apply writes a
+// new one together with the sensitivity. The card shows a short summary of
+// what the game has now; "Adjust sensitivity" and "Match my UT4 sensitivity"
+// open the editor below it, one way (and its fields) at a time; the field of
+// view is shared by both. While they type, an "After" line shows what Apply
+// would write, asked from the same backend code (a preview that writes
+// nothing).
 
 import { invoke } from "./ut99-log";
 import "./ut99-sens.css";
@@ -68,11 +71,15 @@ const mouse = {
   cm: "",
   ut4Sensitivity: "",
   ut4Fov: "",
-  // The player has typed in the DPI / distance box. Until then the boxes
-  // show what the game has now (remembered DPI, current turn at that DPI);
-  // after it, nothing but the player changes them.
+  // The game's field of view, as the shared box shows it.
+  fov: "",
+  // The player has typed in the DPI / distance / field of view box. Until
+  // then the boxes show what the game has now (remembered DPI, current turn
+  // at that DPI, current field of view); after it, nothing but the player
+  // changes them.
   dpiTyped: false,
   cmTyped: false,
+  fovTyped: false,
   // A change from this window is running.
   busy: false,
   // The tab disables its controls (an install or another change runs).
@@ -95,7 +102,12 @@ let mouseRead = 0;
 const previewGen: Record<Source, number> = { cm: 0, ut4: 0 };
 // Typing waits this long before asking the backend.
 const TYPING_MS = 250;
-const timers: Record<"dpi" | Source, number | undefined> = { dpi: undefined, cm: undefined, ut4: undefined };
+const timers: Record<"dpi" | "fov" | Source, number | undefined> = {
+  dpi: undefined,
+  fov: undefined,
+  cm: undefined,
+  ut4: undefined,
+};
 
 function escape(value: string): string {
   return value
@@ -120,6 +132,7 @@ function readBoxes(): void {
   mouse.cm = box("ut99-cm360") ?? mouse.cm;
   mouse.ut4Sensitivity = box("ut99-ut4-sens") ?? mouse.ut4Sensitivity;
   mouse.ut4Fov = box("ut99-ut4-fov") ?? mouse.ut4Fov;
+  mouse.fov = box("ut99-fov") ?? mouse.fov;
 }
 
 // Drop `source`'s After line (and its preview on the way) while its fields
@@ -145,14 +158,17 @@ function typedNumber(text: string): number | null {
 }
 
 // The command and arguments a source's button sends, or why it can't be
-// sent. The preview uses the same, so it refuses in the same words.
+// sent. The preview uses the same, so it refuses in the same words. An empty
+// field of view box sends none: the game's own stays.
 function request(source: Source): { set: string; preview: string; args: Record<string, unknown> } | string {
+  const ut99Fov = mouse.fov.trim() === "" ? null : typedNumber(mouse.fov);
+  if (mouse.fov.trim() !== "" && ut99Fov === null) return "Type your field of view.";
   if (source === "cm") {
     const dpi = typedDpi();
     const cm360 = typedNumber(mouse.cm);
     if (dpi === null) return "Type your mouse DPI as a whole number.";
     if (cm360 === null) return "Type the centimetres for a full turn.";
-    return { set: "ut99_set_mouse", preview: "ut99_preview_mouse", args: { dpi, cm360 } };
+    return { set: "ut99_set_mouse", preview: "ut99_preview_mouse", args: { dpi, cm360, ut99Fov } };
   }
   const sensitivity = typedNumber(mouse.ut4Sensitivity);
   const fov = typedNumber(mouse.ut4Fov) ?? (mouse.ut4Fov.trim() === "" ? 100 : null);
@@ -161,12 +177,12 @@ function request(source: Source): { set: string; preview: string; args: Record<s
   return {
     set: "ut99_mouse_from_ut4",
     preview: "ut99_preview_mouse_from_ut4",
-    args: { sensitivity, fov, dpi: typedDpi() },
+    args: { sensitivity, fov, dpi: typedDpi(), ut99Fov },
   };
 }
 
 // Run `fn` once typing in `key` has paused.
-function afterTyping(key: "dpi" | Source, fn: () => void): void {
+function afterTyping(key: "dpi" | "fov" | Source, fn: () => void): void {
   clearTimeout(timers[key]);
   timers[key] = window.setTimeout(fn, TYPING_MS);
 }
@@ -204,6 +220,18 @@ export function initUt99Mouse(): void {
       staleAfter("ut4");
       drawMouseParts();
       afterTyping("ut4", () => void preview("ut4"));
+    }
+    if (t?.id === "ut99-fov") {
+      mouse.fov = t.value;
+      mouse.fovTyped = true;
+      staleAfter("cm");
+      staleAfter("ut4");
+      drawMouseParts();
+      // The field of view changes both After lines.
+      afterTyping("fov", () => {
+        void preview("cm");
+        void preview("ut4");
+      });
     }
   });
   view?.addEventListener("click", (ev) => {
@@ -299,6 +327,10 @@ export function resetUt99Mouse(): void {
     mouse.cm = "";
     setBox("ut99-cm360", "");
   }
+  if (!mouse.fovTyped) {
+    mouse.fov = "";
+    setBox("ut99-fov", "");
+  }
   drawMouseParts();
 }
 
@@ -323,14 +355,23 @@ async function readNow(): Promise<void> {
   drawMouseParts();
 }
 
-// Keep a status. Boxes the player has not typed in show the remembered DPI
-// and the game's current turn at the DPI; a new distance there redoes its
-// After line.
+// Keep a status. Boxes the player has not typed in show the remembered DPI,
+// the game's current turn at the DPI and its field of view; a new value
+// there redoes the After lines it changes.
 function keep(s: Ut99MouseStatus): void {
   mouse.status = s;
   if (!mouse.dpiTyped && mouse.dpi.trim() === "" && s.dpi !== null) {
     mouse.dpi = String(s.dpi);
     setBox("ut99-dpi", mouse.dpi);
+  }
+  const fov = s.now ? String(s.now.fov) : "";
+  if (!mouse.fovTyped && fov !== mouse.fov) {
+    mouse.fov = fov;
+    setBox("ut99-fov", fov);
+    staleAfter("cm");
+    staleAfter("ut4");
+    void preview("cm");
+    void preview("ut4");
   }
   if (mouse.cmTyped) return;
   const cm = s.now?.cm360;
@@ -475,7 +516,12 @@ export function mouseHtml(disabled: boolean): string {
           <div class="src ut99-sens-hint">Enter both as UT4's settings show them.</div>
           <div id="ut99-mouse-after-ut4" class="ut99-sens-after">${mouse.after.ut4}</div>
         </div>
-        <div class="src ut99-sens-note">Field of view and mouse speed change how far you turn: apply again after changing them.</div>
+        <div class="controls ut99-sens-fields">
+          <label>Field of view<input id="ut99-fov" type="number" min="80" max="130" step="1" value="${escape(
+            mouse.fov,
+          )}"${dis} /></label>
+        </div>
+        <div class="src ut99-sens-note">Apply sets this field of view and the sensitivity for it together. Mouse speed also changes how far you turn; it is read from the game.</div>
         <div class="ut99-sens-buttons">
           <button type="button" data-ut99-mouse="apply"${dis}>Apply sensitivity</button>
           <button type="button" class="ut99-secondary" data-ut99-mouse-ui="done">Done</button>
@@ -521,9 +567,10 @@ async function change(source: Source): Promise<void> {
   ++mouseRead;
   try {
     const c = await invoke<Ut99MouseChange>(req.set, req.args);
-    mouse.status = c.status;
+    keep(c.status);
     mouse.message = `<span class="ok">${escape(c.message)}</span>`;
     clearTimeout(timers.dpi);
+    clearTimeout(timers.fov);
     (["cm", "ut4"] as const).forEach((s) => {
       ++previewGen[s];
       clearTimeout(timers[s]);

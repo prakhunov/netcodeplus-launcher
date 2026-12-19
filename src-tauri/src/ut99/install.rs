@@ -43,10 +43,11 @@
 //! Updates, switches and going back never write it: they carry the player's
 //! settings over.
 //!
-//! The renderer and the 3D headphone audio box are read from the installed
-//! `UnrealTournament.ini` for every status, never remembered, and written
-//! into it on request ([`ut99_set_renderer`], [`ut99_set_hrtf`]), through the
-//! same writer.
+//! The renderer, the 3D headphone audio box and the frame rate limit are read
+//! from the installed `UnrealTournament.ini` for every status, never
+//! remembered, and written into it on request ([`ut99_set_renderer`],
+//! [`ut99_set_hrtf`], [`ut99_set_frame_rate_limit`]), through the same
+//! writer.
 //!
 //! Two actions put PG's settings back on request. [`ut99_reset_settings`]
 //! replaces one settings file in the installed game with the preset's, after
@@ -204,6 +205,9 @@ pub struct Ut99Installed {
     pub tag: String,
     /// Which architecture's archive it was built from.
     pub arch: Arch,
+    /// The build's own frame rate limiter is the weak one of releases
+    /// before 469f RC8 ([`super::weak_frame_limiter`]).
+    pub weak_frame_limiter: bool,
 }
 
 /// What the UT99 tab shows about the install. Built without any network.
@@ -245,6 +249,10 @@ pub struct Ut99Status {
     /// from its `UnrealTournament.ini`; `None` with no build installed or no
     /// such file to read.
     pub settings: Option<Ut99Settings>,
+    /// The note about the frame rate cap the tab shows at its top, for the
+    /// installed game ([`frame_cap_note`]); `None` with no build installed
+    /// or when no note is due.
+    pub frame_cap_note: Option<FrameCapNote>,
     /// The primary display, when a build is installed and it can be read
     /// (Windows only).
     pub display: Option<Display>,
@@ -276,6 +284,9 @@ pub struct Ut99Settings {
     pub renderers: &'static [Renderer],
     /// The 3D headphone audio box is ticked: `UseHRTF=Enable`, nothing else.
     pub headphone_audio: bool,
+    /// The game's own frame rate cap, from the client section the game
+    /// reads ([`GameSettings::frame_rate_limit`]); `None` for no cap.
+    pub frame_rate_limit: Option<u32>,
 }
 
 impl Ut99Settings {
@@ -289,7 +300,34 @@ impl Ut99Settings {
             renderer_offered: offered.is_some(),
             renderers: &tune::RENDERERS,
             headphone_audio: game.headphone_audio(),
+            frame_rate_limit: game.frame_rate_limit(),
         }
+    }
+}
+
+/// The note about the frame rate cap at the top of the tab.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameCapNote {
+    /// The build's own limiter is weak: cap the frame rate in the graphics
+    /// driver.
+    Driver,
+    /// The build's own limiter is good and the game's cap is off: set it in
+    /// the tab.
+    SetHere,
+}
+
+/// The frame rate note for an installed build `tag` whose own cap is
+/// `limit` (`None` = off): [`FrameCapNote::Driver`] for a build before
+/// 469f RC8 or a tag that can't be read, [`FrameCapNote::SetHere`] for a
+/// later one with the cap off, and none for a later one with a cap.
+pub(super) fn frame_cap_note(tag: &str, limit: Option<u32>) -> Option<FrameCapNote> {
+    if super::weak_frame_limiter(tag) {
+        Some(FrameCapNote::Driver)
+    } else if limit.is_none() {
+        Some(FrameCapNote::SetHere)
+    } else {
+        None
     }
 }
 
@@ -796,6 +834,7 @@ fn build_status(
         installed: state.installed_build.as_ref().map(|b| Ut99Installed {
             tag: b.tag.clone(),
             arch: b.arch,
+            weak_frame_limiter: super::weak_frame_limiter(&b.tag),
         }),
         testing_channel: state.testing_channel,
         prefer_32bit: state.prefer_32bit,
@@ -806,6 +845,7 @@ fn build_status(
         runtime_note: None,
         recovered,
         settings: None,
+        frame_cap_note: None,
         display: None,
         refused: None,
         adopted: false,
@@ -1023,14 +1063,25 @@ pub(super) fn current_status(
     status.refused = refused;
     if let Some(root) = root.filter(|_| state.installed_build.is_some()) {
         status.settings = installed_settings(&game_dir(root));
+        // Without a readable ini there is no limit box to point to: only the
+        // driver note can be due.
+        status.frame_cap_note =
+            state
+                .installed_build
+                .as_ref()
+                .and_then(|b| match &status.settings {
+                    Some(set) => frame_cap_note(&b.tag, set.frame_rate_limit),
+                    None => super::weak_frame_limiter(&b.tag).then_some(FrameCapNote::Driver),
+                });
         status.display = pc::display();
         status.last_import = super::import::last_import(&state, root);
     }
     Ok(status)
 }
 
-/// The renderer and 3D headphone audio state of the game tree at `game`, read
-/// from its `UnrealTournament.ini`; `None` when that can't be read.
+/// The renderer, 3D headphone audio and frame rate limit state of the game
+/// tree at `game`, read from its `UnrealTournament.ini`; `None` when that
+/// can't be read.
 fn installed_settings(game: &Path) -> Option<Ut99Settings> {
     GameSettings::load(&game.join("System"))
         .ok()
@@ -2066,6 +2117,40 @@ pub fn ut99_set_hrtf(app: AppHandle, enabled: bool) -> Result<Ut99Status, String
     edit_installed(&app, &[tune::hrtf_edit(enabled)])
 }
 
+/// The frame rate limit a typed `limit` writes: `None` or 0 is 0 (no
+/// limit); anything else must be a whole number in
+/// [`tune::FRAME_RATE_LIMITS`].
+fn frame_rate_limit_value(limit: Option<f64>) -> Result<u32, String> {
+    let refused = || {
+        format!(
+            "Type a frame rate limit from {} to {}, or leave it empty for no limit.",
+            tune::FRAME_RATE_LIMITS.start(),
+            tune::FRAME_RATE_LIMITS.end()
+        )
+    };
+    match limit {
+        None | Some(0.0) => Ok(0),
+        Some(l) if l.fract() == 0.0 && l >= 1.0 && l <= f64::from(u32::MAX) => {
+            // Whole and in u32 range: the cast is exact.
+            let l = l as u32;
+            tune::FRAME_RATE_LIMITS
+                .contains(&l)
+                .then_some(l)
+                .ok_or_else(refused)
+        }
+        Some(_) => Err(refused()),
+    }
+}
+
+/// Set the game's own frame rate cap to `limit` frames per second (`None`
+/// or 0: no cap): `FrameRateLimit` of `[WinDrv.WindowsClient]` and
+/// `[SDLDrv.SDLClient]` in the installed game's `UnrealTournament.ini`.
+#[tauri::command]
+pub fn ut99_set_frame_rate_limit(app: AppHandle, limit: Option<f64>) -> Result<Ut99Status, String> {
+    let limit = frame_rate_limit_value(limit)?;
+    edit_installed(&app, &tune::frame_rate_limit_edits(limit))
+}
+
 /// Start the installed game. The previous build is left alone: a game that
 /// starts is not proof the player is happy with it.
 ///
@@ -2637,7 +2722,8 @@ mod tests {
             s.installed,
             Some(Ut99Installed {
                 tag: "v469f-rc7".to_string(),
-                arch: Arch::WindowsAmd64
+                arch: Arch::WindowsAmd64,
+                weak_frame_limiter: true,
             })
         );
         assert!(s.testing_channel && s.can_revert && !s.prefer_32bit && !s.busy);
@@ -3608,5 +3694,107 @@ mod tests {
         assert_eq!(settings.renderer, None);
         assert!(!settings.renderer_offered);
         assert!(settings.headphone_audio);
+    }
+
+    /// The preset's frame rate lines: both client sections and a renderer
+    /// section that also has the key.
+    const CAPPED_INI: &str = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\nWindowedRenderDevice=D3D11Drv.D3D11RenderDevice\r\nRenderDevice=D3D11Drv.D3D11RenderDevice\r\nViewportManager=WinDrv.WindowsClient\r\n\r\n[WinDrv.WindowsClient]\r\nFrameRateLimit=0\r\n\r\n[SDLDrv.SDLClient]\r\nFrameRateLimit=0\r\n\r\n[D3D9Drv.D3D9RenderDevice]\r\nFrameRateLimit=0\r\n";
+
+    fn limit_edits(limit: Option<f64>) -> Vec<Edit<'static>> {
+        tune::frame_rate_limit_edits(frame_rate_limit_value(limit).unwrap()).to_vec()
+    }
+
+    #[test]
+    fn the_frame_rate_limit_writes_both_client_sections_and_nothing_else() {
+        let (_dir, state_file, ini) = installed_with(CAPPED_INI);
+        write_installed(&state_file, &limit_edits(Some(240.0)), || false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&ini).unwrap(),
+            CAPPED_INI.replacen("FrameRateLimit=0", "FrameRateLimit=240", 2)
+        );
+        let game = ini.parent().unwrap().parent().unwrap();
+        assert_eq!(
+            installed_settings(game).unwrap().frame_rate_limit,
+            Some(240)
+        );
+
+        // Empty and 0 both turn it off: 0 in both sections.
+        for off in [None, Some(0.0)] {
+            write_installed(&state_file, &limit_edits(Some(144.0)), || false).unwrap();
+            write_installed(&state_file, &limit_edits(off), || false).unwrap();
+            assert_eq!(fs::read_to_string(&ini).unwrap(), CAPPED_INI);
+            assert_eq!(installed_settings(game).unwrap().frame_rate_limit, None);
+        }
+    }
+
+    #[test]
+    fn a_frame_rate_limit_out_of_range_is_refused() {
+        for bad in [29.0, 1001.0, 60.5, -1.0, f64::NAN, f64::INFINITY, 1e12] {
+            let err = frame_rate_limit_value(Some(bad)).unwrap_err();
+            assert_eq!(
+                err, "Type a frame rate limit from 30 to 1000, or leave it empty for no limit.",
+                "{bad}"
+            );
+        }
+        assert_eq!(frame_rate_limit_value(Some(30.0)), Ok(30));
+        assert_eq!(frame_rate_limit_value(Some(1000.0)), Ok(1000));
+        assert_eq!(frame_rate_limit_value(Some(0.0)), Ok(0));
+        assert_eq!(frame_rate_limit_value(None), Ok(0));
+    }
+
+    #[test]
+    fn a_frame_rate_limit_change_is_refused_while_the_game_runs() {
+        let (_dir, state_file, ini) = installed_with(CAPPED_INI);
+        let err = write_installed(&state_file, &limit_edits(Some(240.0)), || true).unwrap_err();
+        assert!(err.contains("Close Unreal Tournament"), "{err}");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), CAPPED_INI);
+    }
+
+    /// Which frame rate note the top of the tab shows for an installed
+    /// build and the game's own cap.
+    #[test]
+    fn the_frame_rate_note_follows_the_build_and_the_cap() {
+        use FrameCapNote::{Driver, SetHere};
+        for (tag, limit, note) in [
+            ("v469f-rc7", None, Some(Driver)),
+            ("v469f-rc7", Some(240), Some(Driver)),
+            ("v469e", None, Some(Driver)),
+            ("v469f-rc8", None, Some(SetHere)),
+            ("v469f-rc8", Some(240), None),
+            ("v469f", None, Some(SetHere)),
+            ("v469f", Some(240), None),
+            ("nightly", None, Some(Driver)),
+            ("nightly", Some(240), Some(Driver)),
+        ] {
+            assert_eq!(frame_cap_note(tag, limit), note, "{tag} {limit:?}");
+        }
+        let json = serde_json::to_value(SetHere).unwrap();
+        assert_eq!(json, "set_here");
+    }
+
+    #[test]
+    fn status_carries_the_frame_rate_note_of_the_installed_build() {
+        let (_dir, state_file, ini) = installed_with(CAPPED_INI);
+        let root = state::read(&state_file).unwrap().install_path.unwrap();
+        recover_and_sync(&state_file, &root).unwrap();
+        // The test record is RC7: the driver note, whatever the cap.
+        let s = current_status(&state_file, None).unwrap();
+        assert_eq!(s.frame_cap_note, Some(FrameCapNote::Driver));
+        assert!(s.installed.unwrap().weak_frame_limiter);
+        // RC8 with the cap off, then on.
+        let mut rc8 = BuildRecord::load(&game_dir(&root)).unwrap();
+        rc8.tag = "v469f-rc8".to_string();
+        rc8.save(&game_dir(&root)).unwrap();
+        recover_and_sync(&state_file, &root).unwrap();
+        let s = current_status(&state_file, None).unwrap();
+        assert!(!s.installed.unwrap().weak_frame_limiter);
+        assert_eq!(s.frame_cap_note, Some(FrameCapNote::SetHere));
+        write_installed(&state_file, &limit_edits(Some(240.0)), || false).unwrap();
+        assert!(fs::read_to_string(&ini)
+            .unwrap()
+            .contains("FrameRateLimit=240"));
+        let s = current_status(&state_file, None).unwrap();
+        assert_eq!(s.settings.unwrap().frame_rate_limit, Some(240));
+        assert_eq!(s.frame_cap_note, None);
     }
 }

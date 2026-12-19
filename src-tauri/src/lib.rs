@@ -223,6 +223,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::install::ut99_set_hrtf,
             #[cfg(feature = "ut99")]
+            ut99::install::ut99_set_frame_rate_limit,
+            #[cfg(feature = "ut99")]
             ut99::mouse::ut99_mouse,
             #[cfg(feature = "ut99")]
             ut99::mouse::ut99_set_mouse,

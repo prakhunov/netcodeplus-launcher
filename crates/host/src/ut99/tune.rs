@@ -6,7 +6,8 @@
 //!   ([`pc_edits`], from [`PcSettings::detect`]): the desktop resolution and
 //!   the refresh rate;
 //! - the renderer picked in the tab ([`renderer_edits`]);
-//! - the "3D headphone audio" box ([`hrtf_edit`]).
+//! - the "3D headphone audio" box ([`hrtf_edit`]);
+//! - the frame rate limit ([`frame_rate_limit_edits`]).
 //!
 //! The ini files are the source of truth: players edit them by hand, so what
 //! the tab shows is read back from them ([`GameSettings`]), never remembered.
@@ -47,6 +48,14 @@ const SDL_CLIENT: &str = "SDLDrv.SDLClient";
 /// A refresh rate under this is not written: `RefreshRate=0` stays, which
 /// makes the renderer take the desktop's current rate.
 pub const MIN_REFRESH_HZ: u32 = 120;
+
+/// The frame rate limits the tab takes, in frames per second; 0 (no limit)
+/// is taken too.
+pub const FRAME_RATE_LIMITS: std::ops::RangeInclusive<u32> = 30..=1000;
+
+/// The key of the game's own frame rate cap, in both client sections. A
+/// renderer section can have one too, which the game does not read.
+const FRAME_RATE_LIMIT: &str = "FrameRateLimit";
 
 /// A renderer the tab offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -287,8 +296,27 @@ pub fn hrtf_edit(on: bool) -> Edit<'static> {
     }
 }
 
-/// The renderer and HRTF state as the installed `UnrealTournament.ini` has
-/// them.
+/// The edits for the frame rate limit: `FrameRateLimit` of
+/// `[WinDrv.WindowsClient]`, and of `[SDLDrv.SDLClient]` when the file has
+/// it, so the two keep the same value. `limit` 0 is no limit. Never a
+/// renderer section's `FrameRateLimit`.
+#[must_use]
+pub fn frame_rate_limit_edits(limit: u32) -> [Edit<'static>; 2] {
+    [
+        (WINDOWS_CLIENT, When::Always),
+        (SDL_CLIENT, When::SectionPresent),
+    ]
+    .map(|(section, when)| Edit {
+        file: SettingsFile::UnrealTournament,
+        section,
+        when,
+        key: FRAME_RATE_LIMIT,
+        value: limit.to_string(),
+    })
+}
+
+/// The renderer, HRTF and frame rate limit state as the installed
+/// `UnrealTournament.ini` has them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameSettings {
     /// `GameRenderDevice`, `WindowedRenderDevice` and `RenderDevice` of
@@ -297,6 +325,12 @@ pub struct GameSettings {
     /// `UseHRTF` of `[ALAudio.ALAudioSubsystem]`, trimmed; `None` when
     /// absent.
     pub hrtf: Option<String>,
+    /// `ViewportManager` of `[Engine.Engine]`, trimmed: the client section
+    /// the game reads its window settings from.
+    pub viewport_manager: Option<String>,
+    /// `FrameRateLimit` of `[WinDrv.WindowsClient]` and of
+    /// `[SDLDrv.SDLClient]`, in that order, trimmed.
+    pub frame_rate_limits: [Option<String>; 2],
 }
 
 impl GameSettings {
@@ -307,6 +341,8 @@ impl GameSettings {
         Self {
             render_devices: RENDERER_KEYS.map(|key| value(ENGINE, key)),
             hrtf: value(AUDIO, "UseHRTF"),
+            viewport_manager: value(ENGINE, "ViewportManager"),
+            frame_rate_limits: [WINDOWS_CLIENT, SDL_CLIENT].map(|s| value(s, FRAME_RATE_LIMIT)),
         }
     }
 
@@ -348,6 +384,23 @@ impl GameSettings {
         self.hrtf
             .as_deref()
             .is_some_and(|v| v.eq_ignore_ascii_case("Enable"))
+    }
+
+    /// The game's own frame rate cap, from the client section the game
+    /// reads (`[SDLDrv.SDLClient]` when `ViewportManager` names it, else
+    /// `[WinDrv.WindowsClient]`), rounded to whole frames; `None` for no cap
+    /// (0, absent, or not a positive number).
+    #[must_use]
+    pub fn frame_rate_limit(&self) -> Option<u32> {
+        let sdl = self
+            .viewport_manager
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case(SDL_CLIENT));
+        let [windows, sdl_value] = &self.frame_rate_limits;
+        let value = if sdl { sdl_value } else { windows };
+        let limit = value.as_deref()?.parse::<f64>().ok()?.round();
+        // `as` saturates: a cap above u32 is one no one reaches anyway.
+        (limit.is_finite() && limit >= 1.0).then_some(limit as u32)
     }
 }
 
@@ -736,5 +789,93 @@ WindowedRenderDevice=VulkanDrv.VulkanRenderDevice\r\nRenderDevice=VULKANDRV.VULK
         assert!(!s.headphone_audio());
         assert_eq!(read(""), GameSettings::default());
         assert_eq!(read("").renderer(), None);
+    }
+
+    /// The preset's frame rate limit lines: both client sections and a
+    /// renderer section, all 0.
+    const CAPPED: &str = "[Engine.Engine]\r\nViewportManager=WinDrv.WindowsClient\r\n\r\n\
+[WinDrv.WindowsClient]\r\nFullscreenViewportX=1920\r\nFrameRateLimit=0\r\nUseRawHIDInput=True\r\n\r\n\
+[SDLDrv.SDLClient]\r\nFrameRateLimit=0\r\n\r\n\
+[D3D9Drv.D3D9RenderDevice]\r\nFrameRateLimit=0\r\n";
+
+    #[test]
+    fn the_frame_rate_limit_is_written_to_both_client_sections_only() {
+        let dir = system_with(CAPPED);
+        apply(dir.path(), &frame_rate_limit_edits(240)).unwrap();
+        let expected = CAPPED
+            .replacen("FrameRateLimit=0", "FrameRateLimit=240", 2)
+            .to_string();
+        assert_eq!(game_ini(&dir), expected);
+        // The renderer's own key stays.
+        assert!(expected.ends_with("[D3D9Drv.D3D9RenderDevice]\r\nFrameRateLimit=0\r\n"));
+        assert_eq!(
+            GameSettings::load(dir.path()).unwrap().frame_rate_limit(),
+            Some(240)
+        );
+
+        // 0 turns it off again: the file is as it was.
+        apply(dir.path(), &frame_rate_limit_edits(0)).unwrap();
+        assert_eq!(game_ini(&dir), CAPPED);
+        assert_eq!(
+            GameSettings::load(dir.path()).unwrap().frame_rate_limit(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_file_without_the_sdl_section_gets_only_the_windows_line() {
+        let windows_only = CAPPED.replace("[SDLDrv.SDLClient]\r\nFrameRateLimit=0\r\n\r\n", "");
+        let dir = system_with(&windows_only);
+        apply(dir.path(), &frame_rate_limit_edits(144)).unwrap();
+        assert_eq!(
+            game_ini(&dir),
+            windows_only.replacen("FrameRateLimit=0", "FrameRateLimit=144", 1)
+        );
+        // Without the Windows section nothing is written.
+        let neither = CAPPED.replace("[WinDrv.WindowsClient]", "[Other.Section]");
+        let dir = system_with(&neither);
+        assert!(apply(dir.path(), &frame_rate_limit_edits(144)).is_err());
+        assert_eq!(game_ini(&dir), neither);
+    }
+
+    #[test]
+    fn the_frame_rate_limit_is_read_from_the_section_the_game_uses() {
+        let read =
+            |text: &str| GameSettings::read(&IniDoc::parse(text.as_bytes())).frame_rate_limit();
+        assert_eq!(read(CAPPED), None);
+        assert_eq!(read(""), None);
+        // The first-start file writes a float.
+        assert_eq!(
+            read(&CAPPED.replacen("FrameRateLimit=0", "FrameRateLimit=143.600000", 1)),
+            Some(144)
+        );
+        assert_eq!(
+            read(&CAPPED.replacen("FrameRateLimit=0", "FrameRateLimit=fast", 1)),
+            None
+        );
+        assert_eq!(
+            read(&CAPPED.replacen("FrameRateLimit=0", "FrameRateLimit=-60", 1)),
+            None
+        );
+        // The two disagree: the Windows one counts, unless the game uses SDL.
+        let sdl_set = CAPPED
+            .replacen("FrameRateLimit=0", "FrameRateLimit=200", 2)
+            .replacen("FrameRateLimit=200", "FrameRateLimit=0", 1);
+        assert_eq!(read(&sdl_set), None);
+        assert_eq!(
+            read(&sdl_set.replace(
+                "ViewportManager=WinDrv.WindowsClient",
+                "ViewportManager=SDLDrv.SDLClient"
+            )),
+            Some(200)
+        );
+        // A renderer section's key is never read.
+        assert_eq!(
+            read(&CAPPED.replace(
+                "[D3D9Drv.D3D9RenderDevice]\r\nFrameRateLimit=0",
+                "[D3D9Drv.D3D9RenderDevice]\r\nFrameRateLimit=90"
+            )),
+            None
+        );
     }
 }

@@ -15,6 +15,7 @@
 .ut99-row,
 .ut99-advanced-row,
 .ut99-audio,
+.ut99-fps-limit,
 #ut99-steps {
   display: flex;
   align-items: center;
@@ -130,7 +131,7 @@
 #ut99-aimtrainer button { min-width: 155px; min-height: 48px; }
 #ut99-aimtrainer .src { margin-top: 4px; font-size: 12px; }
 #ut99-msg, .ut99-blocker { margin-top: 12px; }
-.ut99-health, .ut99-audio, .ut99-advanced, #ut99-options h3 {
+.ut99-health, .ut99-audio, .ut99-fps-limit, .ut99-advanced, #ut99-options h3 {
   border-top: 1px solid var(--line);
   margin-top: 16px;
   padding-top: 16px;
@@ -147,6 +148,17 @@
 .ut99-settings select { min-height: 36px; max-width: none; }
 .ut99-settings .src, .ut99-settings .warn { margin-top: 6px; }
 .ut99-audio { cursor: pointer; }
+.ut99-fps-limit input {
+  width: 7em;
+  margin-left: auto;
+  font: inherit;
+  padding: 0.4rem 0.5rem;
+  background: rgba(15, 17, 21, 0.8);
+  color: #e6e6e6;
+  border: 1px solid #2a2d33;
+  border-radius: 4px;
+}
+:root[data-theme="light"] .ut99-fps-limit input { background: #ffffff; color: #1a1f2b; border-color: #cdd4df; }
 #ut99-panel input[type="checkbox"] { accent-color: var(--accent); width: 17px; height: 17px; margin: 0; }
 .ut99-advanced { margin-top: 22px; }
 .ut99-advanced [data-ut99="advanced"] { background: none; color: var(--txt); font-weight: 600; padding: 4px 0; }

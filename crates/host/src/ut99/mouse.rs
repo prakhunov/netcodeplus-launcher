@@ -1,6 +1,6 @@
 //! The mouse values of an installed game's `User.ini` that decide how far
 //! the view turns per mouse movement, and the one edit that sets the
-//! sensitivity. The conversions are [`crate::sens`]'s.
+//! sensitivity and the field of view. The conversions are [`crate::sens`]'s.
 //!
 //! Read from `User.ini` on every call, never remembered: players change
 //! their field of view and bindings all the time.
@@ -40,6 +40,11 @@ const INPUT: &str = "Engine.Input";
 
 /// The key the sensitivity is written to.
 const SENSITIVITY: &str = "MouseSensitivity";
+
+/// The keys of [`PLAYER_PAWN`] that hold the field of view. The game's own
+/// `fov` command (`PlayerPawn.SetDesiredFOV`) sets all three to one value
+/// when `FOVFix` is 0, which [`Ut99Mouse::read`] requires.
+const FOV_KEYS: [&str; 3] = ["DesiredFOV", "DefaultFOV", "DesiredNarrowFOV"];
 
 /// Why `User.ini`'s mouse values give no turn distance. The messages are for
 /// the player.
@@ -317,6 +322,27 @@ pub fn sensitivity_edit(sensitivity: f64) -> Edit<'static> {
         key: SENSITIVITY,
         value: sens::ut99_sensitivity_text(sensitivity),
     }
+}
+
+/// A field of view as the game writes it: six decimals.
+#[must_use]
+pub fn fov_text(fov: f64) -> String {
+    format!("{fov:.6}")
+}
+
+/// The edits that write `fov` into `DesiredFOV`, `DefaultFOV` and
+/// `DesiredNarrowFOV` of `[Engine.PlayerPawn]` of `User.ini`, with the
+/// game's six decimals, as the game's own `fov` command sets them. A missing
+/// key of the three is added to the section; nothing else changes.
+#[must_use]
+pub fn fov_edits(fov: f64) -> [Edit<'static>; 3] {
+    FOV_KEYS.map(|key| Edit {
+        file: SettingsFile::User,
+        section: PLAYER_PAWN,
+        when: When::Always,
+        key,
+        value: fov_text(fov),
+    })
 }
 
 #[cfg(test)]
