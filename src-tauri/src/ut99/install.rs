@@ -306,6 +306,8 @@ pub struct Ut99Status {
     pub testing_channel: bool,
     /// The 32-bit box.
     pub prefer_32bit: bool,
+    /// The high priority box: Play asks Windows for high priority.
+    pub high_priority: bool,
     /// An install, update or Reinstall is running. Not set by the shorter
     /// work that also holds the install slot (placing maps, Play, a settings
     /// change).
@@ -955,6 +957,7 @@ fn build_status(
         }),
         testing_channel: state.testing_channel,
         prefer_32bit: state.prefer_32bit,
+        high_priority: state.high_priority,
         busy,
         can_revert,
         kept_files,
@@ -3299,9 +3302,13 @@ pub(super) fn start_game(
     ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
 ) -> Result<(), String> {
     let path = state::path(app)?;
-    start_from(&path, args, system_runtime(), ready, |exe, work, args| {
-        spawn_game(exe, work, args).map(drop)
-    })
+    start_from(
+        &path,
+        args,
+        system_runtime(),
+        ready,
+        |exe, work, args, high_priority| spawn_game(exe, work, args, high_priority).map(drop),
+    )
 }
 
 /// [`start_game`] with the tab's state file at `state_file`, `system` from
@@ -3311,7 +3318,7 @@ fn start_from(
     args: &[&str],
     system: Option<RuntimeState>,
     ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
-    spawn: impl FnOnce(&Path, &Path, &[&str]) -> Result<(), String>,
+    spawn: impl FnOnce(&Path, &Path, &[&str], bool) -> Result<(), String>,
 ) -> Result<(), String> {
     start_from_with(state_file, args, system, &game_running_in, ready, spawn)
 }
@@ -3323,13 +3330,17 @@ fn start_from_with(
     system: Option<RuntimeState>,
     probe: &dyn GameProbe,
     ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
-    spawn: impl FnOnce(&Path, &Path, &[&str]) -> Result<(), String>,
+    spawn: impl FnOnce(&Path, &Path, &[&str], bool) -> Result<(), String>,
 ) -> Result<(), String> {
     // Held until the game has been started, so a settings reset can't
     // replace a file between this check and the start.
     let slot = InstallSlot::claim()
         .map_err(|_| "wait for the UT99 install or update to finish first".to_string())?;
-    let root = state::read(state_file)?
+    // One snapshot, taken with the slot held: the priority box can't change
+    // until the game has been started.
+    let snapshot = state::read(state_file)?;
+    let high_priority = snapshot.high_priority;
+    let root = snapshot
         .install_path
         .ok_or("install UT99 first — there's nothing to launch")?;
     recover_before_play(state_file, &root, || probe.running_in(&root))?;
@@ -3375,7 +3386,12 @@ fn start_from_with(
         Err(Refused::NotOurs(e)) => return Err(not_ours(&root, &e)),
     }
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
-    spawn(&exe, &work, args)
+    // Requested only: Windows (or Wine) may accept the flag and change nothing.
+    tracing::info!(
+        requested_priority = if high_priority { "high" } else { "normal" },
+        "Play requests the game's priority"
+    );
+    spawn(&exe, &work, args, high_priority)
 }
 
 /// PG's preset records demos into `..\Demos\` (IG+'s `DemoPath`), and the
@@ -3431,22 +3447,84 @@ pub(super) fn game_command(exe: &Path, work: &Path, args: &[&str]) -> std::proce
     command
 }
 
-/// Start the game detached from the launcher, without a console.
+/// `DETACHED_PROCESS` from the Win32 process creation flags.
+#[cfg(any(windows, test))]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+/// `HIGH_PRIORITY_CLASS` from the Win32 process creation flags. Never the
+/// real-time class, which can starve the system.
+#[cfg(any(windows, test))]
+const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
+
+/// The creation flags the game starts with: always detached, plus the high
+/// priority class when asked. One value, because a second `creation_flags`
+/// call replaces the first.
+#[cfg(any(windows, test))]
+const fn game_creation_flags(high_priority: bool) -> u32 {
+    if high_priority {
+        DETACHED_PROCESS | HIGH_PRIORITY_CLASS
+    } else {
+        DETACHED_PROCESS
+    }
+}
+
+/// Start the game detached from the launcher, without a console, at high
+/// priority when `high_priority`.
 #[cfg(windows)]
-fn spawn_game(exe: &Path, work: &Path, args: &[&str]) -> Result<std::process::Child, String> {
+fn spawn_game(
+    exe: &Path,
+    work: &Path,
+    args: &[&str],
+    high_priority: bool,
+) -> Result<std::process::Child, String> {
     use std::os::windows::process::CommandExt;
-    /// `DETACHED_PROCESS` from the Win32 process creation flags.
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
     game_command(exe, work, args)
-        .creation_flags(DETACHED_PROCESS)
+        .creation_flags(game_creation_flags(high_priority))
         .spawn()
         .map_err(|e| format!("couldn't start UT99: {e}"))
 }
 
 /// UT99 is only started on Windows for now.
 #[cfg(not(windows))]
-fn spawn_game(_exe: &Path, _work: &Path, _args: &[&str]) -> Result<std::process::Child, String> {
+fn spawn_game(
+    _exe: &Path,
+    _work: &Path,
+    _args: &[&str],
+    _high_priority: bool,
+) -> Result<std::process::Child, String> {
     Err("launching UT99 is only supported on Windows for now".into())
+}
+
+/// What the high priority box says when changed while the game runs.
+const PRIORITY_WHILE_RUNNING: &str =
+    "Close Unreal Tournament first. The change takes effect the next time you press Play.";
+
+/// Save the high priority box. Refused while the game runs, like the other
+/// controls; takes effect at the next start.
+#[tauri::command]
+pub fn ut99_set_high_priority(app: AppHandle, on: bool) -> Result<Ut99Status, String> {
+    let path = state::path(&app)?;
+    set_high_priority_with(&path, on, game_running_in)?;
+    current_status(&path, None)
+}
+
+/// [`ut99_set_high_priority`] with the state file at `state_file` and
+/// `running` asked whether the game runs from the install root.
+fn set_high_priority_with(
+    state_file: &Path,
+    on: bool,
+    running: impl Fn(&Path) -> bool,
+) -> Result<(), String> {
+    // The slot keeps the change out of a start in progress.
+    let _slot = InstallSlot::claim()?;
+    state::try_update(state_file, |s| {
+        if s.install_path.as_deref().is_some_and(&running) {
+            return Err(PRIORITY_WHILE_RUNNING.to_string());
+        }
+        s.high_priority = on;
+        Ok(())
+    })?;
+    tracing::info!(high_priority = on, "UT99 priority box saved");
+    Ok(())
 }
 
 /// Open the UT99 install folder in the OS file manager.
@@ -3475,6 +3553,97 @@ mod tests {
 
     fn digest(byte: u8) -> Sha256Digest {
         Sha256Digest::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn the_game_starts_detached_with_or_without_high_priority() {
+        assert_eq!(game_creation_flags(true), 0x0000_0088);
+        assert_eq!(game_creation_flags(false), 0x0000_0008);
+        for on in [true, false] {
+            assert_ne!(game_creation_flags(on) & DETACHED_PROCESS, 0);
+            // Never the real-time class (0x100).
+            assert_eq!(game_creation_flags(on) & 0x0000_0100, 0);
+        }
+    }
+
+    /// [`set_high_priority_with`], waiting while another test holds the
+    /// install slot.
+    fn set_priority(state_file: &Path, on: bool, running: bool) -> Result<(), String> {
+        loop {
+            match set_high_priority_with(state_file, on, |_| running) {
+                Err(e) if e == SLOT_TAKEN => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                other => return other,
+            }
+        }
+    }
+
+    #[test]
+    fn the_priority_box_is_saved_only_while_the_game_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(dir.path().join("UT99"))
+        })
+        .unwrap();
+        assert_eq!(
+            set_priority(&state_file, false, true),
+            Err(PRIORITY_WHILE_RUNNING.to_string())
+        );
+        assert!(state::read(&state_file).unwrap().high_priority);
+        set_priority(&state_file, false, false).unwrap();
+        assert!(!state::read(&state_file).unwrap().high_priority);
+        set_priority(&state_file, true, false).unwrap();
+        assert!(state::read(&state_file).unwrap().high_priority);
+    }
+
+    #[test]
+    fn the_priority_box_waits_for_a_start_in_progress() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        let held = loop {
+            if let Ok(slot) = InstallSlot::claim() {
+                break slot;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        // A start holds the slot: the change is refused, not saved.
+        assert_eq!(
+            set_high_priority_with(&state_file, false, |_| false),
+            Err(SLOT_TAKEN.to_string())
+        );
+        drop(held);
+        assert!(state::read(&state_file).unwrap().high_priority);
+    }
+
+    #[test]
+    fn a_start_after_the_box_is_changed_uses_the_new_value() {
+        let (_dir, state_file, ini) = installed_with(GAME_INI);
+        fs::write(ini.parent().unwrap().join("UnrealTournament.exe"), b"MZ").unwrap();
+        let closed = |_: &Path| false;
+        for on in [false, true] {
+            set_priority(&state_file, on, false).unwrap();
+            let asked = std::cell::Cell::new(None);
+            while let Err(e) = start_from_with(
+                &state_file,
+                &[],
+                None,
+                &closed,
+                |_, _| Ok(()),
+                |_, _, _, high| {
+                    asked.set(Some(high));
+                    Ok(())
+                },
+            ) {
+                assert!(e.starts_with("wait for the UT99 install"), "{e}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(asked.get(), Some(on));
+        }
     }
 
     fn record(files: &[&str]) -> BuildRecord {
@@ -5795,7 +5964,7 @@ mod tests {
                 &[],
                 system,
                 |_, _| Ok(()),
-                |_, _, _| {
+                |_, _, _, _| {
                     started.set(true);
                     Ok(())
                 },
@@ -6061,7 +6230,7 @@ mod tests {
                     guarded.set(Some(inside.is_some()));
                     Ok(())
                 },
-                |_, _, _| {
+                |_, _, _, _| {
                     started.set(true);
                     Ok(())
                 },
@@ -6097,7 +6266,7 @@ mod tests {
             None,
             &closed,
             |_, _| Ok(()),
-            |_, _, _| Ok(()),
+            |_, _, _, _| Ok(()),
         ) {
             assert!(e.starts_with("wait for the UT99 install"), "{e}");
             std::thread::sleep(std::time::Duration::from_millis(10));
