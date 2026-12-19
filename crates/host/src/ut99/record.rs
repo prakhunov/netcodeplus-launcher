@@ -8,6 +8,7 @@
 //! carried over, and everything on it is dropped with the old build.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -38,6 +39,23 @@ pub fn is_launcher_marker(relative: &str) -> bool {
     LAUNCHER_MARKERS
         .iter()
         .any(|marker| relative.eq_ignore_ascii_case(marker))
+}
+
+/// Recorded files the game or the player rewrites: `UnrealEd.ini`, which the
+/// game rewrites on exit and a map maker edits, and `mplaynow.ini`, the
+/// settings of an online service long gone. Once its bytes differ from the
+/// record's, such a file is the player's: Verify does not compare it, and a
+/// switch carries it like the player's other settings ([`BuildRecord::owns_as_built`]).
+/// Compared without regard to ASCII case.
+pub const REWRITTEN_FILES: [&str; 2] = ["System/UnrealEd.ini", "System/mplaynow.ini"];
+
+/// Whether `relative` (a `/`-separated path from a tree's root) is one of
+/// [`REWRITTEN_FILES`].
+#[must_use]
+pub fn is_rewritten(relative: &str) -> bool {
+    REWRITTEN_FILES
+        .iter()
+        .any(|file| relative.eq_ignore_ascii_case(file))
 }
 
 /// What the launcher knows about a tree it built.
@@ -125,6 +143,42 @@ impl BuildRecord {
     #[must_use]
     pub fn owns(&self, relative: &str) -> bool {
         self.files.iter().any(|f| f.eq_ignore_ascii_case(relative))
+    }
+
+    /// Whether the file at `relative` in the tree at `tree` (whose record
+    /// this is) is still its build's: [`Self::owns`] it, and, for one of
+    /// [`REWRITTEN_FILES`], its bytes are still the recorded ones. A rewritten
+    /// file without a recorded hash (an older record) counts as the build's.
+    ///
+    /// # Errors
+    ///
+    /// A rewritten file that can't be read.
+    pub fn owns_as_built(&self, tree: &Path, relative: &str) -> io::Result<bool> {
+        if !self.owns(relative) {
+            return Ok(false);
+        }
+        if !is_rewritten(relative) {
+            return Ok(true);
+        }
+        let Some(recorded) = self
+            .hashes
+            .iter()
+            .find(|(p, _)| p.eq_ignore_ascii_case(relative))
+            .map(|(_, h)| *h)
+        else {
+            return Ok(true);
+        };
+        let path = tree.join(relative);
+        let len = fs::symlink_metadata(&path)
+            .map_err(|e| annotate(e, "read", &path))?
+            .len();
+        if len != recorded.size_bytes {
+            return Ok(false);
+        }
+        let mut buffer = vec![0u8; 64 * 1024];
+        let hash = super::tree::hash_file(&path, &mut buffer, &mut |_| {})
+            .map_err(|e| annotate(e, "read", &path))?;
+        Ok(hash == recorded)
     }
 
     /// Read the record of the tree at `tree`.

@@ -73,7 +73,7 @@ static FOUND: Mutex<Option<Found>> = Mutex::new(None);
 /// What Verify found about the game's own files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Ut99GameFiles {
-    /// Files read.
+    /// Files compared (the recorded files the game rewrites are not).
     pub checked: usize,
     /// They were also compared with PG's published file list.
     pub against_list: bool,
