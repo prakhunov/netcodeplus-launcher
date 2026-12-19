@@ -247,6 +247,14 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::help::ut99_help,
             #[cfg(feature = "ut99")]
+            ut99::import::ut99_import_scan,
+            #[cfg(feature = "ut99")]
+            ut99::import::ut99_import_apply,
+            #[cfg(feature = "ut99")]
+            ut99::import::ut99_import_undo,
+            #[cfg(feature = "ut99")]
+            ut99::import::ut99_import_open_source,
+            #[cfg(feature = "ut99")]
             ut99::check::ut99_settings_check,
             #[cfg(feature = "ut99")]
             ut99::check::ut99_settings_use_pg,

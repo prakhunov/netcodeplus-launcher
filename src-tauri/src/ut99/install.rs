@@ -259,6 +259,9 @@ pub struct Ut99Status {
     /// This call took over a folder an earlier install of the launcher made,
     /// instead of installing into it.
     pub adopted: bool,
+    /// The latest settings import into this install, for the "Settings
+    /// from another UT99" card; `None` before one.
+    pub last_import: Option<super::import::Ut99LastImport>,
 }
 
 /// The settings the tab shows outside the advanced options, as the installed
@@ -810,6 +813,7 @@ fn build_status(
         display: None,
         refused: None,
         adopted: false,
+        last_import: None,
     }
 }
 
@@ -930,7 +934,10 @@ fn went_back_to(s: &mut Ut99State, record: &BuildRecord) {
 /// in the install folder is read for the status (its kept files, previous
 /// build, runtime files, settings) unless the game in it is one the
 /// launcher built.
-fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99Status, String> {
+pub(super) fn current_status(
+    state_file: &Path,
+    recovered: Option<String>,
+) -> Result<Ut99Status, String> {
     let mut state = state::read(state_file)?;
     let default = default_root(&default_base());
     let mut refused = None;
@@ -971,6 +978,7 @@ fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99St
     if let Some(root) = root.filter(|_| state.installed_build.is_some()) {
         status.settings = installed_settings(&game_dir(root));
         status.display = pc::display();
+        status.last_import = super::import::last_import(&state, root);
     }
     Ok(status)
 }

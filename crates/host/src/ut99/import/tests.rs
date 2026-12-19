@@ -1287,7 +1287,7 @@ fn undo_restores_the_exact_bytes_of_all_three_files_and_keeps_dated_copies() {
 }
 
 #[test]
-fn a_file_still_as_imported_gets_no_copy_and_backups_never_overwrite() {
+fn backups_never_overwrite_and_a_file_back_as_it_was_gets_no_copy() {
     let fx = fixture();
     fx.write_old("User.ini", old_user_469e());
     fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
