@@ -338,7 +338,7 @@ mod tests {
 
     // Parity with the ut-sens script: its own target written back.
     #[test]
-    fn reads_the_turn_banko_s_script_wrote() {
+    fn reads_the_turn_the_helper_script_wrote() {
         let m = read(USER_INI).unwrap();
         assert_eq!(m.sensitivity, Some(1.360_128));
         assert_eq!((m.fov, m.turn_speed, m.look_speed), (101.0, 1.0, Some(1.0)));

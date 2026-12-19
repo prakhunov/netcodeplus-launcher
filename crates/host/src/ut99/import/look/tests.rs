@@ -1479,22 +1479,16 @@ fn only_the_active_renderer_counts() {
 
 // ---- real installs ---------------------------------------------------------
 
-/// Three old installs on a developer's PC and the launcher's test
-/// install: which build each renderer file is, and what the look reads.
-/// Counts and build names only, never values.
+/// Real UT99 folders named by `IMPORT_REAL_OLD` (separated by `;`): which
+/// build each renderer file is, and what the look reads. Counts and build
+/// names only, never values.
 #[cfg(unix)]
 #[test]
-#[ignore = "reads real installs on the owner's PC"]
+#[ignore = "reads real folders named by environment variables"]
 fn real_installs_in_counts() {
-    let home = std::env::var("HOME").unwrap();
-    let launcher = format!("{home}/.cache/ncp-wine-test/pfx/drive_c/UnrealTournament99/game");
+    let roots = std::env::var("IMPORT_REAL_OLD").expect("IMPORT_REAL_OLD");
     let dir = tempfile::tempdir().unwrap();
-    for root in [
-        "/games/pc/win/ut99-469f",
-        "/games/pc/win/ut99",
-        "/games/pc/linux/ut99-469f",
-        launcher.as_str(),
-    ] {
+    for root in roots.split(';').filter(|r| !r.is_empty()) {
         println!("== {root}");
         let system = Path::new(root).join("System");
         let Ok(entries) = fs::read_dir(&system) else {
