@@ -1,5 +1,6 @@
 //! Settings the launcher writes into the installed game's ini files, all
-//! through one writer ([`apply`]):
+//! through one writer ([`apply`], inside the boundary; [`apply_in_build`]
+//! for a tree not in use):
 //!
 //! - this PC's values, written right after the preset lands in a first
 //!   install, a Reinstall and a reset of `UnrealTournament.ini`
@@ -23,6 +24,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use thiserror::Error;
 
+use super::boundary::{Closed, Refused};
+use super::commit;
 use super::ini::{IniDoc, IniError};
 use super::pc::{self, Display};
 use super::preset::SettingsFile;
@@ -163,6 +166,12 @@ pub enum TuneError {
         source: io::Error,
     },
 
+    /// The checks of the boundary, asked again between the read and the
+    /// write, no longer hold (the game started, or the root changed):
+    /// nothing was written. The caller says it in its own words.
+    #[error("{0}")]
+    Refused(Refused),
+
     /// The file is not in the game's `System` folder. One key alone does
     /// not make a settings file the game reads as the player expects, so
     /// nothing is created: the player is sent to the per-file restore, which
@@ -184,20 +193,76 @@ pub enum TuneError {
     },
 }
 
-/// Apply `edits` to the game's ini files in the folder `system`, each file
-/// read once and written once, and only when something in it changed. Every
-/// file's edits are worked out before any file is written, so an error writes
-/// nothing (a failed write of a second file can still leave the first one
-/// written). A `system` that is a link or junction is refused
-/// ([`super::links`]).
+/// Apply `edits` to the ini files of the game in use, inside the boundary
+/// (`inside`): each file read, edited and written within it, read once and
+/// written once, and only when something in it changed. Every file's edits
+/// are worked out before any file is written, so an error writes nothing (a
+/// failed write of a second file can still leave the first one written).
+/// The boundary's checks are asked again between the read and the first
+/// write ([`Closed::recheck`]). Each file is replaced in one rename
+/// ([`commit::replace_atomic`]), so it is never absent. A `System` folder
+/// that is a link or junction is refused.
 ///
 /// # Errors
 ///
-/// [`TuneError::MissingFile`] when a file an edit is for is not there (no
-/// file is created), [`TuneError::Io`] when the folder is a link or a file
-/// can't be read or written, [`TuneError::MissingSection`] and
+/// [`TuneError::Refused`] when the game started or the root changed since
+/// the entry, [`TuneError::MissingFile`] when a file an edit is for is not
+/// there (no file is created), [`TuneError::Io`] when the folder is a link
+/// or a file can't be read or written, [`TuneError::MissingSection`] and
 /// [`TuneError::Ini`] as [`edit_doc`].
-pub fn apply(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
+pub fn apply(inside: &Closed<'_>, edits: &[Edit]) -> Result<(), TuneError> {
+    let system = inside.folder(SYSTEM).map_err(|source| TuneError::Io {
+        action: "use folder",
+        path: inside.game().join(SYSTEM),
+        source,
+    })?;
+    let changed = edited(system.path(), edits)?;
+    if changed.is_empty() {
+        return Ok(());
+    }
+    inside.recheck().map_err(TuneError::Refused)?;
+    for (file, path, doc) in changed {
+        let write = |source| TuneError::Io {
+            action: "write",
+            path: path.clone(),
+            source,
+        };
+        let dest = inside
+            .file(&format!("{SYSTEM}/{}", file.name()))
+            .map_err(write)?;
+        let tmp = doc.staged_beside(&path).map_err(write)?;
+        commit::replace_atomic(inside, tmp, &dest).map_err(write)?;
+    }
+    Ok(())
+}
+
+/// The game's folder of settings files, as the launcher's trees spell it.
+const SYSTEM: &str = "System";
+
+/// [`apply`] for the `System` folder `system` of a tree no game runs from:
+/// the tree being built (`game.new`) and the launcher's scratch copy of a
+/// preset. Never the game in use: that goes through [`apply`].
+///
+/// # Errors
+///
+/// As [`apply`], without [`TuneError::Refused`].
+pub(crate) fn apply_in_build(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
+    for (_, path, doc) in edited(system, edits)? {
+        doc.save(&path).map_err(|source| TuneError::Io {
+            action: "write",
+            path: path.clone(),
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+/// Read every file `edits` are for from `system` and apply them; the files
+/// that changed, with their paths and new text. Writes nothing.
+fn edited(
+    system: &Path,
+    edits: &[Edit],
+) -> Result<Vec<(SettingsFile, PathBuf, IniDoc)>, TuneError> {
     super::links::plain_folder(system).map_err(|source| TuneError::Io {
         action: "use folder",
         path: system.to_path_buf(),
@@ -226,17 +291,10 @@ pub fn apply(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
         let before = doc.clone();
         edit_doc(&mut doc, edits.iter().filter(|e| e.file == file))?;
         if doc != before {
-            changed.push((path, doc));
+            changed.push((file, path, doc));
         }
     }
-    for (path, doc) in changed {
-        doc.save(&path).map_err(|source| TuneError::Io {
-            action: "write",
-            path: path.clone(),
-            source,
-        })?;
-    }
-    Ok(())
+    Ok(changed)
 }
 
 /// Apply `edits` to `doc`, in order, each as [`IniDoc::set`] does.
@@ -585,7 +643,7 @@ VkExclusiveFullscreen=True\r\n";
     #[test]
     fn pc_values_change_only_their_lines() {
         let dir = system_with(GAME);
-        apply(dir.path(), &pc_edits(&pc(2560, 1440, 165))).unwrap();
+        apply_in_build(dir.path(), &pc_edits(&pc(2560, 1440, 165))).unwrap();
         let expected = GAME
             .replace("X=1920", "X=2560")
             .replace("FullscreenViewportY=1080", "FullscreenViewportY=1440")
@@ -606,7 +664,7 @@ VkExclusiveFullscreen=True\r\n";
     #[test]
     fn a_display_under_120_hz_keeps_the_preset() {
         let dir = system_with(GAME);
-        apply(dir.path(), &pc_edits(&pc(1920, 1080, 75))).unwrap();
+        apply_in_build(dir.path(), &pc_edits(&pc(1920, 1080, 75))).unwrap();
         // Only the missing SDL height is added; everything else matched.
         assert_eq!(
             game_ini(&dir),
@@ -621,14 +679,14 @@ VkExclusiveFullscreen=True\r\n";
     fn nothing_known_writes_nothing() {
         assert!(pc_edits(&PcSettings::default()).is_empty());
         // Not even a missing file is looked at.
-        apply(Path::new("/nonexistent"), &[]).unwrap();
+        apply_in_build(Path::new("/nonexistent"), &[]).unwrap();
     }
 
     #[test]
     fn a_missing_section_is_reported_and_nothing_written() {
         let without_window = GAME.replace("[WinDrv.WindowsClient]", "[Other.Section]");
         let dir = system_with(&without_window);
-        let err = apply(dir.path(), &pc_edits(&pc(2560, 1440, 240))).unwrap_err();
+        let err = apply_in_build(dir.path(), &pc_edits(&pc(2560, 1440, 240))).unwrap_err();
         assert!(
             matches!(
                 &err,
@@ -640,7 +698,7 @@ VkExclusiveFullscreen=True\r\n";
         // An optional section is left out without an error.
         let without_sdl = GAME.replace("[SDLDrv.SDLClient]", "[Other.Section]");
         let dir = system_with(&without_sdl);
-        apply(dir.path(), &pc_edits(&pc(1920, 1080, 60))).unwrap();
+        apply_in_build(dir.path(), &pc_edits(&pc(1920, 1080, 60))).unwrap();
         assert_eq!(game_ini(&dir), without_sdl);
     }
 
@@ -649,7 +707,7 @@ VkExclusiveFullscreen=True\r\n";
     #[test]
     fn a_missing_file_is_refused_and_offers_the_restore() {
         let dir = tempfile::tempdir().unwrap();
-        let err = apply(dir.path(), &[hrtf_edit(true)]).unwrap_err();
+        let err = apply_in_build(dir.path(), &[hrtf_edit(true)]).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -699,7 +757,7 @@ VkExclusiveFullscreen=True\r\n";
             key: &checked.key,
             value: checked.value.clone(),
         };
-        let err = apply(dir.path(), &[use_pg, hrtf_edit(false)]).unwrap_err();
+        let err = apply_in_build(dir.path(), &[use_pg, hrtf_edit(false)]).unwrap_err();
         let text = err.to_string();
         assert!(
             text.contains("Restore PG settings, InstaGibPlus.ini"),
@@ -737,7 +795,7 @@ VkExclusiveFullscreen=True\r\n";
         let read = |dir: &tempfile::TempDir| GameSettings::load(dir.path()).unwrap();
         for r in &RENDERERS {
             let dir = system_with(GAME);
-            apply(dir.path(), &renderer_edits(r.id).unwrap()).unwrap();
+            apply_in_build(dir.path(), &renderer_edits(r.id).unwrap()).unwrap();
             // Byte for byte: only the three value lines differ.
             assert_eq!(
                 game_ini(&dir),
@@ -765,7 +823,7 @@ VkExclusiveFullscreen=True\r\n";
         let s = GameSettings::load(dir.path()).unwrap();
         assert_eq!(s.renderer(), None);
         assert_eq!(s.offered_renderer(), None);
-        apply(
+        apply_in_build(
             dir.path(),
             &renderer_edits("OpenGLDrv.OpenGLRenderDevice").unwrap(),
         )
@@ -781,7 +839,7 @@ VkExclusiveFullscreen=True\r\n";
         let without = GAME.replace("\r\nWindowedRenderDevice=D3D11Drv.D3D11RenderDevice", "");
         let dir = system_with(&without);
         assert_eq!(GameSettings::load(dir.path()).unwrap().renderer(), None);
-        apply(
+        apply_in_build(
             dir.path(),
             &renderer_edits("XOpenGLDrv.XOpenGLRenderDevice").unwrap(),
         )
@@ -819,12 +877,12 @@ RenderDevice=D3D11Drv.D3D11RenderDevice\r\n",
     #[test]
     fn hrtf_box_writes_enable_or_disable() {
         let dir = system_with(GAME);
-        apply(dir.path(), &[hrtf_edit(false)]).unwrap();
+        apply_in_build(dir.path(), &[hrtf_edit(false)]).unwrap();
         assert_eq!(
             game_ini(&dir),
             GAME.replace("UseHRTF=Enable", "UseHRTF=Disable")
         );
-        apply(dir.path(), &[hrtf_edit(true)]).unwrap();
+        apply_in_build(dir.path(), &[hrtf_edit(true)]).unwrap();
         assert_eq!(game_ini(&dir), GAME);
     }
 
@@ -838,15 +896,15 @@ RenderDevice=D3D11Drv.D3D11RenderDevice\r\n",
         let path = dir.path().join("UnrealTournament.ini");
         let inode = || fs::metadata(&path).unwrap().ino();
         let before = inode();
-        apply(
+        apply_in_build(
             dir.path(),
             &renderer_edits("D3D11Drv.D3D11RenderDevice").unwrap(),
         )
         .unwrap();
-        apply(dir.path(), &[hrtf_edit(true)]).unwrap();
-        apply(dir.path(), &pc_edits(&pc(1920, 1080, 60))[..2]).unwrap();
+        apply_in_build(dir.path(), &[hrtf_edit(true)]).unwrap();
+        apply_in_build(dir.path(), &pc_edits(&pc(1920, 1080, 60))[..2]).unwrap();
         assert_eq!(inode(), before);
-        apply(dir.path(), &[hrtf_edit(false)]).unwrap();
+        apply_in_build(dir.path(), &[hrtf_edit(false)]).unwrap();
         assert_ne!(inode(), before);
     }
 
@@ -890,7 +948,7 @@ WindowedRenderDevice=VulkanDrv.VulkanRenderDevice\r\nRenderDevice=VULKANDRV.VULK
     #[test]
     fn the_frame_rate_limit_is_written_to_both_client_sections_only() {
         let dir = system_with(CAPPED);
-        apply(dir.path(), &frame_rate_limit_edits(240)).unwrap();
+        apply_in_build(dir.path(), &frame_rate_limit_edits(240)).unwrap();
         let expected = CAPPED
             .replacen("FrameRateLimit=0", "FrameRateLimit=240", 2)
             .to_string();
@@ -903,7 +961,7 @@ WindowedRenderDevice=VulkanDrv.VulkanRenderDevice\r\nRenderDevice=VULKANDRV.VULK
         );
 
         // 0 turns it off again: the file is as it was.
-        apply(dir.path(), &frame_rate_limit_edits(0)).unwrap();
+        apply_in_build(dir.path(), &frame_rate_limit_edits(0)).unwrap();
         assert_eq!(game_ini(&dir), CAPPED);
         assert_eq!(
             GameSettings::load(dir.path()).unwrap().frame_rate_limit(),
@@ -915,7 +973,7 @@ WindowedRenderDevice=VulkanDrv.VulkanRenderDevice\r\nRenderDevice=VULKANDRV.VULK
     fn a_file_without_the_sdl_section_gets_only_the_windows_line() {
         let windows_only = CAPPED.replace("[SDLDrv.SDLClient]\r\nFrameRateLimit=0\r\n\r\n", "");
         let dir = system_with(&windows_only);
-        apply(dir.path(), &frame_rate_limit_edits(144)).unwrap();
+        apply_in_build(dir.path(), &frame_rate_limit_edits(144)).unwrap();
         assert_eq!(
             game_ini(&dir),
             windows_only.replacen("FrameRateLimit=0", "FrameRateLimit=144", 1)
@@ -923,7 +981,7 @@ WindowedRenderDevice=VulkanDrv.VulkanRenderDevice\r\nRenderDevice=VULKANDRV.VULK
         // Without the Windows section nothing is written.
         let neither = CAPPED.replace("[WinDrv.WindowsClient]", "[Other.Section]");
         let dir = system_with(&neither);
-        assert!(apply(dir.path(), &frame_rate_limit_edits(144)).is_err());
+        assert!(apply_in_build(dir.path(), &frame_rate_limit_edits(144)).is_err());
         assert_eq!(game_ini(&dir), neither);
     }
 
@@ -966,5 +1024,94 @@ WindowedRenderDevice=VulkanDrv.VulkanRenderDevice\r\nRenderDevice=VULKANDRV.VULK
             )),
             None
         );
+    }
+
+    /// An installed game at `<dir>/UnrealTournament99` with `game` as its
+    /// `UnrealTournament.ini`; the root and the file.
+    fn installed_with(dir: &tempfile::TempDir, game: &str) -> (PathBuf, PathBuf) {
+        use crate::ut99::record::BuildRecord;
+        let root = dir.path().join("UnrealTournament99");
+        let system = crate::ut99::switch::game_dir(&root).join("System");
+        fs::create_dir_all(&system).unwrap();
+        BuildRecord {
+            tag: "v469f".to_string(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: ncp_manifest::Sha256Digest::from_bytes([3; 32]),
+            files: Default::default(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: false,
+            settings_from: None,
+        }
+        .save(&crate::ut99::switch::game_dir(&root))
+        .unwrap();
+        let ini = system.join("UnrealTournament.ini");
+        fs::write(&ini, game).unwrap();
+        (root, ini)
+    }
+
+    #[test]
+    fn inside_the_boundary_the_game_in_use_is_written() {
+        use crate::ut99::boundary::{testing::Slot, with_closed_owned_game, Ownership};
+        let dir = tempfile::tempdir().unwrap();
+        let (root, ini) = installed_with(&dir, GAME);
+        let probe = |_: &Path| false;
+        with_closed_owned_game(&root, &Slot, &probe, Ownership::Installed, |g| {
+            apply(g, &[hrtf_edit(false)])
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&ini).unwrap(),
+            GAME.replace("UseHRTF=Enable", "UseHRTF=Disable")
+        );
+    }
+
+    /// The game is closed when the boundary is entered and starts after the
+    /// file is read: the look again before the write sees it, and the file
+    /// keeps its bytes.
+    #[test]
+    fn a_game_started_between_the_read_and_the_write_gets_nothing_written() {
+        use crate::ut99::boundary::{testing::Slot, with_closed_owned_game, Ownership};
+        let dir = tempfile::tempdir().unwrap();
+        let (root, ini) = installed_with(&dir, GAME);
+        let looks = std::cell::Cell::new(0);
+        // The first look is the entry's; every later one sees the game.
+        let probe = |_: &Path| {
+            looks.set(looks.get() + 1);
+            looks.get() > 1
+        };
+        let got = with_closed_owned_game(&root, &Slot, &probe, Ownership::Installed, |g| {
+            apply(g, &[hrtf_edit(false)])
+        })
+        .unwrap();
+        assert!(
+            matches!(got, Err(TuneError::Refused(Refused::GameRunning))),
+            "{got:?}"
+        );
+        assert_eq!(looks.get(), 2);
+        assert_eq!(fs::read_to_string(&ini).unwrap(), GAME);
+        let names: Vec<_> = fs::read_dir(ini.parent().unwrap()).unwrap().collect();
+        assert_eq!(names.len(), 1, "no temporary file left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_system_folder_is_never_written_through() {
+        use crate::ut99::boundary::{testing::Slot, with_closed_owned_game, Ownership};
+        let dir = tempfile::tempdir().unwrap();
+        let (root, ini) = installed_with(&dir, GAME);
+        let elsewhere = system_with(GAME);
+        let system = ini.parent().unwrap().to_path_buf();
+        fs::remove_dir_all(&system).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), &system).unwrap();
+        let probe = |_: &Path| false;
+        let got = with_closed_owned_game(&root, &Slot, &probe, Ownership::Installed, |g| {
+            apply(g, &[hrtf_edit(false)])
+        })
+        .unwrap();
+        assert!(matches!(got, Err(TuneError::Io { .. })), "{got:?}");
+        assert_eq!(game_ini(&elsewhere), GAME);
     }
 }

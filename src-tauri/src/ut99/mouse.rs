@@ -34,6 +34,7 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 
 use ncp_host::sens;
+use ncp_host::ut99::boundary::{self, Ownership};
 use ncp_host::ut99::ini::IniDoc;
 use ncp_host::ut99::mouse::{
     fov_edits, fov_text, inexact, sensitivity_edit, turn_speed, Inexact, Ut99Mouse,
@@ -45,7 +46,10 @@ use ncp_host::ut99::tune::{self, Edit};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-use super::install::{installed_root, InstallSlot, GAME_RUNNING_CHANGE, NOT_INSTALLED};
+use super::install::{
+    installed_root, refused_text, tune_text, CallerHolds, InstallSlot, GAME_RUNNING_CHANGE,
+    NOT_INSTALLED,
+};
 use super::process::game_running_in;
 use super::state;
 
@@ -429,50 +433,74 @@ impl Plan {
 /// new field of view is written with it, in one write. `shown` is what the
 /// boxes the change rests on and the player did not type in were filled
 /// from: when the file no longer gives it, nothing is written, not even the
-/// DPI ([`CHANGED`]). The caller holds the install slot. Refused while the
-/// game runs (`game_running`, looked for only when there is something to
-/// write). Remembers the DPI. Returns the sentence for the player.
+/// DPI ([`CHANGED`]). The caller holds the install slot ([`CallerHolds`]).
+/// With nothing to write the answer comes without looking for the game.
+/// Otherwise the file is read, planned and written again inside one
+/// boundary entry (the root proved the launcher's and the game closed at
+/// the entry, the game looked for again right before the write): refused
+/// while the game runs. Remembers the DPI. Returns the sentence for the
+/// player.
 fn set_mouse(
     state_file: &Path,
     target: Target,
     fov: Option<f64>,
     shown: Option<&Ut99MouseBasis>,
-    game_running: impl FnOnce(&Path) -> bool,
+    game_running: impl Fn(&Path) -> bool,
 ) -> Result<String, String> {
     let target = target.check()?;
     check_fov(fov)?;
     let (root, _) = installed_root(state_file)?;
     let system = game_dir(&root).join("System");
-    let plan = Plan::make(&system, target, fov);
-    if let (Ok(plan), Some(shown)) = (&plan, shown) {
-        if shown.is_stale(&plan.now, target) {
-            tracing::info!("mouse: User.ini changed since the row showed it; nothing written");
-            return Err(CHANGED.into());
+    // `Ok(Ok(plan))` when there is something to write, `Ok(Err(answer))`
+    // when there is not.
+    let read = || -> Result<Result<Plan, String>, String> {
+        let plan = Plan::make(&system, target, fov);
+        if let (Ok(plan), Some(shown)) = (&plan, shown) {
+            if shown.is_stale(&plan.now, target) {
+                tracing::info!("mouse: User.ini changed since the row showed it; nothing written");
+                return Err(CHANGED.into());
+            }
         }
+        if let Some(dpi) = target.dpi() {
+            state::update(state_file, |s| s.mouse_dpi = Some(dpi))?;
+        }
+        let plan = plan?;
+        if plan.unchanged() {
+            return Ok(Err(format!(
+                "Your sensitivity is already {}. Nothing changed.",
+                plan.summary()
+            )));
+        }
+        Ok(Ok(plan))
+    };
+    if let Err(answer) = read()? {
+        return Ok(answer);
     }
-    if let Some(dpi) = target.dpi() {
-        state::update(state_file, |s| s.mouse_dpi = Some(dpi))?;
-    }
-    let plan = plan?;
-    if plan.unchanged() {
-        return Ok(format!(
-            "Your sensitivity is already {}. Nothing changed.",
-            plan.summary()
-        ));
-    }
-    if game_running(&root) {
-        return Err(GAME_RUNNING_CHANGE.into());
-    }
-    tune::apply(&system, &plan.edits()).map_err(|e| format!("couldn't change the setting: {e}"))?;
-    Ok(if plan.fov_changes() {
-        format!(
-            "Field of view set to {} and sensitivity to {}.",
-            plan.at.fov,
-            plan.summary()
-        )
-    } else {
-        format!("Sensitivity set to {}.", plan.summary())
-    })
+    boundary::with_closed_owned_game(
+        &root,
+        &CallerHolds,
+        &game_running,
+        Ownership::Installed,
+        |inside| {
+            // Read again inside the boundary: what is written is what was
+            // just read.
+            let plan = match read()? {
+                Ok(plan) => plan,
+                Err(answer) => return Ok(answer),
+            };
+            tune::apply(inside, &plan.edits()).map_err(|e| tune_text(&root, e))?;
+            Ok(if plan.fov_changes() {
+                format!(
+                    "Field of view set to {} and sensitivity to {}.",
+                    plan.at.fov,
+                    plan.summary()
+                )
+            } else {
+                format!("Sensitivity set to {}.", plan.summary())
+            })
+        },
+    )
+    .map_err(|e| refused_text(&root, &e, GAME_RUNNING_CHANGE))?
 }
 
 /// What a change would write, for the row's "After" line.

@@ -164,7 +164,7 @@ impl SlotHeld for InstallSlot {}
 /// The install slot as the functions that document "the caller holds the
 /// install slot" see it ([`installed_root`] and the recovery under it): held by
 /// their caller, which does not pass it down.
-struct CallerHolds;
+pub(super) struct CallerHolds;
 
 impl SlotHeld for CallerHolds {}
 
@@ -3101,11 +3101,14 @@ pub(super) const GAME_RUNNING_CHANGE: &str =
     "Close Unreal Tournament first — it saves its settings when it closes and would undo the change.";
 
 /// Write `edits` into the installed game's ini files ([`tune::apply`]). The
-/// caller holds the install slot, so no install, update, switch, reset or
-/// Play runs meanwhile. Refused while the game runs (`game_running`), which
-/// is looked for right before the write: the game saves its settings when it
-/// closes and would undo the change, and it can be started by hand, which
-/// the slot does not see.
+/// caller holds the install slot ([`CallerHolds`]), so no install, update,
+/// switch, reset or Play runs meanwhile. A switch that was interrupted is
+/// put in order first ([`installed_root_with`], which looks for the game
+/// itself while one is pending). The files are then read, edited and
+/// written inside the boundary: refused while the game runs
+/// (`game_running`, asked at the entry and again right before the
+/// write), because the game saves its settings when it closes and would
+/// undo the change.
 pub(super) fn write_installed(
     state_file: &Path,
     edits: &[Edit],
@@ -3113,8 +3116,7 @@ pub(super) fn write_installed(
 ) -> Result<(), String> {
     // One look serves both rules: a pending switch is put in order only with
     // the game closed, and the write needs it closed. Taken when the first
-    // of them asks, which is right before the write when nothing is pending.
-    // Both looks are about the recorded root, the one written to.
+    // of them asks.
     let running = std::cell::Cell::new(None);
     let ask = |root: &Path| match running.get() {
         Some(r) => r,
@@ -3125,14 +3127,21 @@ pub(super) fn write_installed(
         }
     };
     let (root, _) = installed_root_with(state_file, ask)?;
-    if ask(&root) {
-        return Err(GAME_RUNNING_CHANGE.into());
-    }
-    tune::apply(&game_dir(&root).join("System"), edits).map_err(|e| match e {
+    boundary::with_closed_owned_game(&root, &CallerHolds, &ask, Ownership::Installed, |inside| {
+        tune::apply(inside, edits)
+    })
+    .map_err(|e| refused_text(&root, &e, GAME_RUNNING_CHANGE))?
+    .map_err(|e| tune_text(&root, e))
+}
+
+/// What a settings change says when [`tune::apply`] wrote nothing.
+pub(super) fn tune_text(root: &Path, e: tune::TuneError) -> String {
+    match e {
+        tune::TuneError::Refused(refused) => refused_text(root, &refused, GAME_RUNNING_CHANGE),
         // Its sentence already says what to do.
         tune::TuneError::MissingFile { .. } => e.to_string(),
         other => format!("couldn't change the setting: {other}"),
-    })
+    }
 }
 
 /// [`write_installed`] with the install slot held, then the tab's status.
@@ -3206,9 +3215,9 @@ pub fn ut99_set_frame_rate_limit(app: AppHandle, limit: Option<f64>) -> Result<U
 /// game (Update puts them back).
 #[tauri::command]
 pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
-    start_game(&app, &[], |game| {
+    start_game(&app, &[], |_, inside| {
         // Only a normal Play: the aim trainer's start keeps its own game type.
-        super::check::reset_practice_session(game, || super::process::game_running_from(game));
+        super::check::reset_practice_session(inside);
         Ok(())
     })
 }
@@ -3222,13 +3231,15 @@ const RUNTIME_MISSING: &str =
 const RUNTIME_FILES_MISSING: &str = "The Visual C++ runtime files are missing from the game folder. Click Update in the UT99 tab to put them back.";
 
 /// What Play does, with `args` for the game. `ready` is asked last, with
-/// the game folder, after the files are placed and right before the start;
-/// an error from it stops the start. A switch that was interrupted is put in
-/// order first ([`recover_before_play`]). No network.
+/// the game folder and the boundary's guard (`None` while the game runs),
+/// after the files are placed and right before the start, inside the same
+/// boundary entry as the settings PG's servers require; an error from it
+/// stops the start. A switch that was interrupted is put in order first
+/// ([`recover_before_play`]). No network.
 pub(super) fn start_game(
     app: &AppHandle,
     args: &[&str],
-    ready: impl FnOnce(&Path) -> Result<(), String>,
+    ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
 ) -> Result<(), String> {
     let path = state::path(app)?;
     start_from(&path, args, system_runtime(), ready, |exe, work, args| {
@@ -3242,7 +3253,19 @@ fn start_from(
     state_file: &Path,
     args: &[&str],
     system: Option<RuntimeState>,
-    ready: impl FnOnce(&Path) -> Result<(), String>,
+    ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
+    spawn: impl FnOnce(&Path, &Path, &[&str]) -> Result<(), String>,
+) -> Result<(), String> {
+    start_from_with(state_file, args, system, &game_running_in, ready, spawn)
+}
+
+/// [`start_from`] with `probe` looking for the game.
+fn start_from_with(
+    state_file: &Path,
+    args: &[&str],
+    system: Option<RuntimeState>,
+    probe: &dyn GameProbe,
+    ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
     spawn: impl FnOnce(&Path, &Path, &[&str]) -> Result<(), String>,
 ) -> Result<(), String> {
     // Held until the game has been started, so a settings reset can't
@@ -3252,7 +3275,7 @@ fn start_from(
     let root = state::read(state_file)?
         .install_path
         .ok_or("install UT99 first — there's nothing to launch")?;
-    recover_before_play(state_file, &root, || game_running_in(&root))?;
+    recover_before_play(state_file, &root, || probe.running_in(&root))?;
     let game = game_dir(&root);
     let record = owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
     match runtime_remedy(&game, record.arch, system) {
@@ -3268,20 +3291,50 @@ fn start_from(
         .parent()
         .ok_or("the game exe has no containing folder")?
         .to_path_buf();
-    // PG's preset records demos into `..\Demos\` (IG+'s `DemoPath`), and the
-    // game does not create that folder: an install without it recorded none.
-    // A failure here only costs the demo, so it is ignored: it must not stop
-    // the game.
-    std::fs::create_dir_all(game.join("Demos")).ok();
     // What an earlier Update downloaded and could not place yet, from the
-    // index it verified: no network.
-    super::content::place_before_play(&root, &slot, &game_running_in);
-    // A damaged settings file stops the start: its forced settings can't be
-    // kept.
-    super::check::enforce_installed(&game, "before Play", || game_running_in(&root))?;
-    ready(&game)?;
+    // index it verified: no network. One boundary entry per file or set.
+    super::content::place_before_play(&root, &slot, probe);
+    // One entry for the rest: the `Demos` folder, the settings PG's servers
+    // require and `ready`; the start itself comes after it, outside.
+    let mut ready = Some(ready);
+    let entered =
+        boundary::with_closed_owned_game(&root, &slot, probe, Ownership::Installed, |inside| {
+            demos_folder(inside);
+            // A damaged settings file stops the start: its forced settings
+            // can't be kept.
+            super::check::enforce_installed(inside, "before Play")?;
+            ready
+                .take()
+                .map_or(Ok(()), |ready| ready(&game, Some(inside)))
+        });
+    match entered {
+        Ok(done) => done?,
+        Err(Refused::GameRunning) => {
+            tracing::info!("required settings not checked: the game is running");
+            if let Some(ready) = ready.take() {
+                ready(&game, None)?;
+            }
+        }
+        Err(Refused::NotOurs(e)) => return Err(not_ours(&root, &e)),
+    }
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
     spawn(&exe, &work, args)
+}
+
+/// PG's preset records demos into `..\Demos\` (IG+'s `DemoPath`), and the
+/// game does not create that folder: an install without it recorded none.
+/// Made inside the boundary, as a plain folder of the game in use. A failure
+/// only costs the demo, so it is logged: it must not stop the game.
+fn demos_folder(inside: &Closed<'_>) {
+    let made = inside
+        .folder("Demos")
+        .and_then(|dest| match std::fs::create_dir(dest.path()) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        });
+    if let Err(e) = made {
+        tracing::warn!(error = %e, "couldn't make the Demos folder");
+    }
 }
 
 /// What Play says while a switch that was interrupted can't be put in order
@@ -5684,7 +5737,7 @@ mod tests {
                 state_file,
                 &[],
                 system,
-                |_| Ok(()),
+                |_, _| Ok(()),
                 |_, _, _| {
                     started.set(true);
                     Ok(())
@@ -5898,5 +5951,82 @@ mod tests {
             Remedy::Nothing
         );
         assert!(!archive.exists(), "the download is deleted once placed");
+    }
+
+    /// Play's one boundary entry: the game is closed when it is entered and
+    /// starts after the required settings are read. The look again right
+    /// before the write sees it: no settings file changes. Play itself never
+    /// refused a running game, so the start still happens.
+    #[test]
+    fn a_game_started_inside_plays_entry_gets_nothing_written() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
+        let (_dir, state_file, ini) = installed_with(&broken);
+        let system = ini.parent().unwrap().to_path_buf();
+        fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
+        let looks = std::cell::Cell::new(0);
+        // The first look is the entry's; every later one sees the game.
+        let probe = |_: &Path| {
+            looks.set(looks.get() + 1);
+            looks.get() > 1
+        };
+        let guarded = std::cell::Cell::new(None);
+        let started = std::cell::Cell::new(false);
+        let played = loop {
+            // Another test may hold the install slot for a moment.
+            looks.set(0);
+            let played = start_from_with(
+                &state_file,
+                &[],
+                None,
+                &probe,
+                |_, inside| {
+                    guarded.set(Some(inside.is_some()));
+                    Ok(())
+                },
+                |_, _, _| {
+                    started.set(true);
+                    Ok(())
+                },
+            );
+            if !played
+                .as_ref()
+                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
+            {
+                break played;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(played, Ok(()));
+        assert!(started.get());
+        assert_eq!(guarded.get(), Some(true), "ready ran inside the entry");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), broken);
+        assert!(game_dir(
+            state::read(&state_file)
+                .unwrap()
+                .install_path
+                .as_ref()
+                .unwrap()
+        )
+        .join("Demos")
+        .is_dir());
+
+        // Closed throughout: the required setting is written in the same
+        // entry, before the start.
+        let closed = |_: &Path| false;
+        while let Err(e) = start_from_with(
+            &state_file,
+            &[],
+            None,
+            &closed,
+            |_, _| Ok(()),
+            |_, _, _| Ok(()),
+        ) {
+            assert!(e.starts_with("wait for the UT99 install"), "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!fs::read_to_string(&ini).unwrap().contains("LODBias=2\r\n"));
     }
 }

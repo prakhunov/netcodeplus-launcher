@@ -15,7 +15,6 @@ use tauri::AppHandle;
 
 use super::content::{tree_of_game, with_index, TreeKey};
 use super::install::start_game;
-use super::process::game_running_from;
 use super::state;
 
 /// Digests of the trainer's files, kept between calls, for one tree: a
@@ -142,8 +141,9 @@ pub async fn ut99_aimtrainer_status(app: AppHandle) -> Result<Ut99AimTrainer, St
 /// `DM-AimRange?game=AimTrainer.ATGame`. Refused while the game runs.
 #[tauri::command]
 pub async fn ut99_aimtrainer_launch(app: AppHandle) -> Result<(), String> {
-    start_game(&app, &[START], |game| {
-        ready_to_start(game, || game_running_from(game), |g| trainer_state(g).0)
+    // The boundary's look: no guard while the game runs.
+    start_game(&app, &[START], |game, inside| {
+        ready_to_start(game, || inside.is_none(), |g| trainer_state(g).0)
     })
 }
 

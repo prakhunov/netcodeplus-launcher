@@ -544,6 +544,34 @@ pub(crate) mod testing {
         false
     }
 
+    /// The `System` folder of a game at `<temporary root>/game/System`, for
+    /// tests of the writers that take the guard ([`guarded_system`]).
+    pub(crate) struct System {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+    }
+
+    impl System {
+        /// A new, empty one.
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = game_dir(dir.path()).join("System");
+            std::fs::create_dir_all(&path).unwrap();
+            Self { _dir: dir, path }
+        }
+
+        /// The folder.
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    /// [`guarded`] for the root of the game whose `System` folder is
+    /// `system` (`<root>/game/System`).
+    pub(crate) fn guarded_system<T>(system: &Path, work: impl FnOnce(&Closed<'_>) -> T) -> T {
+        guarded(system.parent().and_then(Path::parent).unwrap(), work)
+    }
+
     /// Run `work` with a guard for `root`, no check made.
     pub(crate) fn guarded<T>(root: &Path, work: impl FnOnce(&Closed<'_>) -> T) -> T {
         let door = Door {

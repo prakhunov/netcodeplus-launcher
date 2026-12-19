@@ -270,10 +270,11 @@ fn apply_to_staged_inner(
 }
 
 /// Write `pc` into the `UnrealTournament.ini` at `ini` (just written from the
-/// preset) through [`tune::apply`].
+/// preset into a tree being built or the scratch copy, never the game in
+/// use) through [`tune::apply_in_build`].
 fn write_pc_settings(ini: &Path, pc: &PcSettings) -> Result<(), PresetError> {
     let system = ini.parent().unwrap_or(Path::new("."));
-    tune::apply(system, &tune::pc_edits(pc))?;
+    tune::apply_in_build(system, &tune::pc_edits(pc))?;
     Ok(())
 }
 

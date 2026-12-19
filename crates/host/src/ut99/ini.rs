@@ -211,7 +211,10 @@ impl IniDoc {
         Ok(Self::parse(&bytes))
     }
 
-    /// Write the file to `path` atomically: the bytes go to a temp file in
+    /// Write the file to `path` atomically, for a tree no game runs from (the
+    /// one being built, a scratch copy); the game in use is written only
+    /// inside the boundary ([`super::tune::apply`], [`super::commit`]).
+    /// The bytes go to a temp file in
     /// the same directory, are flushed to disk, and the temp file is renamed
     /// over `path`, so a crash leaves either the old file or the new one. The
     /// rename is retried briefly on a transient lock (an AV scan, the game
@@ -222,7 +225,7 @@ impl IniDoc {
     ///
     /// Any I/O error creating, writing or syncing the temp file, or renaming
     /// it into place, annotated with the step and path that failed.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
         let tmp = self.staged_beside(path)?;
         super::commit::persist_over(tmp, path).map_err(|e| annotate(e, "replace ini", path))
     }

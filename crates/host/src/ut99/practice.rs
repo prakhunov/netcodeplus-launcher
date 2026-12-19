@@ -15,8 +15,7 @@
 //! trainer is in the install. Any other saved game type is the player's
 //! choice and stays.
 
-use std::path::Path;
-
+use super::boundary::Closed;
 use super::check;
 use super::ini::IniDoc;
 use super::preset::SettingsFile;
@@ -57,16 +56,18 @@ pub fn edits(doc: &IniDoc, trainer: bool) -> Option<[Edit<'static>; 2]> {
     })
 }
 
-/// Put PG's choice back in the `UnrealTournament.ini` of the game's `System`
-/// folder `system` when [`edits`] says so; every other line stays as it is.
-/// The caller makes sure the game is closed. Returns the game type that was
+/// Put PG's choice back in the `UnrealTournament.ini` of the game in use
+/// when [`edits`] says so; every other line stays as it is. Read and written
+/// inside the boundary (`inside`), through [`tune::apply`]. Returns the game
+/// type that was
 /// saved (`Some(None)` when none was), or `None` when nothing changed. A
 /// game without the file is left alone.
 ///
 /// # Errors
 ///
 /// As [`tune::apply`].
-pub fn reset(system: &Path) -> Result<Option<Option<String>>, TuneError> {
+pub fn reset(inside: &Closed<'_>) -> Result<Option<Option<String>>, TuneError> {
+    let system = inside.game().join("System");
     let path = system.join(SettingsFile::UnrealTournament.name());
     let doc = match IniDoc::load(&path) {
         Ok(doc) => doc,
@@ -85,17 +86,23 @@ pub fn reset(system: &Path) -> Result<Option<Option<String>>, TuneError> {
     let saved = doc
         .get(SECTION, "GameType")
         .map(|v| v.trim_ascii().to_string());
-    tune::apply(system, &edits)?;
+    tune::apply(inside, &edits)?;
     Ok(Some(saved))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ut99::boundary::testing::{guarded_system, System};
+
+    /// [`reset`] inside a test guard of the game whose `System` is `system`.
+    fn reset_in(system: &std::path::Path) -> Result<Option<Option<String>>, TuneError> {
+        guarded_system(system, reset)
+    }
     use std::fs;
 
-    fn system(game: &str, trainer: bool) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+    fn system(game: &str, trainer: bool) -> System {
+        let dir = System::new();
         fs::write(dir.path().join("UnrealTournament.ini"), game).unwrap();
         if trainer {
             fs::write(dir.path().join(TRAINER_INT), "[Public]\r\n").unwrap();
@@ -103,7 +110,7 @@ mod tests {
         dir
     }
 
-    fn game_ini(dir: &tempfile::TempDir) -> String {
+    fn game_ini(dir: &System) -> String {
         fs::read_to_string(dir.path().join("UnrealTournament.ini")).unwrap()
     }
 
@@ -121,7 +128,7 @@ mod tests {
             );
             let dir = system(&game, true);
             assert_eq!(
-                reset(dir.path()).unwrap(),
+                reset_in(dir.path()).unwrap(),
                 Some(Some(saved.trim().to_string()))
             );
             assert_eq!(
@@ -140,7 +147,7 @@ mod tests {
         );
         let dir = system(&game, true);
         let before = fs::read(dir.path().join("UnrealTournament.ini")).unwrap();
-        assert_eq!(reset(dir.path()).unwrap(), None);
+        assert_eq!(reset_in(dir.path()).unwrap(), None);
         assert_eq!(
             fs::read(dir.path().join("UnrealTournament.ini")).unwrap(),
             before
@@ -157,7 +164,7 @@ mod tests {
             ),
         ] {
             let dir = system(&game, true);
-            assert_eq!(reset(dir.path()).unwrap(), Some(None));
+            assert_eq!(reset_in(dir.path()).unwrap(), Some(None));
             let after = game_ini(&dir);
             assert!(after.contains("GameType=Botpack.DeathMatchPlus\r\n"), "{after}");
             assert!(after.contains("Map=DM-Deck16][.unr\r\n"), "{after}");
@@ -167,16 +174,16 @@ mod tests {
             }
             // Without the aim trainer: left alone.
             let dir = system(&game, false);
-            assert_eq!(reset(dir.path()).unwrap(), None);
+            assert_eq!(reset_in(dir.path()).unwrap(), None);
             assert_eq!(game_ini(&dir), game);
         }
     }
 
     #[test]
     fn a_game_without_the_file_is_left_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = System::new();
         fs::write(dir.path().join(TRAINER_INT), "").unwrap();
-        assert_eq!(reset(dir.path()).unwrap(), None);
+        assert_eq!(reset_in(dir.path()).unwrap(), None);
         assert!(!dir.path().join("UnrealTournament.ini").exists());
     }
 }

@@ -31,8 +31,7 @@
 //! - Values that already keep a rule change nothing; a file with nothing to
 //!   change is not written.
 
-use std::path::Path;
-
+use super::boundary::Closed;
 use super::check::{self, PlayerFiles};
 use super::preset::SettingsFile;
 use super::tune::{self, Edit, TuneError, When};
@@ -220,9 +219,10 @@ pub fn fixes(files: &PlayerFiles) -> Vec<Fix> {
         .collect()
 }
 
-/// Read the game's settings files in the folder `system` and set every value
-/// a rule needs, each file written once and only when something changed.
-/// The caller makes sure the game is closed. Returns what it set.
+/// Read the settings files of the game in use and set every value a rule
+/// needs, each file written once and only when something changed; read and
+/// written inside the boundary (`inside`), through [`tune::apply`]. Returns
+/// what it set.
 ///
 /// A file a rule covers that is damaged ([`PlayerFiles::damaged`]) reads as
 /// empty, which would look like nothing to change: it is refused instead,
@@ -233,10 +233,11 @@ pub fn fixes(files: &PlayerFiles) -> Vec<Fix> {
 /// [`TuneError::Damaged`] for such a file, [`TuneError::Io`] when a file
 /// can't be read or written, or another [`tune::apply`] error; nothing is
 /// then written to the file it was about.
-pub fn enforce(system: &Path) -> Result<Vec<Fix>, TuneError> {
-    let files = PlayerFiles::load(system).map_err(|source| TuneError::Io {
+pub fn enforce(inside: &Closed<'_>) -> Result<Vec<Fix>, TuneError> {
+    let system = inside.game().join("System");
+    let files = PlayerFiles::load(&system).map_err(|source| TuneError::Io {
         action: "read",
-        path: system.to_path_buf(),
+        path: system.clone(),
         source,
     })?;
     if let Some(file) = files
@@ -249,7 +250,7 @@ pub fn enforce(system: &Path) -> Result<Vec<Fix>, TuneError> {
     let fixes = fixes(&files);
     if !fixes.is_empty() {
         let edits: Vec<Edit<'_>> = fixes.iter().map(Fix::edit).collect();
-        tune::apply(system, &edits)?;
+        tune::apply(inside, &edits)?;
     }
     Ok(fixes)
 }
@@ -257,11 +258,17 @@ pub fn enforce(system: &Path) -> Result<Vec<Fix>, TuneError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ut99::boundary::testing::{guarded_system, System};
+
+    /// [`enforce`] inside a test guard of the game whose `System` is `system`.
+    fn enforce_in(system: &std::path::Path) -> Result<Vec<Fix>, TuneError> {
+        guarded_system(system, enforce)
+    }
     use std::fs;
     use std::path::PathBuf;
 
-    fn system(game: &str, igplus: Option<&str>) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+    fn system(game: &str, igplus: Option<&str>) -> System {
+        let dir = System::new();
         fs::write(dir.path().join("UnrealTournament.ini"), game).unwrap();
         fs::write(
             dir.path().join("User.ini"),
@@ -274,7 +281,7 @@ mod tests {
         dir
     }
 
-    fn read(dir: &tempfile::TempDir, name: &str) -> String {
+    fn read(dir: &System, name: &str) -> String {
         fs::read_to_string(dir.path().join(name)).unwrap()
     }
 
@@ -313,7 +320,7 @@ mod tests {
                 .iter()
                 .map(|f| fs::read(dir.path().join(f)).unwrap())
                 .collect();
-            let err = enforce(dir.path()).unwrap_err();
+            let err = enforce_in(dir.path()).unwrap_err();
             assert!(
                 matches!(err, TuneError::Damaged { file } if file == name),
                 "{err}"
@@ -326,7 +333,7 @@ mod tests {
         }
         let dir = system(&breaks, None);
         fs::write(dir.path().join("User.ini"), damaged).unwrap();
-        assert_eq!(enforce(dir.path()).unwrap().len(), 1);
+        assert_eq!(enforce_in(dir.path()).unwrap().len(), 1);
         assert_eq!(read(&dir, "UnrealTournament.ini"), KEPT);
         assert_eq!(fs::read(dir.path().join("User.ini")).unwrap(), damaged);
     }
@@ -341,7 +348,7 @@ mod tests {
                 .iter()
                 .map(|n| fs::read(dir.path().join(n)).unwrap())
                 .collect();
-            assert_eq!(enforce(dir.path()).unwrap(), []);
+            assert_eq!(enforce_in(dir.path()).unwrap(), []);
             let after: Vec<_> = ["UnrealTournament.ini", "User.ini", "InstaGibPlus.ini"]
                 .iter()
                 .map(|n| fs::read(dir.path().join(n)).unwrap())
@@ -360,7 +367,7 @@ mod tests {
         let dir = system(&game, Some(&igplus));
         let files = PlayerFiles::load(dir.path()).unwrap();
         assert_eq!(fixes(&files), []);
-        assert_eq!(enforce(dir.path()).unwrap(), []);
+        assert_eq!(enforce_in(dir.path()).unwrap(), []);
         assert_eq!(read(&dir, "UnrealTournament.ini"), game);
         assert_eq!(read(&dir, "InstaGibPlus.ini"), igplus);
         // A quoted value that breaks the rule is still replaced.
@@ -369,7 +376,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            summary(&enforce(dir.path()).unwrap()),
+            summary(&enforce_in(dir.path()).unwrap()),
             ["[D3D11Drv.D3D11RenderDevice] LODBias [\"2\"]"]
         );
         assert_eq!(read(&dir, "UnrealTournament.ini"), KEPT);
@@ -414,7 +421,7 @@ mod tests {
             &game,
             Some("[ClientSettings]\r\nbUseOldMouseInput=True\r\nFoo=1\r\n"),
         );
-        let fixes = enforce(dir.path()).unwrap();
+        let fixes = enforce_in(dir.path()).unwrap();
         assert_eq!(
             summary(&fixes),
             [
@@ -429,7 +436,7 @@ mod tests {
             "[ClientSettings]\r\nbUseOldMouseInput=False\r\nFoo=1\r\n"
         );
         // Nothing left to do: the next run writes nothing.
-        assert_eq!(enforce(dir.path()).unwrap(), []);
+        assert_eq!(enforce_in(dir.path()).unwrap(), []);
     }
 
     #[test]
@@ -441,7 +448,7 @@ mod tests {
         );
         let game = game.replace("LODBias=0.000000", "LODBias=2");
         let dir = system(&game, None);
-        let fixes = enforce(dir.path()).unwrap();
+        let fixes = enforce_in(dir.path()).unwrap();
         let sections: Vec<&str> = fixes.iter().map(|f| f.section.as_str()).collect();
         assert_eq!(
             sections,
@@ -470,7 +477,7 @@ mod tests {
             "[D3D11Drv.D3D11RenderDevice]\r\n",
         );
         let dir = system(&game, Some("[ClientSettings]\r\nFoo=1\r\n"));
-        let fixes = enforce(dir.path()).unwrap();
+        let fixes = enforce_in(dir.path()).unwrap();
         // D3D9 gets MaxLogTextureSize; D3D11's missing LODBias (at most, no
         // known default), the other renderers' MaxLogTextureSize and IG+'s
         // missing bUseOldMouseInput stay as they are.
@@ -494,7 +501,7 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(enforce(dir.path()).unwrap(), []);
+        assert_eq!(enforce_in(dir.path()).unwrap(), []);
     }
 
     #[test]
@@ -505,7 +512,7 @@ mod tests {
         );
         let game = game.replace("MaxLogTextureSize=8", "MaxLogTextureSize=7");
         let dir = system(&game, None);
-        let fixes = enforce(dir.path()).unwrap();
+        let fixes = enforce_in(dir.path()).unwrap();
         assert_eq!(
             summary(&fixes),
             [
@@ -520,7 +527,7 @@ mod tests {
     #[test]
     fn no_instagibplus_file_is_made() {
         let dir = system(KEPT, None);
-        assert_eq!(enforce(dir.path()).unwrap(), []);
+        assert_eq!(enforce_in(dir.path()).unwrap(), []);
         assert!(!dir.path().join("InstaGibPlus.ini").exists());
     }
 
@@ -530,7 +537,7 @@ mod tests {
             KEPT,
             Some("[ClientSettings]\r\nbUseOldMouseInput=False\r\nbUseOldMouseInput=True\r\n"),
         );
-        assert_eq!(enforce(dir.path()).unwrap().len(), 1);
+        assert_eq!(enforce_in(dir.path()).unwrap().len(), 1);
         assert_eq!(read(&dir, "InstaGibPlus.ini"), IGPLUS_KEPT);
     }
 
@@ -589,7 +596,7 @@ mod tests {
             "[D3D11Drv.D3D11RenderDevice]\r\nUseVSync=False\r\n",
         );
         let dir = system(&game, None);
-        assert_eq!(enforce(dir.path()).unwrap(), []);
+        assert_eq!(enforce_in(dir.path()).unwrap(), []);
         assert_eq!(read(&dir, "UnrealTournament.ini"), game);
     }
 
