@@ -641,7 +641,7 @@ fn choose_root(
 fn prepare_fresh_root(state_file: &Path, root: &Path) -> Result<(), String> {
     check_fresh_root(root)?;
     let downloads = root.join(DOWNLOADS);
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     if !ncp_host::dir_writable(&downloads) {
         return Err(
@@ -1281,6 +1281,38 @@ fn installed_settings(game: &Path) -> Option<Ut99Settings> {
         .map(|s| Ut99Settings::from_game(&s))
 }
 
+/// Make the launcher's `downloads` folder `dir` (`<root>/downloads`) when it
+/// is missing, refused when it or the root above it is a link or junction or
+/// a file ([`plain_downloads`], looked at before and after).
+pub(super) fn make_downloads(dir: &Path) -> io::Result<()> {
+    plain_downloads(dir)?;
+    std::fs::create_dir_all(dir)?;
+    plain_downloads(dir)
+}
+
+/// Refuse the launcher's `downloads` folder `dir` when it, or the install
+/// root above it, is a link or junction or a file, looked at now
+/// ([`ncp_host::ut99::links::plain_below`]): nothing is written, renamed or
+/// deleted behind one. Asked right before each such change in it; a folder
+/// not there yet is fine.
+pub(super) fn plain_downloads(dir: &Path) -> io::Result<()> {
+    ncp_host::ut99::links::plain_below(dir.parent().unwrap_or(dir), dir)
+}
+
+/// Delete the launcher's own file `path` of its `downloads` folder, best
+/// effort, unless that folder is a link now ([`plain_downloads`]).
+fn remove_download(path: &Path) {
+    let folder = path.parent().unwrap_or(path);
+    match plain_downloads(folder) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "a download is kept, its folder is a link")
+        }
+    }
+}
+
 /// Delete the patch archives in `downloads` that belong to neither `current`
 /// nor the build kept in `<root>/game.old`. Best-effort.
 fn prune_downloads(root: &Path, downloads: &Path, current: String) {
@@ -1296,7 +1328,7 @@ fn prune_downloads(root: &Path, downloads: &Path, current: String) {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     for name in patches_to_prune(names.iter().map(String::as_str), &keep) {
-        let _ = std::fs::remove_file(downloads.join(name));
+        remove_download(&downloads.join(name));
     }
 }
 
@@ -1339,6 +1371,12 @@ impl Download {
         PathBuf::from(format!("{}.part", self.path.to_string_lossy()))
     }
 
+    /// Its folder looked at right before a file in it is written, renamed
+    /// or deleted ([`plain_downloads`]).
+    fn plain(&self) -> Result<(), String> {
+        plain_downloads(self.path.parent().unwrap_or(&self.path)).map_err(|e| e.to_string())
+    }
+
     /// Whether the kept file is still exactly the signed one. A file that is
     /// not is deleted.
     async fn kept_is_good(&self, app: &AppHandle) -> Result<bool, String> {
@@ -1355,6 +1393,7 @@ impl Download {
                 return Ok(true);
             }
         }
+        self.plain()?;
         std::fs::remove_file(&self.path).map_err(|e| e.to_string())?;
         Ok(false)
     }
@@ -1411,6 +1450,7 @@ impl Download {
         let phase = self.download_phase;
         let report = progress.clone();
         tracing::info!(phase, url, bytes = self.size, "download starts");
+        self.plain()?;
         let fetched = super::log::scope(ncp_net::download_resumable(
             client,
             url,
@@ -1424,7 +1464,8 @@ impl Download {
             if matches!(
                 e,
                 ncp_net::NetError::OversizeBody { .. } | ncp_net::NetError::SizeMismatch { .. }
-            ) {
+            ) && self.plain().is_ok()
+            {
                 let _ = std::fs::remove_file(&part);
             }
             let e = download_error(e);
@@ -1442,12 +1483,15 @@ impl Download {
                 url,
                 "download does not match the signed manifest, discarded"
             );
-            let _ = std::fs::remove_file(&part);
+            if self.plain().is_ok() {
+                let _ = std::fs::remove_file(&part);
+            }
             return Err(
                 "the download failed verification (its contents don't match the signed manifest) — it was discarded. Try again."
                     .into(),
             );
         }
+        self.plain()?;
         std::fs::rename(&part, &self.path).map_err(|e| e.to_string())
     }
 }
@@ -2069,7 +2113,7 @@ async fn install(
     .await?;
     let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
 
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
 
     let base = &manifest.base_game;
@@ -2323,7 +2367,7 @@ async fn repair(
     let game = game_dir(&root);
     let runtime_note = repair_runtime(&game, record.arch, system_runtime(), || async {
         let downloads = root.join(DOWNLOADS);
-        std::fs::create_dir_all(&downloads)
+        make_downloads(&downloads)
             .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
         let client =
             super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
@@ -2471,7 +2515,7 @@ pub(super) async fn repair_game(
         } else {
             None
         };
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     let patch = Download {
         sha256: record.sha256,
@@ -2635,7 +2679,7 @@ async fn install_vc_runtime(
     })
     .await;
     // Only needed once; should the runtime go missing again, it is fetched again.
-    let _ = std::fs::remove_file(&file.path);
+    remove_download(&file.path);
     let code = ran.map_err(|e| format!("the runtime install step failed to run: {e}"))??;
     let outcome = vcruntime::outcome(code).map_err(|e| e.to_string());
     tracing::info!(exit_code = ?code, ok = outcome.is_ok(), "VC runtime installer finished");
@@ -2782,7 +2826,7 @@ fn place_downloaded_runtime<S>(
     let staged = match stage(&game_dir(root).join("System")) {
         Ok(staged) => staged,
         Err(e) => {
-            let _ = std::fs::remove_file(archive);
+            remove_download(archive);
             return Err(e);
         }
     };
@@ -2791,7 +2835,7 @@ fn place_downloaded_runtime<S>(
             commit(inside, staged)
         })
         .map_err(|e| refused_text(root, &e, REPAIR_WHILE_OPEN))?;
-    let _ = std::fs::remove_file(archive);
+    remove_download(archive);
     placed
 }
 
@@ -2836,7 +2880,7 @@ pub async fn ut99_install_vc_runtime(app: AppHandle) -> Result<Ut99Status, Strin
     // Its downloads folder is written to: only in the launcher's own root.
     owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
     let downloads = root.join(DOWNLOADS);
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
     install_vc_runtime(&app, redist, &downloads, &client).await?;
@@ -3001,7 +3045,7 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
         )
     })?;
     let downloads = root.join(DOWNLOADS);
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     let download = Download {
         sha256: preset.sha256,
@@ -3042,7 +3086,7 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     })
     .await;
     // Fetched again for the next reset; the install's own copy is pruned too.
-    let _ = std::fs::remove_file(&download.path);
+    remove_download(&download.path);
     let reset = reset.map_err(|e| format!("the reset step failed to run: {e}"))??;
     tracing::info!(
         file = file.name(),
@@ -6028,5 +6072,44 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!fs::read_to_string(&ini).unwrap().contains("LODBias=2\r\n"));
+    }
+
+    /// The launcher's `downloads` folder is a link to a folder elsewhere:
+    /// it is not made or used, and nothing behind it is written or deleted,
+    /// not even an old patch archive a prune would delete in the real one.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_downloads_folder_is_refused_and_nothing_behind_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let downloads = root.join(DOWNLOADS);
+        std::os::unix::fs::symlink(outside.path(), &downloads).unwrap();
+        let old = patch_file_name("v469e", Arch::WindowsAmd64, &digest(7));
+        fs::write(outside.path().join(&old), b"old patch").unwrap();
+        let current = patch_file_name("v469f-rc7", Arch::WindowsAmd64, &digest(1));
+        let before = snapshot(outside.path());
+
+        assert!(make_downloads(&downloads).is_err());
+        prune_downloads(&root, &downloads, current.clone());
+        remove_download(&downloads.join(&old));
+        let download = Download {
+            sha256: digest(1),
+            size: 9,
+            path: downloads.join(&current),
+            download_phase: "download_patch",
+            verify_phase: "verify_patch",
+        };
+        assert!(download.plain().is_err());
+        assert_eq!(snapshot(outside.path()), before);
+
+        // A plain folder is made and used.
+        fs::remove_file(&downloads).unwrap();
+        make_downloads(&downloads).unwrap();
+        fs::write(downloads.join(&old), b"old patch").unwrap();
+        prune_downloads(&root, &downloads, current);
+        assert!(!downloads.join(&old).exists());
+        assert!(download.plain().is_ok());
     }
 }

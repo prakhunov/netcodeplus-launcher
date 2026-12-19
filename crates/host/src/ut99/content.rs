@@ -1371,6 +1371,7 @@ pub fn download(
             done.failed.push((file.path.clone(), why));
             continue;
         }
+        in_cache(&zip)?;
         fs::rename(&part, &zip).map_err(io_error("keep download", &zip))?;
         done.fetched.push(file.path.clone());
         standings[i] = Standing::Ready(Source::Zip(zip.clone()));
@@ -1495,6 +1496,7 @@ fn place_ready(
         return Ok(None);
     };
     if let Source::Zip(zip) = source {
+        in_cache(zip)?;
         fs::remove_file(zip).map_err(io_error("delete", zip))?;
     }
     Ok(Some(match result {
@@ -1523,7 +1525,9 @@ fn fetch_checked(
     part: &Path,
     report: &mut dyn FnMut(u64),
 ) -> Result<Result<(), String>, ContentError> {
-    // The downloader appends to the partial file: never through a link.
+    // The downloader appends to the partial file: never through a link, and
+    // never into a folder that is one.
+    in_cache(part)?;
     if fs::symlink_metadata(part).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(io_error("download into", part)(io::Error::other(
             "it is a link, which the launcher does not write through",
@@ -1534,6 +1538,7 @@ fn fetch_checked(
         match fetch.fetch(&file.download.url, file.download.size_bytes, part, report) {
             Ok(()) if sha256_of(part)? == file.download.sha256 => return Ok(Ok(())),
             Ok(()) => {
+                in_cache(part)?;
                 fs::remove_file(part).map_err(io_error("delete", part))?;
                 why = "the download does not match the signed list".into();
             }
@@ -1541,6 +1546,7 @@ fn fetch_checked(
             Err(FetchError::Failed(e)) => {
                 // A partial that is not shorter than the zip can't be resumed.
                 if fs::metadata(part).is_ok_and(|m| m.len() >= file.download.size_bytes) {
+                    in_cache(part)?;
                     fs::remove_file(part).map_err(io_error("delete", part))?;
                 }
                 why = e;
@@ -1553,6 +1559,29 @@ fn fetch_checked(
 
 fn part_path(cache: &Path, file: &ContentFile) -> PathBuf {
     cache.join(format!("{}.part", file.zip_name()))
+}
+
+/// The cache folder `path` (a zip or partial download) is in, and the
+/// launcher's `downloads` folder above it, looked at right before `path` is
+/// written, renamed or deleted: refused when either is a link or junction
+/// or a file ([`links::plain_below`]), so nothing is written or deleted
+/// behind one.
+fn in_cache(path: &Path) -> Result<(), ContentError> {
+    let cache = path.parent().unwrap_or(path);
+    links::plain_below(cache.parent().unwrap_or(cache), cache)
+        .map_err(io_error("use folder", cache))
+}
+
+/// Delete the zip `zip` of the cache once it is no longer needed, unless the
+/// cache became a link ([`in_cache`]); a failure only leaves it for the next
+/// round's prune.
+fn remove_zip(zip: &Path) {
+    match in_cache(zip) {
+        Ok(()) => remove_own(zip),
+        Err(e) => {
+            tracing::warn!(path = %zip.display(), error = %e, "PG content: a zip is kept, its folder is a link")
+        }
+    }
 }
 
 /// Bytes of `file`'s zip still to download (a partial download counts).
@@ -1588,6 +1617,7 @@ fn prune_cache(
             continue;
         };
         if !waiting.contains(sha) {
+            in_cache(&entry.path())?;
             fs::remove_file(entry.path()).map_err(io_error("delete", &entry.path()))?;
         }
     }
@@ -2093,6 +2123,7 @@ pub fn replace_differing(
                 out.failed.push((file.path.clone(), why));
                 continue;
             }
+            in_cache(&zip)?;
             fs::rename(&part, &zip).map_err(io_error("keep download", &zip))?;
         }
         progress.bytes_done += file.download.size_bytes;
@@ -2105,7 +2136,7 @@ pub fn replace_differing(
             Some(Ok(staged)) => staged,
             Some(Err(why)) => {
                 // Not the signed file: fetched again next time.
-                remove_own(&zip);
+                remove_zip(&zip);
                 out.failed.push((file.path.clone(), why));
                 continue;
             }
@@ -2123,7 +2154,7 @@ pub fn replace_differing(
                 // Gone meanwhile: nothing of the player's to keep.
                 match commit::place_new(inside, tmp, &dest) {
                     Ok(()) => {
-                        remove_own(&zip);
+                        remove_zip(&zip);
                         out.replaced.push(file.path.clone());
                     }
                     Err(e) => out.failed.push((file.path.clone(), e.to_string())),
@@ -2153,7 +2184,7 @@ pub fn replace_differing(
             );
             match placed {
                 Ok(()) => {
-                    remove_own(&zip);
+                    remove_zip(&zip);
                     out.replaced.push(file.path.clone());
                 }
                 Err(NotReplaced::Kept(why)) => out.failed.push((file.path.clone(), why)),
@@ -2580,6 +2611,7 @@ fn place_set(
             Some(Err(why)) => {
                 tracing::warn!(file = %file.path, reason = %why, "PG content: file refused");
                 if let Source::Zip(zip) = source {
+                    in_cache(zip)?;
                     fs::remove_file(zip).map_err(io_error("delete", zip))?;
                 }
                 done.place_failed.push((file.path.clone(), why));
@@ -2646,6 +2678,7 @@ fn place_set(
         Some(true) => {
             for (&i, source) in set.iter().zip(&sources) {
                 if let Source::Zip(zip) = source {
+                    in_cache(zip)?;
                     fs::remove_file(zip).map_err(io_error("delete", zip))?;
                 }
                 done.placed.push(index.files[i].path.clone());
@@ -3171,6 +3204,94 @@ mod tests {
         std::os::unix::fs::symlink(&theirs, part_path(&s.cache(), &map.entry)).unwrap();
         assert!(round(&s).is_err());
         assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+    }
+
+    /// The launcher's `downloads` folder swapped for a link while a zip
+    /// downloads: the link is seen right before the finished download is
+    /// renamed, and nothing is renamed, written or deleted behind it.
+    #[cfg(unix)]
+    #[test]
+    fn downloads_swapped_for_a_link_during_a_download_gets_nothing_behind_it() {
+        struct SwapAfter<'a> {
+            inner: FakeHost,
+            downloads: &'a Path,
+            moved: &'a Path,
+            /// Run once the swap is made.
+            then: &'a dyn Fn(),
+        }
+        impl Fetch for SwapAfter<'_> {
+            fn fetch(
+                &mut self,
+                url: &str,
+                size: u64,
+                part: &Path,
+                on_bytes: &mut dyn FnMut(u64),
+            ) -> Result<(), FetchError> {
+                let got = self.inner.fetch(url, size, part, on_bytes);
+                fs::rename(self.downloads, self.moved).unwrap();
+                std::os::unix::fs::symlink(self.moved, self.downloads).unwrap();
+                (self.then)();
+                got
+            }
+        }
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let stale = item("Maps/CTF-Old.unr", 2);
+        let index = index_of(&[&map]);
+        let s = Setup::new();
+        let (game, _, cache) = s.layout();
+        let outside = TempDir::new().unwrap();
+        let moved = outside.path().join("moved");
+        let downloads = s.root.join("downloads");
+        // A zip no file waits for, behind the link: the prune of a later
+        // round would delete it in the launcher's own folder.
+        let stale_zip = moved.join("content").join(stale.entry.zip_name());
+        let put_stale = || fs::write(&stale_zip, &stale.zip).unwrap();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            list_current: &listed,
+        };
+        let mut host = SwapAfter {
+            inner: FakeHost::serving(&[&map]),
+            downloads: &downloads,
+            moved: &moved,
+            then: &put_stale,
+        };
+        let err = download(
+            &index,
+            layout,
+            &mut host,
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &|w: &mut Work<'_>| open(&game, w),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("link"), "{err}");
+        let behind = moved.join("content");
+        let mut names = tree(&behind);
+        names.sort();
+        let mut want = vec![
+            format!("{}.part", map.entry.zip_name()),
+            stale.entry.zip_name(),
+        ];
+        want.sort();
+        assert_eq!(names, want, "nothing renamed or deleted behind the link");
+        assert!(!game.join("Maps").exists());
+        // A later round refuses before it prunes anything.
+        assert!(download(
+            &index,
+            layout,
+            &mut FakeHost::serving(&[&map]),
+            &AtomicBool::new(false),
+            &mut |_| {},
+            &|w: &mut Work<'_>| open(&game, w),
+        )
+        .is_err());
+        assert!(behind.join(stale.entry.zip_name()).is_file());
     }
 
     #[test]

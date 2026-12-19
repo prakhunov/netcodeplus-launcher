@@ -362,6 +362,13 @@ pub fn prepare_reset(
         .prefix(".preset-reset")
         .tempdir_in(scratch_parent)
         .map_err(io_error("create scratch folder", scratch_parent))?;
+    // The scratch folder and the root, looked at right before each write
+    // into the scratch folder: never through a link.
+    let still = || {
+        super::links::plain_below(scratch_parent, scratch.path())
+            .map_err(io_error("use folder", scratch.path()))
+    };
+    still()?;
     let applied = apply(archive, sha256, scratch.path())?;
     let relative = format!("System/{}", file.name());
     let Some(written) = applied
@@ -373,6 +380,7 @@ pub fn prepare_reset(
     };
     let source = on_disk(scratch.path(), written);
     if file == SettingsFile::UnrealTournament {
+        still()?;
         write_pc_settings(&source, pc)?;
     }
     Ok(PreparedReset {
