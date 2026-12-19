@@ -3570,7 +3570,7 @@ mod tests {
     /// short-lived stock program started through [`spawn_game`].
     #[cfg(windows)]
     #[test]
-    #[allow(unsafe_code)] // One GetPriorityClass call on the child's own handle.
+    #[allow(unsafe_code)] // GetPriorityClass on the child and on this process.
     fn the_started_process_has_the_priority_class_asked_for() {
         use std::os::windows::io::AsRawHandle;
 
@@ -3579,6 +3579,7 @@ mod tests {
         #[link(name = "kernel32")]
         extern "system" {
             fn GetPriorityClass(process: *mut std::ffi::c_void) -> u32;
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
         }
 
         let system = std::path::PathBuf::from(
@@ -3586,7 +3587,17 @@ mod tests {
         )
         .join("System32");
         let ping = system.join("PING.EXE");
-        for (on, class) in [(true, 0x0000_0080), (false, 0x0000_0020)] {
+        // Without a priority flag Windows starts a child at normal priority,
+        // except under a parent at idle (0x40) or below-normal (0x4000)
+        // priority, whose class the child then takes over.
+        // SAFETY: the pseudo-handle of this process, valid for its lifetime.
+        let own = unsafe { GetPriorityClass(GetCurrentProcess()) };
+        let unasked = if matches!(own, 0x0000_0040 | 0x0000_4000) {
+            own
+        } else {
+            0x0000_0020
+        };
+        for (on, class) in [(true, 0x0000_0080), (false, unasked)] {
             let mut child = spawn_game(&ping, &system, &["-n", "3", "127.0.0.1"], on).unwrap();
             // SAFETY: the handle is the child's own, open until `child` drops.
             let got = unsafe { GetPriorityClass(child.as_raw_handle().cast()) };
