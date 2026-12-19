@@ -174,10 +174,22 @@ fn min3(k: [f64; 3]) -> f64 {
     k[0].min(k[1]).min(k[2])
 }
 
+/// How Direct3D 9 draws its gamma in this install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum D3d9Gamma {
+    /// Through the gamma ramp only: `Brightness` is added and the sum
+    /// clamped at 0 before the curve.
+    Ramp,
+    /// Possibly through the pixel shader (D3D9.cpp `SetGamma`). Its `pow`
+    /// takes the absolute value of its input, so a negative `Brightness`
+    /// folds the darkest shades back up instead of clamping them to black.
+    Shader,
+}
+
 /// The tone keys of every renderer for `tone`, with the client brightness
-/// `b` written (see [`written_b`]).
+/// `b` written (see [`written_b`]), Direct3D 9 drawing by `d3d9`.
 #[must_use]
-pub fn write(tone: &Tone, b: f64) -> Vec<Written> {
+pub fn write(tone: &Tone, b: f64, d3d9: D3d9Gamma) -> Vec<Written> {
     let src = source(tone);
     Renderer::ALL
         .into_iter()
@@ -186,7 +198,7 @@ pub fn write(tone: &Tone, b: f64) -> Vec<Written> {
             Renderer::Icbind => to_icbind(tone, &src, b),
             Renderer::OpenGl => to_opengl(tone, &src, b),
             Renderer::XOpenGl => to_xopengl(tone, &src, b),
-            Renderer::D3d9 => to_d3d9(tone, &src, b),
+            Renderer::D3d9 => to_d3d9(tone, &src, b, d3d9),
         })
         .collect()
 }
@@ -429,13 +441,27 @@ fn to_xopengl(tone: &Tone, src: &[Ramp; 3], b: f64) -> Written {
     })
 }
 
-/// Direct3D 9's integer `Brightness` for a lift `a`.
+/// Direct3D 9's integer `Brightness` for a lift `a`, drawn by `d3d9`: on the
+/// shader a negative value would fold dark shades, so it is held at 0 there
+/// and the exponents are fitted around it.
 #[must_use]
-pub fn d3d9_brightness(a: f64) -> i32 {
-    (a * 255.0).round().clamp(-50.0, 50.0) as i32
+pub fn d3d9_brightness(a: f64, d3d9: D3d9Gamma) -> i32 {
+    let brightness = (a * 255.0).round().clamp(-50.0, 50.0) as i32;
+    match d3d9 {
+        D3d9Gamma::Ramp => brightness,
+        D3d9Gamma::Shader => brightness.max(0),
+    }
 }
 
-/// Direct3D 9 (gamma ramp) as its own formula draws its keys.
+/// Whether Direct3D 9 drawing by `d3d9` can't take the lift of `tone`: a
+/// darkening lift on the shader.
+#[must_use]
+pub fn d3d9_lift_held(tone: &Tone, d3d9: D3d9Gamma) -> bool {
+    d3d9_brightness(tone.add, d3d9) != d3d9_brightness(tone.add, D3d9Gamma::Ramp)
+}
+
+/// Direct3D 9 as its own formula draws its keys: the gamma ramp, which with
+/// a `brightness` of 0 or more is also what the shader draws.
 #[must_use]
 pub fn decode_d3d9(offset: f64, channels: [f64; 3], brightness: i32, b: f64) -> [Ramp; 3] {
     let a = f64::from(brightness.clamp(-50, 50)) / 255.0;
@@ -445,8 +471,8 @@ pub fn decode_d3d9(offset: f64, channels: [f64; 3], brightness: i32, b: f64) -> 
     })
 }
 
-fn to_d3d9(tone: &Tone, src: &[Ramp; 3], b: f64) -> Written {
-    let brightness = d3d9_brightness(tone.add);
+fn to_d3d9(tone: &Tone, src: &[Ramp; 3], b: f64, d3d9: D3d9Gamma) -> Written {
+    let brightness = d3d9_brightness(tone.add, d3d9);
     let a = f64::from(brightness) / 255.0;
     let encode = |k: [f64; 3]| {
         let lo = min3(k);
