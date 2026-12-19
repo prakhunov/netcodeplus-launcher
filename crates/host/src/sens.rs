@@ -294,7 +294,7 @@ mod tests {
         }
     }
 
-    // Parity with Banko's `ut-sens` script (vault101 hosts/zax2/home.nix),
+    // Parity with a `ut-sens` helper script (a player's own NixOS config),
     // which wrote MouseSensitivity=1.360128 at FOV 101, speed 1 for its
     // target of 44.38 cm/360 at 1600 DPI. Same formula, so the value reads
     // back; this is not a measurement in the game.

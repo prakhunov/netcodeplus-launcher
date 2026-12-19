@@ -2898,8 +2898,8 @@ mod tests {
         }
     }
 
-    /// Banko 2026-12-16: ticked the 32-bit box, switched, went back. The box
-    /// stayed ticked and the tab offered the 32-bit build again.
+    /// Ticking the 32-bit box, switching and going back must untick it, or
+    /// the tab offers the 32-bit build again.
     #[test]
     fn going_back_puts_the_boxes_back_too() {
         let mut s = Ut99State {
@@ -2911,9 +2911,9 @@ mod tests {
         assert_eq!(s.installed_build, Some(installed_from(&plain_record())));
     }
 
-    /// Banko 2026-12-16, second try: the 64-bit tree gone back to was built
-    /// before the boxes were recorded with it, so the 32-bit box stayed ticked
-    /// and the tab offered the 32-bit build again.
+    /// A 64-bit tree built before the boxes were recorded with it: going
+    /// back to it must still untick the 32-bit box, or the tab offers the
+    /// 32-bit build again.
     #[test]
     fn going_back_to_an_old_64bit_tree_unticks_the_32bit_box() {
         let mut s = Ut99State {

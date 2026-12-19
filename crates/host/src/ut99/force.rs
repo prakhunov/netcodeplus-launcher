@@ -1,7 +1,7 @@
 //! Settings PG's servers require, kept by the launcher itself.
 //!
-//! The one decided exception to "the launcher never changes a player's ini
-//! files by itself" (Banko 2026-12-18): our servers refuse other values, so
+//! The one exception to "the launcher never changes a player's ini
+//! files by itself": PG's servers refuse other values, so
 //! a game started with them would only be kicked. The rules are compiled into
 //! the launcher ([`RULES`]); nothing downloaded can add one. The preset's
 //! settings index marks the same settings (`"force"`) for display only.

@@ -12,7 +12,7 @@
 //!   `ncp_host::ut99`, `ncp_manifest::ut99` and this crate's `ut99` module;
 //! - `tracing` events of the shared network and manifest crates (`ncp_net`,
 //!   `ncp_manifest`) only while a UT99 call runs them, marked with
-//!   [`scope`]. The UT4 side's events go nowhere, as before;
+//!   [`scope`]. The UT4 side's events are not written;
 //! - a command of the UT99 tab that fails, sent by the tab's `invoke`
 //!   wrapper (`src/ut99-log.ts`) through [`ut99_log_error`].
 //!

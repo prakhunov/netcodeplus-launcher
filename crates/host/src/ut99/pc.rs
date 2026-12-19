@@ -13,7 +13,7 @@
 //!
 //! The sound output rate is deliberately not probed: the only way to read it
 //! without COM is the registry, and this launcher's UT99 code reads no
-//! registry (Banko 2026-12-18). The preset's `OutputRate=44100Hz` stays for
+//! registry. The preset's `OutputRate=44100Hz` stays for
 //! everyone; the game's sound library resamples when a device runs at
 //! another rate.
 
