@@ -71,7 +71,7 @@ use thiserror::Error;
 use zip::CompressionMethod;
 
 use super::iso::{IsoError, IsoImage};
-use super::record::{BuildRecord, RECORD_FILE};
+use super::record::{is_launcher_marker, BuildRecord, RECORD_FILE};
 use super::state::BuildOptions;
 use super::verified;
 use crate::fs_util::rename_with_retry;
@@ -405,7 +405,14 @@ pub fn stage(
     }
     // Taken from the bytes as they are now, after the patch overwrote image
     // files and UCC rewrote the maps, so each digest is the file's final one.
-    let hashes = super::tree::hash_files(dest, &files, |done, total| {
+    // The launcher's own markers (the staging sentinel holds a fresh nonce on
+    // every build) are in `files` but not hashed: they are not the game's.
+    let game_files: BTreeSet<String> = files
+        .iter()
+        .filter(|path| !is_launcher_marker(path))
+        .cloned()
+        .collect();
+    let hashes = super::tree::hash_files(dest, &game_files, |done, total| {
         on_progress(StagePhase::HashFiles, done, total);
     })
     .map_err(io_error("read the built tree", dest))?;
@@ -1366,6 +1373,80 @@ mod tests {
         // An image file the patch left alone.
         assert_eq!(record.hashes["System/Core.u"], of(b"image core"));
         assert_eq!(BuildRecord::load(&fx.dest).unwrap().hashes, record.hashes);
+    }
+
+    /// Every build is staged into a folder holding the switch's sentinel,
+    /// with a nonce of its own: two builds of the same inputs still record
+    /// the same hashes, and a list made from one accepts the other.
+    #[test]
+    fn two_builds_with_their_own_sentinels_record_the_same_hashes() {
+        use super::super::switch::SENTINEL;
+        use super::super::tree::{compare, verify_list, ListedBuild};
+        use sha2::{Digest, Sha256};
+
+        let fx = Fixture::new(&sample_patch());
+        fs::create_dir_all(&fx.dest).unwrap();
+        fs::write(fx.dest.join(SENTINEL), b"first nonce").unwrap();
+        let first = fx.stage(&mut fake_ucc).unwrap();
+        let other = fx.tmp.path().join("stage2");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join(SENTINEL), b"another, longer nonce").unwrap();
+        let second = stage(
+            &fx.image,
+            &fx.image_sha256(),
+            &fx.archive(),
+            &other,
+            &mut fake_ucc,
+            |_, _, _| {},
+        )
+        .unwrap();
+
+        assert!(first.files.contains(SENTINEL) && second.files.contains(SENTINEL));
+        assert!(!first.hashes.contains_key(SENTINEL));
+        assert_eq!(first.hashes, second.hashes);
+
+        let doc = |hashes: &std::collections::BTreeMap<String, super::super::record::FileHash>| {
+            let files: Vec<serde_json::Value> = hashes
+                .iter()
+                .map(|(path, h)| {
+                    serde_json::json!({ "path": path, "size_bytes": h.size_bytes, "sha256": h.sha256.to_string() })
+                })
+                .collect();
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 1,
+                "tag": first.tag,
+                "arch": "windows_amd64",
+                "patch_sha256": first.sha256.to_string(),
+                "image_sha256": APPROVED_IMAGE,
+                "files": files,
+            }))
+            .unwrap()
+        };
+        let descriptor = |bytes: &[u8]| ncp_manifest::ut99::Artifact {
+            url: "https://launcher.test/tree.json".into(),
+            sha256: Sha256Digest::from_bytes(Sha256::digest(bytes).into()),
+            size_bytes: bytes.len() as u64,
+        };
+        let build = ListedBuild {
+            tag: &first.tag,
+            arch: first.arch,
+            patch_sha256: first.sha256,
+        };
+        let bytes = doc(&first.hashes);
+        let list = verify_list(&descriptor(&bytes), &bytes, &build).unwrap();
+        assert!(compare(&second.hashes, &list).is_empty());
+
+        // A list naming the sentinel is not a list of the game's files.
+        let mut with_sentinel = first.hashes.clone();
+        with_sentinel.insert(
+            SENTINEL.to_string(),
+            super::super::record::FileHash {
+                size_bytes: 11,
+                sha256: Sha256Digest::from_bytes([1; 32]),
+            },
+        );
+        let bytes = doc(&with_sentinel);
+        assert!(verify_list(&descriptor(&bytes), &bytes, &build).is_err());
     }
 
     #[test]

@@ -28,7 +28,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::record::{BuildRecord, FileHash, RECORD_FILE};
+use super::record::{is_launcher_marker, BuildRecord, FileHash};
 use super::stage::{APPROVED_IMAGE, GAME_EXE};
 use crate::zip_safety::is_safe_entry;
 
@@ -277,8 +277,8 @@ fn check_path(path: &str) -> Result<(), &'static str> {
             return Err("a name is reserved by Windows");
         }
     }
-    if path.eq_ignore_ascii_case(RECORD_FILE) {
-        return Err("the launcher's own record is not a game file");
+    if is_launcher_marker(path) {
+        return Err("a file the launcher writes about the tree is not a game file");
     }
     Ok(())
 }
@@ -320,7 +320,8 @@ pub enum GameCheckError {
 /// [`GameCheckError::BadRecord`] naming the first such path.
 pub fn check_record_paths(record: &BuildRecord) -> Result<(), GameCheckError> {
     let mut seen = HashSet::with_capacity(record.hashes.len());
-    for path in record.hashes.keys() {
+    // The launcher's own markers are never checked; see `check_installed`.
+    for path in record.hashes.keys().filter(|p| !is_launcher_marker(p)) {
         check_path(path).map_err(|rule| GameCheckError::BadRecord {
             path: path.clone(),
             rule,
@@ -459,25 +460,30 @@ impl Difference {
 
 /// Compare the hashes of a freshly built tree (`staged`, its record's
 /// [`BuildRecord::hashes`]) with PG's list. Paths are matched without regard
-/// to ASCII case, as the game finds them on Windows. Empty when they agree.
+/// to ASCII case, as the game finds them on Windows. The launcher's own
+/// markers ([`super::record::LAUNCHER_MARKERS`]) count on neither side.
+/// Empty when they agree.
 #[must_use]
 pub fn compare(staged: &BTreeMap<String, FileHash>, list: &TreeList) -> Vec<Difference> {
     let listed: HashMap<String, (&String, &FileHash)> = list
         .files
         .iter()
+        .filter(|(p, _)| !is_launcher_marker(p))
         .map(|(p, h)| (p.to_ascii_lowercase(), (p, h)))
         .collect();
     let built: HashMap<String, &FileHash> = staged
         .iter()
+        .filter(|(p, _)| !is_launcher_marker(p))
         .map(|(p, h)| (p.to_ascii_lowercase(), h))
         .collect();
     let mut out: Vec<Difference> = list
         .files
         .keys()
+        .filter(|p| !is_launcher_marker(p))
         .filter(|p| !built.contains_key(&p.to_ascii_lowercase()))
         .map(|p| Difference::Missing(p.clone()))
         .collect();
-    for (path, hash) in staged {
+    for (path, hash) in staged.iter().filter(|(p, _)| !is_launcher_marker(p)) {
         match listed.get(&path.to_ascii_lowercase()) {
             None => out.push(Difference::Extra(path.clone())),
             Some((_, want)) if *want != hash => out.push(Difference::Changed(path.clone())),
@@ -564,7 +570,9 @@ pub fn check_installed(
         .hashes
         .iter()
         .chain(list.into_iter().flat_map(|l| l.files.iter()));
-    for (path, hash) in sources {
+    // The launcher's own markers are not the game's files: never read nor
+    // reported (a record written before they were left out may name one).
+    for (path, hash) in sources.filter(|(p, _)| !is_launcher_marker(p)) {
         expected
             .entry(path.to_ascii_lowercase())
             .or_insert_with(|| (path.clone(), Vec::new()))
@@ -776,6 +784,7 @@ mod tests {
             serde_json::json!([file("SYSTEM/UnrealTournament.exe", 1, 1), exe.clone()]),
             serde_json::json!([exe.clone(), exe.clone()]),
             serde_json::json!([file("launcher-build.json", 1, 1), exe.clone()]),
+            serde_json::json!([file(".made-by-the-launcher", 1, 1), exe.clone()]),
             serde_json::json!([file("Maps/A.unr", MAX_FILE_BYTES + 1, 1), exe.clone()]),
             serde_json::json!([file("Maps/A.unr", 1, 1)]),
             serde_json::json!([]),
@@ -945,7 +954,7 @@ mod tests {
             "System\\Core.dll",
             "System/CON.dll",
             "System/Core.dll.",
-            "launcher-build.json",
+            "System/NUL.u",
         ] {
             let mut record = record_of(&game, &["System/Core.dll"]);
             record.hashes.insert(bad.to_string(), hash(6, 1));
@@ -1022,5 +1031,38 @@ mod tests {
             check_installed(&linked_game, &record, None, |_, _| {}),
             Err(GameCheckError::Linked(_))
         ));
+    }
+
+    /// The staging sentinel is in the tree and may be named by a record
+    /// written before markers were left out of the hashes: Verify neither
+    /// reads nor reports it.
+    #[test]
+    fn verify_says_nothing_about_the_launchers_own_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        fs::create_dir_all(game.join("System")).unwrap();
+        fs::write(game.join("System/Core.dll"), b"core").unwrap();
+        fs::write(game.join(".made-by-the-launcher"), b"this build's nonce").unwrap();
+        let mut record = record_of(game, &["System/Core.dll"]);
+        record.files.insert(".made-by-the-launcher".into());
+        // Another build's nonce, as recorded by an older launcher.
+        record
+            .hashes
+            .insert(".made-by-the-launcher".into(), hash(17, 9));
+        let found = check_installed(game, &record, None, |_, _| {}).unwrap();
+        assert!(found.intact(), "{found:?}");
+        assert_eq!(found.checked, 1);
+        // On either side of a comparison it counts as nothing too.
+        let list = TreeList {
+            files: [
+                (
+                    "System/Core.dll".to_string(),
+                    record.hashes["System/Core.dll"],
+                ),
+                ("launcher-build.json".to_string(), hash(3, 3)),
+            ]
+            .into(),
+        };
+        assert!(compare(&record.hashes, &list).is_empty());
     }
 }

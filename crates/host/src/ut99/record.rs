@@ -21,6 +21,25 @@ use crate::fs_util::annotate;
 /// Name of the record file at the root of a built tree.
 pub const RECORD_FILE: &str = "launcher-build.json";
 
+/// The files the launcher itself writes at the root of a tree it builds,
+/// which are about the tree and not part of the game: the record and the
+/// staging sentinel ([`super::switch::SENTINEL`], a random nonce written
+/// before the build starts, so it differs on every build). A tree's
+/// [`BuildRecord::files`] may list the sentinel (the switch reads `files`
+/// for what the build owns), but no marker is ever in
+/// [`BuildRecord::hashes`], in PG's published file list, or in what Verify
+/// reports. Compared without regard to ASCII case.
+pub const LAUNCHER_MARKERS: [&str; 2] = [RECORD_FILE, super::switch::SENTINEL];
+
+/// Whether `relative` (a `/`-separated path from a tree's root) is one of
+/// [`LAUNCHER_MARKERS`].
+#[must_use]
+pub fn is_launcher_marker(relative: &str) -> bool {
+    LAUNCHER_MARKERS
+        .iter()
+        .any(|marker| relative.eq_ignore_ascii_case(marker))
+}
+
 /// What the launcher knows about a tree it built.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildRecord {
@@ -35,12 +54,13 @@ pub struct BuildRecord {
     /// file is stable from one build to the next. [`RECORD_FILE`] itself is
     /// not listed.
     pub files: BTreeSet<String>,
-    /// The size and SHA-256 of every file of [`Self::files`], by the same
-    /// path, taken from the tree's final bytes when it was built: after the
-    /// patch went over the image and the maps were decompressed, before any
+    /// The size and SHA-256 of every file of [`Self::files`] but the
+    /// launcher's own markers ([`LAUNCHER_MARKERS`]), by the same path,
+    /// taken from the tree's final bytes when it was built: after the patch
+    /// went over the image and the maps were decompressed, before any
     /// settings preset was written and before any file of the player's was
     /// carried in. What Verify compares the installed tree with. Empty for a
-    /// tree recorded before this was.
+    /// tree recorded before this was; a marker in it is dropped on loading.
     #[serde(default)]
     pub hashes: BTreeMap<String, FileHash>,
     /// The testing and 32-bit boxes as they stood when this tree was built.
@@ -117,13 +137,17 @@ impl BuildRecord {
     pub fn load(tree: &Path) -> io::Result<Self> {
         let path = tree.join(RECORD_FILE);
         let bytes = std::fs::read(&path).map_err(|e| annotate(e, "read build record", &path))?;
-        serde_json::from_slice(&bytes).map_err(|e| {
+        let mut record: Self = serde_json::from_slice(&bytes).map_err(|e| {
             annotate(
                 io::Error::new(io::ErrorKind::InvalidData, e),
                 "parse build record",
                 &path,
             )
-        })
+        })?;
+        // A record written before markers were left out of the hashes still
+        // names the sentinel there: not a game file, so it is dropped.
+        record.hashes.retain(|path, _| !is_launcher_marker(path));
+        Ok(record)
     }
 
     /// Write the record into the tree at `tree`. Called last when a tree is
@@ -222,6 +246,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let err = BuildRecord::load(dir.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_record_naming_the_staging_sentinel_in_its_hashes_loads_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(record()).unwrap();
+        old["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(".made-by-the-launcher".into());
+        old["hashes"][".made-by-the-launcher"] =
+            serde_json::json!({ "size_bytes": 32, "sha256": "07".repeat(32) });
+        std::fs::write(dir.path().join(RECORD_FILE), old.to_string()).unwrap();
+        let loaded = BuildRecord::load(dir.path()).unwrap();
+        assert_eq!(loaded.hashes, record().hashes);
+        // Still the build's own: the switch leaves it with the tree.
+        assert!(loaded.owns(".made-by-the-launcher"));
     }
 
     #[test]
