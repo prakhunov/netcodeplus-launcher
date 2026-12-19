@@ -105,6 +105,11 @@ const RETIRED: &str = "game.retired";
 /// ([`Plan::displaced`]); deleted once the operation is done.
 const DISPLACED: &str = "game.displaced";
 
+/// The note the launcher writes into the install root before it creates
+/// [`DISPLACED`]: a random nonce, the same as in that folder's [`sentinel`].
+/// Removed once the folder is deleted.
+const DISPLACED_MARK: &str = "game.displaced.made-by-the-launcher";
+
 /// File name of the journal in the install root.
 const JOURNAL_FILE: &str = "switch-journal.json";
 
@@ -181,6 +186,13 @@ pub fn staging_mark(root: &Path) -> PathBuf {
 #[must_use]
 pub fn retiring_mark(root: &Path) -> PathBuf {
     root.join(RETIRING_MARK)
+}
+
+/// The proof that `game.displaced` is the folder the launcher made for the
+/// copies it displaced: `<root>/game.displaced.made-by-the-launcher`.
+#[must_use]
+pub fn displaced_mark(root: &Path) -> PathBuf {
+    root.join(DISPLACED_MARK)
 }
 
 /// The sentinel file at the top of the tree at `tree` ([`SENTINEL`]).
@@ -1121,6 +1133,10 @@ where
             journal: journal_file,
         });
     }
+    // Copies an earlier operation displaced are left only when deleting
+    // them failed after it was done: the launcher's folder goes now, before
+    // anything else changes; one it didn't make stops the operation.
+    clear_displaced(root)?;
     let trees = Trees::new(root, operation);
     let game: &Path = &trees.game;
     let incoming: &Path = &trees.incoming;
@@ -1198,9 +1214,6 @@ where
     } else {
         Scope::Everything
     };
-    // Copies an earlier operation displaced are left only when deleting
-    // them failed after it was done: they are the launcher's, and go now.
-    clear_displaced(root).map_err(SwitchError::NotStarted)?;
     let plan = plan(root, game, Some(&old_record), Some(incoming), scope)
         .map_err(SwitchError::NotStarted)?;
     let journal = Journal::new(operation, leftover, &plan.moves, &plan.displaced)
@@ -1263,6 +1276,11 @@ where
                 SwitchError::NotStarted(_) | SwitchError::RolledBack(_)
             ) {
                 drop_journal(root);
+                // Undone, the launcher's folder for displaced copies holds
+                // nothing any more.
+                if let Err(e) = clear_displaced(root) {
+                    tracing::warn!("{e}");
+                }
             }
             Err(error)
         }
@@ -1302,20 +1320,44 @@ where
     carry(&trees.outgoing, &trees.game, root, moves, done, rename)
 }
 
-/// Delete [`DISPLACED`] under `root`, if it is there: the incoming build's
-/// own copies an operation that is done displaced. Called only with no
-/// journal pending, or once the journal is gone.
-fn clear_displaced(root: &Path) -> io::Result<()> {
+/// Delete [`DISPLACED`] under `root`, if it is there: the folder the launcher
+/// made for the incoming build's own copies an operation displaced. Only a
+/// folder [`displaced_mark`] vouches for is deleted, as [`clear_retired`]
+/// does; any other, or a link, is refused and left as it is. Called only
+/// with no journal pending, or once the journal is gone.
+fn clear_displaced(root: &Path) -> Result<(), SwitchError> {
     let dir = root.join(DISPLACED);
-    match fs::symlink_metadata(&dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(annotate(e, "inspect", &dir)),
-        // A link there is not followed: only the link goes.
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            fs::remove_file(&dir).map_err(|e| annotate(e, "delete", &dir))
-        }
-        Ok(_) => fs::remove_dir_all(&dir).map_err(|e| annotate(e, "delete", &dir)),
+    let mark = displaced_mark(root);
+    if !exists(&dir).map_err(SwitchError::NotStarted)? {
+        remove_mark(&mark);
+        return Ok(());
     }
+    plain_dir(&dir)?;
+    if !vouched(&dir, &mark) {
+        return Err(SwitchError::Refused {
+            path: dir,
+            reason: "the launcher didn't put it there, so it was left as it is; move or rename it, then try again"
+                .to_string(),
+        });
+    }
+    delete_marked(&dir).map_err(SwitchError::Discard)?;
+    remove_mark(&mark);
+    Ok(())
+}
+
+/// Create [`DISPLACED`] under `root` as the launcher's: the note
+/// ([`displaced_mark`]) first, then the folder with its [`sentinel`] holding
+/// the same nonce, each on disk before the next step. A folder already there
+/// is one [`clear_displaced`] or recovery found vouched for.
+fn begin_displaced(root: &Path) -> io::Result<()> {
+    let dir = root.join(DISPLACED);
+    if exists(&dir)? {
+        return Ok(());
+    }
+    let nonce = nonce();
+    write_nonce(&displaced_mark(root), &nonce)?;
+    fs::create_dir(&dir).map_err(|e| annotate(e, "create folder", &dir))?;
+    write_nonce(&sentinel(&dir), &nonce)
 }
 
 /// Close an operation that is done: remove its journal, and only then delete
@@ -1665,6 +1707,9 @@ fn displace<F>(
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
+    if !displaced.is_empty() {
+        begin_displaced(root)?;
+    }
     for relative in displaced {
         let to_rel = Path::new(DISPLACED).join(relative);
         move_one(
@@ -2914,6 +2959,70 @@ mod tests {
             Recovery::Finished(Operation::Revert)
         );
         assert_eq!(snapshot(root.path()), finished);
+    }
+
+    /// The old build in use with the player's changed `UnrealEd.ini`, and a
+    /// new build staged with its own stock copy: the update displaces it.
+    fn edited_with_stock_staged(root: &Path) {
+        build_hashed(&game_dir(root), "v469e", OLD_OWNED, PLAYER);
+        build_hashed(&staging_dir(root), "v469f", NEW_OWNED, &[]);
+        put(
+            &game_dir(root),
+            UNREALED,
+            &format!("v469e:{UNREALED}{GAME_LOG}"),
+        );
+    }
+
+    #[test]
+    fn a_game_displaced_folder_the_launcher_did_not_make_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        edited_with_stock_staged(root);
+        put(&root.join(DISPLACED), "notes.txt", "the player's own file");
+        let before = snapshot(root);
+        let err = replace(root, Operation::Switch, move_entry).unwrap_err();
+        assert!(
+            matches!(&err, SwitchError::Refused { path, .. } if path == &root.join(DISPLACED)),
+            "{err}"
+        );
+        assert_eq!(snapshot(root), before);
+    }
+
+    #[test]
+    fn a_marked_leftover_game_displaced_folder_is_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        edited_with_stock_staged(root);
+        // Left by a finished operation whose deletion failed.
+        begin_displaced(root).unwrap();
+        put(&root.join(DISPLACED), UNREALED, "v469d:stock");
+        replace(root, Operation::Switch, move_entry).unwrap();
+        assert!(!root.join(DISPLACED).exists());
+        assert!(!displaced_mark(root).exists());
+        assert_eq!(
+            read(&game_dir(root).join(UNREALED)),
+            format!("v469e:{UNREALED}{GAME_LOG}")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_named_game_displaced_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = root.path();
+        edited_with_stock_staged(root);
+        put(elsewhere.path(), "keep.txt", "the player's own file");
+        std::os::unix::fs::symlink(elsewhere.path(), root.join(DISPLACED)).unwrap();
+        let before = snapshot(elsewhere.path());
+        let err = replace(root, Operation::Switch, move_entry).unwrap_err();
+        assert!(matches!(err, SwitchError::Refused { .. }), "{err}");
+        assert_eq!(snapshot(elsewhere.path()), before);
+        assert!(fs::symlink_metadata(root.join(DISPLACED))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
     }
 
     #[test]
