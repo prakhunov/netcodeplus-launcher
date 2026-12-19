@@ -7,7 +7,9 @@
 //! - a game in use: a valid build record ([`RECORD_FILE`]) in `game`;
 //! - a switch or going back that was interrupted: the launcher's own journal
 //!   ([`switch::journal_path`]), a valid plan, and a valid record in every
-//!   tree it names that is there (at least one);
+//!   tree it names that is there (at least one); `game.new` may instead be
+//!   a build the launcher started and has not finished, which its note in
+//!   the root vouches for ([`switch::staging_mark`]);
 //! - a root prepared for a fresh install that has no game yet: the marker
 //!   file [`MARKER`] in [`DOWNLOADS`], written before anything is
 //!   downloaded.
@@ -125,6 +127,11 @@ pub fn check(root: &Path) -> Result<Owned, NotOurs> {
         Ok(Some(trees)) => {
             let mut named = 0;
             for tree in trees.iter().filter(|t| t.exists()) {
+                // Going back retires a build staged since, which may have
+                // stopped part-way, before it had its record.
+                if *tree == staging_dir(root) && switch::unfinished_build(root) {
+                    continue;
+                }
                 record_of(tree)?;
                 named += 1;
             }
@@ -208,6 +215,9 @@ mod tests {
     const JOURNAL: &str =
         r#"{"operation":"switch","incoming":"game.new","outgoing":"game.old","moves":[]}"#;
 
+    /// A journal of an interrupted going back that moved nothing yet.
+    const REVERT_JOURNAL: &str = r#"{"operation":"revert","incoming":"game.old","outgoing":"game.new","retired":true,"moves":[]}"#;
+
     #[test]
     fn a_root_that_is_not_there_is_absent() {
         let dir = tempfile::tempdir().unwrap();
@@ -284,6 +294,38 @@ mod tests {
         assert_eq!(check(&root), Ok(Owned::Switching));
         // One tree it names without a record: not proved.
         fs::remove_file(staging_dir(&root).join(RECORD_FILE)).unwrap();
+        assert!(check(&root).is_err());
+    }
+
+    #[test]
+    fn going_back_with_the_launchers_unfinished_build_is_a_switch_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root(&dir);
+        built(&game_dir(&root));
+        built(&old_dir(&root));
+        // A build that stopped part-way: the launcher's note and the folder,
+        // some files, no record yet.
+        switch::begin_staging(&root).unwrap();
+        fs::create_dir_all(staging_dir(&root).join("System")).unwrap();
+        fs::write(staging_dir(&root).join("System").join("Core.dll"), b"half").unwrap();
+        fs::write(journal_path(&root), REVERT_JOURNAL).unwrap();
+        assert_eq!(check(&root), Ok(Owned::Switching));
+
+        // Without the note, or with a note for another folder, it is not
+        // the launcher's.
+        fs::write(switch::staging_mark(&root), b"another nonce").unwrap();
+        assert!(check(&root).is_err());
+        fs::remove_file(switch::staging_mark(&root)).unwrap();
+        assert!(check(&root).is_err());
+    }
+
+    #[test]
+    fn an_unfinished_build_alone_proves_no_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = root(&dir);
+        switch::begin_staging(&root).unwrap();
+        fs::write(staging_dir(&root).join("Core.dll"), b"half").unwrap();
+        fs::write(journal_path(&root), REVERT_JOURNAL).unwrap();
         assert!(check(&root).is_err());
     }
 
