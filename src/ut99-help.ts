@@ -8,7 +8,7 @@
 // launcher's opener; links to a heading scroll the help.
 
 import { invoke } from "./ut99-log";
-import { buildHelp, type HelpHeading } from "./ut99-help-copy";
+import { buildHelp, HELP_ID_PREFIX, type HelpHeading } from "./ut99-help-copy";
 import "./ut99-help.css";
 
 const help = {
@@ -33,8 +33,9 @@ export function openUt99Help(section?: string): void {
   else if (!help.loading) void loadHelp();
 }
 
+// `wanted` is the heading's id on the website; the copy gives every id a prefix.
 function scrollToWanted(): void {
-  if (wanted) document.getElementById(wanted)?.scrollIntoView({ block: "start" });
+  if (wanted) document.getElementById(HELP_ID_PREFIX + wanted)?.scrollIntoView({ block: "start" });
   wanted = null;
 }
 
