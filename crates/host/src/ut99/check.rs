@@ -219,6 +219,22 @@ pub struct ForceMark {
     pub value: String,
 }
 
+/// A setting the preset sets, as the index names it: every one that is not
+/// commented out, whether checked, forced or neither. The preset is stored
+/// complete for player settings, so these are the keys the build reads in
+/// the sections the preset has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Known {
+    /// The file it is in.
+    pub file: SettingsFile,
+    /// Its section, as the index spells it.
+    pub section: String,
+    /// Its key, as the index spells it.
+    pub key: String,
+    /// PG's value.
+    pub value: String,
+}
+
 /// What the launcher reads from a settings index.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Index {
@@ -226,6 +242,21 @@ pub struct Index {
     pub checked: Vec<Checked>,
     /// The settings the index marks as required by PG's servers.
     pub forced: Vec<ForceMark>,
+    /// Every setting the preset sets ([`Known`]).
+    pub known: Vec<Known>,
+}
+
+impl Index {
+    /// The setting `key` of `section` in `file`, compared as the game
+    /// compares names (ASCII case ignored).
+    #[must_use]
+    pub fn known(&self, file: SettingsFile, section: &str, key: &str) -> Option<&Known> {
+        self.known.iter().find(|k| {
+            k.file == file
+                && k.section.eq_ignore_ascii_case(section)
+                && k.key.eq_ignore_ascii_case(key)
+        })
+    }
 }
 
 /// The settings PG checks and the ones it marks as required, read from a
@@ -278,6 +309,12 @@ pub fn parse_index(
             })
         });
     for (file, section, e) in entries {
+        index.known.push(Known {
+            file,
+            section: section.clone(),
+            key: e.key.clone(),
+            value: e.value.clone(),
+        });
         if let Some(kind) = e.force {
             index.forced.push(ForceMark {
                 file,
@@ -630,6 +667,60 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn index_knows_every_setting_that_is_not_commented_out() {
+        let preset = Sha256Digest::from_bytes(PRESET);
+        let json = index_json(&preset.to_string());
+        let index = parse_index(json.as_bytes(), "v469f-rc7", Some(&preset)).unwrap();
+        let known: Vec<(SettingsFile, &str, &str, &str)> = index
+            .known
+            .iter()
+            .map(|k| (k.file, k.section.as_str(), k.key.as_str(), k.value.as_str()))
+            .collect();
+        assert_eq!(
+            known,
+            [
+                (
+                    SettingsFile::User,
+                    "Engine.PlayerPawn",
+                    "MouseSmoothThreshold",
+                    "0.000000"
+                ),
+                (
+                    SettingsFile::User,
+                    "Engine.PlayerPawn",
+                    "MouseSensitivity",
+                    "6.000000"
+                ),
+                (SettingsFile::User, "Engine.Input", "RightMouse", "AltFire"),
+                (
+                    SettingsFile::UnrealTournament,
+                    "D3D9Drv.D3D9RenderDevice",
+                    "LODBias",
+                    "0.000000"
+                ),
+                (
+                    SettingsFile::UnrealTournament,
+                    "D3D9Drv.D3D9RenderDevice",
+                    "MaxLogTextureSize",
+                    "8"
+                ),
+            ]
+        );
+        // The commented-out `RightMouse=zoomtoggle` is not known; a lookup
+        // ignores case.
+        assert_eq!(
+            index
+                .known(SettingsFile::User, "engine.input", "rightmouse")
+                .unwrap()
+                .value,
+            "AltFire"
+        );
+        assert!(index
+            .known(SettingsFile::User, "Engine.Input", "LeftMouse")
+            .is_none());
     }
 
     #[test]

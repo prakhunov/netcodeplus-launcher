@@ -18,6 +18,7 @@ import {
   settingsCheckHtml,
 } from "./ut99-check";
 import { contentHtml, initUt99Content, resetUt99Content, syncUt99Content } from "./ut99-content";
+import { importHtml, initUt99Import, resetUt99Import, type Ut99LastImport } from "./ut99-import";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse } from "./ut99-sens";
 import { initUt99Scale } from "./ut99-scale";
 import "./ut99.css";
@@ -45,6 +46,8 @@ interface Ut99Status {
   refused: string | null;
   // The install call took over a folder an earlier install made.
   adopted: boolean;
+  // The latest settings import into this install; null before one.
+  last_import: Ut99LastImport | null;
 }
 
 // Mirrors src-tauri ut99::install::Ut99Settings: read from the installed
@@ -238,6 +241,15 @@ export async function initUt99(): Promise<void> {
   initUt99Mouse();
   initUt99AimTrainer();
   initUt99SettingsCheck();
+  // After an Import or Undo: the tab's status, then the settings check and
+  // the mouse card read the files again.
+  initUt99Import((status) => {
+    keepRecovered(status as Ut99Status);
+    resetUt99SettingsCheck();
+    void refreshUt99SettingsCheck();
+    void refreshUt99Mouse();
+    drawUt99();
+  });
   initUt99Log();
   const nav = document.getElementById("nav-ut99");
   if (nav) nav.style.display = "";
@@ -317,6 +329,7 @@ function treeChanged(): void {
   resetUt99AimTrainer();
   void resetUt99Content();
   resetUt99SettingsCheck();
+  resetUt99Import();
 }
 
 // Counts refreshes, so one that was overtaken by a newer one drops its
@@ -504,7 +517,7 @@ function drawUt99(): void {
     const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
     const refused = s.refused ? `<div class="warn">${escape(s.refused)}</div>` : "";
     panel.innerHTML = `
-      ${oldIniNoteHtml()}
+      ${oldIniNoteHtml(false)}
       <div class="ut99-card ut99-setup">
         ${refused}
         <div class="ut99-setup-grid">
@@ -565,7 +578,7 @@ function drawUt99(): void {
       <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install runtime</button></div>`
     : "";
   panel.innerHTML = `
-    ${oldIniNoteHtml()}
+    ${oldIniNoteHtml(true)}
     <div class="ut99-card ut99-overview">
       <div class="ut99-row ut99-launch">
         <div>
@@ -590,6 +603,10 @@ function drawUt99(): void {
     <div class="ut99-grid">
       ${settingsHtml(s)}
       ${mouseHtml(s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting)}
+      ${importHtml(
+        s.last_import,
+        s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting,
+      )}
     </div>
     ${optionsHtml(s, false)}`;
 }
@@ -685,6 +702,9 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
     ut99.message = s.adopted
       ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
       : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
+    if (!isUpdate && !reinstall && !s.adopted && s.installed) {
+      ut99.message += ` Have settings in another UT99? <button type="button" class="link-btn" data-ut99-import="pick">Bring them over</button>`;
+    }
     if (s.runtime_note) ut99.message += ` <span class="warn">${escape(s.runtime_note)}</span>`;
   } catch (err) {
     // Only the backend's own "cancelled" is a cancel; any other error is

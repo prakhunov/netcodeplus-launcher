@@ -339,16 +339,31 @@ async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
     let Some((root, tag)) = installed(&state_file)? else {
         return Ok(Ut99SettingsCheck::unavailable("UT99 isn't installed."));
     };
+    let Some((digest, index)) = index_for_build(app, &tag).await? else {
+        return Ok(Ut99SettingsCheck::unavailable(
+            "PG's settings list for your game version isn't out yet, so your settings weren't checked.",
+        ));
+    };
+    check_now(&root, &index, basis(&root, &tag, &digest))
+}
+
+/// The settings index the signed manifest names for the build `tag`, with
+/// its digest: the one this session read, or downloaded now (size cap and
+/// SHA-256 checked first). `None` when the manifest names none.
+///
+/// # Errors
+///
+/// The manifest or the index can't be fetched or verified.
+pub(super) async fn index_for_build(
+    app: &AppHandle,
+    tag: &str,
+) -> Result<Option<(Sha256Digest, Arc<Index>)>, String> {
     let (manifest, _) = fetch_verify(app).await?;
-    let build = manifest.build_by_tag(&tag);
+    let build = manifest.build_by_tag(tag);
     let (entry, limit) = match check::download_limit(build.and_then(|b| b.preset_settings.as_ref()))
     {
         Ok(found) => found,
-        Err(IndexError::NotPublished) => {
-            return Ok(Ut99SettingsCheck::unavailable(
-                "PG's settings list for your game version isn't out yet, so your settings weren't checked.",
-            ))
-        }
+        Err(IndexError::NotPublished) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
     let cached = INDEX
@@ -369,14 +384,14 @@ async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
                 };
             check::verify(entry, &bytes).map_err(|e| e.to_string())?;
             let preset = build.and_then(|b| b.preset.as_ref()).map(|p| &p.sha256);
-            let index = check::parse_index(&bytes, &tag, preset).map_err(|e| e.to_string())?;
+            let index = check::parse_index(&bytes, tag, preset).map_err(|e| e.to_string())?;
             INDEX
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .put(entry.sha256, &tag, index)
+                .put(entry.sha256, tag, index)
         }
     };
-    check_now(&root, &index, basis(&root, &tag, &entry.sha256))
+    Ok(Some((entry.sha256, index)))
 }
 
 /// One setting to set to PG's value.
@@ -518,7 +533,7 @@ fn use_pg_held(
 }
 
 /// The index this session read for the build `tag`, with its digest.
-fn session_index(tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
+pub(super) fn session_index(tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
     INDEX
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -594,6 +609,7 @@ mod tests {
                 game_default: None,
             }],
             forced: vec![],
+            known: vec![],
         }
     }
 

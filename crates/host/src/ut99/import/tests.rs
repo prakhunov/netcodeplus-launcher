@@ -1,0 +1,1477 @@
+//! The import from end to end: the list, Import and Undo, on folders made
+//! here. The old files are shaped like real ones (sections, keys, line
+//! endings, mod sections) with made-up values.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+use chrono::Utc;
+use ncp_manifest::ut99::Arch;
+use ncp_manifest::Sha256Digest;
+
+use super::apply::{apply, apply_with, Pick, Request};
+use super::package::tests::{sound_pack, texture_pack};
+use super::plan::{self, Context, Plan, Reserved, Target};
+use super::policy::{self, Group};
+use super::read::read_folder;
+use super::undo::{last, undo};
+use super::{ImportError, Record, State, SNAPSHOTS};
+use crate::ut99::check::{Checked, ForceMark, Index, Known};
+use crate::ut99::ini::IniDoc;
+use crate::ut99::preset::SettingsFile;
+use crate::ut99::record::BuildRecord;
+use crate::ut99::switch::game_dir;
+
+const TAG: &str = "v469f-rc7";
+const STAMP: &str = "20261218-140200";
+
+fn crosshairs(prefix: &str) -> String {
+    (0..20)
+        .map(|i| format!("CrossHairs[{i}]={prefix}{}\r\n", i + 1))
+        .collect()
+}
+
+/// This install's `User.ini`, shaped like PG's preset.
+fn target_user() -> String {
+    format!(
+        "; PG's settings.\r\n\r\n[DefaultPlayer]\r\nName=Player\r\nClass=Botpack.TMale2\r\nteam=255\r\n\
+         skin=SoldierSkins.blkt\r\nFace=SoldierSkins.Othello\r\nVoice=BotPack.VoiceMaleTwo\r\n\r\n\
+         [Engine.Input]\r\nAliases[0]=(Command=\"Button bFire | Fire\",Alias=Fire)\r\nLeftMouse=Fire\r\n\
+         RightMouse=AltFire\r\nF=Feign\r\nMouseX=Axis aMouseX Speed=1.0\r\nMouseY=Axis aMouseY Speed=1.0\r\n\
+         Tilde=\r\nSpace=Jump\r\n\r\n\
+         [Engine.PlayerPawn]\r\nDodgeClickTime=0.250000\r\nBob=0.000000\r\nMouseSensitivity=1.500000\r\n\
+         DesiredFOV=106.000000\r\nDefaultFOV=106.000000\r\nDesiredNarrowFOV=106.000000\r\nFOVFix=0\r\n\
+         bInvertMouse=False\r\nbNoMouseSmoothing=True\r\nMouseSmoothThreshold=0.000000\r\nPassword=\r\n\r\n\
+         [Engine.HUD]\r\nHudMode=0\r\nCrosshair=9\r\n\r\n\
+         [Botpack.ChallengeHUD]\r\nOpacity=16\r\nCrosshairCount=20\r\n{}FavoriteHUDColor=0\r\n\
+         CrosshairColor=(R=0,G=255,B=0)\r\n",
+        crosshairs("Botpack.CHair")
+    )
+}
+
+const TARGET_GAME: &str = "[URL]\r\nName=Player\r\n\r\n[Engine.Engine]\r\n\
+    GameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=0.000000\r\n\
+    UseVSync=False\r\n\r\n[WinDrv.WindowsClient]\r\nUseRawHIDInput=True\r\nBrightness=0.500000\r\n\r\n\
+    [ALAudio.ALAudioSubsystem]\r\nSoundVolume=128\r\nMusicVolume=0\r\nSpeechVolume=128\r\nUseSpeechVolume=True\r\n\r\n\
+    [Engine.Player]\r\nConfiguredInternetSpeed=100000\r\n\r\n[UWindow.WindowConsole]\r\nConsoleKey=192\r\n";
+
+const TARGET_IGP: &str = "[ClientSettings]\r\nbUseOldMouseInput=False\r\nbNoSmoothing=True\r\n\
+    DesiredNetspeed=100000\r\nbUnlitSkins=True\r\nHitSoundSource=HSSRC_Server\r\nHeadshotSource=HDSRC_Server\r\n\
+    bAutoDemo=True\r\nbShowFPS=False\r\nsHitSound[0]=InstaGibPlusAssets_v2.HitSound\r\n\
+    sHitSound[1]=finalzjehitsounds.(All).clack\r\nSelectedHitSound=0\r\nbUseCrosshairFactory=False\r\n\
+    CrosshairPreset=0\r\nCrosshairLayers[0]=(Texture=\"\",OffsetX=0,Color=(R=0,G=0,B=0,A=0),bUse=False)\r\n\
+    HitMarkerColor=(R=255,G=0,B=0,A=255)\r\nServerAdminPasswords[0]=\r\n";
+
+/// Made-up saved passwords the old files hold; none may show in the list.
+const SECRETS: [&str; 4] = [
+    "hunter2secret",
+    "worldsecretvalue",
+    "leaguesecretvalue",
+    "adminsecretvalue",
+];
+
+/// A `User.ini` as 469e writes it after some play: binds of its own, a
+/// field of view mode, passwords, and the sections of server mods.
+fn old_user_469e() -> String {
+    format!(
+        "[URL]\r\nProtocol=unreal\r\n\r\n[Engine.Input]\r\nAliases[0]=(Command=\"Button bFire | Fire\",Alias=Fire)\r\n\
+         LeftMouse=Fire\r\nRightMouse=AltFire\r\nF=Feign\r\nQ=Say gg wp\r\n\
+         E=set D3D11Drv.D3D11RenderDevice LODBias 1\r\nMouseX=Axis aMouseX Speed=2.0\r\n\
+         MouseY=Axis aMouseY Speed=2.0\r\nTilde=\r\nUnknown5B=\r\nGreyMinus=\r\nMouseButton4=SwitchWeapon 4\r\n\
+         StrProperty0=\r\nSpace=Jump\r\n\r\n\
+         [Engine.PlayerPawn]\r\nDodgeClickTime=0.200000\nBob=0.000000\r\nMouseSensitivity=3.200000\r\n\
+         DesiredFOV=100.000000\r\nDefaultFOV=100.000000\r\nDesiredNarrowFOV=90.000000\r\nFOVFix=1\r\n\
+         bInvertMouse=False\r\nbNoMouseSmoothing=False\r\nMouseSmoothThreshold=0.070000\r\n\
+         Password={pw}\r\nngWorldSecret={ws}\r\n\r\n\
+         [DefaultPlayer]\r\nName=OldName\r\nClass=Botpack.TMale2\r\nteam=1\r\nskin=SoldierSkins.blkt\r\n\
+         Face=SoldierSkins.Othello\r\nVoice=BotPack.VoiceMaleTwo\r\n\r\n\
+         [Engine.HUD]\r\nHudMode=2\r\nCrosshair=3\r\n\r\n\
+         [Botpack.ChallengeHUD]\r\nOpacity=12\r\nCrosshairCount=20\r\n{}\r\n\
+         [UTPureRC7H.UTPureClient]\r\nbNoMotd=True\r\n\r\n[LeagueAS140.LeagueAS_Inventory]\r\n\
+         PlayerPassword=leaguesecretvalue\r\n\r\n[IACEv08c.ACEEULA]\r\nAccepted=True\r\n",
+        crosshairs("Botpack.CHair"),
+        pw = SECRETS[0],
+        ws = SECRETS[1],
+    )
+}
+
+/// A `User.ini` from before 469e: no `FOVFix`, no `DesiredNarrowFOV`.
+const OLD_USER_436: &str = "[Engine.Input]\r\nMouseX=Axis aMouseX Speed=1.0\r\n\r\n\
+    [Engine.PlayerPawn]\r\nMouseSensitivity=2.000000\r\nDesiredFOV=101.000000\r\nDefaultFOV=101.000000\r\n\
+    bInvertMouse=False\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=16\r\n";
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    old: PathBuf,
+}
+
+impl Fx {
+    fn game(&self) -> PathBuf {
+        game_dir(&self.root)
+    }
+
+    fn system(&self) -> PathBuf {
+        self.game().join("System")
+    }
+
+    fn read(&self, name: &str) -> Vec<u8> {
+        fs::read(self.system().join(name)).unwrap()
+    }
+
+    fn write(&self, name: &str, text: impl AsRef<[u8]>) {
+        fs::write(self.system().join(name), text).unwrap();
+    }
+
+    fn write_old(&self, name: &str, text: impl AsRef<[u8]>) {
+        fs::write(self.old.join("System").join(name), text).unwrap();
+    }
+}
+
+/// An install the launcher made, with PG-shaped settings files, and an
+/// empty other folder.
+fn fixture() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("UnrealTournament99");
+    let game = game_dir(&root);
+    for folder in ["System", "Textures", "Sounds", "Music", "Maps"] {
+        fs::create_dir_all(game.join(folder)).unwrap();
+    }
+    for file in [
+        "System/Botpack.u",
+        "Textures/SoldierSkins.utx",
+        "Textures/ZaxXHair.utx",
+    ] {
+        fs::write(game.join(file), b"pkg").unwrap();
+    }
+    fs::write(game.join("System/User.ini"), target_user()).unwrap();
+    fs::write(game.join("System/UnrealTournament.ini"), TARGET_GAME).unwrap();
+    fs::write(game.join("System/InstaGibPlus.ini"), TARGET_IGP).unwrap();
+    BuildRecord {
+        tag: TAG.into(),
+        arch: Arch::WindowsAmd64,
+        sha256: Sha256Digest::from_bytes([1; 32]),
+        files: BTreeSet::from(["System/UnrealTournament.exe".to_string()]),
+        options: None,
+        preset: None,
+        clean_install: false,
+    }
+    .save(&game)
+    .unwrap();
+    let old = dir.path().join("OldUT");
+    for folder in ["System", "Textures", "Sounds"] {
+        fs::create_dir_all(old.join(folder)).unwrap();
+    }
+    // A UT99 folder has its UnrealTournament.ini.
+    fs::write(
+        old.join("System/UnrealTournament.ini"),
+        "[URL]\r\nProtocol=unreal\r\n",
+    )
+    .unwrap();
+    Fx {
+        _dir: dir,
+        root,
+        old,
+    }
+}
+
+/// The settings index of this install's build: every key of its files,
+/// with the checked and forced marks the preset has.
+fn index_of(fx: &Fx) -> Index {
+    let mut index = Index::default();
+    for file in SettingsFile::ALL {
+        let Ok(bytes) = fs::read(fx.system().join(file.name())) else {
+            continue;
+        };
+        let doc = IniDoc::parse(&bytes);
+        let sections: Vec<String> = doc.section_names().map(str::to_string).collect();
+        for section in sections {
+            for (key, value) in doc.entries(&section) {
+                index.known.push(Known {
+                    file,
+                    section: section.clone(),
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
+    }
+    for (file, section, key) in [
+        (SettingsFile::User, "Engine.PlayerPawn", "bNoMouseSmoothing"),
+        (
+            SettingsFile::User,
+            "Engine.PlayerPawn",
+            "MouseSmoothThreshold",
+        ),
+        (
+            SettingsFile::UnrealTournament,
+            "WinDrv.WindowsClient",
+            "UseRawHIDInput",
+        ),
+        (SettingsFile::InstaGibPlus, "ClientSettings", "bNoSmoothing"),
+    ] {
+        index.checked.push(Checked {
+            file,
+            section: section.into(),
+            key: key.into(),
+            value: String::new(),
+            comment: vec![],
+            game_default: None,
+        });
+    }
+    index.forced.push(ForceMark {
+        file: SettingsFile::UnrealTournament,
+        section: "D3D11Drv.D3D11RenderDevice".into(),
+        key: "LODBias".into(),
+        kind: "at_most".into(),
+        value: "0.000000".into(),
+    });
+    index
+}
+
+fn plan_with(fx: &Fx, index: &Index, reserved: Option<&Reserved>) -> Plan {
+    let old = read_folder(&fx.old, &fx.root).unwrap();
+    let target = Target::load(&fx.game()).unwrap();
+    plan::build(&old, &target, &Context { index, reserved })
+}
+
+fn plan_of(fx: &Fx) -> Plan {
+    let index = index_of(fx);
+    let reserved = Reserved::new([]);
+    plan_with(fx, &index, Some(&reserved))
+}
+
+fn row<'a>(plan: &'a Plan, id: &str) -> Option<&'a plan::Row> {
+    plan.preview.rows().find(|r| r.id == id)
+}
+
+fn picks(plan: &Plan, ids: &[&str]) -> Vec<Pick> {
+    plan.preview
+        .rows()
+        .filter(|r| ids.is_empty() || ids.contains(&r.id.as_str()))
+        .map(|r| Pick {
+            id: r.id.clone(),
+            entries: r.entries.clone(),
+        })
+        .collect()
+}
+
+fn import(fx: &Fx, plan: &Plan, ids: &[&str]) -> Result<super::apply::Applied, ImportError> {
+    let index = index_of(fx);
+    let reserved = Reserved::new([]);
+    let picks = picks(plan, ids);
+    apply(
+        &fx.root,
+        Request {
+            picked: &fx.old,
+            digest: &plan.preview.digest,
+            picks: &picks,
+        },
+        &Context {
+            index: &index,
+            reserved: Some(&reserved),
+        },
+        STAMP,
+        Utc::now(),
+        &|| true,
+    )
+}
+
+fn user_value(fx: &Fx, section: &str, key: &str) -> Option<String> {
+    super::read::get(&IniDoc::parse(&fx.read("User.ini")), section, key)
+}
+
+// ---- the list ------------------------------------------------------------------
+
+#[test]
+fn a_469e_user_ini_gives_the_expected_rows() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    let plan = plan_of(&fx);
+    let binds: Vec<&str> = plan
+        .preview
+        .rows()
+        .filter(|r| r.group == Group::KeyBinds)
+        .map(|r| r.label.as_str())
+        .collect();
+    // Empty `Unknown5B=` and `GreyMinus=` for keys this install lacks give
+    // no row, `StrProperty0` is not a key, the same `Tilde=` is no change.
+    assert_eq!(binds, ["MouseButton4", "E", "Q"]);
+    let e = row(&plan, "User.ini|Engine.Input|E").unwrap();
+    assert!(!e.ticked, "a bind naming LODBias starts unticked");
+    assert!(e.note.is_some());
+    assert!(row(&plan, "User.ini|Engine.Input|Q").unwrap().ticked);
+
+    let mouse = row(&plan, "unit:mouse").unwrap();
+    let keys: Vec<&str> = mouse.entries.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "MouseSensitivity",
+            "DesiredFOV",
+            "DefaultFOV",
+            "DesiredNarrowFOV",
+            "FOVFix",
+            "MouseX",
+            "MouseY"
+        ]
+    );
+    assert_eq!(mouse.entries[0].now.as_deref(), Some("1.500000"));
+    assert_eq!(mouse.entries[0].yours, "3.200000");
+    // FOVFix=1 is the player's choice: imported as it is.
+    assert_eq!(mouse.entries[4].yours, "1");
+
+    assert!(row(&plan, "User.ini|DefaultPlayer|Name").is_some());
+    assert_eq!(row(&plan, "unit:character").unwrap().entries.len(), 1);
+    assert!(row(&plan, "User.ini|Engine.HUD|HudMode").is_some());
+    assert!(row(&plan, "User.ini|Botpack.ChallengeHUD|Opacity").is_some());
+    let crosshair = row(&plan, "unit:crosshairs").unwrap();
+    assert_eq!(crosshair.entries.len(), 1, "only the pick differs");
+
+    let kept = plan.preview.kept.join("\n");
+    assert!(kept.contains("bNoMouseSmoothing"), "{kept}");
+    assert!(kept.contains("MouseSmoothThreshold"), "{kept}");
+    assert!(
+        kept.contains("Saved passwords are never brought over."),
+        "{kept}"
+    );
+    assert!(kept.contains("server mods"), "{kept}");
+}
+
+#[test]
+fn no_secret_appears_anywhere_in_the_list() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nServerAdminPasswords[0]=adminsecretvalue\r\nbShowFPS=True\r\n",
+    );
+    let json = serde_json::to_string(&plan_of(&fx).preview).unwrap();
+    assert!(old_user_469e().contains(SECRETS[0]) && old_user_469e().contains(SECRETS[1]));
+    for secret in SECRETS {
+        assert!(!json.contains(secret), "{secret} in {json}");
+    }
+}
+
+#[test]
+fn a_user_ini_from_before_fovfix_keeps_its_field_of_view() {
+    let fx = fixture();
+    fx.write_old("User.ini", OLD_USER_436);
+    let plan = plan_of(&fx);
+    let mouse = row(&plan, "unit:mouse").unwrap();
+    let get = |k: &str| {
+        mouse
+            .entries
+            .iter()
+            .find(|e| e.key == k)
+            .map(|e| e.yours.as_str())
+    };
+    assert_eq!(get("DesiredFOV"), Some("101.000000"));
+    assert_eq!(get("DefaultFOV"), Some("101.000000"));
+    assert_eq!(get("DesiredNarrowFOV"), Some("101.000000"));
+    assert_eq!(get("FOVFix"), None, "this install already has FOVFix=0");
+    assert_eq!(get("MouseSensitivity"), Some("2.000000"));
+    let notes = &plan
+        .preview
+        .groups
+        .iter()
+        .find(|g| g.group == Group::Mouse)
+        .unwrap()
+        .notes;
+    assert!(notes
+        .iter()
+        .any(|n| n.contains("no field of view mode") && n.contains("(101.000000)")));
+    // The old game had no raw input line, so the list says so.
+    assert!(notes.iter().any(|n| n.contains("pointer speed")));
+
+    // With FOVFix=2 here, the import writes FOVFix=0.
+    fx.write("User.ini", target_user().replace("FOVFix=0", "FOVFix=2"));
+    let plan = plan_of(&fx);
+    let mouse = row(&plan, "unit:mouse").unwrap();
+    let fix = mouse.entries.iter().find(|e| e.key == "FOVFix").unwrap();
+    assert_eq!((fix.now.as_deref(), fix.yours.as_str()), (Some("2"), "0"));
+}
+
+#[test]
+fn fovfix_2_is_imported_as_it_is() {
+    let fx = fixture();
+    fx.write_old(
+        "User.ini",
+        "[Engine.PlayerPawn]\r\nDesiredFOV=90.000000\r\nDefaultFOV=110.000000\r\nDesiredNarrowFOV=90.000000\r\nFOVFix=2\r\n",
+    );
+    let plan = plan_of(&fx);
+    let mouse = row(&plan, "unit:mouse").unwrap();
+    let fix = mouse.entries.iter().find(|e| e.key == "FOVFix").unwrap();
+    assert_eq!(fix.yours, "2");
+    assert_eq!(
+        mouse
+            .entries
+            .iter()
+            .find(|e| e.key == "DefaultFOV")
+            .unwrap()
+            .yours,
+        "110.000000"
+    );
+}
+
+#[test]
+fn an_unchanged_value_gives_no_row_and_numbers_compare_by_value() {
+    let fx = fixture();
+    fx.write_old(
+        "User.ini",
+        "[Botpack.ChallengeHUD]\r\nOpacity=16.0\r\nCrosshairCount=20\r\n",
+    );
+    assert!(plan_of(&fx).preview.groups.is_empty());
+}
+
+#[test]
+fn a_key_the_build_does_not_read_is_kept_with_the_reason() {
+    let fx = fixture();
+    fx.write_old(
+        "User.ini",
+        "[Botpack.ChallengeHUD]\r\nOpacity=10\r\nHudScale=2\r\n",
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "User.ini|Botpack.ChallengeHUD|Opacity").is_some());
+    assert!(row(&plan, "User.ini|Botpack.ChallengeHUD|HudScale").is_none());
+    assert!(plan
+        .preview
+        .kept
+        .contains(&"HudScale: this version of the game doesn't use it.".to_string()));
+}
+
+#[test]
+fn values_are_checked_against_the_game_s_ranges() {
+    let fx = fixture();
+    let cases = [
+        ("Opacity=15", true),
+        ("Opacity=1", true),
+        ("Opacity=0", false),
+        ("Opacity=17", false),
+        ("Opacity=lots", false),
+        ("HudMode=x", false),
+        ("bHideHUD=True", false), // not known to this index
+    ];
+    for (line, offered) in cases {
+        fx.write_old(
+            "User.ini",
+            format!(
+                "[Botpack.ChallengeHUD]\r\n[Engine.HUD]\r\n[Botpack.ChallengeHUD]\r\n{line}\r\n"
+            ),
+        );
+        let index = index_of(&fx);
+        let plan = plan_with(&fx, &index, Some(&Reserved::new([])));
+        let key = line.split('=').next().unwrap();
+        let found = plan.preview.rows().any(|r| r.label == key);
+        assert_eq!(found, offered, "{line}");
+    }
+    for (fov, offered) in [("179", true), ("180", false), ("1", true), ("0", false)] {
+        fx.write_old(
+            "User.ini",
+            format!("[Engine.PlayerPawn]\r\nDesiredFOV={fov}\r\nFOVFix=0\r\n"),
+        );
+        assert_eq!(row(&plan_of(&fx), "unit:mouse").is_some(), offered, "{fov}");
+    }
+    for (count, pick, offered) in [
+        ("20", "19", true),
+        ("21", "3", false),
+        ("5", "5", false),
+        ("5", "4", true),
+    ] {
+        fx.write_old(
+            "User.ini",
+            format!("[Engine.HUD]\r\nCrosshair={pick}\r\n[Botpack.ChallengeHUD]\r\nCrosshairCount={count}\r\n"),
+        );
+        assert_eq!(
+            row(&plan_of(&fx), "unit:crosshairs").is_some(),
+            offered,
+            "{count} {pick}"
+        );
+    }
+    for (sens, offered) in [
+        ("1000", true),
+        ("1000.5", false),
+        ("0", false),
+        ("0.01", true),
+    ] {
+        fx.write_old(
+            "User.ini",
+            format!("[Engine.PlayerPawn]\r\nMouseSensitivity={sens}\r\nFOVFix=0\r\n"),
+        );
+        assert_eq!(
+            row(&plan_of(&fx), "unit:mouse").is_some(),
+            offered,
+            "{sens}"
+        );
+    }
+    for (vol, offered) in [("255", true), ("256", false)] {
+        fx.write_old(
+            "UnrealTournament.ini",
+            format!("[ALAudio.ALAudioSubsystem]\r\nSoundVolume={vol}\r\n"),
+        );
+        assert_eq!(
+            row(
+                &plan_of(&fx),
+                "UnrealTournament.ini|ALAudio.ALAudioSubsystem|SoundVolume"
+            )
+            .is_some(),
+            offered,
+            "{vol}"
+        );
+    }
+}
+
+#[test]
+fn colours_must_have_the_same_shape() {
+    let fx = fixture();
+    for (value, offered) in [
+        ("(R=0,G=255,B=0,A=255)", true),
+        ("(R=0,G=256,B=0,A=255)", false),
+        ("(R=0,G=255,B=0)", false),
+        ("red", false),
+    ] {
+        fx.write_old(
+            "InstaGibPlus.ini",
+            format!("[ClientSettings]\r\nHitMarkerColor={value}\r\n"),
+        );
+        assert_eq!(
+            row(
+                &plan_of(&fx),
+                "InstaGibPlus.ini|ClientSettings|HitMarkerColor"
+            )
+            .is_some(),
+            offered,
+            "{value}"
+        );
+    }
+    // PG's value without A; the game writes A, which is a colour's field.
+    for (value, offered) in [
+        ("(R=0,G=0,B=255,A=0)", true),
+        ("(R=0,G=0,B=255)", true),
+        ("(R=0,G=0)", false),
+        ("(R=0,G=0,B=255,X=1)", false),
+    ] {
+        fx.write_old(
+            "User.ini",
+            format!("[Botpack.ChallengeHUD]\r\nCrosshairColor={value}\r\n"),
+        );
+        assert_eq!(
+            row(
+                &plan_of(&fx),
+                "User.ini|Botpack.ChallengeHUD|CrosshairColor"
+            )
+            .is_some(),
+            offered,
+            "{value}"
+        );
+    }
+}
+
+#[test]
+fn an_enum_value_must_be_a_member_of_the_build() {
+    let fx = fixture();
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nHitSoundSource=HSSRC_Client\r\nHeadshotSource=HDSRC_Both\r\n",
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "InstaGibPlus.ini|ClientSettings|HitSoundSource").is_some());
+    assert!(row(&plan, "InstaGibPlus.ini|ClientSettings|HeadshotSource").is_none());
+    assert!(plan
+        .preview
+        .kept
+        .iter()
+        .any(|k| k.starts_with("HeadshotSource: this version of InstaGibPlus")));
+    // Another case of a member is not assumed to work.
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nHitSoundSource=hssrc_client\r\n",
+    );
+    assert!(row(
+        &plan_of(&fx),
+        "InstaGibPlus.ini|ClientSettings|HitSoundSource"
+    )
+    .is_none());
+}
+
+#[test]
+fn an_unknown_enum_member_is_never_written() {
+    let fx = fixture();
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nHeadshotSource=HDSRC_Both\r\nbShowFPS=True\r\n",
+    );
+    let plan = plan_of(&fx);
+    import(&fx, &plan, &[]).unwrap();
+    let doc = IniDoc::parse(&fx.read("InstaGibPlus.ini"));
+    assert_eq!(
+        super::read::get(&doc, "ClientSettings", "HeadshotSource").as_deref(),
+        Some("HDSRC_Server")
+    );
+    assert_eq!(
+        super::read::get(&doc, "ClientSettings", "bShowFPS").as_deref(),
+        Some("True")
+    );
+}
+
+#[test]
+fn a_single_byte_file_brings_ascii_values_only() {
+    let fx = fixture();
+    fx.write_old("User.ini", b"[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nName=J\xF6rg\r\n[Engine.HUD]\r\nHudMode=3\r\n");
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "User.ini|DefaultPlayer|Name").is_none());
+    assert!(row(&plan, "User.ini|Engine.HUD|HudMode").is_some());
+    assert!(plan
+        .preview
+        .kept
+        .contains(&"Name: it has characters the launcher can't read safely.".to_string()));
+    fx.write_old(
+        "User.ini",
+        b"[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nName=Jorg\r\n",
+    );
+    assert!(row(&plan_of(&fx), "User.ini|DefaultPlayer|Name").is_some());
+    // UTF-8 carries the same name.
+    fx.write_old(
+        "User.ini",
+        "[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nName=Jörg\r\n",
+    );
+    assert!(row(&plan_of(&fx), "User.ini|DefaultPlayer|Name").is_some());
+}
+
+#[test]
+fn an_empty_name_is_not_offered() {
+    let fx = fixture();
+    fx.write_old(
+        "User.ini",
+        "[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nName=\r\n",
+    );
+    assert!(row(&plan_of(&fx), "User.ini|DefaultPlayer|Name").is_none());
+}
+
+#[test]
+fn utf16_bare_cr_repeated_sections_and_keys_read_as_the_game_reads_them() {
+    let fx = fixture();
+    let text = "[Engine.HUD]\rHudMode=1\r[Botpack.ChallengeHUD]\rOpacity=9\r[engine.hud]\rHudMode=3\r\nCrosshair=2\r\n";
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fx.write_old("User.ini", bytes);
+    let plan = plan_of(&fx);
+    assert_eq!(
+        row(&plan, "User.ini|Engine.HUD|HudMode").unwrap().entries[0].yours,
+        "3"
+    );
+    assert_eq!(
+        row(&plan, "User.ini|Botpack.ChallengeHUD|Opacity")
+            .unwrap()
+            .entries[0]
+            .yours,
+        "9"
+    );
+    assert_eq!(row(&plan, "unit:crosshairs").unwrap().entries[0].yours, "2");
+}
+
+#[test]
+fn nothing_on_the_never_list_is_offered() {
+    let fx = fixture();
+    fx.write_old(
+        "UnrealTournament.ini",
+        "[URL]\r\nName=Other\r\n[Engine.Engine]\r\nGameRenderDevice=OpenGLDrv.OpenGLRenderDevice\r\n\
+         [D3D11Drv.D3D11RenderDevice]\r\nLODBias=4\r\nUseVSync=True\r\n[WinDrv.WindowsClient]\r\nUseRawHIDInput=False\r\n\
+         Brightness=0.900000\r\n[ALAudio.ALAudioSubsystem]\r\nSpeechVolume=0\r\nUseSpeechVolume=False\r\nSoundVolume=200\r\n\
+         [Engine.Player]\r\nConfiguredInternetSpeed=2600\r\n",
+    );
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nbUseOldMouseInput=True\r\nbNoSmoothing=False\r\nDesiredNetspeed=25000\r\nbUnlitSkins=False\r\n\
+         bEnableLocationOffsetFix=False\r\nDesiredNetUpdateRate=60\r\nDemoPath=C:\\Demos\\\r\nbAutoDemo=False\r\n",
+    );
+    fx.write_old("User.ini", old_user_469e());
+    let plan = plan_of(&fx);
+    let offered: Vec<(String, String)> = plan
+        .preview
+        .rows()
+        .flat_map(|r| r.entries.iter().map(|e| (e.section.clone(), e.key.clone())))
+        .collect();
+    for (section, key) in &offered {
+        let file = SettingsFile::ALL
+            .into_iter()
+            .find(|f| {
+                plan.preview.rows().any(|r| {
+                    r.entries
+                        .iter()
+                        .any(|e| e.file == f.name() && &e.key == key && &e.section == section)
+                })
+            })
+            .unwrap();
+        assert_eq!(policy::never(file, section, key), None, "{section} {key}");
+    }
+    let keys: Vec<&str> = offered.iter().map(|(_, k)| k.as_str()).collect();
+    assert!(keys.contains(&"SoundVolume"));
+    assert!(keys.contains(&"bAutoDemo"), "bAutoDemo is the player's");
+    for never in [
+        "LODBias",
+        "UseVSync",
+        "UseRawHIDInput",
+        "Brightness",
+        "SpeechVolume",
+        "UseSpeechVolume",
+        "ConfiguredInternetSpeed",
+        "bUseOldMouseInput",
+        "bNoSmoothing",
+        "DesiredNetspeed",
+        "bUnlitSkins",
+        "bEnableLocationOffsetFix",
+        "DesiredNetUpdateRate",
+        "DemoPath",
+        "GameRenderDevice",
+        "Password",
+        "bNoMouseSmoothing",
+        "MouseSmoothThreshold",
+    ] {
+        assert!(!keys.contains(&never), "{never} offered");
+    }
+    let kept = plan.preview.kept.join("\n");
+    assert!(kept.contains("LODBias"), "{kept}");
+    assert!(kept.contains("Brightness, renderer"), "{kept}");
+    assert!(kept.contains("SpeechVolume"), "{kept}");
+    assert!(kept.contains("bUnlitSkins"), "{kept}");
+}
+
+// ---- packs ------------------------------------------------------------------------
+
+fn crosshair_old(pack: &str) -> String {
+    format!(
+        "[Engine.HUD]\r\nCrosshair=0\r\n[Botpack.ChallengeHUD]\r\nCrosshairCount=1\r\nCrossHairs[0]={pack}.Group.Cross\r\n"
+    )
+}
+
+#[test]
+fn a_missing_package_drops_its_unit_and_a_package_named_here_counts_as_present() {
+    let fx = fixture();
+    fx.write_old("User.ini", crosshair_old("DewXHair"));
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "unit:crosshairs").is_none());
+    assert!(plan.preview.kept.contains(
+        &"Your crosshair list and pick: needs DewXHair.utx, which this install doesn't have."
+            .to_string()
+    ));
+    // A pack this install has, and one its own file names (sent by the
+    // servers), count as present.
+    fx.write_old("User.ini", crosshair_old("ZaxXHair"));
+    assert!(row(&plan_of(&fx), "unit:crosshairs").is_some());
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nsHitSound[0]=InstaGibPlusAssets_v2.HitSoundFriendly\r\n",
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "unit:hit_sounds").unwrap().packs.is_empty());
+    // A character whose model package is missing is never copied.
+    fx.write_old(
+        "User.ini",
+        "[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nClass=CustomModels.Ninja\r\n",
+    );
+    assert!(row(&plan_of(&fx), "unit:character").is_none());
+}
+
+#[test]
+fn a_crosshair_pack_is_copied_only_when_its_name_is_free_and_it_passes() {
+    let fx = fixture();
+    fx.write_old("User.ini", crosshair_old("MyXHair"));
+    fs::write(fx.old.join("Textures/myxhair.UTX"), texture_pack()).unwrap();
+    let index = index_of(&fx);
+    // Without a verified content index nothing is copied.
+    let plan = plan_with(&fx, &index, None);
+    assert!(row(&plan, "unit:crosshairs").is_none());
+    assert!(plan
+        .preview
+        .kept
+        .iter()
+        .any(|k| k.contains("Try again when PG's files are up to date")));
+    // With it, the pack comes along.
+    let plan = plan_of(&fx);
+    let unit = row(&plan, "unit:crosshairs").unwrap();
+    assert_eq!(unit.packs.len(), 1);
+    assert_eq!(unit.packs[0].name, "MyXHair.utx");
+    // A name the content index reserves (its download may still be pending),
+    // in another folder and case, is not taken.
+    let reserved = Reserved::new(["Music/MYXHAIR.umx"]);
+    let plan = plan_with(&fx, &index, Some(&reserved));
+    assert!(row(&plan, "unit:crosshairs").is_none());
+    assert!(plan
+        .preview
+        .kept
+        .iter()
+        .any(|k| k.contains("a PG file has that name")));
+    // A preset pack name is reserved too.
+    fx.write_old("User.ini", crosshair_old("crossdot"));
+    fs::write(fx.old.join("Textures/CrossDot.utx"), texture_pack()).unwrap();
+    assert!(row(&plan_of(&fx), "unit:crosshairs").is_none());
+    // A file of that name in another folder of this install counts as taken.
+    fx.write_old("User.ini", crosshair_old("MyXHair"));
+    fs::write(fx.game().join("Maps/MyXHair.unr"), b"map").unwrap();
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "unit:crosshairs").is_none());
+    assert!(plan
+        .preview
+        .kept
+        .iter()
+        .any(|k| k.contains("another file of that name")));
+    fs::remove_file(fx.game().join("Maps/MyXHair.unr")).unwrap();
+    // A pack with code in it is not copied.
+    let bad = super::package::tests::package(
+        &[
+            ("Core", "Package", 0, "Engine"),
+            ("Core", "Class", -1, "Texture"),
+        ],
+        &[(-2, 1, "Cross"), (0, 0, "Group")],
+    );
+    fs::write(fx.old.join("Textures/myxhair.UTX"), bad).unwrap();
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "unit:crosshairs").is_none());
+    assert!(plan
+        .preview
+        .kept
+        .iter()
+        .any(|k| k.contains("wasn't copied")));
+}
+
+#[test]
+fn a_copied_pack_lands_and_never_replaces_a_file() {
+    let fx = fixture();
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nSelectedHitSound=0\r\nbShowFPS=True\r\n",
+    );
+    fs::write(fx.old.join("Sounds/MySounds.uax"), sound_pack()).unwrap();
+    let plan = plan_of(&fx);
+    assert_eq!(
+        row(&plan, "unit:hit_sounds").unwrap().packs[0].name,
+        "MySounds.uax"
+    );
+    // A file of that name shows up after the list was made: it stays.
+    fs::write(fx.game().join("Sounds/MySounds.uax"), b"theirs").unwrap();
+    let applied = import(&fx, &plan, &[]).unwrap();
+    assert!(applied.record.packs.is_empty());
+    assert_eq!(
+        fs::read(fx.game().join("Sounds/MySounds.uax")).unwrap(),
+        b"theirs"
+    );
+
+    let fx = fixture();
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nSelectedHitSound=0\r\n",
+    );
+    fs::write(fx.old.join("Sounds/MySounds.uax"), sound_pack()).unwrap();
+    let plan = plan_of(&fx);
+    let applied = import(&fx, &plan, &[]).unwrap();
+    assert_eq!(applied.record.packs, ["Sounds/MySounds.uax"]);
+    assert_eq!(
+        fs::read(fx.game().join("Sounds/MySounds.uax")).unwrap(),
+        sound_pack()
+    );
+    // Undo leaves the pack.
+    undo(&fx.root, &applied.folder, "20261218-150000", &|| true).unwrap();
+    assert!(fx.game().join("Sounds/MySounds.uax").is_file());
+}
+
+// ---- Import ----------------------------------------------------------------------
+
+#[test]
+fn only_the_ticked_rows_are_written_and_nothing_else_changes() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    let before_user = fx.read("User.ini");
+    let before_game = fx.read("UnrealTournament.ini");
+    let before_igp = fx.read("InstaGibPlus.ini");
+    let plan = plan_of(&fx);
+    let applied = import(
+        &fx,
+        &plan,
+        &["User.ini|Engine.HUD|HudMode", "User.ini|Engine.Input|Q"],
+    )
+    .unwrap();
+    assert_eq!(applied.record.settings, 2);
+    assert_eq!(
+        user_value(&fx, "Engine.HUD", "HudMode").as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        user_value(&fx, "Engine.Input", "Q").as_deref(),
+        Some("Say gg wp")
+    );
+    assert_eq!(
+        user_value(&fx, "Botpack.ChallengeHUD", "Opacity").as_deref(),
+        Some("16")
+    );
+    // Every other line is as it was.
+    let after = String::from_utf8(fx.read("User.ini")).unwrap();
+    let expected = String::from_utf8(before_user.clone())
+        .unwrap()
+        .replace("HudMode=0", "HudMode=2")
+        .replace("Space=Jump\r\n", "Space=Jump\r\nQ=Say gg wp\r\n");
+    assert_eq!(after, expected);
+    assert_eq!(fx.read("UnrealTournament.ini"), before_game);
+    assert_eq!(fx.read("InstaGibPlus.ini"), before_igp);
+    // The snapshot holds the old User.ini, and only that.
+    let dir = fx.game().join(SNAPSHOTS).join(STAMP);
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["User.ini", "import.json"]);
+    assert_eq!(fs::read(dir.join("User.ini")).unwrap(), before_user);
+    let record = Record::load(&dir).unwrap();
+    assert_eq!(record.state, State::Done);
+    assert_eq!(record.build, TAG);
+    assert_eq!(record.files.len(), 1);
+    assert_eq!(
+        record.files[0].after,
+        Some(super::Fingerprint::of(&fx.read("User.ini")))
+    );
+    // The record round-trips.
+    let json = serde_json::to_vec(&record).unwrap();
+    assert_eq!(serde_json::from_slice::<Record>(&json).unwrap(), record);
+}
+
+#[test]
+fn a_section_this_install_lacks_is_added_and_a_missing_file_is_created() {
+    let fx = fixture();
+    fs::remove_file(fx.system().join("InstaGibPlus.ini")).unwrap();
+    fx.write_old(
+        "User.ini",
+        "[Botpack.ChallengeHUD]\r\n[Botpack.TournamentPlayer]\r\nbInstantRocket=True\r\n",
+    );
+    fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
+    let mut index = index_of(&fx);
+    for (file, section, key, value) in [
+        (
+            SettingsFile::User,
+            "Botpack.TournamentPlayer",
+            "bInstantRocket",
+            "False",
+        ),
+        (
+            SettingsFile::InstaGibPlus,
+            "ClientSettings",
+            "bShowFPS",
+            "False",
+        ),
+    ] {
+        index.known.push(Known {
+            file,
+            section: section.into(),
+            key: key.into(),
+            value: value.into(),
+        });
+    }
+    let reserved = Reserved::new([]);
+    let plan = plan_with(&fx, &index, Some(&reserved));
+    let picks = picks(&plan, &[]);
+    let applied = apply(
+        &fx.root,
+        Request {
+            picked: &fx.old,
+            digest: &plan.preview.digest,
+            picks: &picks,
+        },
+        &Context {
+            index: &index,
+            reserved: Some(&reserved),
+        },
+        STAMP,
+        Utc::now(),
+        &|| true,
+    )
+    .unwrap();
+    assert!(String::from_utf8(fx.read("User.ini"))
+        .unwrap()
+        .ends_with("\r\n[Botpack.TournamentPlayer]\r\nbInstantRocket=True\r\n"));
+    assert_eq!(
+        super::read::get(
+            &IniDoc::parse(&fx.read("InstaGibPlus.ini")),
+            "ClientSettings",
+            "bShowFPS"
+        )
+        .as_deref(),
+        Some("True")
+    );
+    let created = applied
+        .record
+        .files
+        .iter()
+        .find(|f| f.name == "InstaGibPlus.ini")
+        .unwrap();
+    assert_eq!(created.before, None);
+    // Undo takes the created file out of the way under a backup name.
+    let undone = undo(&fx.root, &applied.folder, "20261218-150000", &|| true).unwrap();
+    assert!(!fx.system().join("InstaGibPlus.ini").exists());
+    assert!(undone
+        .backups
+        .contains(&"InstaGibPlus.backup-20261218-150000.ini".to_string()));
+    assert_eq!(
+        fs::read(fx.system().join("InstaGibPlus.backup-20261218-150000.ini")).unwrap(),
+        b"[ClientSettings]\r\nbShowFPS=True\r\n"
+    );
+}
+
+/// Every file of the install's `System` folder with its bytes.
+fn system_bytes(fx: &Fx) -> Vec<(String, Vec<u8>)> {
+    let mut all: Vec<(String, Vec<u8>)> = fs::read_dir(fx.system())
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                fs::read(e.path()).unwrap(),
+            )
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn a_stale_list_is_refused_and_nothing_is_written() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    let plan = plan_of(&fx);
+    // This install's value changed since the list (the player played).
+    fx.write("User.ini", target_user().replace("HudMode=0", "HudMode=1"));
+    let before = system_bytes(&fx);
+    assert_eq!(import(&fx, &plan, &[]).unwrap_err(), ImportError::Changed);
+    assert_eq!(system_bytes(&fx), before);
+    assert!(!fx.game().join(SNAPSHOTS).exists(), "no snapshot folder");
+
+    // The other folder changed since the list.
+    fx.write("User.ini", target_user());
+    let plan = plan_of(&fx);
+    fx.write_old(
+        "User.ini",
+        old_user_469e().replace("Opacity=12", "Opacity=11"),
+    );
+    assert_eq!(import(&fx, &plan, &[]).unwrap_err(), ImportError::Changed);
+    assert!(!fx.game().join(SNAPSHOTS).exists());
+
+    // A row the list never had, or a value it did not show.
+    let plan = plan_of(&fx);
+    let mut forged = picks(&plan, &["User.ini|Engine.HUD|HudMode"]);
+    forged[0].entries[0].yours = "9".into();
+    let index = index_of(&fx);
+    let reserved = Reserved::new([]);
+    let ctx = Context {
+        index: &index,
+        reserved: Some(&reserved),
+    };
+    let request = |picks: &[Pick]| {
+        apply(
+            &fx.root,
+            Request {
+                picked: &fx.old,
+                digest: &plan.preview.digest,
+                picks,
+            },
+            &ctx,
+            STAMP,
+            Utc::now(),
+            &|| true,
+        )
+    };
+    assert_eq!(request(&forged).unwrap_err(), ImportError::Changed);
+    let unknown = vec![Pick {
+        id: "UnrealTournament.ini|D3D11Drv.D3D11RenderDevice|LODBias".into(),
+        entries: vec![],
+    }];
+    assert_eq!(request(&unknown).unwrap_err(), ImportError::Changed);
+    assert_eq!(request(&[]).unwrap_err(), ImportError::Nothing);
+    assert!(!fx.game().join(SNAPSHOTS).exists());
+}
+
+#[test]
+fn the_game_running_refuses_and_nothing_is_written() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    let plan = plan_of(&fx);
+    let before = system_bytes(&fx);
+    let index = index_of(&fx);
+    let picks = picks(&plan, &[]);
+    let err = apply(
+        &fx.root,
+        Request {
+            picked: &fx.old,
+            digest: &plan.preview.digest,
+            picks: &picks,
+        },
+        &Context {
+            index: &index,
+            reserved: None,
+        },
+        STAMP,
+        Utc::now(),
+        &|| false,
+    )
+    .unwrap_err();
+    assert_eq!(err, ImportError::GameRunning);
+    assert_eq!(system_bytes(&fx), before);
+    assert!(!fx.game().join(SNAPSHOTS).exists());
+}
+
+#[test]
+fn an_install_the_launcher_did_not_make_is_refused() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    let plan = plan_of(&fx);
+    fs::remove_file(fx.game().join(crate::ut99::record::RECORD_FILE)).unwrap();
+    let before = system_bytes(&fx);
+    assert!(matches!(
+        import(&fx, &plan, &[]),
+        Err(ImportError::NotOurs(_))
+    ));
+    assert_eq!(system_bytes(&fx), before);
+    fs::write(fx.game().join(crate::ut99::record::RECORD_FILE), b"{}").unwrap();
+    assert!(matches!(
+        import(&fx, &plan, &[]),
+        Err(ImportError::NotOurs(_))
+    ));
+    assert!(matches!(
+        undo(&fx.root, STAMP, "20261218-150000", &|| true),
+        Err(ImportError::NotOurs(_))
+    ));
+    assert_eq!(system_bytes(&fx), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_install_root_that_is_a_link_is_refused() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    let plan = plan_of(&fx);
+    let link = fx.root.with_file_name("Linked");
+    std::os::unix::fs::symlink(&fx.root, &link).unwrap();
+    let index = index_of(&fx);
+    let picks = picks(&plan, &[]);
+    let err = apply(
+        &link,
+        Request {
+            picked: &fx.old,
+            digest: &plan.preview.digest,
+            picks: &picks,
+        },
+        &Context {
+            index: &index,
+            reserved: None,
+        },
+        STAMP,
+        Utc::now(),
+        &|| true,
+    );
+    assert!(matches!(err, Err(ImportError::NotOurs(_))));
+}
+
+#[test]
+fn a_failure_on_the_second_file_leaves_writing_and_undo_restores_all() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
+    let before = system_bytes(&fx);
+    let plan = plan_of(&fx);
+    let index = index_of(&fx);
+    let picks = picks(&plan, &[]);
+    let mut writes = 0;
+    let err = apply_with(
+        &fx.root,
+        Request {
+            picked: &fx.old,
+            digest: &plan.preview.digest,
+            picks: &picks,
+        },
+        &Context {
+            index: &index,
+            reserved: None,
+        },
+        (STAMP, Utc::now()),
+        &|| true,
+        &mut |path, doc| {
+            writes += 1;
+            if writes == 2 {
+                return Err(std::io::Error::other("disk full"));
+            }
+            doc.save(path)
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ImportError::Io(_)));
+    // InstaGibPlus.ini comes first in file order and was written.
+    assert_ne!(fx.read("InstaGibPlus.ini"), TARGET_IGP.as_bytes());
+    assert_eq!(fx.read("User.ini"), target_user().as_bytes());
+    let dir = fx.game().join(SNAPSHOTS).join(STAMP);
+    assert_eq!(Record::load(&dir).unwrap().state, State::Writing);
+    let shown = last(&fx.root, STAMP).unwrap();
+    assert!(shown.can_undo);
+    undo(&fx.root, STAMP, "20261218-150000", &|| true).unwrap();
+    let after: Vec<(String, Vec<u8>)> = system_bytes(&fx)
+        .into_iter()
+        .filter(|(n, _)| !n.contains(".backup-"))
+        .collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_second_import_in_the_same_second_gets_its_own_folder() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    let first = import(&fx, &plan_of(&fx), &["User.ini|Engine.HUD|HudMode"]).unwrap();
+    let second = import(&fx, &plan_of(&fx), &["User.ini|Engine.Input|Q"]).unwrap();
+    assert_eq!(first.folder, STAMP);
+    assert_eq!(second.folder, format!("{STAMP}-2"));
+}
+
+// ---- Undo ------------------------------------------------------------------------
+
+#[test]
+fn undo_restores_the_exact_bytes_of_all_three_files_and_keeps_dated_copies() {
+    let fx = fixture();
+    // Mixed line endings and a file without a final newline, byte for byte.
+    let user = format!(
+        "{}Opacity=16",
+        target_user().replace("Bob=0.000000\r\n", "Bob=0.000000\n")
+    );
+    fx.write("User.ini", &user);
+    fx.write_old("User.ini", old_user_469e());
+    fx.write_old(
+        "UnrealTournament.ini",
+        "[ALAudio.ALAudioSubsystem]\r\nSoundVolume=200\r\nMusicVolume=10\r\n",
+    );
+    fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
+    let before = system_bytes(&fx);
+    let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
+    assert_eq!(applied.record.files.len(), 3);
+    // The game saved its settings since: every file changed again.
+    for name in ["User.ini", "UnrealTournament.ini", "InstaGibPlus.ini"] {
+        let mut bytes = fx.read(name);
+        bytes.extend_from_slice(b"\r\n; played\r\n");
+        fx.write(name, bytes);
+    }
+    let changed = system_bytes(&fx);
+    let shown = last(&fx.root, &applied.folder).unwrap();
+    assert!(shown.can_undo && shown.changed_since);
+    let undone = undo(&fx.root, &applied.folder, "20261218-151230", &|| true).unwrap();
+    assert_eq!(undone.backups.len(), 3);
+    let after = system_bytes(&fx);
+    for (name, bytes) in &before {
+        assert_eq!(
+            &after.iter().find(|(n, _)| n == name).unwrap().1,
+            bytes,
+            "{name}"
+        );
+    }
+    for (name, bytes) in changed.iter().filter(|(n, _)| n.ends_with(".ini")) {
+        let stem = name.trim_end_matches(".ini");
+        let backup = format!("{stem}.backup-20261218-151230.ini");
+        assert_eq!(
+            &after.iter().find(|(n, _)| *n == backup).unwrap().1,
+            bytes,
+            "{backup}"
+        );
+    }
+    // Undo twice is refused.
+    assert_eq!(
+        undo(&fx.root, &applied.folder, "20261218-151231", &|| true).unwrap_err(),
+        ImportError::NoImport
+    );
+    assert!(!last(&fx.root, &applied.folder).unwrap().can_undo);
+}
+
+#[test]
+fn backups_never_overwrite_and_a_file_back_as_it_was_gets_no_copy() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
+    let before = system_bytes(&fx);
+    let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
+    let shown = last(&fx.root, &applied.folder).unwrap();
+    assert!(!shown.changed_since);
+    // A backup of that name exists already (a reset in the same second).
+    fx.write("User.backup-20261218-151230.ini", b"older");
+    let undone = undo(&fx.root, &applied.folder, "20261218-151230", &|| true).unwrap();
+    assert_eq!(
+        undone.backups,
+        [
+            "InstaGibPlus.backup-20261218-151230.ini",
+            "User.backup-20261218-151230-2.ini"
+        ]
+    );
+    assert_eq!(fx.read("User.backup-20261218-151230.ini"), b"older");
+    let after: Vec<(String, Vec<u8>)> = system_bytes(&fx)
+        .into_iter()
+        .filter(|(n, _)| !n.contains(".backup-"))
+        .collect();
+    assert_eq!(after, before);
+
+    // A file put back by hand to its old bytes gets no copy.
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
+    let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
+    fx.write("InstaGibPlus.ini", TARGET_IGP);
+    let undone = undo(&fx.root, &applied.folder, "20261218-151230", &|| true).unwrap();
+    assert_eq!(undone.backups, ["User.backup-20261218-151230.ini"]);
+}
+
+#[test]
+fn undo_is_refused_after_a_build_change_and_while_the_game_runs() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
+    let imported = fx.read("User.ini");
+    assert_eq!(
+        undo(&fx.root, &applied.folder, "20261218-151230", &|| false).unwrap_err(),
+        ImportError::GameRunning
+    );
+    assert_eq!(fx.read("User.ini"), imported);
+    let mut record = BuildRecord::load(&fx.game()).unwrap();
+    record.tag = "v469f-rc8".into();
+    record.save(&fx.game()).unwrap();
+    assert!(!last(&fx.root, &applied.folder).unwrap().can_undo);
+    assert_eq!(
+        undo(&fx.root, &applied.folder, "20261218-151230", &|| true).unwrap_err(),
+        ImportError::OtherBuild
+    );
+    assert_eq!(fx.read("User.ini"), imported);
+}
+
+#[test]
+fn undo_refuses_a_snapshot_that_is_not_the_one_made() {
+    let fx = fixture();
+    fx.write_old("User.ini", old_user_469e());
+    let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
+    let imported = fx.read("User.ini");
+    let copy = fx
+        .game()
+        .join(SNAPSHOTS)
+        .join(&applied.folder)
+        .join("User.ini");
+    fs::write(&copy, b"[Engine.Input]\r\nQ=other\r\n").unwrap();
+    assert!(matches!(
+        undo(&fx.root, &applied.folder, "20261218-151230", &|| true),
+        Err(ImportError::Io(_))
+    ));
+    assert_eq!(fx.read("User.ini"), imported);
+    assert!(last(&fx.root, "../x").is_none());
+}
+
+// ---- real folders ----------------------------------------------------------------
+
+/// The list for real old installs, printed as counts only (no value, no
+/// key of the old files). Reads, never writes, the folders it is given:
+///
+/// - `IMPORT_REAL_PRESET`: an unpacked preset zip (`System/*.ini`, packs);
+/// - `IMPORT_REAL_TREE`: a launcher-made game folder, whose file names
+///   stand in for the packages a fresh install has;
+/// - `IMPORT_REAL_INDEX`: the settings index of that build;
+/// - `IMPORT_REAL_CONTENT`: the content index;
+/// - `IMPORT_REAL_OLD`: the old folders, separated by `;`.
+#[test]
+#[ignore = "reads real folders named by environment variables"]
+fn real_old_installs_in_counts() {
+    let env = |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("{k}")));
+    let dir = tempfile::tempdir().unwrap();
+    let game = dir.path().join("game");
+    let preset = env("IMPORT_REAL_PRESET");
+    let tree = env("IMPORT_REAL_TREE");
+    for folder in ["System", "Textures", "Sounds", "Music", "Maps"] {
+        fs::create_dir_all(game.join(folder)).unwrap();
+        for source in [tree.join(folder), preset.join(folder)] {
+            let Ok(entries) = fs::read_dir(&source) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let text = name.to_string_lossy().to_ascii_lowercase();
+                if text.ends_with(".ini") {
+                    if source.starts_with(&preset) {
+                        fs::copy(entry.path(), game.join(folder).join(&name)).unwrap();
+                    }
+                } else {
+                    fs::write(game.join(folder).join(&name), b"").unwrap();
+                }
+            }
+        }
+    }
+    let index_bytes = fs::read(env("IMPORT_REAL_INDEX")).unwrap();
+    let index = crate::ut99::check::parse_index(&index_bytes, TAG, None).unwrap();
+    let content: serde_json::Value =
+        serde_json::from_slice(&fs::read(env("IMPORT_REAL_CONTENT")).unwrap()).unwrap();
+    let paths: Vec<String> = content["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().to_string())
+        .collect();
+    let reserved = Reserved::new(paths.iter().map(String::as_str));
+    let target = Target::load(&game).unwrap();
+    let listed = policy::list();
+    let on_list = |file: &str, section: &str, key: &str| {
+        listed.iter().any(|item| {
+            let keys: Vec<&policy::Key> = match &item.kind {
+                policy::Kind::Single(k) => vec![k],
+                policy::Kind::Unit { keys, .. } => keys.iter().collect(),
+            };
+            keys.iter().any(|k| {
+                k.file.name() == file
+                    && k.section.eq_ignore_ascii_case(section)
+                    && k.key.eq_ignore_ascii_case(key)
+            })
+        })
+    };
+    for old in std::env::var("IMPORT_REAL_OLD").unwrap().split(';') {
+        let old = read_folder(std::path::Path::new(old), dir.path()).unwrap();
+        let plan = plan::build(
+            &old,
+            &target,
+            &Context {
+                index: &index,
+                reserved: Some(&reserved),
+            },
+        );
+        println!("== {}", old.picked.display());
+        println!(
+            "   files read: {}, not read: {}",
+            plan.preview.found.len(),
+            plan.preview.unread.len()
+        );
+        for group in &plan.preview.groups {
+            let units = group.rows.iter().filter(|r| r.unit).count();
+            let settings: usize = group.rows.iter().map(|r| r.entries.len()).sum();
+            let unticked = group.rows.iter().filter(|r| !r.ticked).count();
+            println!(
+                "   {}: {} rows ({} units, {} unticked), {} settings, {} notes",
+                group.label,
+                group.rows.len(),
+                units,
+                unticked,
+                settings,
+                group.notes.len()
+            );
+        }
+        println!("   kept as it is: {} lines", plan.preview.kept.len());
+        println!("   packs to copy: {}", plan.packs.len());
+        println!("   demos or screenshots there: {}", plan.preview.demos);
+        for row in plan.preview.rows() {
+            for e in &row.entries {
+                let file = SettingsFile::from_name(&e.file).unwrap();
+                assert_eq!(policy::never(file, &e.section, &e.key), None, "{}", e.key);
+                assert!(
+                    on_list(&e.file, &e.section, &e.key),
+                    "{} not on the list",
+                    e.key
+                );
+                assert!(!policy::is_secret(&e.key));
+            }
+        }
+    }
+}

@@ -44,12 +44,15 @@
 //!   and kept by it with the game closed.
 //! - [`practice`]: the game type the game's Practice Session window opens
 //!   on, put back after the aim trainer.
+//! - [`import`]: bringing a player's settings over from another UT99
+//!   folder, which is only read, with an undo.
 
 pub mod aimtrainer;
 pub mod check;
 pub mod content;
 pub mod force;
 pub mod help;
+pub mod import;
 pub mod ini;
 pub mod iso;
 pub mod mouse;

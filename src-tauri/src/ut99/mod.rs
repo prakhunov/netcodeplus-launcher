@@ -48,6 +48,7 @@ pub mod aimtrainer;
 pub mod check;
 pub mod content;
 pub mod help;
+pub mod import;
 pub mod install;
 pub mod log;
 pub mod mouse;
