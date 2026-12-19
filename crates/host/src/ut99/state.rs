@@ -42,7 +42,7 @@ pub struct BuildOptions {
 }
 
 /// What the UT99 tab remembers between runs.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ut99State {
     /// Root of the install the launcher created. `None` until the player
     /// installs the game from the tab; the launcher only ever manages an
@@ -81,6 +81,31 @@ pub struct Ut99State {
     /// until they set one; a state file from before the row loads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_dpi: Option<u32>,
+
+    /// Ask Windows to run the game at high priority when the tab starts it.
+    /// On by default, and a state file from before the box loads as on.
+    #[serde(default = "on")]
+    pub high_priority: bool,
+}
+
+/// Serde default of the boxes that start ticked.
+fn on() -> bool {
+    true
+}
+
+impl Default for Ut99State {
+    fn default() -> Self {
+        Self {
+            install_path: None,
+            testing_channel: false,
+            prefer_32bit: false,
+            installed_build: None,
+            preset_applied: None,
+            highest_manifest_sequence: 0,
+            mouse_dpi: None,
+            high_priority: true,
+        }
+    }
 }
 
 impl Ut99State {
@@ -156,6 +181,7 @@ mod tests {
             preset_applied: Some(Sha256Digest::from_bytes([8; 32])),
             highest_manifest_sequence: 41,
             mouse_dpi: Some(1600),
+            high_priority: false,
         }
     }
 
@@ -205,6 +231,31 @@ mod tests {
         write(&path, &state).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(json.get("mouse_dpi").is_none());
+    }
+
+    #[test]
+    fn high_priority_is_on_by_default_and_in_a_file_from_before_the_box() {
+        assert!(Ut99State::default().high_priority);
+        let (_dir, path) = file();
+        fs::write(
+            &path,
+            r#"{"install_path":"D:/Games/PG-UT99","mouse_dpi":800}"#,
+        )
+        .unwrap();
+        assert!(read(&path).unwrap().high_priority);
+    }
+
+    #[test]
+    fn high_priority_off_reads_back_off() {
+        let (_dir, path) = file();
+        let state = Ut99State {
+            high_priority: false,
+            ..Ut99State::default()
+        };
+        write(&path, &state).unwrap();
+        assert!(!read(&path).unwrap().high_priority);
+        write(&path, &Ut99State::default()).unwrap();
+        assert!(read(&path).unwrap().high_priority);
     }
 
     #[test]

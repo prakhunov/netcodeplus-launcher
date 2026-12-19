@@ -41,6 +41,7 @@ interface Ut99Status {
   installed: { tag: string; arch: Ut99Arch; weak_frame_limiter: boolean } | null;
   testing_channel: boolean;
   prefer_32bit: boolean;
+  high_priority: boolean;
   busy: boolean;
   can_revert: boolean;
   kept_files: number;
@@ -377,6 +378,7 @@ export async function initUt99(): Promise<void> {
   document.getElementById("view-ut99")?.addEventListener("change", (ev) => {
     const t = ev.target as HTMLElement | null;
     if (t?.id === "ut99-testing" || t?.id === "ut99-32bit") void setUt99Options();
+    if (t?.id === "ut99-priority") void setUt99Priority((t as HTMLInputElement).checked);
     if (t?.id === "ut99-renderer") void setUt99Renderer((t as HTMLSelectElement).value);
     if (t?.id === "ut99-hrtf") void setUt99Hrtf((t as HTMLInputElement).checked);
   });
@@ -744,6 +746,7 @@ function drawUt99(): void {
         ${aimTrainerHtml(blocked || open)}
         <button type="button" class="ut99-primary" data-ut99="play"${blocked || open ? " disabled" : ""}>${play}</button>
       </div>
+      ${priorityHtml(s, busy || open)}
       ${runtime}
       ${msg}
       <div class="ut99-row ut99-health">
@@ -761,6 +764,15 @@ function drawUt99(): void {
       ${importHtml(s.last_import, busy || open)}
     </div>
     ${optionsHtml(s, false)}`;
+}
+
+// The high priority box under Play. Off while the game runs: it counts from
+// the next start.
+function priorityHtml(s: Ut99Status, locked: boolean): string {
+  return `<label class="discord-rpc-toggle ut99-advanced-row"><input id="ut99-priority" type="checkbox"${
+    s.high_priority ? " checked" : ""
+  }${locked ? " disabled" : ""} /> Run the game at high priority</label>
+    <div class="src">Windows gives the game more processor time than other programs. Turn it off if other programs stutter while you play.</div>`;
 }
 
 // The renderer, 3D headphone audio and frame rate limit, shown with the
@@ -1120,6 +1132,16 @@ async function setUt99Options(): Promise<void> {
   const bit32 = (document.getElementById("ut99-32bit") as HTMLInputElement | null)?.checked ?? false;
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_set_options", { testingChannel: testing, prefer32bit: bit32 }));
+    ut99.message = "";
+  } catch (err) {
+    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+  }
+  await refreshUt99();
+}
+
+async function setUt99Priority(on: boolean): Promise<void> {
+  try {
+    keepRecovered(await invoke<Ut99Status>("ut99_set_high_priority", { on }));
     ut99.message = "";
   } catch (err) {
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;

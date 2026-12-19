@@ -217,6 +217,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::install::ut99_set_options,
             #[cfg(feature = "ut99")]
+            ut99::install::ut99_set_high_priority,
+            #[cfg(feature = "ut99")]
             ut99::install::ut99_install,
             #[cfg(feature = "ut99")]
             ut99::install::ut99_reinstall,
