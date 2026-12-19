@@ -815,6 +815,15 @@ pub struct Layout<'a> {
     /// stops it there, nothing more goes in and the zips stay for later
     /// (the app passes its process check; the tests a fake).
     pub game_running: &'a dyn Fn() -> bool,
+    /// Whether the index being placed is still approved: the newest
+    /// verified manifest names its digest and has not expired. A caller may
+    /// hold its own copy of the index for a whole batch, so this is asked
+    /// right before each file or mod set is committed, as `game_running`
+    /// is. Once it says no, nothing more goes in from this index: the round
+    /// stops with [`ContentError::ListChanged`] before the next file or
+    /// set, and a set is checked before its first move, so it never stops
+    /// half way (the app passes its manifest check; the tests a fake).
+    pub list_current: &'a dyn Fn() -> bool,
 }
 
 /// Whether `a` and `b` (or their nearest existing parents) are on the same
@@ -1223,8 +1232,10 @@ pub type PlaceGuard = Box<dyn std::any::Any>;
 /// # Errors
 ///
 /// [`ContentError::Cancelled`] when `cancel` is set (partial downloads are
-/// kept), [`ContentError::NoSpace`], or a folder that can't be used. A single
-/// file's failure is reported in [`Downloaded`] and does not stop the others.
+/// kept), [`ContentError::NoSpace`], [`ContentError::ListChanged`] when the
+/// index is no longer approved at a commit ([`Layout::list_current`]), or a
+/// folder that can't be used. A single file's failure is reported in
+/// [`Downloaded`] and does not stop the others.
 pub fn download(
     index: &ContentIndex,
     layout: Layout<'_>,
@@ -1609,9 +1620,11 @@ pub struct Placed {
 ///
 /// # Errors
 ///
-/// [`ContentError::Cancelled`] between files when `cancel` is set, or a game
-/// folder that can't be used. A file that fails its checks is reported in
-/// [`Placed::failed`] and does not stop the others.
+/// [`ContentError::Cancelled`] between files when `cancel` is set,
+/// [`ContentError::ListChanged`] when the index is no longer approved right
+/// before a file or set would go in ([`Layout::list_current`]; what went in
+/// before stays), or a game folder that can't be used. A file that fails its
+/// checks is reported in [`Placed::failed`] and does not stop the others.
 pub fn place(
     index: &ContentIndex,
     layout: Layout<'_>,
@@ -1907,8 +1920,9 @@ fn stage_one(
 
 /// Place one file from `source` with a move that refuses to replace: a
 /// file there already (under any spelling) stays. The outer error stops the
-/// round; the inner one is this file failing its checks. `None` when the
-/// game runs right before the move: nothing is moved.
+/// round ([`ContentError::ListChanged`] when the index is no longer approved
+/// right before the move); the inner one is this file failing its checks.
+/// `None` when the game runs right before the move: nothing is moved.
 fn place_one(
     file: &ContentFile,
     source: &Source,
@@ -1918,6 +1932,9 @@ fn place_one(
         Ok(staged) => staged,
         Err(why) => return Ok(Some(Err(why))),
     };
+    if !(layout.list_current)() {
+        return Err(ContentError::ListChanged);
+    }
     if (layout.game_running)() {
         return Ok(None);
     }
@@ -2035,11 +2052,7 @@ fn slot_of(game: &Path, file: &ContentFile, free: &Path) -> Result<Option<Slot>,
 fn move_aside(k: usize, old: &Path, file: &ContentFile) -> Result<PathBuf, Stopped> {
     let folder = old.parent().unwrap_or(old);
     let (_, name) = file.folder_and_name();
-    let reserved = own_temp(folder, name, ASIDE_MARK).map_err(Stopped::Failed)?;
-    let aside = reserved
-        .into_temp_path()
-        .keep()
-        .map_err(|e| Stopped::Failed(io_error("create temporary file", folder)(e.error)))?;
+    let aside = reserve_aside(folder, name).map_err(Stopped::Failed)?;
     // Replaces the empty file just made under that name.
     if let Err(e) = before_move(k, old).and_then(|()| rename_with_retry(old, &aside)) {
         remove_own(&aside);
@@ -2125,24 +2138,117 @@ fn move_in<'a>(
     }
 }
 
-/// Undo the moves of a set that did not complete, last first: each new
-/// file is taken out again and the earlier copy it replaced goes back under
-/// its name in the same move. A new file that no longer holds our bytes
-/// (the player saved over it) stays; its earlier copy, PG's, is deleted.
-/// What can't be undone now is left for the next run: [`remove_stale_temps`]
-/// puts an earlier copy back when its name is free and deletes it when the
-/// new file holds the name, and that round then finishes the set.
+/// A new empty file of ours beside `name` in `folder` under [`ASIDE_MARK`],
+/// kept: a file moved over it (the only file it ever replaces) is settled
+/// by the next run's [`remove_stale_temps`] when it is left there.
+fn reserve_aside(folder: &Path, name: &str) -> Result<PathBuf, ContentError> {
+    own_temp(folder, name, ASIDE_MARK)?
+        .into_temp_path()
+        .keep()
+        .map_err(|e| io_error("create temporary file", folder)(e.error))
+}
+
+#[cfg(test)]
+type UndoHook = Box<dyn FnMut(&Path) -> io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: run right before [`undo`] reads a file it took out of its
+    /// name, with that file's path. It may change the disk (a save under
+    /// the name, now free); an error stands for the read failing.
+    static BEFORE_UNDO_CHECK: std::cell::RefCell<Option<UndoHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests change the disk or fail the read here ([`BEFORE_UNDO_CHECK`]).
+#[cfg(test)]
+fn before_undo_check(path: &Path) -> io::Result<()> {
+    BEFORE_UNDO_CHECK.with(|hook| hook.borrow_mut().as_mut().map_or(Ok(()), |f| f(path)))
+}
+
+/// Tests change the disk or fail the read here; nothing happens outside
+/// them.
+#[cfg(not(test))]
+#[inline]
+fn before_undo_check(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Undo the moves of a set that did not complete, last first
+/// ([`undo_one`]). Nothing is ever moved over a file that is there, and an
+/// earlier copy is never deleted here: what can't be undone now is left
+/// for the next run, whose [`remove_stale_temps`] puts an earlier copy back
+/// when its name is free and deletes it only once it has read PG's bytes in
+/// it while the name is taken; that round then finishes the set.
 fn undo(moved: Vec<Moved<'_>>) {
     for m in moved.into_iter().rev() {
-        let ours = holds(&m.at, m.file).unwrap_or(false);
-        let result = match (&m.aside, ours) {
-            (Some(aside), true) => rename_with_retry(aside, &m.at),
-            (None, true) => fs::remove_file(&m.at),
-            (Some(aside), false) => fs::remove_file(aside),
-            (None, false) => Ok(()),
-        };
-        if let Err(e) = result {
-            tracing::warn!(path = %m.at.display(), error = %e, "PG content: couldn't undo a mod file's update");
+        undo_one(&m);
+    }
+}
+
+/// Undo one move of a set. The file at the name is taken out under a name
+/// of ours first and checked there, where nothing saves into it, so what is
+/// checked is what is removed:
+///
+/// - our new bytes: deleted, and the earlier copy goes back to the name with
+///   a move that can't replace ([`move_to_free_name`]); when a file took the
+///   name meanwhile (the player saved one), that file stays and so does the
+///   earlier copy, aside;
+/// - other bytes (the player saved over the new file), or bytes that can't
+///   be read: they go back to the name with the same move, and the earlier
+///   copy stays aside.
+///
+/// A file taken out that can't go back stays under the name of ours, which
+/// the next run only deletes when it holds PG's bytes.
+fn undo_one(m: &Moved<'_>) {
+    fn warn(path: &Path, e: &dyn std::fmt::Display) {
+        tracing::warn!(path = %path.display(), error = %e, "PG content: couldn't undo a mod file's update; the next run does");
+    }
+    let folder = m.at.parent().unwrap_or(&m.at);
+    let (_, name) = m.file.folder_and_name();
+    let out = match reserve_aside(folder, name) {
+        Ok(out) => out,
+        Err(e) => {
+            warn(&m.at, &e);
+            return;
+        }
+    };
+    // Replaces the empty file just made under that name.
+    if let Err(e) = rename_with_retry(&m.at, &out) {
+        remove_own(&out);
+        warn(&m.at, &e);
+        return;
+    }
+    let ours = before_undo_check(&out)
+        .map_err(io_error("read", &out))
+        .and_then(|()| holds(&out, m.file));
+    match ours {
+        Ok(true) => {
+            if let Some(aside) = &m.aside {
+                match move_to_free_name(aside, &m.at) {
+                    Ok(true) => {}
+                    Ok(false) => tracing::warn!(
+                        path = %aside.display(),
+                        "PG content: a new file took the name while an update was undone; the earlier copy stays aside"
+                    ),
+                    Err(e) => warn(aside, &e),
+                }
+            }
+            // Our checked bytes; the zip is kept for the next round.
+            remove_own(&out);
+        }
+        Ok(false) | Err(_) => {
+            if let Err(e) = &ours {
+                warn(&out, e);
+            }
+            match move_to_free_name(&out, &m.at) {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(
+                    path = %out.display(),
+                    "PG content: a changed file stays under this name, its own is taken"
+                ),
+                Err(e) => warn(&out, &e),
+            }
         }
     }
 }
@@ -2199,7 +2305,9 @@ fn keep_old_release(
 /// and the files recorded as placed.
 ///
 /// The game is looked for right before the moves: when it runs, nothing
-/// is moved, the zips stay, and `false` says that placing stops.
+/// is moved, the zips stay, and `false` says that placing stops. The index
+/// is checked there too: when it is no longer approved, nothing is moved,
+/// the zips stay and the round stops with [`ContentError::ListChanged`].
 fn place_set(
     index: &ContentIndex,
     set: &[usize],
@@ -2249,6 +2357,11 @@ fn place_set(
             Some(slot) => slots.push(slot),
             None => return keep_old_release(index, set, standings, layout.game).map(|()| true),
         }
+    }
+    // Checked before the first move, never between two: a set goes in whole
+    // or not at all.
+    if !(layout.list_current)() {
+        return Err(ContentError::ListChanged);
     }
     if (layout.game_running)() {
         return Ok(false);
@@ -2559,6 +2672,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: false,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         // The game is closed: files go in as they arrive.
@@ -2579,6 +2693,20 @@ mod tests {
 
     fn not_running() -> bool {
         false
+    }
+
+    /// The list stays approved.
+    fn listed() -> bool {
+        true
+    }
+
+    /// Files of ours beside `name` in `dir` under [`ASIDE_MARK`].
+    fn asides(dir: &Path, name: &str) -> Vec<PathBuf> {
+        tree(dir)
+            .into_iter()
+            .filter(|f| f.starts_with(&format!("{name}{ASIDE_MARK}")))
+            .map(|f| dir.join(f))
+            .collect()
     }
 
     /// Bytes of every file under `dir`.
@@ -2724,6 +2852,7 @@ mod tests {
                 free_space: &plenty,
                 shared_drive: false,
                 game_running: &not_running,
+                list_current: &listed,
             };
             download(
                 &index,
@@ -2869,6 +2998,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: false,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         // The app runs only `download` while the game runs.
@@ -2933,6 +3063,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: true,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         // Open at the start of the round; the folder is replaced while the
@@ -2989,6 +3120,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: true,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         download(
@@ -3057,6 +3189,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: false,
             game_running: &not_running,
+            list_current: &listed,
         };
         let cancel = AtomicBool::new(true);
         assert!(matches!(
@@ -3273,6 +3406,7 @@ mod tests {
             free_space: &tight,
             shared_drive: false,
             game_running: &not_running,
+            list_current: &listed,
         };
         let mut host = FakeHost::serving(&[&map]);
         let never = AtomicBool::new(false);
@@ -3343,6 +3477,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: false,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         download(
@@ -3405,6 +3540,7 @@ mod tests {
             free_space: &tight,
             shared_drive: false,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         host.drop_after = None;
@@ -3466,6 +3602,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: true,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         download(
@@ -3521,6 +3658,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: true,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         let mut flaky = Flaky {
@@ -3548,6 +3686,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: true,
             game_running: &not_running,
+            list_current: &listed,
         };
         let mut flaky = Flaky {
             host: FakeHost::serving(&[&map]),
@@ -3584,6 +3723,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: true,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         let mut seen = Vec::new();
@@ -3636,6 +3776,7 @@ mod tests {
             free_space: &free,
             shared_drive: true,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         let refs: Vec<&Item> = items.iter().collect();
@@ -3665,6 +3806,7 @@ mod tests {
             free_space: &free,
             shared_drive: true,
             game_running: &not_running,
+            list_current: &listed,
         };
         let never = AtomicBool::new(false);
         let refs: Vec<&Item> = items.iter().collect();
@@ -4849,6 +4991,19 @@ mod tests {
         cancel: &AtomicBool,
         running: &dyn Fn() -> bool,
     ) -> Result<Downloaded, ContentError> {
+        round_with(s, index, fetch, cancel, running, &listed)
+    }
+
+    /// One download round whose gate opens, with `running` and `current`
+    /// asked at each commit.
+    fn round_with(
+        s: &Setup,
+        index: &ContentIndex,
+        fetch: &mut dyn Fetch,
+        cancel: &AtomicBool,
+        running: &dyn Fn() -> bool,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Downloaded, ContentError> {
         let (game, _, cache) = s.layout();
         let plenty = |_: &Path| Some(u64::MAX);
         let layout = Layout {
@@ -4858,6 +5013,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: false,
             game_running: running,
+            list_current: current,
         };
         download(index, layout, fetch, cancel, &mut |_| {}, &mut open_gate)
     }
@@ -4887,6 +5043,7 @@ mod tests {
             free_space: &plenty,
             shared_drive: false,
             game_running: &not_running,
+            list_current: &listed,
         };
         place(index, layout, &AtomicBool::new(false)).unwrap()
     }
@@ -5401,23 +5558,23 @@ mod tests {
         })
         .unwrap();
         assert!(d.placed.is_empty(), "{:?}", d.placed);
-        // The update was undone; the player's bytes wait under a name of
-        // ours.
-        let aside = || {
-            tree(&system)
-                .into_iter()
-                .filter(|f| f.starts_with(&format!("AimTrainerMoves.ini{ASIDE_MARK}")))
-                .map(|f| system.join(f))
-                .collect::<Vec<_>>()
-        };
+        // The update was undone as far as a move that can't replace allows:
+        // the player's bytes wait under a name of ours, and so do the
+        // earlier copies of the files already replaced (putting them back
+        // needs that move; nothing is moved over a name meanwhile).
+        let aside = || asides(&system, "AimTrainerMoves.ini");
         let kept = aside();
         assert_eq!(kept.len(), 1, "{kept:?}");
         assert_eq!(fs::read(&kept[0]).unwrap(), b"my moves");
         assert!(!moves.exists());
-        for i in old
-            .iter()
-            .filter(|i| i.entry.path != "System/AimTrainerMoves.ini")
-        {
+        for i in &old[..2] {
+            let name = i.entry.folder_and_name().1;
+            assert!(!system.join(name).exists(), "{name}");
+            let waiting = asides(&system, name);
+            assert_eq!(waiting.len(), 1, "{waiting:?}");
+            assert_eq!(fs::read(&waiting[0]).unwrap(), i.plain, "{name}");
+        }
+        for i in &old[3..] {
             assert_eq!(
                 fs::read(s.game().join(&i.entry.path)).unwrap(),
                 i.plain,
@@ -5489,5 +5646,274 @@ mod tests {
         assert!(d.placed.is_empty(), "{:?}", d.placed);
         assert_eq!(fs::read(&moves).unwrap(), b"my moves");
         assert!(none_of_ours(&s.game()));
+    }
+
+    /// Place what is here with the game closed, `current` asked at each
+    /// commit.
+    fn place_listed(
+        s: &Setup,
+        index: &ContentIndex,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Placed, ContentError> {
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            game_running: &not_running,
+            list_current: current,
+        };
+        place(index, layout, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn a_list_withdrawn_after_the_first_cached_file_places_no_second_one() {
+        let (a, b) = (item("Maps/CTF-A.unr", 1), item("Maps/CTF-B.unr", 2));
+        let refs = [&a, &b];
+        let index = index_of(&refs);
+        let s = Setup::new();
+        fs::create_dir_all(s.cache()).unwrap();
+        for i in refs {
+            fs::write(s.cache().join(i.entry.zip_name()), &i.zip).unwrap();
+        }
+        // Play holds its own copy of the list. It is approved for the first
+        // file's move; a newer manifest withdraws it before the second.
+        let asked = std::cell::Cell::new(0);
+        let current = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        let stopped = place_listed(&s, &index, &current);
+        assert!(
+            matches!(stopped, Err(ContentError::ListChanged)),
+            "{stopped:?}"
+        );
+        assert_eq!(asked.get(), 2);
+        assert_eq!(fs::read(s.game().join("Maps/CTF-A.unr")).unwrap(), a.plain);
+        assert!(!s.game().join("Maps/CTF-B.unr").exists());
+        assert!(none_of_ours(&s.game()));
+        // The second zip stays for a list that names it again.
+        assert!(!s.cache().join(a.entry.zip_name()).exists());
+        assert!(s.cache().join(b.entry.zip_name()).is_file());
+        // Withdrawn from the start: nothing goes in.
+        let never = || false;
+        let stopped = place_listed(&s, &index, &never);
+        assert!(
+            matches!(stopped, Err(ContentError::ListChanged)),
+            "{stopped:?}"
+        );
+        assert!(!s.game().join("Maps/CTF-B.unr").exists());
+        assert!(none_of_ours(&s.game()));
+    }
+
+    #[test]
+    fn a_list_that_expires_while_a_mods_files_are_staged_moves_none_of_them() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let mut index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        // One file outside the mod, placed on its own as it arrives (last),
+        // before the mod's set goes in at the end of the round.
+        let map = item("Maps/CTF-A.unr", 1);
+        index.files.push(map.entry.clone());
+        let s = Setup::new();
+        install(&s, &old);
+        let mut refs: Vec<&Item> = new.iter().collect();
+        refs.push(&map);
+        // The gate opens each time while the list is approved. It is still
+        // approved at the map's move and expires while the set's files are
+        // written under temporary names, before the set's first move.
+        let asked = std::cell::Cell::new(0);
+        let current = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 1
+        };
+        let stopped = round_with(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+            &not_running,
+            &current,
+        );
+        assert!(
+            matches!(stopped, Err(ContentError::ListChanged)),
+            "{stopped:?}"
+        );
+        assert_eq!(asked.get(), 2);
+        assert_eq!(
+            fs::read(s.game().join("Maps/CTF-A.unr")).unwrap(),
+            map.plain
+        );
+        assert_release(&s, &old);
+        assert_eq!(trainer(&index, &s), Trainer::Older("v1.3.0".into()));
+        assert_eq!(zips_in(&s), new.len());
+        // Approved again, the set goes in whole without a download.
+        let mut host = FakeHost::serving(&refs);
+        let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
+        assert!(host.requests.borrow().is_empty());
+        assert!(d.place_failed.is_empty(), "{:?}", d.place_failed);
+        assert_release(&s, &new);
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
+    }
+
+    /// `run` with `hook` called right before an undo reads the file it took
+    /// out of its name ([`BEFORE_UNDO_CHECK`]).
+    fn with_undo_hook<T>(
+        hook: impl FnMut(&Path) -> io::Result<()> + 'static,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        BEFORE_UNDO_CHECK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+        let out = run();
+        BEFORE_UNDO_CHECK.with(|h| *h.borrow_mut() = None);
+        out
+    }
+
+    /// The trainer's update with its second file locked, so the first,
+    /// already replaced, is undone; `before_second` runs right before the
+    /// second file's move fails.
+    fn update_with_second_locked(
+        s: &Setup,
+        index: &ContentIndex,
+        new: &[Item],
+        mut before_second: impl FnMut() -> io::Result<()> + 'static,
+    ) -> Result<Downloaded, ContentError> {
+        let refs: Vec<&Item> = new.iter().collect();
+        with_move_hook(
+            move |k, _| {
+                if k == 1 {
+                    before_second()?;
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            },
+            || {
+                round(
+                    s,
+                    index,
+                    &mut FakeHost::serving(&refs),
+                    &AtomicBool::new(false),
+                )
+            },
+        )
+    }
+
+    fn assert_locked(stopped: &Result<Downloaded, ContentError>) {
+        assert!(
+            matches!(
+                stopped,
+                Err(ContentError::Io {
+                    action: "move aside",
+                    ..
+                })
+            ),
+            "{stopped:?}"
+        );
+    }
+
+    #[test]
+    fn a_save_while_an_update_is_undone_is_kept_and_so_is_the_earlier_copy() {
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let system = s.game().join("System");
+        let package = system.join("AimTrainer.u");
+        // The player saves a file under the first file's name right after
+        // the undo took the new one out.
+        let at = package.clone();
+        let stopped = with_undo_hook(
+            move |_| fs::write(&at, b"my build"),
+            || update_with_second_locked(&s, &index, &new, || Ok(())),
+        );
+        assert_locked(&stopped);
+        assert_eq!(fs::read(&package).unwrap(), b"my build");
+        let kept = asides(&system, "AimTrainer.u");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fs::read(&kept[0]).unwrap(), old[0].plain);
+        for i in &old[1..] {
+            assert_eq!(
+                fs::read(s.game().join(&i.entry.path)).unwrap(),
+                i.plain,
+                "{}",
+                i.entry.path
+            );
+        }
+        // The next round deletes PG's earlier copy once it has read it while
+        // the name is taken, and keeps the old release: the player changed a
+        // file of it.
+        let refs: Vec<&Item> = new.iter().collect();
+        let d = round(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        assert_eq!(fs::read(&package).unwrap(), b"my build");
+        assert!(none_of_ours(&s.game()));
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_while_an_update_is_undone_goes_back_and_the_earlier_copy_stays() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let refs: Vec<&Item> = new.iter().collect();
+        let busy = |_: &Path| -> io::Result<()> { Err(io::Error::other("the file is busy")) };
+
+        // The player saved over the new file before the undo, and the undo
+        // can't read it: it goes back under its name and PG's earlier copy
+        // stays aside.
+        let s = Setup::new();
+        install(&s, &old);
+        let system = s.game().join("System");
+        let package = system.join("AimTrainer.u");
+        let at = package.clone();
+        let stopped = with_undo_hook(busy, || {
+            update_with_second_locked(&s, &index, &new, move || fs::write(&at, b"my build"))
+        });
+        assert_locked(&stopped);
+        assert_eq!(fs::read(&package).unwrap(), b"my build");
+        let kept = asides(&system, "AimTrainer.u");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fs::read(&kept[0]).unwrap(), old[0].plain);
+        let d = round(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        assert_eq!(fs::read(&package).unwrap(), b"my build");
+        assert!(none_of_ours(&s.game()));
+
+        // The same with our own new bytes under the name: they go back too,
+        // and the next round finishes the update.
+        let s = Setup::new();
+        install(&s, &old);
+        let system = s.game().join("System");
+        let stopped = with_undo_hook(busy, || {
+            update_with_second_locked(&s, &index, &new, || Ok(()))
+        });
+        assert_locked(&stopped);
+        assert_eq!(fs::read(system.join("AimTrainer.u")).unwrap(), new[0].plain);
+        let kept = asides(&system, "AimTrainer.u");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(fs::read(&kept[0]).unwrap(), old[0].plain);
+        let d = round(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(d.place_failed.is_empty(), "{:?}", d.place_failed);
+        assert_release(&s, &new);
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
     }
 }

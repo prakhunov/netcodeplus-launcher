@@ -672,11 +672,15 @@ fn previous_tree(root: &Path) -> Option<PathBuf> {
     (old.is_dir() && !switch_pending(root)).then_some(old)
 }
 
-/// Run `work` with the layout of `root`.
-fn with_layout<T>(root: &Path, work: impl FnOnce(Layout<'_>) -> T) -> T {
+/// Run `work` with the layout of `root` for the index with `digest`. Every
+/// commit asks whether the newest verified manifest, unexpired, still names
+/// that digest ([`authorized`]): a caller's own copy of the index, Play's
+/// included, places nothing more once it is withdrawn or expired.
+fn with_layout<T>(root: &Path, digest: Sha256Digest, work: impl FnOnce(Layout<'_>) -> T) -> T {
     let game = game_dir(root);
     let old = previous_tree(root);
     let cache = cache_dir(root);
+    let list_current = move || authorized(&digest);
     work(Layout {
         game: &game,
         previous: old.as_deref(),
@@ -684,6 +688,7 @@ fn with_layout<T>(root: &Path, work: impl FnOnce(Layout<'_>) -> T) -> T {
         free_space: &free_space,
         shared_drive: content::same_volume(&game, &cache),
         game_running: &game_running,
+        list_current: &list_current,
     })
 }
 
@@ -1030,7 +1035,7 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
             }
         };
         let mut gate = place_gate(app_p.clone(), tree_p.clone(), digest);
-        with_layout(&root, |layout| {
+        with_layout(&root, digest, |layout| {
             content::download(
                 &index,
                 layout,
@@ -1104,7 +1109,7 @@ pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot
     if game_running() || switch_pending(root) {
         return;
     }
-    match with_layout(root, |layout| {
+    match with_layout(root, digest, |layout| {
         content::place(&index, layout, &CANCEL).inspect(super::log::content_placed)
     }) {
         Ok(placed) => {
@@ -1560,6 +1565,49 @@ mod tests {
     }
 
     #[test]
+    fn every_commit_asks_whether_the_list_is_still_approved_now() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tree, entry, _) = tree_with_index(dir.path());
+        let ask = || with_layout(&tree.root, entry.sha256, |l| (l.list_current)());
+        let future = Utc::now() + chrono::Duration::days(30);
+        *MANIFEST.lock().unwrap() = None;
+        assert!(!ask(), "no verified manifest names it");
+        note_manifest(Some(&entry), 5, future);
+        assert!(ask());
+        // Withdrawn by a newer manifest.
+        note_manifest(None, 6, future);
+        assert!(!ask());
+        // Named again, but expired.
+        note_manifest(Some(&entry), 7, Utc::now() - chrono::Duration::seconds(1));
+        assert!(!ask());
+        // A batch that holds its own copy of the list, as Play does: the
+        // answer is the one of the moment each commit asks, not of the
+        // moment the batch began.
+        note_manifest(Some(&entry), 8, future);
+        let answers = with_layout(&tree.root, entry.sha256, |l| {
+            let first = (l.list_current)();
+            note_manifest(None, 9, future);
+            (first, (l.list_current)())
+        });
+        assert_eq!(answers, (true, false));
+        // Expired between two commits.
+        note_manifest(
+            Some(&entry),
+            10,
+            Utc::now() + chrono::Duration::milliseconds(500),
+        );
+        let answers = with_layout(&tree.root, entry.sha256, |l| {
+            let first = (l.list_current)();
+            std::thread::sleep(Duration::from_millis(700));
+            (first, (l.list_current)())
+        });
+        assert_eq!(answers, (true, false));
+        *MANIFEST.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+    }
+
+    #[test]
     fn placing_stops_for_good_once_the_tree_is_another_one() {
         let dir = tempfile::TempDir::new().unwrap();
         let root = tree_at(dir.path());
@@ -1593,7 +1641,9 @@ mod tests {
         std::fs::create_dir_all(old_dir(&root)).unwrap();
         stamp(&root, 1_000);
         let started = Some(tree_key(&root, 0));
-        let previous = |root: &Path| with_layout(root, |l| l.previous.map(Path::to_path_buf));
+        let listed = digest(0);
+        let previous =
+            |root: &Path| with_layout(root, listed, |l| l.previous.map(Path::to_path_buf));
         assert!(!switch_pending(&root));
         assert_eq!(previous(&root), Some(old_dir(&root)));
         assert!(may_place(&started, &started, false).unwrap());
