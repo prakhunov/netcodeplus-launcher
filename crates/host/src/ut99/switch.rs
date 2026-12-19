@@ -61,6 +61,13 @@
 //! [`discard_old`] and [`discard_staged`] refuse to run, so a tree that still
 //! holds some of the player's files is never deleted.
 //!
+//! A recorded file the game or the player rewrites
+//! ([`crate::ut99::record::REWRITTEN_FILES`]) is the build's while its bytes
+//! are as recorded and the player's once they differ: then it is carried like
+//! the player's other settings, and the incoming build's own copy, still as
+//! built, gives way to it (deleted right before the moves; it is the
+//! launcher's file, and Verify does not compare it).
+//!
 //! A reinstall switches in a clean tree (its record says
 //! [`BuildRecord::clean_install`]): of the player's files only the demos and
 //! screenshots are carried into it, so the tree moved aside keeps every other
@@ -81,7 +88,7 @@ use crate::ut99::boundary::{Closed, Refused};
 use crate::ut99::commit;
 use crate::ut99::links;
 use crate::ut99::no_replace;
-use crate::ut99::record::{BuildRecord, RECORD_FILE};
+use crate::ut99::record::{is_rewritten, BuildRecord, RECORD_FILE};
 
 /// Folder names of the three trees under the install root.
 const GAME: &str = "game";
@@ -1193,6 +1200,13 @@ where
     // The walk and the deletions above take time: the boundary's checks are
     // asked again right before the first move.
     still()?;
+    // The incoming build's own copies that give way to the player's go
+    // first (see [`Plan::displaced`]); they are the launcher's files, so an
+    // operation stopped after this only lacks them, which Verify ignores.
+    for file in &plan.displaced {
+        fs::remove_file(file)
+            .map_err(|e| SwitchError::NotStarted(annotate(e, "make room for your file", file)))?;
+    }
     // From here until the trees are whole again, done or undone, the journal
     // lets the next start put them in order. Nothing has moved yet.
     if let Err(e) = save(&journal, root) {
@@ -1333,6 +1347,10 @@ struct Plan {
     /// How many of `moves` are carried rather than kept.
     carried: usize,
     anti_cheat_dropped: usize,
+    /// The incoming build's own copies, as built, of files of
+    /// [`crate::ut99::record::REWRITTEN_FILES`] the player changed: they give way to the player's
+    /// copy, carried to their path, and are deleted right before the moves.
+    displaced: Vec<PathBuf>,
 }
 
 /// Which of the player's files a [`Plan`] moves.
@@ -1361,6 +1379,18 @@ fn plan(
     let has_incoming = new.is_some();
     let new = new.unwrap_or_default();
     let mut new_files: HashSet<String> = new.files.iter().map(|f| fold(&f.key)).collect();
+    // The incoming build's own rewritten files, by folded path, with their
+    // key as spelled there.
+    let new_rewritten: HashMap<String, &Entry> = new
+        .files
+        .iter()
+        .filter(|f| is_rewritten(&f.key))
+        .map(|f| (fold(&f.key), f))
+        .collect();
+    let new_record = match incoming {
+        Some(tree) if !new_rewritten.is_empty() => BuildRecord::load(tree).ok(),
+        _ => None,
+    };
     let mut new_dirs: HashMap<String, PathBuf> = new
         .dirs
         .into_iter()
@@ -1370,11 +1400,13 @@ fn plan(
     let mut kept = KeptFolders::new(kept_dir(root), tag);
     let mut plan = Plan::default();
     for file in walk(current)?.files {
-        if file.key.eq_ignore_ascii_case(RECORD_FILE)
-            || file.key == SENTINEL
-            || record.is_some_and(|record| record.owns(&file.key))
-        {
+        if file.key.eq_ignore_ascii_case(RECORD_FILE) || file.key == SENTINEL {
             continue;
+        }
+        if let Some(record) = record {
+            if record.owns_as_built(current, &file.key)? {
+                continue;
+            }
         }
         if scope == Scope::DemosAndScreenshots && !is_demo_or_screenshot(&file.key) {
             continue;
@@ -1383,11 +1415,30 @@ fn plan(
             plan.anti_cheat_dropped += 1;
             continue;
         }
+        let mut displacing = None;
+        // The player's copy of a rewritten file wins over the incoming
+        // build's own copy as built, which is the launcher's, not the
+        // player's: that one gives way. A copy the player changed there too
+        // stays, and this one is kept aside as any other.
+        if let (Some(theirs), Some(tree), Some(new_record)) = (
+            new_rewritten.get(&fold(&file.key)),
+            incoming,
+            new_record.as_ref(),
+        ) {
+            if new_record.owns_as_built(tree, &theirs.key)? {
+                new_files.remove(&fold(&file.key));
+                displacing = Some(tree.join(&theirs.path));
+            }
+        }
         let to = if has_incoming {
             destination(&file.path, &mut new_files, &mut new_dirs)
         } else {
             None
         };
+        // Only a copy that makes room for the player's goes.
+        if to.is_some() {
+            plan.displaced.extend(displacing);
+        }
         let planned = match to {
             Some(to) => {
                 plan.carried += 1;
@@ -2532,6 +2583,67 @@ mod tests {
                 tree.display()
             );
         }
+    }
+
+    /// The editor's settings as a stock build has them.
+    const UNREALED: &str = "System/UnrealEd.ini";
+    /// What the game appends to them on exit.
+    const GAME_LOG: &str = "[GameLog]\r\nX=0\r\nY=0\r\nW=512\r\nH=384\r\n";
+
+    /// [`build`] with the stock `UnrealEd.ini` among `owned` and every owned
+    /// file's digest recorded, as a real build's record has them.
+    fn build_hashed(tree: &Path, tag: &str, owned: &[&str], others: &[&str]) {
+        let owned: Vec<&str> = owned.iter().copied().chain([UNREALED]).collect();
+        build(tree, tag, &owned, others);
+        let mut record = BuildRecord::load(tree).unwrap();
+        record.hashes = crate::ut99::tree::hash_files(tree, &record.files, |_, _| {}).unwrap();
+        record.save(tree).unwrap();
+    }
+
+    #[test]
+    fn the_players_changed_unrealed_ini_goes_with_every_update_and_going_back() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        build_hashed(&game_dir(root), "v469e", OLD_OWNED, PLAYER);
+        build_hashed(&staging_dir(root), "v469f", NEW_OWNED, &[]);
+        let edited = format!("v469e:{UNREALED}{GAME_LOG}");
+        put(&game_dir(root), UNREALED, &edited);
+
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        assert_eq!(read(&game_dir(root).join(UNREALED)), edited);
+        assert!(!kept_dir(root).exists());
+        assert_moved_aside_holds_only_its_build(root, Operation::Switch);
+
+        // Played on, then back to the previous build: it goes along again.
+        let again = format!("{edited}[More]\r\n");
+        put(&game_dir(root), UNREALED, &again);
+        crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
+        assert_eq!(read(&game_dir(root).join(UNREALED)), again);
+        assert!(!kept_dir(root).exists());
+
+        // Deleting the build not in use loses nothing of it.
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_old).unwrap();
+        assert_eq!(read(&game_dir(root).join(UNREALED)), again);
+    }
+
+    #[test]
+    fn an_unchanged_unrealed_ini_stays_with_its_build() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        build_hashed(&game_dir(root), "v469e", OLD_OWNED, PLAYER);
+        build_hashed(&staging_dir(root), "v469f", NEW_OWNED, &[]);
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        assert_eq!(
+            read(&game_dir(root).join(UNREALED)),
+            format!("v469f:{UNREALED}")
+        );
+        assert_eq!(
+            read(&old_dir(root).join(UNREALED)),
+            format!("v469e:{UNREALED}")
+        );
+        assert!(!kept_dir(root).exists());
     }
 
     #[test]

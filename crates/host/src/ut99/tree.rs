@@ -28,7 +28,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use super::record::{is_launcher_marker, BuildRecord, FileHash};
+use super::record::{is_launcher_marker, is_rewritten, BuildRecord, FileHash};
 use super::stage::{APPROVED_IMAGE, GAME_EXE};
 use crate::zip_safety::is_safe_entry;
 
@@ -345,7 +345,7 @@ fn refuse(what: impl Into<String>, rule: &'static str) -> TreeListError {
 
 /// Size and SHA-256 of the file at `path`, read through `buffer`, adding
 /// each read to `on_bytes`.
-fn hash_file(
+pub(crate) fn hash_file(
     path: &Path,
     buffer: &mut [u8],
     on_bytes: &mut impl FnMut(u64),
@@ -525,7 +525,7 @@ pub struct GameCheck {
     /// The tree's record holds the hashes of its files. `false` for a tree
     /// built by a launcher before they were recorded.
     pub recorded: bool,
-    /// Files checked.
+    /// Files compared: those of [`super::record::REWRITTEN_FILES`] are not.
     pub checked: usize,
     /// Files of the build the tree does not have, sorted.
     pub missing: Vec<String>,
@@ -545,8 +545,9 @@ impl GameCheck {
 /// every file of its build that is missing or differs: from the record's
 /// [`BuildRecord::hashes`], and from PG's `list` for the build when one is
 /// given (a file either names counts). Files neither names are the
-/// player's and are not read. A file with another size than expected is
-/// not hashed. `on_progress(done, total)` counts bytes read.
+/// player's and are not read, and so are the recorded files the game or the
+/// player rewrites ([`is_rewritten`]), changed or missing. A file with
+/// another size than expected is not hashed. `on_progress(done, total)` counts bytes read.
 ///
 /// The record's paths are checked first ([`check_record_paths`]), and each
 /// file is reached without following a link ([`plain_file`]), so nothing
@@ -572,7 +573,10 @@ pub fn check_installed(
         .chain(list.into_iter().flat_map(|l| l.files.iter()));
     // The launcher's own markers are not the game's files: never read nor
     // reported (a record written before they were left out may name one).
-    for (path, hash) in sources.filter(|(p, _)| !is_launcher_marker(p)) {
+    // Nor are the recorded files the game or the player rewrites: changed or
+    // missing, they are the player's. Only an installed tree skips them; a
+    // freshly built one is compared whole ([`compare`]).
+    for (path, hash) in sources.filter(|(p, _)| !is_launcher_marker(p) && !is_rewritten(p)) {
         expected
             .entry(path.to_ascii_lowercase())
             .or_insert_with(|| (path.clone(), Vec::new()))
@@ -1036,6 +1040,67 @@ mod tests {
     /// The staging sentinel is in the tree and may be named by a record
     /// written before markers were left out of the hashes: Verify neither
     /// reads nor reports it.
+    #[test]
+    fn verify_skips_only_the_files_the_game_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        let recorded = [
+            "System/Core.dll",
+            "System/UnrealEd.ini",
+            "System/mplaynow.ini",
+            "System/Default.ini",
+            "System/DefUser.ini",
+            "Maps/UnrealEd.ini",
+        ];
+        for f in recorded {
+            fs::create_dir_all(game.join(f).parent().unwrap()).unwrap();
+            fs::write(game.join(f), f.as_bytes()).unwrap();
+        }
+        let record = record_of(game, &recorded);
+        let list = TreeList {
+            files: record.hashes.clone(),
+        };
+        // Before the switch every listed entry still counts.
+        let mut fewer = record.hashes.clone();
+        fewer.remove("System/UnrealEd.ini");
+        assert_eq!(
+            compare(&fewer, &list),
+            [Difference::Missing("System/UnrealEd.ini".into())]
+        );
+        // The game appends its window position on exit; the other one is
+        // deleted.
+        let mut edited = fs::read(game.join("System/UnrealEd.ini")).unwrap();
+        edited.extend_from_slice(b"[GameLog]\r\nX=0\r\nY=0\r\nW=512\r\nH=384\r\n");
+        fs::write(game.join("System/UnrealEd.ini"), edited).unwrap();
+        fs::remove_file(game.join("System/mplaynow.ini")).unwrap();
+        for given in [None, Some(&list)] {
+            let found = check_installed(game, &record, given, |_, _| {}).unwrap();
+            assert!(found.intact(), "{found:?}");
+            assert_eq!(found.checked, 4);
+        }
+        // Every other recorded file is still compared, a same-named one in
+        // another folder too.
+        for f in [
+            "System/Core.dll",
+            "System/Default.ini",
+            "System/DefUser.ini",
+            "Maps/UnrealEd.ini",
+        ] {
+            fs::write(game.join(f), b"other").unwrap();
+        }
+        let found = check_installed(game, &record, Some(&list), |_, _| {}).unwrap();
+        assert_eq!(
+            found.changed,
+            [
+                "Maps/UnrealEd.ini",
+                "System/Core.dll",
+                "System/Default.ini",
+                "System/DefUser.ini"
+            ]
+        );
+        assert_eq!(found.checked, 4);
+    }
+
     #[test]
     fn verify_says_nothing_about_the_launchers_own_markers() {
         let dir = tempfile::tempdir().unwrap();
