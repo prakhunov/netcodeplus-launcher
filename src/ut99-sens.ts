@@ -286,6 +286,22 @@ function drawEditor(): void {
   });
 }
 
+// The installed tree changed: the game's mouse values, the result of the
+// last change and the After lines were about the old files. Reads and
+// previews still on their way are dropped. What the player typed stays.
+export function resetUt99Mouse(): void {
+  ++mouseRead;
+  staleAfter("cm");
+  staleAfter("ut4");
+  mouse.status = null;
+  mouse.message = "";
+  if (!mouse.cmTyped) {
+    mouse.cm = "";
+    setBox("ut99-cm360", "");
+  }
+  drawMouseParts();
+}
+
 // Called when the tab refreshes: re-read the game's mouse values, and redo
 // the After lines that are shown (the file may have changed).
 export async function refreshUt99Mouse(): Promise<void> {

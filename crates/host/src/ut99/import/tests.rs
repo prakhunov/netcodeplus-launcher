@@ -157,6 +157,7 @@ fn fixture() -> Fx {
         options: None,
         preset: None,
         clean_install: false,
+        settings_from: None,
     }
     .save(&game)
     .unwrap();

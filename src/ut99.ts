@@ -19,7 +19,7 @@ import {
 } from "./ut99-check";
 import { contentHtml, initUt99Content, resetUt99Content, syncUt99Content } from "./ut99-content";
 import { importHtml, initUt99Import, resetUt99Import, type Ut99LastImport } from "./ut99-import";
-import { initUt99Mouse, mouseHtml, refreshUt99Mouse } from "./ut99-sens";
+import { initUt99Mouse, mouseHtml, refreshUt99Mouse, resetUt99Mouse } from "./ut99-sens";
 import { initUt99Scale } from "./ut99-scale";
 import "./ut99.css";
 
@@ -323,13 +323,14 @@ function keepRecovered(s: Ut99Status): void {
   }
 }
 
-// The installed tree is another one now: what the maps line and the aim
-// trainer said was about the old one.
+// The installed tree is another one now: what the maps line, the aim
+// trainer, the settings check and the mouse row said was about the old one.
 function treeChanged(): void {
   resetUt99AimTrainer();
   void resetUt99Content();
   resetUt99SettingsCheck();
   resetUt99Import();
+  resetUt99Mouse();
 }
 
 // Counts refreshes, so one that was overtaken by a newer one drops its

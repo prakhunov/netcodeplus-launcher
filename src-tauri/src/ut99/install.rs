@@ -74,7 +74,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ncp_host::ut99::owner::{self, NotOurs, Owned, DOWNLOADS, MARKER};
 use ncp_host::ut99::pc::{self, Display};
 use ncp_host::ut99::preset::{apply_to_staged, reset_file, SettingsFile};
-use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
+use ncp_host::ut99::record::{BuildRecord, SettingsFrom, RECORD_FILE};
 use ncp_host::ut99::stage::{
     image_approved, stage, PatchArchive, ProcessRunner, StagePhase, UccRunner, GAME_EXE,
 };
@@ -561,7 +561,7 @@ fn adopt(state_file: &Path, root: &Path) -> Result<(), String> {
     state::update(state_file, |s| {
         s.install_path = Some(root.to_path_buf());
         went_back_to(s, &record);
-        s.preset_applied = record.preset;
+        s.preset_applied = record.settings_origin().and_then(|from| from.preset);
     })?;
     super::content::tree_changed();
     tracing::info!(root = %root.display(), tag = %record.tag, arch = ?record.arch, "UT99 install taken over");
@@ -927,11 +927,35 @@ fn sync_to(
     } else {
         s.installed_build = Some(installed_from(live));
     }
-    // The record of a first install's tree names its preset; any later tree's
-    // names none, which says nothing about the install.
-    if live.preset.is_some() {
-        s.preset_applied = live.preset;
+    // The record says where the settings of the tree in use came from; one
+    // recorded before that was kept says nothing about it.
+    take_settings_origin(s, live);
+}
+
+/// Take where the settings of the tree with `record` came from into the
+/// state, when its record says.
+fn take_settings_origin(s: &mut Ut99State, record: &BuildRecord) {
+    if let Some(from) = record.settings_origin() {
+        s.preset_applied = from.preset;
     }
+}
+
+/// Where the settings of a tree being built come from: the preset written
+/// into it (`written`, or none) when it is `fresh` (a first install or a
+/// reinstall, which carry nothing over); otherwise, the settings being
+/// carried over from the tree in use (`live`), where those came from, or
+/// what the state knows (`known`) when its record can't say.
+fn new_tree_settings(
+    fresh: bool,
+    written: Option<Sha256Digest>,
+    live: Option<&BuildRecord>,
+    known: Option<Sha256Digest>,
+) -> SettingsFrom {
+    if fresh {
+        return SettingsFrom { preset: written };
+    }
+    live.and_then(BuildRecord::settings_origin)
+        .unwrap_or(SettingsFrom { preset: known })
 }
 
 /// Record that the player is now on `record`, the build kept from before. The
@@ -949,6 +973,7 @@ fn went_back_to(s: &mut Ut99State, record: &BuildRecord) {
         None if record.arch == Arch::WindowsAmd64 => s.prefer_32bit = false,
         None => {}
     }
+    take_settings_origin(s, record);
 }
 
 /// The status for the tab, reading the state file at `state_file`. Nothing
@@ -1326,6 +1351,9 @@ async fn install(
         testing_channel: state.testing_channel,
         prefer_32bit: state.prefer_32bit,
     };
+    // Where the settings of the tree in use came from, as far as the state
+    // knows: an update's tree records it when the tree's own record can't.
+    let state_preset = state.preset_applied;
     let allow_64bit = machine_64bit() && !state.prefer_32bit;
     let selected = manifest
         .select_build(state.testing_channel, allow_64bit)
@@ -1494,17 +1522,23 @@ async fn install(
                 })?
                 .0;
         }
+        // Where the tree's settings come from, recorded with it.
+        let live = BuildRecord::load(&game_dir(&root)).ok();
+        record.settings_from = Some(new_tree_settings(
+            first_install || reinstall,
+            record.preset,
+            live.as_ref(),
+            state_preset,
+        ));
         // A reinstall's tree is clean: the switch carries nothing into it,
         // and going back from it carries nothing out (see
         // `ncp_host::ut99::switch`). Recorded in the tree, so it holds across
         // a crash at any point of the switch.
-        if reinstall {
-            record.clean_install = true;
-            record.save(&staging).map_err(|e| {
-                let _ = std::fs::remove_file(staging.join(RECORD_FILE));
-                format!("couldn't prepare the new install ({e}). Nothing was changed. Try again.")
-            })?;
-        }
+        record.clean_install = reinstall;
+        record.save(&staging).map_err(|e| {
+            let _ = std::fs::remove_file(staging.join(RECORD_FILE));
+            format!("couldn't prepare the new install ({e}). Nothing was changed. Try again.")
+        })?;
         // The point of no return: a cancel that came first stops here, and
         // none is taken after it.
         commit()?;
@@ -1523,11 +1557,9 @@ async fn install(
     state::update(&state_file, |s| {
         s.install_path = Some(root.clone());
         s.installed_build = Some(installed);
-        if record.preset.is_some() {
-            s.preset_applied = record.preset;
-        }
+        take_settings_origin(s, &record);
     })?;
-    tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), "UT99 install done");
+    tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), settings_from = ?record.settings_from, "UT99 install done");
     prune_downloads(&root, &downloads, patch_name);
 
     // The game is installed now. The runtime is a step of its own, checked on
@@ -2205,6 +2237,7 @@ mod tests {
             options: None,
             preset: None,
             clean_install: false,
+            settings_from: None,
         }
     }
 
@@ -2991,6 +3024,78 @@ mod tests {
         };
         sync_to(&mut s, &Recovery::Nothing, &update, None);
         assert_eq!(s.preset_applied, Some(digest(9)));
+    }
+
+    /// A tree's own record says where its settings came from, so the state
+    /// follows it through a Reinstall without a preset, going back and
+    /// recovery.
+    #[test]
+    fn the_settings_origin_follows_the_tree_in_use() {
+        let from = |preset| BuildRecord {
+            settings_from: Some(SettingsFrom { preset }),
+            ..plain_record()
+        };
+        let mut s = Ut99State {
+            preset_applied: Some(digest(9)),
+            ..Ut99State::default()
+        };
+        // A clean reinstall whose manifest named no preset clears it.
+        let clean = from(None);
+        take_settings_origin(&mut s, &clean);
+        assert_eq!(s.preset_applied, None);
+        // Going back to the tree before it restores that tree's.
+        went_back_to(&mut s, &from(Some(digest(9))));
+        assert_eq!(s.preset_applied, Some(digest(9)));
+        // A recovered revert, and a recovered switch, the same.
+        sync_to(&mut s, &Recovery::Finished(Operation::Revert), &clean, None);
+        assert_eq!(s.preset_applied, None);
+        sync_to(
+            &mut s,
+            &Recovery::Finished(Operation::Switch),
+            &from(Some(digest(4))),
+            None,
+        );
+        assert_eq!(s.preset_applied, Some(digest(4)));
+    }
+
+    #[test]
+    fn a_new_tree_records_where_its_settings_come_from() {
+        let live = BuildRecord {
+            settings_from: Some(SettingsFrom {
+                preset: Some(digest(4)),
+            }),
+            ..plain_record()
+        };
+        let first = |p| SettingsFrom { preset: p };
+        // A first install or a reinstall: the preset written, or none.
+        assert_eq!(
+            new_tree_settings(true, Some(digest(7)), Some(&live), Some(digest(9))),
+            first(Some(digest(7)))
+        );
+        assert_eq!(
+            new_tree_settings(true, None, Some(&live), Some(digest(9))),
+            first(None)
+        );
+        // An update carries the settings, and where they came from, over.
+        assert_eq!(
+            new_tree_settings(false, None, Some(&live), Some(digest(9))),
+            first(Some(digest(4)))
+        );
+        // A first install's tree recorded before this names its own preset.
+        let old_first = BuildRecord {
+            preset: Some(digest(5)),
+            ..plain_record()
+        };
+        assert_eq!(
+            new_tree_settings(false, None, Some(&old_first), Some(digest(9))),
+            first(Some(digest(5)))
+        );
+        // A tree whose record can't say: what the state knows.
+        assert_eq!(
+            new_tree_settings(false, None, Some(&plain_record()), Some(digest(9))),
+            first(Some(digest(9)))
+        );
+        assert_eq!(new_tree_settings(false, None, None, None), first(None));
     }
 
     #[test]
