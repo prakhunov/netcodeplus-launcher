@@ -15,7 +15,7 @@ use super::apply::{apply_with, Applied, Pick, Request, Steps};
 use super::package::tests::sound_pack;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::read::read_folder;
-use super::undo::{latest, undo_latest};
+use super::undo::{latest, undo_latest, undo_with};
 use super::{ImportError, Record, State, SNAPSHOTS};
 use crate::ut99::check::{Checked, Index, Known};
 use crate::ut99::ini::IniDoc;
@@ -605,4 +605,163 @@ fn an_undone_import_is_not_followed_by_the_one_before() {
         fx.undo_latest("20261218-150001").unwrap_err(),
         ImportError::NoImport
     );
+}
+
+// ---- a folder swapped for a link between two files --------------------------------
+
+/// The second settings file Undo changes, in file order.
+#[cfg(unix)]
+const SECOND: &str = "UnrealTournament.ini";
+
+#[cfg(unix)]
+#[test]
+fn undo_stops_when_system_turns_into_a_link_after_the_first_file() {
+    let fx = fixture();
+    fx.import(&fx.plan()).unwrap();
+    let imported = fx.system_bytes();
+    let shown = latest(&fx.root).unwrap();
+    let other = fx.elsewhere("OtherUT").join("System");
+    let outside = std::cell::RefCell::new(Vec::new());
+    let err = undo_with(
+        &fx.root,
+        (shown.folder.as_str(), None),
+        "20261218-150000",
+        &|| true,
+        &mut |name| {
+            if name == SECOND {
+                fs::rename(fx.system(), &other).unwrap();
+                link(&other, &fx.system());
+                *outside.borrow_mut() = files_in(&other);
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(format!(
+            "{} is a link or junction, which the launcher does not write through. \
+             Undo stopped part-way: InstaGibPlus.ini is back as it was before the import, \
+             UnrealTournament.ini and User.ini weren't changed.",
+            fx.system().display()
+        ))
+    );
+    // Nothing was written into the other folder once it was a link.
+    assert_eq!(files_in(&other), *outside.borrow());
+    let find = |name: &str| {
+        files_in(&other)
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, b)| b)
+    };
+    // The first file was put back before the swap; the others are as the
+    // import left them, with no dated copy.
+    assert_eq!(find("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    for name in [SECOND, "User.ini"] {
+        let at_import = imported.iter().find(|(n, _)| n == name).unwrap();
+        assert_eq!(find(name).unwrap(), at_import.1, "{name}");
+    }
+    assert!(find("UnrealTournament.backup-20261218-150000.ini").is_none());
+    // The import is not marked undone: Undo can finish once the folder is
+    // plain again.
+    let snapshot = fx.game().join(SNAPSHOTS).join(&shown.folder);
+    assert_eq!(Record::load(&snapshot).unwrap().state, State::Done);
+}
+
+#[cfg(unix)]
+#[test]
+fn undo_stops_when_the_snapshot_folder_turns_into_a_link_after_the_first_file() {
+    let fx = fixture();
+    fx.import(&fx.plan()).unwrap();
+    let imported = fx.system_bytes();
+    let shown = latest(&fx.root).unwrap();
+    let snapshot = fx.game().join(SNAPSHOTS).join(&shown.folder);
+    let copy = fx.elsewhere("Copy");
+    let real = fx.dir.path().join("real-snapshot");
+    let err = undo_with(
+        &fx.root,
+        (shown.folder.as_str(), None),
+        "20261218-150000",
+        &|| true,
+        &mut |name| {
+            if name == SECOND {
+                for (file, bytes) in files_in(&snapshot) {
+                    fs::write(copy.join(file), bytes).unwrap();
+                }
+                fs::rename(&snapshot, &real).unwrap();
+                link(&copy, &snapshot);
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, ImportError::Io(m) if m.contains(
+            "Undo stopped part-way: InstaGibPlus.ini is back as it was before the import, \
+             UnrealTournament.ini and User.ini weren't changed."
+        ) && m.contains("link")),
+        "{err:?}"
+    );
+    let now = fx.system_bytes();
+    let bytes = |all: &[(String, Vec<u8>)], name: &str| {
+        all.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone())
+    };
+    assert_eq!(
+        bytes(&now, "InstaGibPlus.ini").unwrap(),
+        TARGET_IGP.as_bytes()
+    );
+    for name in [SECOND, "User.ini"] {
+        assert_eq!(bytes(&now, name), bytes(&imported, name), "{name}");
+    }
+    assert!(bytes(&now, "UnrealTournament.backup-20261218-150000.ini").is_none());
+    // The copy outside the install is not marked undone.
+    assert_eq!(Record::load(&copy).unwrap().state, State::Done);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_import_stops_when_system_turns_into_a_link_after_the_first_file() {
+    let fx = fixture();
+    let plan = fx.plan();
+    let other = fx.elsewhere("OtherUT").join("System");
+    let outside = std::cell::RefCell::new(Vec::new());
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
+                write_ini: &mut |path, doc| {
+                    doc.save(path)?;
+                    // Right after the first file, System becomes a link.
+                    if path.ends_with("InstaGibPlus.ini") {
+                        fs::rename(fx.system(), &other)?;
+                        link(&other, &fx.system());
+                        *outside.borrow_mut() = files_in(&other);
+                    }
+                    Ok(())
+                },
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(format!(
+            "{} is a link or junction, which the launcher does not write through. \
+             The import stopped at UnrealTournament.ini; InstaGibPlus.ini was already written.",
+            fx.system().display()
+        ))
+    );
+    assert_eq!(files_in(&other), *outside.borrow());
+    let find = |name: &str| {
+        files_in(&other)
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, b)| b)
+    };
+    assert_eq!(
+        find("UnrealTournament.ini").unwrap(),
+        TARGET_GAME.as_bytes()
+    );
+    assert_eq!(find("User.ini").unwrap(), TARGET_USER.as_bytes());
+    // Undo is for this import: InstaGibPlus.ini was written.
+    assert_eq!(latest(&fx.root).unwrap().record.state, State::Writing);
 }

@@ -20,7 +20,8 @@
 //! nothing when the files or the latest import differ from it by the time
 //! it runs. `System`, `LauncherImport` and the snapshot folder must be
 //! plain folders ([`super::dest`]), looked at before anything is read and
-//! again right before the first write.
+//! again right before each file is changed. Undo stopped part-way names
+//! the files it already put back and those it left as they were.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -143,14 +144,15 @@ pub fn latest(root: &Path) -> Option<Last> {
 /// undone), [`ImportError::OtherBuild`], [`ImportError::GameRunning`], and
 /// [`ImportError::Io`] for a copy that is missing or not the bytes the
 /// record names, or a folder that is a link; nothing is written for any of
-/// them. [`ImportError::Io`] while writing.
+/// them. [`ImportError::Io`] while writing, or for a folder swapped for a
+/// link after an earlier file, naming the files already put back.
 pub fn undo(
     root: &Path,
     folder: &str,
     stamp: &str,
     game_closed: &dyn Fn() -> bool,
 ) -> Result<Undone, ImportError> {
-    undo_from(root, folder, None, stamp, game_closed)
+    undo_with(root, (folder, None), stamp, game_closed, &mut |_| {})
 }
 
 /// [`undo`] for the latest import, only when it is still the snapshot
@@ -171,15 +173,38 @@ pub fn undo_latest(
     if latest::folder(&game_dir(root)).as_deref() != Some(folder) {
         return Err(ImportError::Io(MOVED.into()));
     }
-    undo_from(root, folder, Some(basis), stamp, game_closed)
+    undo_with(root, (folder, Some(basis)), stamp, game_closed, &mut |_| {})
 }
 
-fn undo_from(
+/// The refusal for Undo stopped by `error` after the files `restored` were
+/// put back, with `left` still as they were.
+fn part_way(error: &str, restored: &[&str], left: &[&str]) -> ImportError {
+    let error = error.trim_end_matches('.');
+    if restored.is_empty() {
+        return ImportError::Io(format!("{error}. Your settings files weren't changed."));
+    }
+    let back = if restored.len() == 1 {
+        "is back as it was"
+    } else {
+        "are back as they were"
+    };
+    let kept = if left.len() == 1 { "wasn't" } else { "weren't" };
+    ImportError::Io(format!(
+        "{error}. Undo stopped part-way: {} {back} before the import, {} {kept} changed.",
+        dest::names(restored),
+        dest::names(left)
+    ))
+}
+
+/// [`undo`] for the snapshot folder and basis `(folder, basis)` ([`None`]:
+/// any), with `before_file` called with each file's name right before that
+/// file is changed, so a test can change the folders in between.
+pub(crate) fn undo_with(
     root: &Path,
-    folder: &str,
-    basis: Option<&str>,
+    (folder, basis): (&str, Option<&str>),
     stamp: &str,
     game_closed: &dyn Fn() -> bool,
+    before_file: &mut dyn FnMut(&str),
 ) -> Result<Undone, ImportError> {
     let build = owner::installed(root)
         .map_err(|e| ImportError::NotOurs(e.to_string()))?
@@ -226,23 +251,32 @@ fn undo_from(
     if !game_closed() {
         return Err(ImportError::GameRunning);
     }
-    // Looked at again right before the first write.
-    dest::snapshot(&game, folder)?;
-    if dest::checked(&game, "System")? != system {
-        return Err(ImportError::Io(MOVED.into()));
-    }
+    // Only the files that differ from the copies are changed.
+    let todo: Vec<_> = work
+        .into_iter()
+        .filter(|(_, copy, now)| {
+            let same = matches!((copy, now), (Some(c), Some((_, n))) if c == n);
+            !(same || (copy.is_none() && now.is_none()))
+        })
+        .collect();
+    let names: Vec<&str> = todo.iter().map(|(kind, _, _)| kind.name()).collect();
     let mut done = Undone {
         backups: Vec::new(),
         restored: Vec::new(),
     };
-    for (kind, copy, now) in work {
-        let same = matches!((&copy, &now), (Some(c), Some((_, n))) if c == n);
-        if same || (copy.is_none() && now.is_none()) {
-            continue;
-        }
+    for (i, (kind, copy, now)) in todo.into_iter().enumerate() {
+        let stop = |e: String| part_way(&e, &names[..i], &names[i..]);
+        // System and the snapshot folder are looked at again right before
+        // each change: one swapped for a link after an earlier file stops
+        // Undo there.
+        let plain = || {
+            dest::still(&game, &[system.as_path(), dir.as_path()]).map_err(|e| stop(e.to_string()))
+        };
+        before_file(kind.name());
         if let Some((path, _)) = &now {
-            let backup = write_backup(path, &system, kind, stamp)
-                .map_err(|e| ImportError::Io(e.to_string()))?;
+            plain()?;
+            let backup =
+                write_backup(path, &system, kind, stamp).map_err(|e| stop(e.to_string()))?;
             done.backups.push(
                 backup
                     .file_name()
@@ -250,20 +284,28 @@ fn undo_from(
                     .unwrap_or_default(),
             );
         }
+        plain()?;
         match (copy, now) {
             (Some(bytes), Some((path, _))) => {
-                write_file(&system, &path, &bytes, true).map_err(|e| ImportError::io(&e))?;
+                write_file(&system, &path, &bytes, true).map_err(|e| stop(e.to_string()))?;
             }
             (Some(bytes), None) => {
                 let path = system.join(kind.name());
-                write_file(&system, &path, &bytes, false).map_err(|e| ImportError::io(&e))?;
+                write_file(&system, &path, &bytes, false).map_err(|e| stop(e.to_string()))?;
             }
             // Created by the import: its bytes are in the backup just made.
-            (None, Some((path, _))) => fs::remove_file(&path).map_err(|e| ImportError::io(&e))?,
+            (None, Some((path, _))) => {
+                fs::remove_file(&path).map_err(|e| stop(e.to_string()))?;
+            }
             (None, None) => {}
         }
         done.restored.push(kind.name().to_string());
     }
+    dest::still(&game, &[dir.as_path()]).map_err(|e| {
+        ImportError::Io(format!(
+            "{e}. Your settings files are back as they were before the import, but Undo couldn't note that it finished."
+        ))
+    })?;
     record.state = State::Undone;
     record.save(&dir)?;
     Ok(done)

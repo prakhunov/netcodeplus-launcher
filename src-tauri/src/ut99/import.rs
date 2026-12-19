@@ -47,10 +47,9 @@ const OFFLINE: &str = "Bringing settings over needs PG's settings list for your 
 const NOT_PUBLISHED: &str =
     "PG's settings list for your game version isn't out yet, so settings can't be brought over.";
 
-/// Added to the error of an import that stopped after it changed a
-/// settings file.
-const PART_WAY: &str =
-    "Some of your settings files were changed. To put them back, click Undo the import.";
+/// Added to the error of an import that stopped once it may have changed a
+/// settings file. The host's error names the files already written.
+const PART_WAY: &str = "To put your settings files back as they were, click Undo the import.";
 
 /// The folder of the last list, for "Open that folder".
 static SCANNED: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -770,6 +769,12 @@ mod tests {
         let preview = list(&fx);
         let err = import_with(&fx, &preview, failing(2, &|| {})).unwrap_err();
         assert!(err.ends_with(PART_WAY), "{err}");
+        assert!(
+            err.contains(
+                "The import stopped at UnrealTournament.ini; InstaGibPlus.ini was already written."
+            ),
+            "{err}"
+        );
         // InstaGibPlus.ini comes first and was made; the second file failed.
         let now = settings(&fx);
         assert!(now[0].is_some());

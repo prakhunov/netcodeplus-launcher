@@ -70,3 +70,24 @@ pub(crate) fn snapshot(game: &Path, folder: &str) -> Result<PathBuf, ImportError
     links::plain_below(game, &dir).map_err(|e| refused(&e))?;
     Ok(dir)
 }
+
+/// The folders `dirs` (each `game` or below it) looked at again right
+/// before one more file is changed in them: a link or a file there refuses,
+/// with the bare sentence naming it. The caller says what was done before.
+///
+/// # Errors
+///
+/// The first folder on the way that is a link or a file.
+pub(crate) fn still(game: &Path, dirs: &[&Path]) -> io::Result<()> {
+    dirs.iter()
+        .try_for_each(|dir| links::plain_below(game, dir))
+}
+
+/// File names as a sentence lists them: "A", "A and B", "A, B and C".
+pub(crate) fn names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}

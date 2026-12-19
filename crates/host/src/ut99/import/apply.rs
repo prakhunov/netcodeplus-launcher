@@ -28,11 +28,12 @@
 //! 5. each settings file is written once, every value through
 //!    [`IniDoc::set`] ([`tune::edit_doc`]); a section the file lacks is
 //!    added at its end. A file the install didn't have is first made empty,
-//!    never over a file that showed up meanwhile;
+//!    never over a file that showed up meanwhile. `System` is looked at
+//!    again right before each file;
 //! 6. the record gets the files' new digests and `state: done`.
 //!
-//! A failure in 5 or 6 leaves `state: writing`, and Undo puts the copies
-//! back.
+//! A failure in 5 or 6 leaves `state: writing`, names the file it stopped
+//! at and the files already written, and Undo puts the copies back.
 
 use std::collections::HashSet;
 use std::fs;
@@ -325,7 +326,7 @@ pub fn apply_with(
         }
     }
 
-    let writes = match commit_point(&game, &folder, &docs, game_closed) {
+    let (system, writes) = match commit_point(&game, &folder, &docs, game_closed) {
         Ok(writes) => writes,
         Err(e) => {
             record.save(&dir)?;
@@ -336,36 +337,68 @@ pub fn apply_with(
     let snapshots = dest::checked(&game, SNAPSHOTS)?;
     latest::point(&snapshots, &folder)?;
 
-    for ((current, doc), path) in docs.iter().zip(&writes) {
+    let names: Vec<&str> = docs
+        .iter()
+        .map(|(current, _)| current.file.name())
+        .collect();
+    for (i, ((current, doc), path)) in docs.iter().zip(&writes).enumerate() {
+        let stop = |e: String| stopped(&e, names[i], &names[..i]);
+        // System is looked at again right before each change: one swapped
+        // for a link after an earlier file stops the import there.
+        let plain = || dest::still(&game, &[system.as_path()]).map_err(|e| stop(e.to_string()));
         if current.bytes.is_none() {
             // Made empty first, never over a file that showed up since the
             // check just made, then written like the others.
+            plain()?;
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(path)
                 .map_err(|e| {
-                    if e.kind() == io::ErrorKind::AlreadyExists {
-                        ImportError::Io(format!(
-                            "{} showed up while the import ran, so the import stopped and left it as it is.",
-                            current.file.name()
-                        ))
+                    stop(if e.kind() == io::ErrorKind::AlreadyExists {
+                        format!(
+                            "{} showed up while the import ran, so the import left it as it is",
+                            names[i]
+                        )
                     } else {
-                        ImportError::io(&e)
-                    }
+                        e.to_string()
+                    })
                 })?;
         }
-        (steps.write_ini)(path, doc).map_err(|e| ImportError::io(&e))?;
+        plain()?;
+        (steps.write_ini)(path, doc).map_err(|e| stop(e.to_string()))?;
     }
     for (file, (_, doc)) in record.files.iter_mut().zip(&docs) {
         file.after = Some(Fingerprint::of(&doc.to_bytes()));
     }
     record.state = State::Done;
+    dest::still(&game, &[dir.as_path()]).map_err(|e| {
+        ImportError::Io(format!(
+            "{e}. Your settings files were written, but the import couldn't note that it finished."
+        ))
+    })?;
     record.save(&dir)?;
     Ok(Applied {
         folder,
         record,
         groups,
+    })
+}
+
+/// The error of an import stopped by `error` at the settings file `at`,
+/// after the files `written` were written.
+fn stopped(error: &str, at: &str, written: &[&str]) -> ImportError {
+    let error = error.trim_end_matches('.');
+    ImportError::Io(match written {
+        [] => format!("{error}. The import stopped at {at}."),
+        [_] => format!(
+            "{error}. The import stopped at {at}; {} was already written.",
+            dest::names(written)
+        ),
+        _ => format!(
+            "{error}. The import stopped at {at}; {} were already written.",
+            dest::names(written)
+        ),
     })
 }
 
@@ -402,13 +435,14 @@ fn place(
 /// first one (module docs, step 3): the game is closed, `System` and the
 /// snapshot folder `folder` are plain folders, and every file of `docs`
 /// holds the bytes it had when the copies were made, or is still missing.
-/// Returns the path each file is written at, in the order of `docs`.
+/// Returns `System` and the path each file is written at, in the order of
+/// `docs`.
 fn commit_point(
     game: &Path,
     folder: &str,
     docs: &[(&plan::TargetFile, IniDoc)],
     game_closed: &dyn Fn() -> bool,
-) -> Result<Vec<PathBuf>, ImportError> {
+) -> Result<(PathBuf, Vec<PathBuf>), ImportError> {
     if !game_closed() {
         return Err(ImportError::GameRunning);
     }
@@ -428,5 +462,5 @@ fn commit_point(
         }
         paths.push(found.unwrap_or_else(|| system.join(name)));
     }
-    Ok(paths)
+    Ok((system, paths))
 }
