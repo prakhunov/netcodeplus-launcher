@@ -235,6 +235,16 @@ export function oldIniNoteHtml(installed: boolean): string {
     <button type="button" class="link-btn" data-ut99-open-help>Read why</button></div>`;
 }
 
+// The frame rate note, first thing in the tab: PG's settings leave the game's
+// own cap off, so the cap has to be set in the graphics driver. It reuses the
+// old-ini note's layout and only changes the colours.
+export function fpsCapNoteHtml(): string {
+  return `<div class="ut99-old-ini ut99-fps-cap" role="note">
+    <strong>You must cap your frame rate in your graphics driver.</strong>
+    <span>Set a maximum frame rate in the NVIDIA app or NVIDIA Control Panel, in AMD Software, or in Intel Graphics Software. Our settings leave the game's own cap off.</span>
+    <button type="button" class="link-btn" data-ut99-open-help>Open Help</button></div>`;
+}
+
 // Wires the buttons. Called once from initUt99.
 export function initUt99SettingsCheck(): void {
   if (wired) return;

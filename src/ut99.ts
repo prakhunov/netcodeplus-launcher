@@ -11,6 +11,7 @@ import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { initUt99Help } from "./ut99-help";
 import { aimTrainerHtml, initUt99AimTrainer, refreshUt99AimTrainer, resetUt99AimTrainer } from "./ut99-aimtrainer";
 import {
+  fpsCapNoteHtml,
   initUt99SettingsCheck,
   oldIniNoteHtml,
   refreshUt99SettingsCheck,
@@ -518,6 +519,7 @@ function drawUt99(): void {
     const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
     const refused = s.refused ? `<div class="warn">${escape(s.refused)}</div>` : "";
     panel.innerHTML = `
+      ${fpsCapNoteHtml()}
       ${oldIniNoteHtml(false)}
       <div class="ut99-card ut99-setup">
         ${refused}
@@ -579,6 +581,7 @@ function drawUt99(): void {
       <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install runtime</button></div>`
     : "";
   panel.innerHTML = `
+    ${fpsCapNoteHtml()}
     ${oldIniNoteHtml(true)}
     <div class="ut99-card ut99-overview">
       <div class="ut99-row ut99-launch">
