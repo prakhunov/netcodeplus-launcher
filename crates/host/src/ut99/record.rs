@@ -1,0 +1,293 @@
+//! The record a built game tree carries about itself.
+//!
+//! Every tree the launcher builds has a [`RECORD_FILE`] at its root naming the
+//! patch build it was made from and every file the launcher put there. That
+//! list is what tells the launcher's files from the player's: when a tree is
+//! replaced by a newer build, anything in the old tree that is not on its list
+//! (settings, downloaded maps, the player's own mods) is the player's and is
+//! carried over, and everything on it is dropped with the old build.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
+
+use ncp_manifest::ut99::Arch;
+use ncp_manifest::Sha256Digest;
+use serde::{Deserialize, Serialize};
+
+use super::state::BuildOptions;
+use crate::fs_util::annotate;
+
+/// Name of the record file at the root of a built tree.
+pub const RECORD_FILE: &str = "launcher-build.json";
+
+/// The files the launcher itself writes at the root of a tree it builds,
+/// which are about the tree and not part of the game: the record and the
+/// staging sentinel ([`super::switch::SENTINEL`], a random nonce written
+/// before the build starts, so it differs on every build). A tree's
+/// [`BuildRecord::files`] may list the sentinel (the switch reads `files`
+/// for what the build owns), but no marker is ever in
+/// [`BuildRecord::hashes`], in PG's published file list, or in what Verify
+/// reports. Compared without regard to ASCII case.
+pub const LAUNCHER_MARKERS: [&str; 2] = [RECORD_FILE, super::switch::SENTINEL];
+
+/// Whether `relative` (a `/`-separated path from a tree's root) is one of
+/// [`LAUNCHER_MARKERS`].
+#[must_use]
+pub fn is_launcher_marker(relative: &str) -> bool {
+    LAUNCHER_MARKERS
+        .iter()
+        .any(|marker| relative.eq_ignore_ascii_case(marker))
+}
+
+/// What the launcher knows about a tree it built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildRecord {
+    /// OldUnreal's release tag of the patch (e.g. `"v469f-rc7"`).
+    pub tag: String,
+    /// Architecture of the patch archive.
+    pub arch: Arch,
+    /// SHA-256 of the patch archive.
+    pub sha256: Sha256Digest,
+    /// Every file the launcher wrote into the tree, as a path relative to the
+    /// tree's root with `/` separators (`System/Core.dll`). Sorted, so the
+    /// file is stable from one build to the next. [`RECORD_FILE`] itself is
+    /// not listed.
+    pub files: BTreeSet<String>,
+    /// The size and SHA-256 of every file of [`Self::files`] but the
+    /// launcher's own markers ([`LAUNCHER_MARKERS`]), by the same path,
+    /// taken from the tree's final bytes when it was built: after the patch
+    /// went over the image and the maps were decompressed, before any
+    /// settings preset was written and before any file of the player's was
+    /// carried in. What Verify compares the installed tree with. Empty for a
+    /// tree recorded before this was; a marker in it is dropped on loading.
+    #[serde(default)]
+    pub hashes: BTreeMap<String, FileHash>,
+    /// The testing and 32-bit boxes as they stood when this tree was built.
+    /// `None` for a tree built before this was recorded.
+    #[serde(default)]
+    pub options: Option<BuildOptions>,
+    /// SHA-256 of the settings preset written into this tree when it was
+    /// built (see [`super::preset`]). `None` for a tree built without one,
+    /// which is every tree but a first install's: an update carries the
+    /// player's settings over instead. The preset's files are not in
+    /// [`Self::files`]; they are the player's from the start.
+    #[serde(default)]
+    pub preset: Option<Sha256Digest>,
+    /// This tree was switched in by a reinstall: a clean tree into which
+    /// nothing of the player's was carried. Going back from it carries
+    /// nothing out of it either, so the tree gone back to is exactly as it
+    /// was (see [`super::switch::switch`]). `false` for every other tree, and
+    /// for a record written before this was recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean_install: bool,
+    /// Where the settings in this tree came from, carried from tree to tree
+    /// with the settings themselves: PG's preset written into a first
+    /// install or a reinstall, or, for an update, whatever the tree it
+    /// carried them from had. `None` for a tree recorded before this was
+    /// (see [`Self::settings_origin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_from: Option<SettingsFrom>,
+}
+
+/// The size and digest of one file of a built tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHash {
+    /// Its length in bytes.
+    pub size_bytes: u64,
+    /// SHA-256 of its bytes, written as 64 lower-case hex digits.
+    pub sha256: Sha256Digest,
+}
+
+/// Where the settings of a tree came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsFrom {
+    /// SHA-256 of PG's preset they were first written from; `None` when no
+    /// preset was written (the game's own settings, or the player's).
+    #[serde(default)]
+    pub preset: Option<Sha256Digest>,
+}
+
+impl BuildRecord {
+    /// Where the settings of this tree came from, when that is known: as
+    /// recorded ([`Self::settings_from`]), or, for a tree recorded before,
+    /// the preset written into it when it names one. `None` otherwise.
+    #[must_use]
+    pub fn settings_origin(&self) -> Option<SettingsFrom> {
+        self.settings_from
+            .or_else(|| self.preset.map(|p| SettingsFrom { preset: Some(p) }))
+    }
+
+    /// Whether the launcher wrote the file at `relative` (a `/`-separated
+    /// path from the tree's root). Compared without regard to ASCII case,
+    /// because the game's file names are case-insensitive on Windows and a
+    /// patch may respell one.
+    #[must_use]
+    pub fn owns(&self, relative: &str) -> bool {
+        self.files.iter().any(|f| f.eq_ignore_ascii_case(relative))
+    }
+
+    /// Read the record of the tree at `tree`.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error reading the file (kind [`io::ErrorKind::NotFound`] when
+    /// the tree has no record, which means the launcher did not build it), or
+    /// [`io::ErrorKind::InvalidData`] when it is not a valid record.
+    pub fn load(tree: &Path) -> io::Result<Self> {
+        let path = tree.join(RECORD_FILE);
+        let bytes = std::fs::read(&path).map_err(|e| annotate(e, "read build record", &path))?;
+        let mut record: Self = serde_json::from_slice(&bytes).map_err(|e| {
+            annotate(
+                io::Error::new(io::ErrorKind::InvalidData, e),
+                "parse build record",
+                &path,
+            )
+        })?;
+        // A record written before markers were left out of the hashes still
+        // names the sentinel there: not a game file, so it is dropped.
+        record.hashes.retain(|path, _| !is_launcher_marker(path));
+        Ok(record)
+    }
+
+    /// Write the record into the tree at `tree`. Called last when a tree is
+    /// built, so a tree with a record is a complete one.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error writing the file, annotated with its path.
+    pub fn save(&self, tree: &Path) -> io::Result<()> {
+        let path = tree.join(RECORD_FILE);
+        let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
+        std::fs::write(&path, json).map_err(|e| annotate(e, "write build record", &path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record() -> BuildRecord {
+        BuildRecord {
+            tag: "v469f-rc7".to_string(),
+            arch: Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([3; 32]),
+            files: ["System/Core.dll", "Maps/CTF-Face.unr"]
+                .map(String::from)
+                .into(),
+            hashes: [("System/Core.dll", 4), ("Maps/CTF-Face.unr", 6)]
+                .map(|(path, fill)| {
+                    (
+                        path.to_string(),
+                        FileHash {
+                            size_bytes: u64::from(fill) * 100,
+                            sha256: Sha256Digest::from_bytes([fill; 32]),
+                        },
+                    )
+                })
+                .into(),
+            options: Some(BuildOptions {
+                testing_channel: true,
+                prefer_32bit: false,
+            }),
+            preset: Some(Sha256Digest::from_bytes([5; 32])),
+            clean_install: false,
+            settings_from: Some(SettingsFrom {
+                preset: Some(Sha256Digest::from_bytes([5; 32])),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_hashes_are_written_as_the_contract_names_them() {
+        let json = serde_json::to_value(record()).unwrap();
+        assert_eq!(
+            json["hashes"]["System/Core.dll"],
+            serde_json::json!({
+                "size_bytes": 400,
+                "sha256": "04".repeat(32),
+            })
+        );
+    }
+
+    #[test]
+    fn the_settings_origin_is_the_recorded_one_else_the_trees_own_preset() {
+        let mut r = record();
+        r.settings_from = Some(SettingsFrom { preset: None });
+        assert_eq!(r.settings_origin(), Some(SettingsFrom { preset: None }));
+        r.settings_from = None;
+        assert_eq!(
+            r.settings_origin(),
+            Some(SettingsFrom {
+                preset: Some(Sha256Digest::from_bytes([5; 32]))
+            })
+        );
+        r.preset = None;
+        assert_eq!(r.settings_origin(), None);
+    }
+
+    #[test]
+    fn saved_record_loads_back_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        record().save(dir.path()).unwrap();
+        assert_eq!(BuildRecord::load(dir.path()).unwrap(), record());
+    }
+
+    #[test]
+    fn ownership_ignores_ascii_case_but_not_path() {
+        let record = record();
+        assert!(record.owns("system/core.dll"));
+        assert!(!record.owns("System/User.ini"));
+        assert!(!record.owns("Core.dll"));
+    }
+
+    #[test]
+    fn tree_without_a_record_reports_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = BuildRecord::load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_record_naming_the_staging_sentinel_in_its_hashes_loads_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(record()).unwrap();
+        old["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(".made-by-the-launcher".into());
+        old["hashes"][".made-by-the-launcher"] =
+            serde_json::json!({ "size_bytes": 32, "sha256": "07".repeat(32) });
+        std::fs::write(dir.path().join(RECORD_FILE), old.to_string()).unwrap();
+        let loaded = BuildRecord::load(dir.path()).unwrap();
+        assert_eq!(loaded.hashes, record().hashes);
+        // Still the build's own: the switch leaves it with the tree.
+        assert!(loaded.owns(".made-by-the-launcher"));
+    }
+
+    #[test]
+    fn record_written_before_the_boxes_were_kept_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(record()).unwrap();
+        let object = old.as_object_mut().unwrap();
+        object.remove("options");
+        object.remove("preset");
+        object.remove("settings_from");
+        object.remove("hashes");
+        std::fs::write(dir.path().join(RECORD_FILE), old.to_string()).unwrap();
+        let loaded = BuildRecord::load(dir.path()).unwrap();
+        assert_eq!(loaded.options, None);
+        assert_eq!(loaded.preset, None);
+        assert_eq!(loaded.settings_from, None);
+        assert_eq!(loaded.files, record().files);
+        assert!(loaded.hashes.is_empty());
+    }
+
+    #[test]
+    fn corrupt_record_is_invalid_data() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(RECORD_FILE), b"{").unwrap();
+        let err = BuildRecord::load(dir.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}

@@ -1,0 +1,117 @@
+/* UT99 tab, "Settings from another UT99" card (src/ut99-import.ts). Scoped to
+   #ut99-import. The card frame, its h3, .ut99-secondary and .link-btn come
+   from the tab's styles; colours come from the theme variables. */
+
+/* The list takes the grid's whole width while it is open. */
+#ut99-import.ut99-import-open {
+  grid-column: 1 / -1;
+}
+/* Undo stands apart from the card's other buttons: the launcher's warning
+   orange as border and tint, the text in the theme's own colour so it reads
+   in the light and the dark theme. */
+#ut99-import .ut99-import-undo {
+  border-color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 16%, transparent);
+}
+#ut99-import .ut99-import-undo:hover:not(:disabled) {
+  border-color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 28%, transparent);
+}
+#ut99-import .src,
+#ut99-import .warn {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+}
+#ut99-import code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+#ut99-import label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--txt);
+  cursor: pointer;
+}
+.ut99-import-actions {
+  margin-top: 14px;
+}
+.ut99-import-group {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.ut99-import-group ul,
+.ut99-import-keptlist {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+}
+.ut99-import-head,
+.ut99-import-row,
+.ut99-import-sub {
+  display: grid;
+  /* Setting, This install, Folder you picked, After import. Every column
+     can shrink; long values wrap (code: overflow-wrap anywhere). */
+  grid-template-columns: minmax(0, 1.3fr) repeat(3, minmax(0, 1fr));
+  gap: 4px 12px;
+  align-items: baseline;
+}
+.ut99-import-head {
+  margin-top: 10px;
+  padding-left: 25px;
+}
+.ut99-import-row {
+  padding: 6px 0;
+  border-top: 1px solid var(--hub-sep);
+}
+.ut99-import-row > .warn,
+.ut99-import-row > .src:not(:nth-child(2)),
+.ut99-import-subs {
+  grid-column: 1 / -1;
+}
+.ut99-import-unit > .src:nth-child(2) {
+  grid-column: 2 / -1;
+}
+.ut99-import-sub {
+  padding: 2px 0 2px 25px;
+  font-size: 13px;
+}
+.ut99-import-key {
+  overflow-wrap: anywhere;
+}
+.ut99-import-kept {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.ut99-import-keptlist li {
+  padding: 3px 0;
+  font-size: 13px;
+  color: var(--txt-dim);
+}
+#ut99-import-msg:empty {
+  display: none;
+}
+#ut99-import-msg {
+  margin-top: 12px;
+}
+@container (max-width: 760px) {
+  .ut99-import-head {
+    display: none;
+  }
+  .ut99-import-row,
+  .ut99-import-sub {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .ut99-import-sub > span:first-child {
+    grid-column: 1 / -1;
+  }
+  .ut99-import-row > label {
+    grid-column: 1 / -1;
+  }
+}

@@ -1,0 +1,1720 @@
+//! The UT99 tab's "Settings check" and the settings PG's servers require.
+//!
+//! - The check ([`ncp_host::ut99::check`]): which of the settings PG checks
+//!   (vertical sync, how the mouse is read) differ in the installed game's
+//!   ini files from PG's preset. The settings index the signed manifest names
+//!   for the installed build is downloaded once per digest in a session (size
+//!   cap and SHA-256 checked first) and kept until a newer verified manifest
+//!   withdraws or replaces it; the player's ini files are read again on every
+//!   call. Nothing changes unless the player asks: "Use PG's value" on one
+//!   setting, or on all of them ([`ut99_settings_use_pg`],
+//!   [`ut99_settings_use_pg_all`]), written like a renderer change: install
+//!   slot held, game closed. Everything a write depends on (which tree and
+//!   build are installed, their index, the ini files) is read under the
+//!   slot; when the tree, build or index is not the one the tab's flags came
+//!   from, or the flags are not the ones it showed
+//!   ([`Ut99SettingsCheck::basis`]), nothing is written.
+//! - The required settings ([`ncp_host::ut99::force`]): kept by the launcher
+//!   itself, with the game closed, right before Play starts the game
+//!   ([`enforce_installed`], called by Play) and whenever the tab checks the
+//!   settings. Built into the launcher; no network and no index needed. What
+//!   it changed is logged and shown once in the tab.
+
+use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
+
+use ncp_host::ut99::check::{self, Client, Flag, Index, IndexError, PlayerFiles};
+use ncp_host::ut99::force::{self, Fix};
+use ncp_host::ut99::owner;
+use ncp_host::ut99::practice;
+use ncp_host::ut99::preset::SettingsFile;
+use ncp_host::ut99::record::RECORD_FILE;
+use ncp_host::ut99::switch::game_dir;
+use ncp_host::ut99::tune::{Edit, TuneError, When};
+use ncp_manifest::ut99::Ut99Manifest;
+use ncp_manifest::Sha256Digest;
+use serde::Serialize;
+use tauri::AppHandle;
+
+use super::fetch_verify;
+use super::install::{installed_root, write_installed, InstallSlot, NOT_INSTALLED};
+use super::process::game_running_in;
+use super::state;
+
+/// What the tab's "Settings check" shows.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Ut99SettingsCheck {
+    /// What differs from PG's settings; empty when everything checked
+    /// matches.
+    pub flags: Vec<Flag>,
+    /// Why nothing was checked, for the player; `None` when the check ran.
+    pub unavailable: Option<String>,
+    /// What the launcher set since the tab last asked, to keep the settings
+    /// PG's servers require; `None` when it set nothing.
+    pub enforced: Option<Ut99Enforced>,
+    /// What the flags were worked out for and what they are: the installed
+    /// tree, its build and the index ([`basis`]), and every flag as shown
+    /// ([`shown_basis`]). The tab sends it back with "Use PG's value",
+    /// which writes nothing when it no longer matches. `None` when nothing
+    /// was checked.
+    pub basis: Option<String>,
+    /// A short note for the player about a "Use PG's value" that wrote
+    /// nothing.
+    pub note: Option<String>,
+}
+
+/// What the launcher set to keep the settings PG's servers require.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Ut99Enforced {
+    /// How many settings it set.
+    pub count: usize,
+    /// One sentence per rule it kept, for the player.
+    pub reasons: Vec<String>,
+}
+
+impl Ut99SettingsCheck {
+    fn unavailable(why: impl Into<String>) -> Self {
+        Self {
+            flags: Vec::new(),
+            unavailable: Some(why.into()),
+            enforced: None,
+            basis: None,
+            note: None,
+        }
+    }
+}
+
+/// The note when the install changed between the flags and "Use PG's value".
+const INSTALL_CHANGED: &str = "Your install changed. Check again.";
+
+/// The note when the settings differ from the list the tab showed (the
+/// game saved its settings, a renderer was picked, a file was edited).
+const SETTINGS_CHANGED: &str = "Your settings changed since the check. Check again.";
+
+/// The refusal when a newer manifest withdrew or replaced the settings list
+/// while it was downloading.
+pub(super) const OVERTAKEN: &str =
+    "PG's settings list changed while it was downloading. Try again.";
+
+/// A settings list a manifest names: the index digest, the build tag and
+/// the digest of the preset it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct List {
+    digest: Sha256Digest,
+    tag: String,
+    preset: Option<Sha256Digest>,
+}
+
+impl List {
+    /// The list `manifest` names for each of its builds, the way
+    /// [`Ut99Manifest::build_by_tag`] finds a build.
+    fn named_by(manifest: &Ut99Manifest) -> Vec<Self> {
+        [Some(&manifest.stable), manifest.testing.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|b| manifest.build_by_tag(&b.tag))
+            .filter_map(|build| {
+                build.preset_settings.as_ref().map(|entry| Self {
+                    digest: entry.sha256,
+                    tag: build.tag.clone(),
+                    preset: build.preset.as_ref().map(|p| p.sha256),
+                })
+            })
+            .collect()
+    }
+
+    fn is(&self, digest: &Sha256Digest, tag: &str, preset: Option<&Sha256Digest>) -> bool {
+        self.digest == *digest && self.tag == tag && self.preset.as_ref() == preset
+    }
+}
+
+/// The settings index this session read and what the launcher reads from
+/// it.
+struct Kept {
+    list: List,
+    index: Arc<Index>,
+}
+
+/// The settings index this session read, and the newest verified manifest
+/// seen: its sequence and the lists it names.
+///
+/// The index is kept only while the newest manifest still names it for its
+/// build with the same preset: a newer manifest that names another index or
+/// preset for that build, or none, or drops the build, drops it at once
+/// ([`IndexCache::note`]). Every verified manifest is noted, whichever
+/// command fetched it ([`note_manifest`]). A download the newest manifest no
+/// longer names is neither kept nor used ([`IndexCache::put`]). Without a
+/// newer manifest (offline) the kept index stays usable.
+struct IndexCache {
+    kept: Option<Kept>,
+    newest: Option<(u64, Vec<List>)>,
+}
+
+impl IndexCache {
+    const fn new() -> Self {
+        Self {
+            kept: None,
+            newest: None,
+        }
+    }
+
+    /// The index with `digest`, if that is the one kept and it was checked
+    /// against the build `tag` and the preset `preset`: a manifest that
+    /// names the same index for another build or preset gets it checked
+    /// again, as a launcher that never read it would.
+    fn get(
+        &self,
+        digest: &Sha256Digest,
+        tag: &str,
+        preset: Option<&Sha256Digest>,
+    ) -> Option<Arc<Index>> {
+        self.kept
+            .as_ref()
+            .filter(|k| k.list.is(digest, tag, preset))
+            .map(|k| Arc::clone(&k.index))
+    }
+
+    /// The index kept for the build `tag`, with its digest.
+    fn for_tag(&self, tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
+        self.kept
+            .as_ref()
+            .filter(|k| k.list.tag == tag)
+            .map(|k| (k.list.digest, Arc::clone(&k.index)))
+    }
+
+    /// A verified manifest was read. One older than the newest seen changes
+    /// nothing. Otherwise it is the newest, and the kept index is dropped
+    /// unless this manifest names it, with the same preset, for the build it
+    /// was read for.
+    fn note(&mut self, manifest: &Ut99Manifest) {
+        if self
+            .newest
+            .as_ref()
+            .is_some_and(|(newest, _)| *newest > manifest.sequence)
+        {
+            return;
+        }
+        let named = List::named_by(manifest);
+        if self.kept.as_ref().is_some_and(|k| !named.contains(&k.list)) {
+            self.kept = None;
+        }
+        self.newest = Some((manifest.sequence, named));
+    }
+
+    /// Keep `index`, read from `list`, in place of any other, and return it.
+    /// `None`, nothing kept, when the newest manifest seen no longer names
+    /// `list`: it was withdrawn or replaced while it downloaded. A newer
+    /// manifest that still names it changes nothing.
+    fn put(&mut self, list: List, index: Index) -> Option<Arc<Index>> {
+        if self
+            .newest
+            .as_ref()
+            .is_some_and(|(_, named)| !named.contains(&list))
+        {
+            return None;
+        }
+        let index = Arc::new(index);
+        self.kept = Some(Kept {
+            list,
+            index: Arc::clone(&index),
+        });
+        Some(index)
+    }
+}
+
+static INDEX: Mutex<IndexCache> = Mutex::new(IndexCache::new());
+
+/// Note a manifest just verified, by any command ([`super::fetch_verify`]):
+/// a newer one that withdraws or replaces the session's settings list drops
+/// it ([`IndexCache::note`]).
+pub(super) fn note_manifest(manifest: &Ut99Manifest) {
+    INDEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(manifest);
+}
+
+/// What the launcher set to keep the required settings and the tab has not
+/// shown yet, with the tree it was set in: shown only while that tree is
+/// installed.
+static NOTICE: Mutex<Option<(TreeStamp, Ut99Enforced)>> = Mutex::new(None);
+
+/// A tree as it is on disk ([`tree_stamp`]).
+type TreeStamp = (PathBuf, Option<(u64, Option<SystemTime>, u64)>);
+
+/// The tree whose game folder is `game`, as it is on disk.
+fn tree_of_game(game: &Path) -> TreeStamp {
+    tree_stamp(game.parent().unwrap_or(game))
+}
+
+/// Add `fixes`, set in the game in `game`, to the notice the tab shows
+/// next. A notice about another tree is dropped.
+fn note(game: &Path, fixes: &[Fix]) {
+    let tree = tree_of_game(game);
+    let mut notice = NOTICE.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut merged = notice.take().filter(|(kept, _)| *kept == tree).map_or(
+        Ut99Enforced {
+            count: 0,
+            reasons: Vec::new(),
+        },
+        |(_, n)| n,
+    );
+    merged.count += fixes.len();
+    for fix in fixes {
+        if !merged.reasons.iter().any(|r| r == fix.rule.sentence) {
+            merged.reasons.push(fix.rule.sentence.to_string());
+        }
+    }
+    *notice = Some((tree, merged));
+}
+
+/// The notice the tab has not shown yet about the game in `game`, the one
+/// installed now; it is then shown. A notice about another tree is dropped.
+fn take_notice(game: Option<&Path>) -> Option<Ut99Enforced> {
+    let kept = NOTICE.lock().unwrap_or_else(PoisonError::into_inner).take();
+    kept.filter(|(tree, _)| game.is_some_and(|g| *tree == tree_of_game(g)))
+        .map(|(_, n)| n)
+}
+
+/// The game folder of the install the state file at `state_file` names.
+fn installed_game(state_file: &Path) -> Option<PathBuf> {
+    state::read(state_file)
+        .ok()?
+        .install_path
+        .map(|root| game_dir(&root))
+}
+
+/// `result` with the notice the tab has not shown yet about the game
+/// installed now (`game`).
+fn with_notice(
+    game: Option<&Path>,
+    result: Result<Ut99SettingsCheck, String>,
+) -> Result<Ut99SettingsCheck, String> {
+    result.map(|check| Ut99SettingsCheck {
+        enforced: take_notice(game),
+        ..check
+    })
+}
+
+/// What the tab says about a damaged settings file `file` (one whose text
+/// does not decode): what it stops, and the Restore button that replaces it.
+fn damaged_text(file: &str, stops: &str) -> String {
+    format!(
+        "Your {file} is damaged, so {stops}. Replace it with PG's: Advanced options, Restore PG settings, {file}. Your file is kept as a dated copy."
+    )
+}
+
+/// Keep the settings PG's servers require in the installed game in `game`
+/// ([`force::enforce`]). The caller holds the install slot, so no install,
+/// update, reset or other write runs meanwhile. With the game running
+/// nothing is written. A damaged file the rules cover is the one error: it
+/// would read as having nothing to change, so the call fails with a message
+/// naming the file, and Play stops on it; the file keeps its bytes. Any
+/// other error is only logged, so Play goes on. `when` names the moment for
+/// the log.
+pub(super) fn enforce_installed(
+    game: &Path,
+    when: &'static str,
+    game_running: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    if game_running() {
+        tracing::info!(when, "required settings not checked: the game is running");
+        return Ok(());
+    }
+    match force::enforce(&game.join("System")) {
+        Ok(fixes) if fixes.is_empty() => {
+            tracing::info!(when, "required settings: nothing to change");
+        }
+        Ok(fixes) => {
+            for fix in &fixes {
+                tracing::info!(
+                    when,
+                    file = fix.rule.file.name(),
+                    section = %fix.section,
+                    key = fix.rule.key,
+                    old = ?fix.old,
+                    new = fix.rule.value,
+                    "required setting set"
+                );
+            }
+            note(game, &fixes);
+        }
+        Err(TuneError::Damaged { file }) => {
+            tracing::warn!(
+                when,
+                file,
+                "required settings not kept: the file is damaged"
+            );
+            return Err(damaged_text(
+                file,
+                "the launcher can't keep the settings PG's servers require and the game won't start",
+            ));
+        }
+        Err(e) => tracing::warn!(when, error = %e, "couldn't set the required settings"),
+    }
+    Ok(())
+}
+
+/// Right before a normal Play (never before the aim trainer's own start):
+/// put the game type the game's Practice Session window opens on back to
+/// PG's when the aim trainer left its own there
+/// ([`ncp_host::ut99::practice`]). The caller holds the install slot. Never
+/// fails: with the game running nothing is written, and an error is only
+/// logged.
+pub(super) fn reset_practice_session(game: &Path, game_running: impl FnOnce() -> bool) {
+    if game_running() {
+        tracing::info!("practice session not checked: the game is running");
+        return;
+    }
+    match practice::reset(&game.join("System")) {
+        Ok(None) => tracing::info!("practice session: nothing to change"),
+        Ok(Some(saved)) => tracing::info!(
+            saved = ?saved,
+            game_type = practice::GAME_TYPE,
+            map = practice::MAP,
+            "practice session game type put back"
+        ),
+        Err(e) => tracing::warn!(error = %e, "couldn't put the practice session game type back"),
+    }
+}
+
+/// The installed game's root and build tag, when a build is installed in a
+/// game the launcher built ([`owner::installed`]). Reads nothing else.
+fn installed(state_file: &Path) -> Result<Option<(PathBuf, String)>, String> {
+    let ut99 = state::read(state_file)?;
+    Ok(ut99
+        .install_path
+        .filter(|root| owner::installed(root).is_ok())
+        .zip(ut99.installed_build.map(|b| b.tag)))
+}
+
+/// The tree at `root` as it is on disk: the root and its build record's
+/// size, time of change and file number (every tree the launcher builds or
+/// switches in has its own record, as `content` keys its trees).
+fn tree_stamp(root: &Path) -> TreeStamp {
+    let record = std::fs::metadata(game_dir(root).join(RECORD_FILE)).ok();
+    let stamp = record.map(|m| (m.len(), m.modified().ok(), file_id(&m)));
+    (root.to_path_buf(), stamp)
+}
+
+/// What a check of the tree at `root`, on build `tag`, against the index
+/// with `digest` is about ([`Ut99SettingsCheck::basis`]): the tree as it is
+/// on disk ([`tree_stamp`]), the tag and the index.
+fn basis(root: &Path, tag: &str, digest: &Sha256Digest) -> String {
+    let mut hasher = DefaultHasher::new();
+    (tree_stamp(root), tag, digest.to_string()).hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> u64 {
+    0
+}
+
+/// The basis of a check about `about` ([`basis`]) that found `flags`: a
+/// "Use PG's value" is bound to exactly the list the tab showed.
+fn shown_basis(about: &str, flags: &[Flag]) -> String {
+    let mut hasher = DefaultHasher::new();
+    flags.hash(&mut hasher);
+    format!("{about}-{:016x}", hasher.finish())
+}
+
+/// The check of the game in `root` against `index`, files read now; `about`
+/// is what it is about ([`basis`]).
+fn check_now(root: &Path, index: &Index, about: String) -> Result<Ut99SettingsCheck, String> {
+    let files = PlayerFiles::load(&game_dir(root).join("System"))
+        .map_err(|e| format!("couldn't read your settings files ({e})"))?;
+    // A damaged file reads as empty: it would look like it matches.
+    if let Some(file) = files.damaged().first() {
+        tracing::warn!(file = file.name(), "settings check: the file is damaged");
+        return Ok(Ut99SettingsCheck::unavailable(damaged_text(
+            file.name(),
+            "your settings weren't checked",
+        )));
+    }
+    // An index published before settings were marked for checking names
+    // none: saying "your settings match" would be wrong.
+    if index.checked.is_empty() {
+        return Ok(Ut99SettingsCheck::unavailable(
+            "PG's settings list doesn't name any settings to check yet, so your settings weren't checked.",
+        ));
+    }
+    let flags = check::check(&index.checked, &files, Client::this_system());
+    tracing::info!(
+        checked = index.checked.len(),
+        flags = flags.len(),
+        "settings check"
+    );
+    let basis = shown_basis(&about, &flags);
+    Ok(Ut99SettingsCheck {
+        flags,
+        unavailable: None,
+        enforced: None,
+        basis: Some(basis),
+        note: None,
+    })
+}
+
+/// Keep the required settings (when no install, update or Play is running
+/// and the game is closed), then compare the installed game's ini files with
+/// the settings PG checks.
+///
+/// Fetches and verifies the manifest like every other UT99 command, takes
+/// the settings index of the installed build's tag, then reads the three ini
+/// files from the game's `System` folder.
+#[tauri::command]
+pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, String> {
+    let checked = settings_check(&app).await;
+    let game = state::path(&app).ok().and_then(|f| installed_game(&f));
+    with_notice(game.as_deref(), checked)
+}
+
+/// Keep the required settings in the installed game for the settings check,
+/// once it is put in order and proved the launcher's ([`installed_root`]);
+/// a game the launcher did not build is not written. The caller holds the
+/// install slot. Never fails: what stops it is only logged, and a damaged
+/// file is then reported by the check itself ([`check_now`]).
+fn enforce_held(state_file: &Path, game_running: impl FnOnce(&Path) -> bool) {
+    let kept = installed_root(state_file).and_then(|(root, _)| {
+        enforce_installed(&game_dir(&root), "settings check", || game_running(&root))
+    });
+    if let Err(e) = kept {
+        tracing::info!(error = %e, "required settings not checked");
+    }
+}
+
+/// Keep the required settings under the install slot, so the tree written
+/// to is the one installed while the slot is held; skipped while an install,
+/// update or Play holds it.
+fn enforce_now(state_file: &Path) {
+    match InstallSlot::claim() {
+        Ok(_slot) => enforce_held(state_file, game_running_in),
+        Err(_) => {
+            tracing::info!("required settings not checked: an install, update or Play is running")
+        }
+    }
+}
+
+async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
+    let state_file = state::path(app)?;
+    enforce_now(&state_file);
+    let Some((root, tag)) = installed(&state_file)? else {
+        return Ok(Ut99SettingsCheck::unavailable("UT99 isn't installed."));
+    };
+    let Some((digest, index)) = index_for_build(app, &tag).await? else {
+        return Ok(Ut99SettingsCheck::unavailable(
+            "PG's settings list for your game version isn't out yet, so your settings weren't checked.",
+        ));
+    };
+    check_now(&root, &index, basis(&root, &tag, &digest))
+}
+
+/// [`ut99_settings_check`] without any network, for the tab's refresh when
+/// the game closes: the required settings are kept, and the ini files are
+/// compared with the settings list this session already holds for the
+/// installed build ([`session_index`]). `None` when it holds none: the tab
+/// keeps the last answer until the next check.
+#[tauri::command]
+pub fn ut99_settings_check_local(app: AppHandle) -> Result<Option<Ut99SettingsCheck>, String> {
+    let state_file = state::path(&app)?;
+    let game = installed_game(&state_file);
+    settings_check_local(&state_file, session_index)?
+        .map(|checked| with_notice(game.as_deref(), Ok(checked)))
+        .transpose()
+}
+
+/// [`ut99_settings_check_local`] with the tab's state file at `state_file`
+/// and the session's list for a build tag from `index_for`.
+pub(super) fn settings_check_local(
+    state_file: &Path,
+    index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
+) -> Result<Option<Ut99SettingsCheck>, String> {
+    enforce_now(state_file);
+    let Some((root, tag)) = installed(state_file)? else {
+        return Ok(Some(Ut99SettingsCheck::unavailable(
+            "UT99 isn't installed.",
+        )));
+    };
+    let Some((digest, index)) = index_for(&tag) else {
+        return Ok(None);
+    };
+    check_now(&root, &index, basis(&root, &tag, &digest)).map(Some)
+}
+
+/// The settings index the signed manifest names for the build `tag`, with
+/// its digest: the one this session read, or downloaded now (size cap and
+/// SHA-256 checked first). `None` when the manifest names none. The
+/// manifest read here also drops a kept index it withdraws or replaces
+/// ([`IndexCache::note`]).
+///
+/// # Errors
+///
+/// The manifest or the index can't be fetched or verified, or a newer
+/// manifest withdrew or replaced the index while it downloaded
+/// ([`OVERTAKEN`]).
+pub(super) async fn index_for_build(
+    app: &AppHandle,
+    tag: &str,
+) -> Result<Option<(Sha256Digest, Arc<Index>)>, String> {
+    let (manifest, _) = fetch_verify(app).await?;
+    index_from(&INDEX, &manifest, tag, |url, limit| async move {
+        let client =
+            super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
+        match super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await {
+            Ok(bytes) => Ok(bytes),
+            Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
+                Err(IndexError::TooLarge { max: limit }.to_string())
+            }
+            Err(e) => Err(super::metadata_error(e)),
+        }
+    })
+    .await
+}
+
+/// [`index_for_build`] with the verified `manifest`, the session's `cache`
+/// and `fetch` to download a URL with a byte limit.
+async fn index_from<F, Fut>(
+    cache: &Mutex<IndexCache>,
+    manifest: &Ut99Manifest,
+    tag: &str,
+    fetch: F,
+) -> Result<Option<(Sha256Digest, Arc<Index>)>, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, String>>,
+{
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(manifest);
+    let build = manifest.build_by_tag(tag);
+    let (entry, limit) = match check::download_limit(build.and_then(|b| b.preset_settings.as_ref()))
+    {
+        Ok(found) => found,
+        Err(IndexError::NotPublished) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let preset = build.and_then(|b| b.preset.as_ref()).map(|p| p.sha256);
+    let cached = cache.lock().unwrap_or_else(PoisonError::into_inner).get(
+        &entry.sha256,
+        tag,
+        preset.as_ref(),
+    );
+    let index = match cached {
+        Some(index) => index,
+        None => {
+            let bytes = fetch(entry.url.clone(), limit).await?;
+            check::verify(entry, &bytes).map_err(|e| e.to_string())?;
+            let index =
+                check::parse_index(&bytes, tag, preset.as_ref()).map_err(|e| e.to_string())?;
+            let list = List {
+                digest: entry.sha256,
+                tag: tag.to_string(),
+                preset,
+            };
+            let kept = cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .put(list, index);
+            kept.ok_or_else(|| {
+                tracing::info!("settings list withdrawn or replaced while it downloaded");
+                OVERTAKEN.to_string()
+            })?
+        }
+    };
+    Ok(Some((entry.sha256, index)))
+}
+
+/// One setting to set to PG's value.
+struct UsePg<'a> {
+    file: SettingsFile,
+    section: &'a str,
+    key: &'a str,
+    value: &'a str,
+}
+
+/// The flags of `flags` a "Use PG's value" can fix (not the renderer lines).
+fn fixable(flags: &[Flag]) -> Vec<UsePg<'_>> {
+    flags
+        .iter()
+        .filter_map(|flag| match flag {
+            Flag::Differs {
+                file,
+                section,
+                key,
+                pg,
+                ..
+            }
+            | Flag::NotSet {
+                file,
+                section,
+                key,
+                pg,
+                ..
+            } => SettingsFile::from_name(file).map(|file| UsePg {
+                file,
+                section,
+                key,
+                value: pg,
+            }),
+            Flag::Renderer { .. } => None,
+        })
+        .collect()
+}
+
+/// Which settings "Use PG's value" sets.
+enum Pick<'a> {
+    /// The one listed setting in this file, section and key.
+    One {
+        file: &'a str,
+        section: &'a str,
+        key: &'a str,
+    },
+    /// Every setting the check listed.
+    All,
+}
+
+/// "Use PG's value" for `pick`, all of it under the install slot the caller
+/// holds: finish an interrupted switch, read which tree and build are
+/// installed, take the index this session read for that build (`index_for`),
+/// check the ini files again and compare with `asked`, the basis of the
+/// flags the tab showed. When the tree, the build, the index or any flag is
+/// not what the tab showed, nothing is written: the answer is the fresh
+/// check with [`INSTALL_CHANGED`] or [`SETTINGS_CHANGED`]. Otherwise the
+/// listed settings are written with the game closed (a key the file lacks
+/// is added to its section, a section it lacks too) and each write logged;
+/// the answer is the check after it.
+fn use_pg_held(
+    state_file: &Path,
+    asked: &str,
+    pick: &Pick<'_>,
+    index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
+    game_running: impl FnOnce(&Path) -> bool,
+) -> Result<Ut99SettingsCheck, String> {
+    let (root, _) = installed_root(state_file)?;
+    let tag = state::read(state_file)?
+        .installed_build
+        .ok_or(NOT_INSTALLED)?
+        .tag;
+    let (digest, index) = index_for(&tag).ok_or("Check your settings again first.")?;
+    let about = basis(&root, &tag, &digest);
+    let check = check_now(&root, &index, about.clone())?;
+    // A damaged file: nothing is written, the check says why.
+    if check.unavailable.is_some() {
+        return Ok(check);
+    }
+    let asked_about = asked.split_once('-').map_or(asked, |(a, _)| a);
+    let changed = if asked_about != about {
+        Some(INSTALL_CHANGED)
+    } else if check.basis.as_deref() != Some(asked) {
+        Some(SETTINGS_CHANGED)
+    } else {
+        None
+    };
+    if let Some(note) = changed {
+        tracing::info!(
+            note,
+            "settings check: not what the tab showed; nothing written"
+        );
+        return Ok(Ut99SettingsCheck {
+            note: Some(note.to_string()),
+            ..check
+        });
+    }
+    let listed = fixable(&check.flags);
+    let settings: Vec<&UsePg<'_>> = match pick {
+        Pick::All => listed.iter().collect(),
+        Pick::One { file, section, key } => vec![listed
+            .iter()
+            .find(|s| {
+                s.file.name() == *file
+                    && s.section.eq_ignore_ascii_case(section)
+                    && s.key.eq_ignore_ascii_case(key)
+            })
+            .ok_or("That setting isn't on the list. Check again.")?],
+    };
+    if settings.is_empty() {
+        return Ok(check);
+    }
+    let system = game_dir(&root).join("System");
+    let before = PlayerFiles::load(&system)
+        .map_err(|e| format!("couldn't read your settings files ({e})"))?;
+    let edits: Vec<Edit<'_>> = settings
+        .iter()
+        .map(|s| Edit {
+            file: s.file,
+            section: s.section,
+            when: When::AddSection,
+            key: s.key,
+            value: s.value.to_string(),
+        })
+        .collect();
+    write_installed(state_file, &edits, game_running)?;
+    for s in &settings {
+        let old = before
+            .doc(s.file)
+            .map(|doc| doc.get_all(s.section, s.key))
+            .unwrap_or_default();
+        tracing::info!(
+            file = s.file.name(),
+            section = s.section,
+            key = s.key,
+            old = ?old,
+            new = s.value,
+            "settings check: PG's value set"
+        );
+    }
+    check_now(&root, &index, about)
+}
+
+/// The index this session read for the build `tag`, with its digest: none
+/// once a newer verified manifest withdrew or replaced it
+/// ([`IndexCache::note`]). Needs no network, so a list still valid works
+/// offline.
+pub(super) fn session_index(tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
+    INDEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .for_tag(tag)
+}
+
+/// Set one setting PG checks to PG's value: the one the index names in
+/// `file`, `section` and `key` (the value comes from the index, never from
+/// the tab). `basis` is the one of the flags the tab showed. Refused while
+/// the game runs.
+#[tauri::command]
+pub fn ut99_settings_use_pg(
+    app: AppHandle,
+    basis: String,
+    file: String,
+    section: String,
+    key: String,
+) -> Result<Ut99SettingsCheck, String> {
+    let state_file = state::path(&app)?;
+    let _slot = InstallSlot::claim()?;
+    let pick = Pick::One {
+        file: &file,
+        section: &section,
+        key: &key,
+    };
+    let answer = use_pg_held(&state_file, &basis, &pick, session_index, game_running_in);
+    with_notice(installed_game(&state_file).as_deref(), answer)
+}
+
+/// Set every setting the check lists now to PG's value (the renderer lines
+/// are the renderer picker's). `basis` is the one of the flags the tab
+/// showed. Refused while the game runs.
+#[tauri::command]
+pub fn ut99_settings_use_pg_all(
+    app: AppHandle,
+    basis: String,
+) -> Result<Ut99SettingsCheck, String> {
+    let state_file = state::path(&app)?;
+    let _slot = InstallSlot::claim()?;
+    let answer = use_pg_held(
+        &state_file,
+        &basis,
+        &Pick::All,
+        session_index,
+        game_running_in,
+    );
+    with_notice(installed_game(&state_file).as_deref(), answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ncp_host::ut99::check::Checked;
+    use ncp_host::ut99::record::BuildRecord;
+    use ncp_host::ut99::state::STATE_FILE;
+    use ncp_manifest::ut99::{Arch, Artifact, Build};
+
+    use super::*;
+
+    fn index(key: &str) -> Index {
+        Index {
+            checked: vec![Checked {
+                file: SettingsFile::User,
+                section: "Engine.PlayerPawn".into(),
+                key: key.into(),
+                value: "True".into(),
+                comment: vec![],
+                game_default: None,
+            }],
+            forced: vec![],
+            known: vec![],
+        }
+    }
+
+    #[test]
+    fn the_cache_answers_for_its_digest_build_and_preset() {
+        let (a, b) = (
+            Sha256Digest::from_bytes([1; 32]),
+            Sha256Digest::from_bytes([2; 32]),
+        );
+        let (p, q) = (
+            Sha256Digest::from_bytes([3; 32]),
+            Sha256Digest::from_bytes([4; 32]),
+        );
+        let tag = "v469f-rc7";
+        let mut cache = IndexCache::new();
+        assert!(cache.get(&a, tag, Some(&p)).is_none() && cache.for_tag(tag).is_none());
+        let list = |digest, preset| List {
+            digest,
+            tag: tag.to_string(),
+            preset,
+        };
+        cache
+            .put(list(a, Some(p)), index("bNoMouseSmoothing"))
+            .unwrap();
+        assert_eq!(
+            cache.get(&a, tag, Some(&p)).unwrap().checked[0].key,
+            "bNoMouseSmoothing"
+        );
+        assert!(cache.get(&b, tag, Some(&p)).is_none());
+        // The same index named for another build or another preset (or
+        // none) is read and checked again.
+        assert!(cache.get(&a, "v469f-rc8", Some(&p)).is_none());
+        assert!(cache.get(&a, tag, Some(&q)).is_none());
+        assert!(cache.get(&a, tag, None).is_none());
+        assert_eq!(cache.for_tag(tag).unwrap().0, a);
+        assert!(cache.for_tag("v469e").is_none());
+        // A new index replaces the old one.
+        cache.put(list(b, None), index("bAlwaysMouseLook")).unwrap();
+        assert!(cache.get(&a, tag, Some(&p)).is_none());
+        assert_eq!(
+            cache.get(&b, tag, None).unwrap().checked[0].key,
+            "bAlwaysMouseLook"
+        );
+    }
+
+    /// A manifest with `sequence` whose stable build [`TAG`] names the
+    /// settings index `settings` and a preset with digest `preset`.
+    fn manifest(
+        sequence: u64,
+        settings: Option<&Artifact>,
+        preset: Option<Sha256Digest>,
+    ) -> Ut99Manifest {
+        let artifact = |name: &str, sha256| Artifact {
+            url: format!("https://example.test/{name}"),
+            sha256,
+            size_bytes: 1,
+        };
+        let stable = Build {
+            tag: TAG.to_string(),
+            windows_amd64: Some(artifact("patch", Sha256Digest::from_bytes([1; 32]))),
+            windows_x86: None,
+            preset: preset.map(|p| artifact("preset.zip", p)),
+            preset_settings: settings.cloned(),
+            windows_amd64_tree: None,
+            windows_x86_tree: None,
+        };
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-17T00:00:00Z",
+            "expires_at": "2027-03-17T00:00:00Z",
+            "sequence": sequence,
+            "min_launcher_version": "1.0.0",
+            "base_game": {
+                "urls": ["https://example.test/iso"],
+                "sha256": Sha256Digest::from_bytes([9; 32]).to_string(),
+                "size_bytes": 1
+            },
+            "stable": stable,
+        }))
+        .unwrap()
+    }
+
+    /// A settings index for [`TAG`] and the preset `preset` that checks
+    /// `key` in `User.ini`, written in `dir`: its bytes and its manifest
+    /// entry, with the digest from the downloader's own hasher.
+    fn published(dir: &Path, preset: &Sha256Digest, key: &str) -> (Vec<u8>, Artifact) {
+        let bytes = serde_json::json!({
+            "schema": 1,
+            "build": TAG,
+            "preset_sha256": preset.to_string(),
+            "files": [{ "file": "User.ini", "sections": [{ "section": "Engine.PlayerPawn", "settings": [
+                { "key": key, "value": "True", "comment": [], "group": 1, "disabled": false,
+                  "visible": true, "check": true }
+            ]}]}]
+        })
+        .to_string()
+        .into_bytes();
+        let path = dir.join(format!("{key}.json"));
+        fs::write(&path, &bytes).unwrap();
+        let sha256 = tauri::async_runtime::block_on(ncp_net::hash_file(&path, |_, _| {})).unwrap();
+        let entry = Artifact {
+            url: format!("https://example.test/{key}.json"),
+            sha256,
+            size_bytes: bytes.len() as u64,
+        };
+        (bytes, entry)
+    }
+
+    /// A cold lookup: the manifest `m` just verified, `fetch` for the
+    /// download.
+    fn cold<F, Fut>(
+        cache: &Mutex<IndexCache>,
+        m: &Ut99Manifest,
+        fetch: F,
+    ) -> Result<Option<(Sha256Digest, Arc<Index>)>, String>
+    where
+        F: FnOnce(String, u64) -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, String>>,
+    {
+        tauri::async_runtime::block_on(index_from(cache, m, TAG, fetch))
+    }
+
+    /// A warm lookup, as [`session_index`] makes it: no manifest, no
+    /// network.
+    fn warm(cache: &Mutex<IndexCache>) -> Option<(Sha256Digest, Arc<Index>)> {
+        cache.lock().unwrap().for_tag(TAG)
+    }
+
+    /// A download that serves `bytes`, counted in `calls`.
+    fn serve<'a>(
+        bytes: &'a [u8],
+        calls: &'a AtomicUsize,
+    ) -> impl FnOnce(String, u64) -> std::future::Ready<Result<Vec<u8>, String>> + 'a {
+        move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(bytes.to_vec()))
+        }
+    }
+
+    /// The first key the index checks.
+    fn key_of(found: &(Sha256Digest, Arc<Index>)) -> &str {
+        &found.1.checked[0].key
+    }
+
+    /// A newer manifest that names no index for the build drops the kept
+    /// one: a warm lookup finds nothing, as a cold one does. An older
+    /// manifest changes nothing, and with no newer manifest at all
+    /// (offline) the list read before stays usable.
+    #[test]
+    fn a_withdrawn_list_is_gone_warm_and_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Sha256Digest::from_bytes([3; 32]);
+        let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
+        let cache = Mutex::new(IndexCache::new());
+        let calls = AtomicUsize::new(0);
+        let named = manifest(5, Some(&entry), Some(p));
+
+        let found = cold(&cache, &named, serve(&bytes, &calls))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found.0, key_of(&found)),
+            (entry.sha256, "bNoMouseSmoothing")
+        );
+        // Offline: the same list, no download.
+        assert_eq!(warm(&cache).unwrap().0, entry.sha256);
+        // The same manifest again: read from the session, not downloaded.
+        assert!(cold(&cache, &named, serve(&bytes, &calls))
+            .unwrap()
+            .is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // An older manifest without it (a stale copy) changes nothing.
+        assert!(
+            cold(&cache, &manifest(4, None, Some(p)), serve(&bytes, &calls))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(warm(&cache).unwrap().0, entry.sha256);
+
+        // The newer one withdraws it: warm and cold agree there is none.
+        let withdrawn = manifest(6, None, Some(p));
+        assert!(cold(&cache, &withdrawn, serve(&bytes, &calls))
+            .unwrap()
+            .is_none());
+        assert!(warm(&cache).is_none());
+        // The build itself gone from the manifest withdraws it too.
+        let cache = Mutex::new(IndexCache::new());
+        cold(&cache, &named, serve(&bytes, &calls))
+            .unwrap()
+            .unwrap();
+        let mut other = manifest(7, Some(&entry), Some(p));
+        other.stable.tag = "v469g".to_string();
+        assert!(cold(&cache, &other, serve(&bytes, &calls))
+            .unwrap()
+            .is_none());
+        assert!(warm(&cache).is_none());
+    }
+
+    /// A newer manifest that names another preset or another index for the
+    /// same build drops the kept list at once, even when the new one can't
+    /// be downloaded; a cold lookup then reads only what the new manifest
+    /// names.
+    #[test]
+    fn a_replaced_list_or_preset_drops_the_old_list_warm_and_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, q) = (
+            Sha256Digest::from_bytes([3; 32]),
+            Sha256Digest::from_bytes([4; 32]),
+        );
+        let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
+        let (new_bytes, new_entry) = published(dir.path(), &q, "bAlwaysMouseLook");
+        let cache = Mutex::new(IndexCache::new());
+        let calls = AtomicUsize::new(0);
+        cold(
+            &cache,
+            &manifest(5, Some(&entry), Some(p)),
+            serve(&bytes, &calls),
+        )
+        .unwrap()
+        .unwrap();
+
+        // Same tag, same index, another preset: the old list belongs to the
+        // old preset, so it is dropped and read again, and refused.
+        let err = cold(
+            &cache,
+            &manifest(6, Some(&entry), Some(q)),
+            serve(&bytes, &calls),
+        )
+        .unwrap_err();
+        assert_eq!(err, IndexError::OtherPreset.to_string());
+        assert!(warm(&cache).is_none());
+
+        // The list for the new preset: read and kept.
+        let found = cold(
+            &cache,
+            &manifest(7, Some(&new_entry), Some(q)),
+            serve(&new_bytes, &calls),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(key_of(&found), "bAlwaysMouseLook");
+        assert_eq!(key_of(&warm(&cache).unwrap()), "bAlwaysMouseLook");
+
+        // Another index for the same build and preset, not downloadable
+        // now: the kept one is dropped all the same.
+        let (_, newer_entry) = published(dir.path(), &q, "bMaxMouseSmoothing");
+        let offline =
+            |_: String, _: u64| std::future::ready(Err::<Vec<u8>, String>("offline".to_string()));
+        let err = cold(&cache, &manifest(8, Some(&newer_entry), Some(q)), offline).unwrap_err();
+        assert_eq!(err, "offline");
+        assert!(warm(&cache).is_none());
+    }
+
+    /// A download that ends after a newer manifest withdrew or replaced its
+    /// list fails for the call that started it and is not kept. A newer
+    /// manifest that still names the same list changes nothing: the
+    /// download is used and kept.
+    #[test]
+    fn a_download_overtaken_by_a_newer_manifest_fails_and_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, q) = (
+            Sha256Digest::from_bytes([3; 32]),
+            Sha256Digest::from_bytes([4; 32]),
+        );
+        let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
+        let (_, other_entry) = published(dir.path(), &p, "bAlwaysMouseLook");
+        let started = manifest(5, Some(&entry), Some(p));
+        for (newer, kept) in [
+            (manifest(6, None, Some(p)), false),
+            (manifest(6, Some(&entry), Some(q)), false),
+            (manifest(6, Some(&other_entry), Some(p)), false),
+            (manifest(6, Some(&entry), Some(p)), true),
+        ] {
+            let cache = Mutex::new(IndexCache::new());
+            let late = |_: String, _: u64| {
+                // Another command verifies the newer manifest meanwhile.
+                cache.lock().unwrap().note(&newer);
+                std::future::ready(Ok(bytes.clone()))
+            };
+            let answer = cold(&cache, &started, late);
+            if kept {
+                assert_eq!(answer.unwrap().unwrap().0, entry.sha256);
+                assert_eq!(warm(&cache).unwrap().0, entry.sha256);
+            } else {
+                assert_eq!(answer.unwrap_err(), OVERTAKEN);
+                assert!(warm(&cache).is_none());
+            }
+        }
+    }
+
+    /// Serialises the tests that use the session's index ([`INDEX`]).
+    static SESSION: Mutex<()> = Mutex::new(());
+
+    /// "Use PG's value" after a newer manifest, verified by any command
+    /// ([`note_manifest`], as `fetch_verify` calls it), withdrew or replaced
+    /// the list the tab showed writes nothing: the session's index (the one
+    /// the import's Apply also takes) is gone. A newer manifest that names
+    /// the same list keeps it, and the write goes through.
+    #[test]
+    fn a_stale_apply_after_a_newer_manifest_writes_nothing() {
+        let _serial = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (p, q) = (
+            Sha256Digest::from_bytes([3; 32]),
+            Sha256Digest::from_bytes([4; 32]),
+        );
+        let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
+        let calls = AtomicUsize::new(0);
+        for (newer, writes) in [
+            (manifest(6, None, Some(p)), false),
+            (manifest(6, Some(&entry), Some(q)), false),
+            (manifest(6, Some(&entry), Some(p)), true),
+        ] {
+            *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = IndexCache::new();
+            let (_game, state_file, root) = installed_game(GAME, USER, None);
+            let (digest, index) = cold(
+                &INDEX,
+                &manifest(5, Some(&entry), Some(p)),
+                serve(&bytes, &calls),
+            )
+            .unwrap()
+            .unwrap();
+            let shown = check_now(&root, &index, basis(&root, TAG, &digest)).unwrap();
+            assert_eq!(shown.flags.len(), 1);
+            let asked = shown.basis.unwrap();
+
+            note_manifest(&newer);
+            assert_eq!(session_index(TAG).is_some(), writes);
+            let one = Pick::One {
+                file: "User.ini",
+                section: "Engine.PlayerPawn",
+                key: "bNoMouseSmoothing",
+            };
+            if writes {
+                let after =
+                    use_pg_held(&state_file, &asked, &one, session_index, |_| false).unwrap();
+                assert_eq!(after.flags, []);
+                assert_eq!(
+                    user_ini(&root),
+                    USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True")
+                );
+            } else {
+                for pick in [Pick::All, one] {
+                    let err = use_pg_held(&state_file, &asked, &pick, session_index, |_| false)
+                        .unwrap_err();
+                    assert_eq!(err, "Check your settings again first.");
+                }
+                assert_eq!(user_ini(&root), USER);
+            }
+        }
+        *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = IndexCache::new();
+    }
+
+    /// An installed game at `<dir>/root/game` with `user_ini` as its
+    /// `User.ini`, recorded in the tab's state file in `<dir>`. Returns
+    /// (dir, state file, root).
+    fn installed_game(
+        game_ini: &str,
+        user_ini: &str,
+        igplus: Option<&str>,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        let system = game_dir(&root).join("System");
+        fs::create_dir_all(&system).unwrap();
+        fs::write(system.join("UnrealTournament.ini"), game_ini).unwrap();
+        fs::write(system.join("User.ini"), user_ini).unwrap();
+        if let Some(text) = igplus {
+            fs::write(system.join("InstaGibPlus.ini"), text).unwrap();
+        }
+        let record = BuildRecord {
+            tag: "v469f-rc7".to_string(),
+            arch: Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([1; 32]),
+            files: ["System/UnrealTournament.exe".to_string()]
+                .into_iter()
+                .collect(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: false,
+            settings_from: None,
+        };
+        record.save(&game_dir(&root)).unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(ncp_host::InstalledBuild {
+                tag: "v469f-rc7".to_string(),
+                arch: Arch::WindowsAmd64,
+                sha256: Sha256Digest::from_bytes([1; 32]),
+            });
+        })
+        .unwrap();
+        (dir, state_file, root)
+    }
+
+    const GAME: &str = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
+        WindowedRenderDevice=D3D11Drv.D3D11RenderDevice\r\nRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\r\n\
+        [D3D11Drv.D3D11RenderDevice]\r\nUseVSync=True\r\nLODBias=0.000000\r\n";
+
+    const USER: &str =
+        "[Engine.PlayerPawn]\r\nbNoMouseSmoothing=False\r\nbMaxMouseSmoothing=True\r\nBob=0\r\n";
+
+    fn two_flags() -> Index {
+        let mut index = index("bNoMouseSmoothing");
+        index.checked.push(Checked {
+            key: "bMaxMouseSmoothing".into(),
+            value: "False".into(),
+            ..index.checked[0].clone()
+        });
+        index
+    }
+
+    const TAG: &str = "v469f-rc7";
+    const DIGEST: [u8; 32] = [7; 32];
+
+    /// This session's index for [`TAG`], as the commands look it up.
+    fn session(index: &Index) -> impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)> + '_ {
+        move |tag| (tag == TAG).then(|| (Sha256Digest::from_bytes(DIGEST), Arc::new(index.clone())))
+    }
+
+    /// The flags the tab shows, with their basis.
+    fn shown(root: &Path, index: &Index) -> Ut99SettingsCheck {
+        check_now(
+            root,
+            index,
+            basis(root, TAG, &Sha256Digest::from_bytes(DIGEST)),
+        )
+        .unwrap()
+    }
+
+    fn user_ini(root: &Path) -> String {
+        fs::read_to_string(game_dir(root).join("System/User.ini")).unwrap()
+    }
+
+    #[test]
+    fn use_pg_changes_exactly_one_line() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = two_flags();
+        let before = shown(&root, &index);
+        assert_eq!(before.flags.len(), 2);
+        let pick = Pick::One {
+            file: "User.ini",
+            section: "engine.playerpawn",
+            key: "bNoMouseSmoothing",
+        };
+        let asked = before.basis.unwrap();
+        let after = use_pg_held(&state_file, &asked, &pick, session(&index), |_| false).unwrap();
+        assert_eq!(after.flags.len(), 1);
+        assert_eq!(after.note, None);
+        assert_eq!(
+            user_ini(&root),
+            USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True")
+        );
+    }
+
+    /// A game the launcher did not build gets neither the required settings
+    /// nor PG's values, and is not checked.
+    #[test]
+    fn a_game_the_launcher_did_not_build_gets_no_write() {
+        let game_ini = GAME.replace("LODBias=0.000000", "LODBias=2.000000");
+        let (_dir, state_file, root) = installed_game(&game_ini, USER, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        fs::remove_file(game_dir(&root).join(RECORD_FILE)).unwrap();
+        let ini =
+            |name: &str| fs::read_to_string(game_dir(&root).join("System").join(name)).unwrap();
+
+        enforce_held(&state_file, |_| false);
+        assert_eq!(ini("UnrealTournament.ini"), game_ini);
+        let err =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap_err();
+        assert!(err.contains("wasn't made by this launcher"), "{err}");
+        assert_eq!(ini("User.ini"), USER);
+        assert_eq!(installed(&state_file).unwrap(), None);
+    }
+
+    /// A switch (or Reinstall, or going back) that finished between the
+    /// flags and the click: the new tree gets no write, the tab a fresh
+    /// check and a note.
+    #[test]
+    fn a_tree_changed_since_the_flags_gets_no_write() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        // The switch: the game folder now holds another tree, with its own
+        // build record and its own files.
+        let record = BuildRecord::load(&game_dir(&root)).unwrap();
+        BuildRecord {
+            files: [
+                "System/UnrealTournament.exe".to_string(),
+                "System/Core.dll".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+            ..record
+        }
+        .save(&game_dir(&root))
+        .unwrap();
+        let theirs = USER.replace("Bob=0", "Bob=1");
+        fs::write(game_dir(&root).join("System/User.ini"), &theirs).unwrap();
+        for pick in [
+            Pick::All,
+            Pick::One {
+                file: "User.ini",
+                section: "Engine.PlayerPawn",
+                key: "bNoMouseSmoothing",
+            },
+        ] {
+            let answer =
+                use_pg_held(&state_file, &asked, &pick, session(&index), |_| false).unwrap();
+            assert_eq!(answer.note.as_deref(), Some(INSTALL_CHANGED));
+            assert_eq!(answer.flags.len(), 2);
+            assert_ne!(answer.basis.as_deref(), Some(asked.as_str()));
+            assert_eq!(user_ini(&root), theirs);
+        }
+        // Another build installed: this session has no index for it.
+        let record = BuildRecord::load(&game_dir(&root)).unwrap();
+        BuildRecord {
+            tag: "v469f-rc8".into(),
+            ..record
+        }
+        .save(&game_dir(&root))
+        .unwrap();
+        let err =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap_err();
+        assert_eq!(err, "Check your settings again first.");
+        assert_eq!(user_ini(&root), theirs);
+    }
+
+    #[test]
+    fn use_pg_for_all_fixes_every_listed_setting_and_adds_a_missing_one() {
+        let (_dir, state_file, root) = installed_game(
+            GAME,
+            "[Engine.PlayerPawn]\r\nbMaxMouseSmoothing=True\r\n",
+            None,
+        );
+        let mut index = two_flags();
+        index.checked[0].game_default = Some("False".into());
+        // And a setting in a section the file lacks.
+        index.checked.push(Checked {
+            file: SettingsFile::UnrealTournament,
+            section: "Engine.Player".into(),
+            key: "ConfiguredInternetSpeed".into(),
+            value: "100000".into(),
+            comment: vec![],
+            game_default: Some("10000".into()),
+        });
+        let asked = shown(&root, &index).basis.unwrap();
+        let after =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap();
+        assert_eq!(after.flags, []);
+        assert_eq!(
+            user_ini(&root),
+            "[Engine.PlayerPawn]\r\nbMaxMouseSmoothing=False\r\nbNoMouseSmoothing=True\r\n"
+        );
+        assert!(
+            fs::read_to_string(game_dir(&root).join("System/UnrealTournament.ini"))
+                .unwrap()
+                .ends_with("[Engine.Player]\r\nConfiguredInternetSpeed=100000\r\n")
+        );
+    }
+
+    /// The list changed between the check and the click (the game saved its
+    /// settings, say): neither "all" nor one setting writes anything, and
+    /// the answer is the new list to confirm.
+    #[test]
+    fn a_list_that_changed_since_the_check_gets_no_write() {
+        let one_flag = USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True");
+        let (_dir, state_file, root) = installed_game(GAME, &one_flag, None);
+        let index = two_flags();
+        let seen = shown(&root, &index);
+        assert_eq!(seen.flags.len(), 1);
+        let asked = seen.basis.unwrap();
+        fs::write(game_dir(&root).join("System/User.ini"), USER).unwrap();
+        let still_listed = Pick::One {
+            file: "User.ini",
+            section: "Engine.PlayerPawn",
+            key: "bMaxMouseSmoothing",
+        };
+        for pick in [Pick::All, still_listed] {
+            let answer =
+                use_pg_held(&state_file, &asked, &pick, session(&index), |_| false).unwrap();
+            assert_eq!(answer.note.as_deref(), Some(SETTINGS_CHANGED));
+            assert_eq!(answer.flags.len(), 2);
+            assert_eq!(user_ini(&root), USER);
+        }
+        // A value that changed, with the same settings listed, is refused too.
+        let asked = shown(&root, &index).basis.unwrap();
+        fs::write(
+            game_dir(&root).join("System/User.ini"),
+            USER.replace("bMaxMouseSmoothing=True", "bMaxMouseSmoothing=2"),
+        )
+        .unwrap();
+        let answer =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap();
+        assert_eq!(answer.note.as_deref(), Some(SETTINGS_CHANGED));
+        // The list as shown now is written whole.
+        let asked = answer.basis.unwrap();
+        let after =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap();
+        assert_eq!((after.flags.len(), after.note), (0, None));
+    }
+
+    /// One setting is written only while the list the tab showed has it.
+    #[test]
+    fn a_setting_that_is_not_listed_gets_no_write() {
+        let one_flag = USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True");
+        let (_dir, state_file, root) = installed_game(GAME, &one_flag, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        let not_listed = Pick::One {
+            file: "User.ini",
+            section: "Engine.PlayerPawn",
+            key: "bNoMouseSmoothing",
+        };
+        let err =
+            use_pg_held(&state_file, &asked, &not_listed, session(&index), |_| false).unwrap_err();
+        assert_eq!(err, "That setting isn't on the list. Check again.");
+        assert_eq!(user_ini(&root), one_flag);
+    }
+
+    #[test]
+    fn use_pg_writes_nothing_while_the_game_runs() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        let err =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| true).unwrap_err();
+        assert_eq!(err, super::super::install::GAME_RUNNING_CHANGE);
+        assert_eq!(user_ini(&root), USER);
+    }
+
+    #[test]
+    fn the_renderer_lines_are_not_fixed_here() {
+        let flags = [Flag::Renderer {
+            game: None,
+            windowed: None,
+            render: None,
+        }];
+        assert!(fixable(&flags).is_empty());
+    }
+
+    /// Play with no network and no index: the required settings are kept
+    /// from the built-in rules, and shown once in the tab.
+    #[test]
+    fn required_settings_are_kept_offline_and_shown_once() {
+        let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
+        let game = GAME.replace("LODBias=0.000000", "LODBias=2.0")
+            + "\r\n[VulkanDrv.VulkanRenderDevice]\r\nLODBias=1\r\n";
+        let (_dir, _state_file, root) = installed_game(
+            &game,
+            USER,
+            Some("[ClientSettings]\r\nbUseOldMouseInput=True\r\n"),
+        );
+        let here = game_dir(&root);
+        take_notice(None);
+        // With the game running: nothing.
+        enforce_installed(&here, "test", || true).unwrap();
+        let system = here.join("System");
+        assert_eq!(
+            fs::read_to_string(system.join("UnrealTournament.ini")).unwrap(),
+            game
+        );
+        enforce_installed(&here, "test", || false).unwrap();
+        let ut = fs::read_to_string(system.join("UnrealTournament.ini")).unwrap();
+        assert_eq!(ut.matches("LODBias=0.000000").count(), 2);
+        assert_eq!(
+            fs::read_to_string(system.join("InstaGibPlus.ini")).unwrap(),
+            "[ClientSettings]\r\nbUseOldMouseInput=False\r\n"
+        );
+        let shown = with_notice(Some(&here), Ok(shown(&root, &index("bNoMouseSmoothing"))))
+            .unwrap()
+            .enforced
+            .unwrap();
+        assert_eq!(shown.count, 3);
+        assert_eq!(shown.reasons.len(), 2);
+        assert_eq!(take_notice(Some(&here)), None);
+    }
+
+    /// What was set in one tree is never shown for the tree that replaced
+    /// it (a Reinstall, an update, going back).
+    #[test]
+    fn a_notice_about_a_replaced_tree_is_dropped() {
+        let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
+        let game = GAME.replace("LODBias=0.000000", "LODBias=2.0");
+        let (_dir, _state_file, root) = installed_game(&game, USER, None);
+        let here = game_dir(&root);
+        take_notice(None);
+        enforce_installed(&here, "test", || false).unwrap();
+        assert!(NOTICE.lock().unwrap().is_some());
+        // Another tree switched in: its own build record (another size, so
+        // it differs on every file system).
+        let record = BuildRecord::load(&here).unwrap();
+        fs::remove_file(here.join(RECORD_FILE)).unwrap();
+        BuildRecord {
+            tag: "v469g-rc10".into(),
+            ..record
+        }
+        .save(&here)
+        .unwrap();
+        assert_eq!(take_notice(Some(&here)), None);
+        // Nothing about it is kept for later either.
+        assert_eq!(NOTICE.lock().unwrap().clone(), None);
+        // No install at all: nothing shown.
+        fs::write(here.join("System/UnrealTournament.ini"), &game).unwrap();
+        enforce_installed(&here, "test", || false).unwrap();
+        assert_eq!(take_notice(None), None);
+    }
+
+    /// Serialises the tests that use the notice.
+    static NOTICES: Mutex<()> = Mutex::new(());
+
+    /// A settings file whose text does not decode: a UTF-16 BOM with an
+    /// unpaired surrogate after it.
+    const DAMAGED: &[u8] = b"\xFF\xFE[\x00A\x00]\x00\r\x00\n\x00X\x00=\x00\x00\xD8\r\x00\n\x00";
+
+    /// A damaged file the required settings cover is never "nothing to
+    /// change": Play stops with a message naming the file and its Restore
+    /// button, and the file keeps its bytes.
+    #[test]
+    fn a_damaged_file_stops_play_and_keeps_its_bytes() {
+        for name in ["InstaGibPlus.ini", "UnrealTournament.ini"] {
+            let (_dir, _state_file, root) = installed_game(GAME, USER, None);
+            let path = game_dir(&root).join("System").join(name);
+            fs::write(&path, DAMAGED).unwrap();
+            let err = enforce_installed(&game_dir(&root), "test", || false).unwrap_err();
+            assert!(err.contains(name), "{err}");
+            assert!(err.contains("Restore PG settings"), "{err}");
+            assert!(err.contains("won't start"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), DAMAGED);
+        }
+    }
+
+    /// A damaged file is never reported as matching, and "Use PG's value"
+    /// writes nothing into it.
+    #[test]
+    fn a_damaged_file_is_never_reported_as_matching() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let path = game_dir(&root).join("System/User.ini");
+        fs::write(&path, DAMAGED).unwrap();
+        let index = two_flags();
+        let check = shown(&root, &index);
+        assert!(check.flags.is_empty() && check.basis.is_none());
+        let why = check.unavailable.unwrap();
+        assert!(
+            why.contains("User.ini") && why.contains("weren't checked"),
+            "{why}"
+        );
+        assert!(why.contains("Restore PG settings"), "{why}");
+
+        let asked = basis(&root, TAG, &Sha256Digest::from_bytes(DIGEST));
+        let one = Pick::One {
+            file: "User.ini",
+            section: "Engine.PlayerPawn",
+            key: "bNoMouseSmoothing",
+        };
+        for pick in [Pick::All, one] {
+            let answer =
+                use_pg_held(&state_file, &asked, &pick, session(&index), |_| false).unwrap();
+            assert!(answer.unavailable.is_some());
+        }
+        assert_eq!(fs::read(&path).unwrap(), DAMAGED);
+    }
+
+    /// A value in quotes with blanks after it is read as the game reads it
+    /// (blanks off, then the quotes): the required settings keep
+    /// `LODBias="-1"`, the check does not flag `UseVSync="True"`, "Use PG's
+    /// value" for all has nothing to set, and no byte of the file changes.
+    #[test]
+    fn a_quoted_value_with_blanks_after_it_is_neither_flagged_nor_rewritten() {
+        let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
+        let game = GAME
+            .replace("UseVSync=True", "UseVSync=\"True\"  ")
+            .replace("LODBias=0.000000", "LODBias=\"-1\"  ");
+        let (_dir, state_file, root) = installed_game(&game, USER, None);
+        let path = game_dir(&root).join("System/UnrealTournament.ini");
+        take_notice(None);
+
+        enforce_held(&state_file, |_| false);
+        assert_eq!(take_notice(Some(&game_dir(&root))), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), game);
+
+        let index = Index {
+            checked: vec![Checked {
+                file: SettingsFile::UnrealTournament,
+                section: "D3D11Drv.D3D11RenderDevice".into(),
+                key: "UseVSync".into(),
+                value: "True".into(),
+                comment: vec![],
+                game_default: None,
+            }],
+            forced: vec![],
+            known: vec![],
+        };
+        let check = shown(&root, &index);
+        assert_eq!(check.flags, []);
+        let asked = check.basis.unwrap();
+        let answer =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap();
+        assert_eq!((answer.flags, answer.note), (vec![], None));
+        assert_eq!(fs::read_to_string(&path).unwrap(), game);
+    }
+
+    #[test]
+    fn the_practice_session_is_put_back_only_with_the_game_closed() {
+        let game = format!("{GAME}\r\n[UTMenu.UTMenuBotmatchCW]\r\nGameType=AimTrainer.ATGame\r\nMap=DM-Agony.unr\r\n");
+        let (_dir, _state_file, root) = installed_game(&game, USER, None);
+        let path = game_dir(&root).join("System/UnrealTournament.ini");
+        reset_practice_session(&game_dir(&root), || true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), game);
+        reset_practice_session(&game_dir(&root), || false);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            game.replace("AimTrainer.ATGame", "Botpack.DeathMatchPlus")
+                .replace("DM-Agony.unr", "DM-Deck16][.unr")
+        );
+    }
+
+    #[test]
+    fn only_an_installed_build_in_a_game_the_launcher_built_is_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        let write = |path: Option<PathBuf>, tag: Option<&str>| {
+            let state = ncp_host::Ut99State {
+                install_path: path,
+                installed_build: tag.map(|tag| ncp_host::InstalledBuild {
+                    tag: tag.to_string(),
+                    arch: Arch::WindowsAmd64,
+                    sha256: Sha256Digest::from_bytes([3; 32]),
+                }),
+                ..ncp_host::Ut99State::default()
+            };
+            ncp_host::ut99::state::write(&state_file, &state).unwrap();
+        };
+        let root = dir.path().join("root");
+        write(Some(root.clone()), Some("v469f-rc7"));
+        assert_eq!(installed(&state_file).unwrap(), None, "no folder");
+        fs::create_dir_all(game_dir(&root)).unwrap();
+        assert_eq!(installed(&state_file).unwrap(), None, "no record");
+        BuildRecord {
+            tag: "v469f-rc7".to_string(),
+            arch: Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([3; 32]),
+            files: Default::default(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: false,
+            settings_from: None,
+        }
+        .save(&game_dir(&root))
+        .unwrap();
+        write(Some(root.clone()), None);
+        assert_eq!(installed(&state_file).unwrap(), None, "no build");
+        write(Some(root.clone()), Some("v469f-rc7"));
+        assert_eq!(
+            installed(&state_file).unwrap(),
+            Some((root, "v469f-rc7".to_string()))
+        );
+    }
+}

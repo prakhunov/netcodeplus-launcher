@@ -1,0 +1,2188 @@
+//! UT99 tab: PG's maps and server packages in the game's normal folders.
+//!
+//! The signed manifest names a content index ([`ncp_host::ut99::content`]).
+//! Nothing here runs on its own: no timer, no round when the launcher starts
+//! and no download the player did not ask for. Two things use it:
+//!
+//! - The tab's check ([`check_files`]), when the tab is opened and when the
+//!   player clicks Check for updates: the index, verified against the signed
+//!   manifest and kept for the tree it was checked against, and a survey of
+//!   the installed tree. It only reads.
+//! - Update and Install ([`update_files`]), which hold the install slot for
+//!   the whole step: the files the game lacks are downloaded into
+//!   `<root>/downloads/content/` and placed while the game is closed; the
+//!   game is looked for again right before each file or mod set goes in.
+//!
+//! Play places what an earlier Update downloaded but could not place (the
+//! game was started meanwhile) with the index already verified, without the
+//! network ([`place_before_play`]). Closing the launcher, a cancel, or a
+//! change of the installed tree stops a running step at once; partial
+//! downloads are kept and the next Update resumes them.
+//!
+//! Placing is skipped while the game runs from our install root
+//! ([`game_running_in`]), as the settings changes are.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::task::{Poll, Waker};
+use std::time::{Duration, SystemTime};
+
+use chrono::{DateTime, Utc};
+use ncp_host::ut99::content::{
+    self, ContentError, ContentIndex, FetchError, Layout, Progress, Totals,
+};
+use ncp_host::ut99::owner;
+use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
+use ncp_host::ut99::switch::{game_dir, journal_path, keep_aside, old_dir};
+use ncp_manifest::ut99::Artifact;
+use ncp_manifest::Sha256Digest;
+use serde::Serialize;
+
+use super::install::InstallSlot;
+use super::process::game_running_in;
+use super::{metadata_client, metadata_error, state, METADATA_TIMEOUT};
+
+/// Set when the launcher closes; stops a running step.
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// The last verified index with its digest, so Play can place without the
+/// network.
+///
+/// Kept with the tree it was checked against (its stock names are that
+/// build's) and its digest; used only while that tree is installed and the
+/// newest verified manifest, unexpired, still names that digest
+/// ([`authorized`]).
+static INDEX: Mutex<Option<(TreeKey, Sha256Digest, ContentIndex)>> = Mutex::new(None);
+
+/// The content entry of the newest verified manifest.
+static MANIFEST: Mutex<Option<Authority>> = Mutex::new(None);
+
+/// The content entry of a verified manifest, with what bounds its use.
+#[derive(Debug, Clone)]
+struct Authority {
+    /// The manifest's sequence: an older manifest never replaces a newer.
+    sequence: u64,
+    /// When the manifest expires; past it nothing is placed on its word.
+    expires_at: DateTime<Utc>,
+    /// The entry; `None` when the manifest names no index.
+    entry: Option<Artifact>,
+}
+
+/// The download bytes of a fresh install's content ([`fresh_install_bytes`])
+/// for the index with this digest. Not tied to a tree: the sizes are the
+/// index's own.
+static FRESH: Mutex<Option<(Sha256Digest, u64)>> = Mutex::new(None);
+
+/// How long the tab's manifest check waits for the index when it sizes a
+/// fresh install; past it the size is unknown, never an error.
+const FRESH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bumped whenever the installed tree changed (install, update or switch,
+/// Reinstall, going back, a recovered switch): nothing worked out before
+/// counts for the tree after.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+// ---- which tree ----------------------------------------------------------------
+
+/// The tree a cached answer belongs to: the install root, the build record
+/// of its game folder as it is on disk (every tree the launcher builds or
+/// switches in has its own), and the generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TreeKey {
+    root: PathBuf,
+    record: Option<RecordStamp>,
+    generation: u64,
+}
+
+/// The build record file of a game folder: size, time of change and, where
+/// the system has one, file number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    id: u64,
+}
+
+/// `None` while there is no install.
+type Tree = Option<TreeKey>;
+
+#[cfg(unix)]
+fn file_id(meta: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.ino()
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &std::fs::Metadata) -> u64 {
+    0
+}
+
+/// The key of the tree at `root` now.
+fn tree_key(root: &Path, generation: u64) -> TreeKey {
+    let record = std::fs::metadata(game_dir(root).join(RECORD_FILE))
+        .ok()
+        .map(|m| RecordStamp {
+            len: m.len(),
+            modified: m.modified().ok(),
+            id: file_id(&m),
+        });
+    TreeKey {
+        root: root.to_path_buf(),
+        record,
+        generation,
+    }
+}
+
+/// The key of the tree whose game folder is `game`, now.
+pub(super) fn tree_of_game(game: &Path) -> TreeKey {
+    tree_key(
+        game.parent().unwrap_or(game),
+        GENERATION.load(Ordering::Acquire),
+    )
+}
+
+/// The installed tree now, as the tab's state file at `state_file` names it
+/// (reads the state file and one file's metadata).
+fn current_tree(state_file: &Path) -> Tree {
+    let root = state::read(state_file).ok()?.install_path?;
+    Some(tree_key(&root, GENERATION.load(Ordering::Acquire)))
+}
+
+/// The installed tree changed (an install, update or switch, a Reinstall,
+/// going back, a recovered switch): forget the index checked against the
+/// one before and stop a step still running for it. Returns the new
+/// generation.
+pub(super) fn tree_changed() -> u64 {
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    STEP_STOP.store(true, Ordering::SeqCst);
+    *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    wake_waits();
+    generation
+}
+
+/// Set when the installed tree changes ([`tree_changed`]), the launcher
+/// closes ([`cancel`]) or the player cancels an Update ([`stop_step`]): the
+/// running step stops at once, in the middle of a download too (the partial
+/// download is kept). Cleared when a step begins ([`begin_step`]).
+static STEP_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Begin a step on a tree of `generation`: `false` (and the step stops)
+/// when the tree changed since or the launcher closes.
+fn begin_step(generation: u64) -> bool {
+    STEP_STOP.store(false, Ordering::SeqCst);
+    if CANCEL.load(Ordering::SeqCst) || GENERATION.load(Ordering::SeqCst) != generation {
+        STEP_STOP.store(true, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// Why a step stopped on [`STEP_STOP`]: the launcher closes or the player
+/// cancelled, or its tree is no longer the installed one.
+fn step_stopped(cancelled: bool) -> ContentError {
+    if cancelled || CANCEL.load(Ordering::SeqCst) {
+        ContentError::Cancelled
+    } else {
+        ContentError::TreeChanged
+    }
+}
+
+/// The player cancelled the Update or Install this step belongs to: the
+/// running step stops at once, a download in progress included.
+pub(super) fn stop_step() {
+    STEP_STOP.store(true, Ordering::SeqCst);
+    wake_waits();
+}
+
+// ---- waits that end on a stop -------------------------------------------------
+
+/// The wakers of the waits in progress ([`until_stopped`]), each under the id
+/// of its wait. [`tree_changed`], [`stop_step`] and [`cancel`] wake them all.
+static WAITS: Mutex<Vec<(u64, Waker)>> = Mutex::new(Vec::new());
+
+/// The id of the next wait.
+static WAIT_IDS: AtomicU64 = AtomicU64::new(0);
+
+/// Wake every wait in progress so it looks at its stop again. Called after
+/// the flags it looks at are set.
+fn wake_waits() {
+    let waiting = std::mem::take(&mut *WAITS.lock().unwrap_or_else(PoisonError::into_inner));
+    waiting.into_iter().for_each(|(_, waker)| waker.wake());
+}
+
+/// Takes a wait's waker out of [`WAITS`] when the wait ends, however it ends.
+struct WaitSlot(u64);
+
+impl Drop for WaitSlot {
+    fn drop(&mut self) {
+        WAITS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// `work`'s output, or `None` as soon as `stopped` holds: looked at before
+/// `work` is polled and again whenever a stop wakes the wait, so a request
+/// that receives nothing more still ends at once. `work` is dropped then,
+/// which ends its request.
+async fn until_stopped<T>(work: impl Future<Output = T>, stopped: impl Fn() -> bool) -> Option<T> {
+    let slot = WaitSlot(WAIT_IDS.fetch_add(1, Ordering::Relaxed));
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if stopped() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(done) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(done));
+        }
+        {
+            let mut waits = WAITS.lock().unwrap_or_else(PoisonError::into_inner);
+            match waits.iter_mut().find(|(id, _)| *id == slot.0) {
+                Some((_, waker)) => waker.clone_from(cx.waker()),
+                None => waits.push((slot.0, cx.waker().clone())),
+            }
+        }
+        // Looked at again once the waker is in place: a stop set before it
+        // was would find nothing to wake.
+        if stopped() {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// `work` on a tree of `generation`: it ends at once, as the step's stop
+/// ([`step_stopped`]), when the launcher closes, the installed tree changes
+/// or `cancelled` says so (woken by [`stop_step`]), even while a request
+/// receives nothing.
+async fn in_step<T>(
+    work: impl Future<Output = Result<T, String>>,
+    generation: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<T, String> {
+    let stopped = || {
+        cancelled()
+            || CANCEL.load(Ordering::SeqCst)
+            || GENERATION.load(Ordering::SeqCst) != generation
+    };
+    until_stopped(work, stopped)
+        .await
+        .unwrap_or_else(|| Err(error_text(&step_stopped(cancelled()))))
+}
+
+/// Folder of the download cache, under the install root's `downloads`.
+const CACHE: &str = "downloads/content";
+
+/// Remember the content entry of a manifest just verified (`sequence`,
+/// `expires_at`). Called by [`super::fetch_verify`]. An older manifest than
+/// the one kept changes nothing. An index the manifest no longer names is
+/// dropped: nothing is placed from it again, before Play included.
+pub(super) fn note_manifest(content: Option<&Artifact>, sequence: u64, expires_at: DateTime<Utc>) {
+    {
+        let mut kept = MANIFEST.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.as_ref().is_some_and(|k| k.sequence > sequence) {
+            return;
+        }
+        *kept = Some(Authority {
+            sequence,
+            expires_at,
+            entry: content.cloned(),
+        });
+    }
+    let mut index = INDEX.lock().unwrap_or_else(PoisonError::into_inner);
+    if index
+        .as_ref()
+        .is_some_and(|(_, digest, _)| content.map(|c| c.sha256) != Some(*digest))
+    {
+        *index = None;
+    }
+}
+
+/// Whether the newest verified manifest, not expired, names the index with
+/// `digest`.
+fn authorized(digest: &Sha256Digest) -> bool {
+    MANIFEST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|a| {
+            a.expires_at > Utc::now() && a.entry.as_ref().is_some_and(|e| e.sha256 == *digest)
+        })
+}
+
+/// Stop a running step: called when the launcher closes.
+pub fn cancel() {
+    CANCEL.store(true, Ordering::SeqCst);
+    STEP_STOP.store(true, Ordering::SeqCst);
+    wake_waits();
+}
+
+// ---- texts ---------------------------------------------------------------------
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// What the tab says to do after a step that did not get everything.
+const TRY_AGAIN: &str = "Click Check for updates to try again.";
+
+/// What an Update or Install says when PG's files are not all in the game
+/// after it, or `None` when they are.
+pub(super) fn after_update(t: &Totals) -> Option<String> {
+    if t.files_missing > 0 {
+        let what = if t.maps_missing == t.files_missing {
+            plural(t.files_missing, "PG map", "PG maps")
+        } else {
+            plural(t.files_missing, "PG file", "PG files")
+        };
+        return Some(format!("{what} couldn't be downloaded. {TRY_AGAIN}"));
+    }
+    if t.files_ready > 0 {
+        return Some(format!(
+            "{} downloaded. {} the next time you click Play.",
+            plural(t.files_ready, "PG file is", "PG files are"),
+            if t.files_ready == 1 {
+                "It goes into the game"
+            } else {
+                "They go into the game"
+            }
+        ));
+    }
+    None
+}
+
+/// What the tab says when a step stopped on `e`.
+fn error_text(e: &ContentError) -> String {
+    match e {
+        ContentError::Cancelled => "cancelled".into(),
+        ContentError::NoSpace { .. } => format!("{e} Free some space, then click Update."),
+        ContentError::SwitchPending => format!("{e} {TRY_AGAIN}"),
+        other => format!("Couldn't get PG's files: {other}. {TRY_AGAIN}"),
+    }
+}
+
+/// What the tab says when the index could not be fetched (offline, host
+/// down, no answer in time).
+fn offline_text(e: ncp_net::NetError) -> String {
+    let why = metadata_error(e);
+    if why.ends_with(TRY_AGAIN) {
+        why
+    } else {
+        format!("Couldn't get PG's files: {why}. {TRY_AGAIN}")
+    }
+}
+
+// ---- disk ----------------------------------------------------------------------
+
+/// The download cache folder of `root`.
+fn cache_dir(root: &Path) -> PathBuf {
+    CACHE.split('/').fold(root.to_path_buf(), |p, c| p.join(c))
+}
+
+fn free_space(dir: &Path) -> Option<u64> {
+    ncp_host::disk::available_space(dir)
+}
+
+/// Whether a switch or going back at `root` was interrupted and is not
+/// finished yet: its journal is there, or can't be looked at. Until recovery
+/// finishes it, no content goes into `game` and none is taken from
+/// `game.old`: recovery expects every file it carries in exactly one of the
+/// two trees, and gives up when it finds one in both.
+fn switch_pending(root: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(journal_path(root)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// The previous build files may be taken from: `game.old` when it is there
+/// and no switch is pending ([`switch_pending`]).
+fn previous_tree(root: &Path) -> Option<PathBuf> {
+    let old = old_dir(root);
+    (old.is_dir() && !switch_pending(root)).then_some(old)
+}
+
+/// Run `work` with the layout of `root` for the index with `digest`. Every
+/// commit asks whether the newest verified manifest, unexpired, still names
+/// that digest ([`authorized`]): a caller's own copy of the index, Play's
+/// included, places nothing more once it is withdrawn or expired.
+fn with_layout<T>(root: &Path, digest: Sha256Digest, work: impl FnOnce(Layout<'_>) -> T) -> T {
+    let game = game_dir(root);
+    let old = previous_tree(root);
+    let cache = cache_dir(root);
+    let list_current = move || authorized(&digest);
+    let game_running = || game_running_in(root);
+    work(Layout {
+        game: &game,
+        previous: old.as_deref(),
+        cache: &cache,
+        free_space: &free_space,
+        shared_drive: content::same_volume(&game, &cache),
+        game_running: &game_running,
+        list_current: &list_current,
+    })
+}
+
+/// Downloads through the app's resumable downloader, from a blocking thread.
+/// Stops on [`STEP_STOP`].
+struct NetFetch {
+    client: ncp_net::Client,
+}
+
+impl content::Fetch for NetFetch {
+    fn fetch(
+        &mut self,
+        url: &str,
+        size: u64,
+        part: &Path,
+        on_bytes: &mut dyn FnMut(u64),
+    ) -> Result<(), FetchError> {
+        let on_bytes = RefCell::new(on_bytes);
+        let run = super::log::scope(ncp_net::download_resumable(
+            &self.client,
+            url,
+            size,
+            part,
+            &STEP_STOP,
+            |d, _| (on_bytes.borrow_mut())(d),
+        ));
+        match tauri::async_runtime::block_on(run) {
+            Ok(()) => Ok(()),
+            Err(ncp_net::NetError::Cancelled) => Err(FetchError::Cancelled),
+            Err(e) => Err(FetchError::Failed(e.to_string())),
+        }
+    }
+}
+
+/// A fetch that starts only while the step's tree is still the installed
+/// one (`current`); otherwise it stops the step ([`STEP_STOP`]).
+struct WhileCurrent<F, C> {
+    inner: F,
+    current: C,
+}
+
+impl<F: content::Fetch, C: FnMut() -> bool> content::Fetch for WhileCurrent<F, C> {
+    fn fetch(
+        &mut self,
+        url: &str,
+        size: u64,
+        part: &Path,
+        on_bytes: &mut dyn FnMut(u64),
+    ) -> Result<(), FetchError> {
+        if STEP_STOP.load(Ordering::SeqCst) || !(self.current)() {
+            STEP_STOP.store(true, Ordering::SeqCst);
+            return Err(FetchError::Cancelled);
+        }
+        self.inner.fetch(url, size, part, on_bytes)
+    }
+}
+
+/// Whether a step started on `started` may place now, with `current`
+/// installed: refused for good when the tree is another one or not one the
+/// launcher built ([`owner::installed`]), refused while an interrupted
+/// switch of its root is not finished ([`switch_pending`]), not now while the
+/// game runs.
+fn may_place(started: &Tree, current: &Tree, running: bool) -> Result<bool, ContentError> {
+    if started != current {
+        return Err(ContentError::TreeChanged);
+    }
+    if let Some(tree) = started {
+        if switch_pending(&tree.root) {
+            return Err(ContentError::SwitchPending);
+        }
+        if owner::installed(&tree.root).is_err() {
+            return Err(ContentError::NotOurs);
+        }
+    }
+    Ok(!running)
+}
+
+/// The gate of a step started on `started` for the index with `digest`,
+/// whose caller holds the install slot for the whole step (every switch,
+/// Reinstall, going back and recovery also holds it): open while the game is
+/// closed, the same tree is installed, no switch is pending and the newest
+/// manifest still names the index ([`authorized`]). Asked before each file
+/// or mod set goes in.
+fn place_gate(
+    state_file: PathBuf,
+    started: Tree,
+    digest: Sha256Digest,
+) -> impl FnMut() -> Result<Option<content::PlaceGuard>, ContentError> {
+    move || {
+        if !authorized(&digest) {
+            return Err(ContentError::ListChanged);
+        }
+        let running = started.as_ref().is_some_and(|t| game_running_in(&t.root));
+        if may_place(&started, &current_tree(&state_file), running)? {
+            Ok(Some(Box::new(())))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// The index cached for `tree` with `digest`, if any.
+fn cached_index(tree: &TreeKey, digest: &Sha256Digest) -> Option<ContentIndex> {
+    INDEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(t, d, _)| t == tree && d == digest && authorized(d))
+        .map(|(_, _, i)| i.clone())
+}
+
+/// The verified index of `entry` for `tree`, downloaded (through `fetch`)
+/// only when it is not cached for this tree and digest. It is checked
+/// against `tree`'s build and kept only when `tree` is still the one
+/// installed once it arrived (`current`); a result that comes back after a
+/// switch is dropped. Errors are the tab's text.
+async fn load_index<F, Fut>(
+    tree: &TreeKey,
+    entry: &Artifact,
+    fetch: F,
+    current: impl Fn() -> Tree,
+) -> Result<ContentIndex, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    if let Some(index) = cached_index(tree, &entry.sha256) {
+        return Ok(index);
+    }
+    let (entry, limit) = match content::index_download_limit(Some(entry)) {
+        Ok(Some(found)) => found,
+        Ok(None) => unreachable!("an entry was passed"),
+        Err(e) => return Err(error_text(&e)),
+    };
+    let record =
+        BuildRecord::load(&game_dir(&tree.root)).map_err(|_| error_text(&ContentError::NotOurs))?;
+    let bytes = match fetch(entry.url.clone(), limit).await {
+        Ok(bytes) => bytes,
+        Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
+            return Err(error_text(&ContentError::IndexTooLarge { max: limit }))
+        }
+        Err(e) => return Err(offline_text(e)),
+    };
+    let index = content::verify_index(entry, &bytes, &record.files).map_err(|e| error_text(&e))?;
+    let mut cached = INDEX.lock().unwrap_or_else(PoisonError::into_inner);
+    // Kept only for the tree still installed and while the newest manifest
+    // still names this index: a slow fetch must not bring back one a newer
+    // manifest withdrew.
+    if !authorized(&entry.sha256) {
+        return Err(error_text(&ContentError::ListChanged));
+    }
+    if current().as_ref() != Some(tree) {
+        return Err(error_text(&ContentError::TreeChanged));
+    }
+    *cached = Some((tree.clone(), entry.sha256, index.clone()));
+    Ok(index)
+}
+
+/// Fetch the index over the network, the request ending after
+/// [`METADATA_TIMEOUT`].
+async fn fetch_index(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::NetError> {
+    fetch_index_within(url, limit, METADATA_TIMEOUT).await
+}
+
+/// [`fetch_index`], the request ending after `timeout`.
+async fn fetch_index_within(
+    url: String,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, ncp_net::NetError> {
+    let client = metadata_client(timeout)?;
+    super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await
+}
+
+/// What a fresh install downloads of PG's content: the zip of every file the
+/// index names (each [`content::ContentFile::download`]), all of which a new
+/// tree lacks. Neither the plain file sizes nor the index itself.
+fn zip_bytes(index: &ContentIndex) -> u64 {
+    index.files.iter().fold(0, |total: u64, file| {
+        total.saturating_add(file.download.size_bytes)
+    })
+}
+
+/// The bytes of [`zip_bytes`] already known for the index with `digest`,
+/// from an earlier sizing or an index a check or Update verified (for any
+/// tree).
+fn known_fresh_bytes(digest: &Sha256Digest) -> Option<u64> {
+    let sized = *FRESH.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, bytes)) = sized.filter(|(d, _)| d == digest) {
+        return Some(bytes);
+    }
+    let bytes = INDEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .filter(|(_, d, _)| d == digest)
+        .map(|(_, _, index)| zip_bytes(index))?;
+    *FRESH.lock().unwrap_or_else(PoisonError::into_inner) = Some((*digest, bytes));
+    Some(bytes)
+}
+
+/// Download bytes of PG's content for a fresh install from the manifest's
+/// content `entry`: `Some(0)` when the manifest names no index, `None` when
+/// the size is not known. Answered from what is cached for the index's
+/// digest; otherwise, only when `may_fetch`, the index is downloaded
+/// (bounded by [`FRESH_TIMEOUT`]) and checked against the signed digest.
+/// Every failure is `None`; nothing is retried here, the next check tries
+/// again.
+///
+/// No installed tree is needed, so the index is checked without the stock
+/// names of a build (see [`content::verify_index`]): the check of an
+/// installed game checks those.
+pub(super) async fn fresh_install_bytes(entry: Option<&Artifact>, may_fetch: bool) -> Option<u64> {
+    fresh_install_bytes_with(entry, may_fetch, fetch_index_quick).await
+}
+
+/// [`fresh_install_bytes`] with the index downloaded through `fetch`.
+async fn fresh_install_bytes_with<F, Fut>(
+    entry: Option<&Artifact>,
+    may_fetch: bool,
+    fetch: F,
+) -> Option<u64>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    let Some(entry) = entry else {
+        return Some(0);
+    };
+    if let Some(bytes) = known_fresh_bytes(&entry.sha256) {
+        return Some(bytes);
+    }
+    if !may_fetch {
+        return None;
+    }
+    let (entry, limit) = match content::index_download_limit(Some(entry)) {
+        Ok(found) => found?,
+        Err(e) => {
+            tracing::warn!(error = %e, "PG content index not sized");
+            return None;
+        }
+    };
+    let index = match fetch(entry.url.clone(), limit).await {
+        Ok(bytes) => content::verify_index(entry, &bytes, &BTreeSet::new()),
+        Err(e) => {
+            tracing::warn!(error = %e, "PG content index not sized");
+            return None;
+        }
+    };
+    let index = index
+        .inspect_err(|e| tracing::warn!(error = %e, "PG content index not sized"))
+        .ok()?;
+    let bytes = zip_bytes(&index);
+    *FRESH.lock().unwrap_or_else(PoisonError::into_inner) = Some((entry.sha256, bytes));
+    Some(bytes)
+}
+
+/// Fetch the index over the network with [`FRESH_TIMEOUT`] for the whole
+/// request, so a slow host cannot hold the tab's manifest check.
+async fn fetch_index_quick(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::NetError> {
+    let client = super::net_client(ncp_net::ClientConfig {
+        request_timeout: FRESH_TIMEOUT,
+        connect_timeout: FRESH_TIMEOUT,
+        ..ncp_net::ClientConfig::default()
+    })?;
+    super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await
+}
+
+// ---- the check -----------------------------------------------------------------
+
+/// The most paths of differing files the check lists; past it, a count.
+const DIFFER_LISTED: usize = 20;
+
+/// What the check found about PG's files in the installed game.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Ut99Files {
+    /// Files Update brings: the ones the game lacks, downloaded or not.
+    pub files: usize,
+    /// Bytes Update still downloads for them.
+    pub bytes: u64,
+    /// Files the game holds under a PG name with other bytes (changed by
+    /// the player, or damaged), which placing leaves as they are; a mod
+    /// whose file is one of them is held back whole. Their paths in the
+    /// game folder as Windows spells them (`Maps\CTF-Foo.unr`), at most
+    /// [`DIFFER_LISTED`].
+    pub differ: Vec<String>,
+    /// How many more differ than [`Self::differ`] lists.
+    pub differ_more: usize,
+}
+
+/// [`Ut99Files`] from where the content stands.
+fn files_of(t: &Totals) -> Ut99Files {
+    Ut99Files {
+        files: t.files_missing.saturating_add(t.files_ready),
+        bytes: t.bytes_total.saturating_sub(t.bytes_done),
+        differ: t
+            .other
+            .iter()
+            .take(DIFFER_LISTED)
+            .map(|path| path.replace('/', "\\"))
+            .collect(),
+        differ_more: t.other.len().saturating_sub(DIFFER_LISTED),
+    }
+}
+
+/// Where PG's files stand in the installed tree, for the tab's check: the
+/// index the verified manifest names (`entry`; fetched only when it is not
+/// kept for this tree) and a survey of the tree, read only. `Ok(None)` when
+/// no game the launcher built is installed. Errors are the tab's text.
+pub(super) async fn check_files(
+    state_file: &Path,
+    entry: Option<&Artifact>,
+) -> Result<Option<Ut99Files>, String> {
+    check_files_with(state_file, entry, fetch_index).await
+}
+
+/// [`check_files`] with the index downloaded through `fetch`.
+async fn check_files_with<F, Fut>(
+    state_file: &Path,
+    entry: Option<&Artifact>,
+    fetch: F,
+) -> Result<Option<Ut99Files>, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    Ok(survey_with(state_file, entry, fetch)
+        .await?
+        .map(|t| files_of(&t)))
+}
+
+/// Where PG's files stand in the installed tree, every path included, for
+/// Verify: as [`check_files`], read only. `Ok(None)` when no game the
+/// launcher built is installed.
+pub(super) async fn survey_files(
+    state_file: &Path,
+    entry: Option<&Artifact>,
+) -> Result<Option<Totals>, String> {
+    survey_with(state_file, entry, fetch_index).await
+}
+
+/// [`survey_files`] with the index downloaded through `fetch`.
+async fn survey_with<F, Fut>(
+    state_file: &Path,
+    entry: Option<&Artifact>,
+    fetch: F,
+) -> Result<Option<Totals>, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    let Some(tree) = current_tree(state_file).filter(|t| owner::installed(&t.root).is_ok()) else {
+        return Ok(None);
+    };
+    let Some(entry) = entry else {
+        return Ok(Some(Totals::default()));
+    };
+    let index = in_step(
+        load_index(&tree, entry, fetch, || current_tree(state_file)),
+        tree.generation,
+        || false,
+    )
+    .await?;
+    let root = tree.root.clone();
+    let digest = entry.sha256;
+    tauri::async_runtime::spawn_blocking(move || {
+        with_layout(&root, digest, |layout| content::totals(&index, layout))
+    })
+    .await
+    .map_err(|e| format!("the check of PG's files failed to run: {e}"))?
+    .map(Some)
+    .map_err(|e| error_text(&e))
+}
+
+// ---- Repair --------------------------------------------------------------------
+
+/// Put PG's copy in place of each file of `differ` (paths of the index, as
+/// Verify found them under a PG name with other bytes) that still differs,
+/// then bring every file the game lacks, as Update does. This is the one
+/// place a file under a PG name gives way, and it is moved, never deleted.
+///
+/// Per file, PG's copy is downloaded and checked first
+/// ([`content::replace_differing`]); only once it is ready, and right after
+/// the game is looked for, is the player's file moved into the install's
+/// `kept` folder ([`keep_aside`]) and PG's moved to its name. A failure
+/// before that changes nothing in the game folder; one after it puts the
+/// player's file back. The caller holds the install slot for the whole
+/// step. While the game runs nothing more is moved and
+/// [`REPAIR_WHILE_OPEN`] is returned.
+///
+/// Returns where PG's files stand afterwards and one sentence for what
+/// could not be repaired. Errors are the tab's text.
+pub(super) async fn repair_files(
+    state_file: &Path,
+    root: &Path,
+    entry: Option<&Artifact>,
+    differ: &[String],
+    on_progress: impl FnMut(&Progress) + Clone + Send + 'static,
+    cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
+) -> Result<(Totals, Option<String>), String> {
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(offline_text)?;
+    repair_files_with(
+        state_file,
+        root,
+        entry,
+        differ,
+        fetch_index,
+        NetFetch { client },
+        on_progress,
+        cancelled,
+        game_running_in,
+    )
+    .await
+}
+
+/// The index is already kept for the tree when [`repair_files_with`] calls
+/// the Update step: it is never fetched a second time.
+fn kept_index(_url: String, _limit: u64) -> std::future::Ready<Result<Vec<u8>, ncp_net::NetError>> {
+    std::future::ready(Err(ncp_net::NetError::Cancelled))
+}
+
+/// [`repair_files`] with the index downloaded through `fetch_list`, the
+/// files through `fetch_files`, and `game_running` asked whether the game
+/// runs from `root` right before each file of the player's moves.
+#[allow(clippy::too_many_arguments)]
+async fn repair_files_with<F, Fut, R>(
+    state_file: &Path,
+    root: &Path,
+    entry: Option<&Artifact>,
+    differ: &[String],
+    fetch_list: F,
+    fetch_files: R,
+    on_progress: impl FnMut(&Progress) + Clone + Send + 'static,
+    cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
+    game_running: impl Fn(&Path) -> bool + Send + 'static,
+) -> Result<(Totals, Option<String>), String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+    R: content::Fetch + Send + 'static,
+{
+    let Some(tree) = current_tree(state_file).filter(|t| owner::installed(&t.root).is_ok()) else {
+        return Err(error_text(&ContentError::NotOurs));
+    };
+    let Some(entry) = entry else {
+        return Ok((Totals::default(), None));
+    };
+    if !begin_step(tree.generation) || cancelled() {
+        return Err(error_text(&step_stopped(cancelled())));
+    }
+    let index = in_step(
+        load_index(&tree, entry, fetch_list, || current_tree(state_file)),
+        tree.generation,
+        cancelled,
+    )
+    .await?;
+    if switch_pending(root) {
+        return Err(error_text(&ContentError::SwitchPending));
+    }
+    let digest = entry.sha256;
+    let root_p = root.to_path_buf();
+    let state_p = state_file.to_path_buf();
+    let differ = differ.to_vec();
+    let progress = on_progress.clone();
+    let (replaced, fetch_files) = tauri::async_runtime::spawn_blocking(move || {
+        let state_t = state_p.clone();
+        let tree_t = Some(tree.clone());
+        let mut fetch = WhileCurrent {
+            inner: fetch_files,
+            current: move || !cancelled() && current_tree(&state_t) == tree_t,
+        };
+        let mut progress = progress;
+        let out = with_layout(&root_p, digest, |layout| {
+            let running = || game_running(&root_p);
+            let layout = Layout {
+                game_running: &running,
+                ..layout
+            };
+            let mut keep = |relative: &str| -> Result<PathBuf, String> {
+                if current_tree(&state_p).as_ref() != Some(&tree) {
+                    return Err(ContentError::TreeChanged.to_string());
+                }
+                keep_aside(&root_p, &[relative.to_string()])
+                    .map(|kept| kept.into_iter().map(|k| k.kept_at).collect::<Vec<_>>())
+                    .map_err(|e| e.to_string())?
+                    .pop()
+                    .ok_or_else(|| "nothing was moved".to_string())
+            };
+            content::replace_differing(
+                &index,
+                layout,
+                &differ,
+                &mut fetch,
+                &STEP_STOP,
+                &mut progress,
+                &mut keep,
+            )
+        });
+        (out, fetch.inner)
+    })
+    .await
+    .map_err(|e| format!("the repair of PG's files failed to run: {e}"))?;
+    let note = match replaced {
+        Ok(r) => {
+            tracing::info!(
+                replaced = r.replaced.len(),
+                failed = r.failed.len(),
+                stranded = r.stranded.len(),
+                "UT99 repair: PG files under the player's bytes"
+            );
+            repair_note(&r)
+        }
+        Err(ContentError::GameRunning) => {
+            tracing::info!("UT99 repair: the game runs, nothing more was moved");
+            return Err(REPAIR_WHILE_OPEN.into());
+        }
+        Err(ContentError::Cancelled) => return Err(error_text(&step_stopped(cancelled()))),
+        Err(other) => return Err(error_text(&other)),
+    };
+    let totals = update_files_with(
+        state_file,
+        root,
+        Some(entry),
+        kept_index,
+        fetch_files,
+        on_progress,
+        cancelled,
+    )
+    .await?;
+    Ok((totals, note))
+}
+
+/// One sentence for the files a Repair could not give PG's copy, or `None`
+/// when it gave every one: which stayed as they were, and where a file of
+/// the player's is that could not go back to its name.
+fn repair_note(r: &content::Replaced) -> Option<String> {
+    let mut parts = Vec::new();
+    if !r.failed.is_empty() {
+        let paths: Vec<String> = r.failed.iter().map(|(p, _)| p.replace('/', "\\")).collect();
+        parts.push(format!(
+            "PG's copy of {} couldn't be put in, so your {} stayed in the game folder.",
+            paths.join(", "),
+            if paths.len() == 1 { "file" } else { "files" }
+        ));
+    }
+    for (path, at) in &r.stranded {
+        parts.push(format!(
+            "Your copy of {} couldn't go back after PG's copy failed to go in; it is in {}.",
+            path.replace('/', "\\"),
+            at.display()
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("{} {TRY_AGAIN_REPAIR}", parts.join(" ")))
+}
+
+/// What a Repair that could not finish says to do.
+const TRY_AGAIN_REPAIR: &str = "Click Verify to check again.";
+
+/// What Repair says while the game runs.
+pub(super) const REPAIR_WHILE_OPEN: &str =
+    "Close Unreal Tournament first — Repair puts files into the game folder.";
+
+// ---- Update --------------------------------------------------------------------
+
+/// Bring PG's files into the installed game at `root` for the manifest's
+/// content `entry`: the index (kept for the tree, else fetched and verified),
+/// then every file the game lacks, downloaded into the cache and placed
+/// while the game is closed. The caller holds the install slot for the whole
+/// step and reports `on_progress` (download bytes of the whole list) on the
+/// tab's progress bar. `cancelled` is the player's cancel of the Update or
+/// Install, which also calls [`stop_step`].
+///
+/// Returns where the content stands afterwards ([`after_update`] says what
+/// is still missing). Errors are the tab's text; "cancelled" for a cancel.
+pub(super) async fn update_files(
+    state_file: &Path,
+    root: &Path,
+    entry: Option<&Artifact>,
+    on_progress: impl FnMut(&Progress) + Send + 'static,
+    cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
+) -> Result<Totals, String> {
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(offline_text)?;
+    update_files_with(
+        state_file,
+        root,
+        entry,
+        fetch_index,
+        NetFetch { client },
+        on_progress,
+        cancelled,
+    )
+    .await
+}
+
+/// [`update_files`] with the index downloaded through `fetch_list` and the
+/// files through `fetch_files`.
+async fn update_files_with<F, Fut>(
+    state_file: &Path,
+    root: &Path,
+    entry: Option<&Artifact>,
+    fetch_list: F,
+    fetch_files: impl content::Fetch + Send + 'static,
+    on_progress: impl FnMut(&Progress) + Send + 'static,
+    cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
+) -> Result<Totals, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    let key = tree_key(root, GENERATION.load(Ordering::Acquire));
+    let tree = Some(key.clone());
+    if !begin_step(key.generation) || cancelled() {
+        return Err(error_text(&step_stopped(cancelled())));
+    }
+    owner::installed(root).map_err(|_| error_text(&ContentError::NotOurs))?;
+    // Checked again before each file goes in.
+    if switch_pending(root) {
+        return Err(error_text(&ContentError::SwitchPending));
+    }
+    let Some(entry) = entry else {
+        return Ok(Totals::default());
+    };
+    let index = in_step(
+        load_index(&key, entry, fetch_list, || current_tree(state_file)),
+        key.generation,
+        cancelled,
+    )
+    .await?;
+    let digest = entry.sha256;
+    let state_p = state_file.to_path_buf();
+    let root_p = root.to_path_buf();
+    let mut on_progress = on_progress;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state_t = state_p.clone();
+        let tree_t = tree.clone();
+        let mut fetch = WhileCurrent {
+            inner: fetch_files,
+            current: move || !cancelled() && current_tree(&state_t) == tree_t,
+        };
+        let mut gate = place_gate(state_p, tree, digest);
+        with_layout(&root_p, digest, |layout| {
+            content::download(
+                &index,
+                layout,
+                &mut fetch,
+                &STEP_STOP,
+                &mut on_progress,
+                &mut gate,
+            )
+            .inspect(super::log::content_downloaded)
+            .and_then(|_| content::totals(&index, layout))
+        })
+        .map_err(|e| match e {
+            // The step's own stop: a cancel, the launcher closes or the tree
+            // changed.
+            ContentError::Cancelled => error_text(&step_stopped(cancelled())),
+            other => error_text(&other),
+        })
+    })
+    .await
+    .map_err(|e| format!("the PG files step failed to run: {e}"))?
+}
+
+/// Place what an earlier Update downloaded right before Play starts the
+/// game, with the index already verified: no network. The caller holds the
+/// install slot. Never fails the start: a problem is only logged.
+pub(super) fn place_before_play(root: &Path, slot: &InstallSlot) {
+    let tree = tree_key(root, GENERATION.load(Ordering::Acquire));
+    // Only an index checked against the tree installed now (compared under
+    // the slot the caller holds).
+    let Some((_, digest, index)) = INDEX
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .filter(|(t, d, _)| *t == tree && authorized(d))
+    else {
+        return;
+    };
+    let _held = slot;
+    if game_running_in(root) || switch_pending(root) {
+        return;
+    }
+    if let Err(e) = with_layout(root, digest, |layout| {
+        content::place(&index, layout, &CANCEL).inspect(super::log::content_placed)
+    }) {
+        tracing::warn!(error = %e, "PG content not placed before Play");
+    }
+}
+
+/// `read` with the last verified index of the tree whose game folder is
+/// `game` (`None` before one is loaded for it).
+pub(super) fn with_index<T>(game: &Path, read: impl FnOnce(Option<&ContentIndex>) -> T) -> T {
+    let tree = tree_of_game(game);
+    read(
+        INDEX
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(t, d, _)| *t == tree && authorized(d))
+            .map(|(_, _, i)| i),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    use crate::ut99::stalled;
+
+    fn totals() -> Totals {
+        Totals {
+            files: 103,
+            maps: 61,
+            files_in_game: 103,
+            maps_in_game: 61,
+            ..Totals::default()
+        }
+    }
+
+    fn digest(b: u8) -> Sha256Digest {
+        Sha256Digest::from_bytes([b; 32])
+    }
+
+    // ---- which tree ----
+
+    fn tree_at(dir: &Path) -> PathBuf {
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(game_dir(&root)).unwrap();
+        BuildRecord {
+            tag: "v469f-rc7".to_string(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: digest(1),
+            files: BTreeSet::new(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: false,
+            settings_from: None,
+        }
+        .save(&game_dir(&root))
+        .unwrap();
+        root
+    }
+
+    fn stamp(root: &Path, secs: u64) {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(game_dir(root).join(RECORD_FILE))
+            .unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn the_tree_key_changes_with_the_tree_and_the_generation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        stamp(&root, 1_000);
+        let before = tree_key(&root, 3);
+        assert_eq!(
+            tree_key(&root, 3),
+            before,
+            "an untouched tree keeps its key"
+        );
+        // A Reinstall or an update writes a new record.
+        stamp(&root, 2_000);
+        assert_ne!(tree_key(&root, 3), before);
+        // Going back swaps in another folder with its own record.
+        let other = tree_at(&dir.path().join("elsewhere"));
+        stamp(&other, 1_000);
+        assert_ne!(tree_key(&other, 3), tree_key(&root, 3));
+        // The tab said the tree changed.
+        assert_ne!(tree_key(&root, 4), tree_key(&root, 3));
+    }
+
+    #[test]
+    fn a_tree_change_forgets_the_index_checked_against_the_old_tree() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tree, entry, bytes) = tree_with_index(dir.path());
+        *MANIFEST.lock().unwrap() = None;
+        note_manifest(Some(&entry), 5, Utc::now() + chrono::Duration::days(30));
+        let index = content::verify_index(&entry, &bytes, &BTreeSet::new()).unwrap();
+        *INDEX.lock().unwrap() = Some((tree.clone(), entry.sha256, index));
+        assert!(cached_index(&tree, &entry.sha256).is_some());
+        // A Reinstall whose record looks the same on disk: the switch's own
+        // call still drops it.
+        tree_changed();
+        assert!(cached_index(&tree, &entry.sha256).is_none());
+        *MANIFEST.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn a_tree_change_stops_the_running_round_and_an_old_tree_never_begins_one() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let generation = GENERATION.load(Ordering::SeqCst);
+        assert!(begin_step(generation));
+        assert!(!STEP_STOP.load(Ordering::SeqCst));
+        let now = tree_changed();
+        // The running round's download and its next file both stop.
+        assert!(STEP_STOP.load(Ordering::SeqCst));
+        assert!(matches!(step_stopped(false), ContentError::TreeChanged));
+        // A round taken for the tree before never starts; one for the new
+        // tree does.
+        assert!(!begin_step(generation));
+        assert!(STEP_STOP.load(Ordering::SeqCst));
+        assert!(begin_step(now));
+        assert!(!STEP_STOP.load(Ordering::SeqCst));
+    }
+
+    /// Counts the files it is asked for.
+    struct Counting(usize);
+
+    impl content::Fetch for Counting {
+        fn fetch(
+            &mut self,
+            _url: &str,
+            _size: u64,
+            _part: &Path,
+            _on_bytes: &mut dyn FnMut(u64),
+        ) -> Result<(), FetchError> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn no_file_is_fetched_once_the_rounds_tree_is_not_installed() {
+        use content::Fetch as _;
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(begin_step(GENERATION.load(Ordering::SeqCst)));
+        let installed = std::cell::Cell::new(true);
+        let mut fetch = WhileCurrent {
+            inner: Counting(0),
+            current: || installed.get(),
+        };
+        let part = Path::new("unused.part");
+        assert!(fetch
+            .fetch("https://x.test/a", 1, part, &mut |_| {})
+            .is_ok());
+        // Replaced while the placing gate is not even asked (the game runs).
+        installed.set(false);
+        assert!(matches!(
+            fetch.fetch("https://x.test/b", 1, part, &mut |_| {}),
+            Err(FetchError::Cancelled)
+        ));
+        assert!(STEP_STOP.load(Ordering::SeqCst));
+        // It stays stopped for the rest of the round.
+        installed.set(true);
+        assert!(matches!(
+            fetch.fetch("https://x.test/c", 1, part, &mut |_| {}),
+            Err(FetchError::Cancelled)
+        ));
+        assert_eq!(fetch.inner.0, 1);
+    }
+
+    /// Serialises the tests that use the module's statics.
+    static GLOBALS: Mutex<()> = Mutex::new(());
+
+    /// SHA-256 of `bytes`, through the downloader's own hasher.
+    fn digest_of(dir: &Path, bytes: &[u8]) -> Sha256Digest {
+        let path = dir.join("index.json");
+        std::fs::write(&path, bytes).unwrap();
+        tauri::async_runtime::block_on(ncp_net::hash_file(&path, |_, _| {})).unwrap()
+    }
+
+    /// A tree with a real build record, and an index for it with its entry.
+    fn tree_with_index(dir: &Path) -> (TreeKey, Artifact, Vec<u8>) {
+        let root = dir.to_path_buf();
+        std::fs::create_dir_all(game_dir(&root)).unwrap();
+        BuildRecord {
+            tag: "v469f-rc7".into(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: digest(9),
+            files: ["System/Botpack.u".to_string()].into_iter().collect(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: false,
+            settings_from: None,
+        }
+        .save(&game_dir(&root))
+        .unwrap();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-18T09:00:00Z",
+            "groups": [],
+            "files": []
+        }))
+        .unwrap();
+        let entry = Artifact {
+            url: "https://launcher.test/ut99/content/index/0.json".into(),
+            sha256: digest_of(dir, &bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        (tree_key(&root, 0), entry, bytes)
+    }
+
+    #[test]
+    fn an_index_that_arrives_after_a_tree_change_is_dropped() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tree, entry, bytes) = tree_with_index(dir.path());
+        *INDEX.lock().unwrap() = None;
+
+        // The fetch is slow; the tree is replaced while it runs.
+        let changed = AtomicBool::new(false);
+        let replaced = tree_key(&tree.root, 1);
+        let current = || {
+            Some(if changed.load(Ordering::Acquire) {
+                replaced.clone()
+            } else {
+                tree.clone()
+            })
+        };
+        let slow = |_url: String, _limit: u64| {
+            let body = bytes.clone();
+            let changed = &changed;
+            async move {
+                changed.store(true, Ordering::Release);
+                Ok(body)
+            }
+        };
+        let late = tauri::async_runtime::block_on(load_index(&tree, &entry, slow, current));
+        let Err(stop) = late else {
+            panic!("the late index is not used");
+        };
+        assert!(stop.starts_with("Couldn't get PG's files: "), "{stop}");
+        assert!(
+            INDEX.lock().unwrap().is_none(),
+            "the late index is not kept"
+        );
+        assert!(cached_index(&tree, &entry.sha256).is_none());
+        assert!(cached_index(&replaced, &entry.sha256).is_none());
+
+        // The same fetch without a change is kept, for that tree only, while
+        // the newest manifest names it.
+        let future = Utc::now() + chrono::Duration::days(30);
+        *MANIFEST.lock().unwrap() = None;
+        note_manifest(Some(&entry), 5, future);
+        let quick = |_url: String, _limit: u64| {
+            let body = bytes.clone();
+            async move { Ok(body) }
+        };
+        let kept =
+            tauri::async_runtime::block_on(load_index(&tree, &entry, quick, || Some(tree.clone())));
+        assert!(kept.is_ok());
+        assert!(cached_index(&tree, &entry.sha256).is_some());
+        assert!(cached_index(&replaced, &entry.sha256).is_none());
+
+        // An older manifest changes nothing; a newer one without the index
+        // drops it.
+        note_manifest(None, 4, future);
+        assert!(cached_index(&tree, &entry.sha256).is_some());
+        note_manifest(None, 6, future);
+        assert!(INDEX.lock().unwrap().is_none());
+        assert!(!authorized(&entry.sha256));
+
+        // An expired manifest authorises nothing.
+        note_manifest(Some(&entry), 7, Utc::now() - chrono::Duration::seconds(1));
+        assert!(!authorized(&entry.sha256));
+        *MANIFEST.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+    }
+
+    /// Waits, at most a few seconds, until a wait is pending on a stop, or a
+    /// tree change from another test (the install tests make some) already
+    /// ended the round of `generation`.
+    fn until_waiting(generation: u64) {
+        let start = Instant::now();
+        while WAITS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+            && GENERATION.load(Ordering::SeqCst) == generation
+        {
+            assert!(start.elapsed() < Duration::from_secs(10), "nothing waits");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn an_index_request_that_stops_sending_gives_up_at_the_deadline() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tree, entry, _) = tree_with_index(dir.path());
+        *INDEX.lock().unwrap() = None;
+        let (base, served) = stalled::server();
+        let deadline = Duration::from_millis(300);
+        let (result, took) = stalled::within(Duration::from_secs(10), move || {
+            let fetch = |_url: String, limit: u64| {
+                fetch_index_within(format!("{base}/index.json"), limit, deadline)
+            };
+            tauri::async_runtime::block_on(load_index(&tree, &entry, fetch, || Some(tree.clone())))
+        });
+        let Err(stop) = result else {
+            panic!("a stalled index is not used");
+        };
+        println!("after {took:?}: {stop}");
+        assert!(took >= deadline, "gave up after {took:?}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        // No answer in time: one plain sentence, not the client's words.
+        assert_eq!(stop, crate::ut99::TIMED_OUT);
+        assert!(INDEX.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_tree_change_ends_a_stalled_index_request_at_once() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tree, entry, _) = tree_with_index(dir.path());
+        *INDEX.lock().unwrap() = None;
+        let (base, served) = stalled::server();
+        let generation = GENERATION.load(Ordering::SeqCst);
+        let waiting = stalled::started(move || {
+            // A deadline far past the test's limits: only the tree change can
+            // end this wait.
+            let fetch = |_url: String, limit: u64| {
+                fetch_index_within(
+                    format!("{base}/index.json"),
+                    limit,
+                    Duration::from_secs(600),
+                )
+            };
+            let load = load_index(&tree, &entry, fetch, || Some(tree.clone()));
+            tauri::async_runtime::block_on(in_step(load, generation, || false))
+        });
+        stalled::until_served(&served, 1, Duration::from_secs(10));
+        until_waiting(generation);
+        tree_changed();
+        let (result, took) = waiting
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the wait did not end on the tree change");
+        let Err(stop) = result else {
+            panic!("an index for the old tree is not used");
+        };
+        println!("ended after {took:?}: {stop}");
+        assert_eq!(stop, error_text(&ContentError::TreeChanged));
+        // Nothing of the old tree's wait is left.
+        assert!(WAITS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_closing_launcher_ends_a_wait_that_receives_nothing() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let generation = GENERATION.load(Ordering::SeqCst);
+        let waiting = stalled::started(move || {
+            let nothing = std::future::pending::<Result<(), String>>();
+            tauri::async_runtime::block_on(in_step(nothing, generation, || false))
+        });
+        until_waiting(generation);
+        cancel();
+        let ended = waiting.recv_timeout(Duration::from_secs(5));
+        // The flags are the whole test binary's: cleared for the other tests.
+        CANCEL.store(false, Ordering::SeqCst);
+        STEP_STOP.store(false, Ordering::SeqCst);
+        let (result, _) = ended.expect("the wait did not end on closing");
+        let Err(stop) = result else {
+            panic!("the wait ended without a stop");
+        };
+        // A tree change from another test may have ended it first.
+        assert!(stop == "cancelled" || GENERATION.load(Ordering::SeqCst) != generation);
+        assert!(WAITS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn every_commit_asks_whether_the_list_is_still_approved_now() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tree, entry, _) = tree_with_index(dir.path());
+        let ask = || with_layout(&tree.root, entry.sha256, |l| (l.list_current)());
+        let future = Utc::now() + chrono::Duration::days(30);
+        *MANIFEST.lock().unwrap() = None;
+        assert!(!ask(), "no verified manifest names it");
+        note_manifest(Some(&entry), 5, future);
+        assert!(ask());
+        // Withdrawn by a newer manifest.
+        note_manifest(None, 6, future);
+        assert!(!ask());
+        // Named again, but expired.
+        note_manifest(Some(&entry), 7, Utc::now() - chrono::Duration::seconds(1));
+        assert!(!ask());
+        // A batch that holds its own copy of the list, as Play does: the
+        // answer is the one of the moment each commit asks, not of the
+        // moment the batch began.
+        note_manifest(Some(&entry), 8, future);
+        let answers = with_layout(&tree.root, entry.sha256, |l| {
+            let first = (l.list_current)();
+            note_manifest(None, 9, future);
+            (first, (l.list_current)())
+        });
+        assert_eq!(answers, (true, false));
+        // Expired between two commits: the clock passes the manifest's
+        // expiry, stood for by moving the expiry behind the clock.
+        note_manifest(Some(&entry), 10, future);
+        let answers = with_layout(&tree.root, entry.sha256, |l| {
+            let first = (l.list_current)();
+            if let Some(kept) = MANIFEST.lock().unwrap().as_mut() {
+                kept.expires_at = Utc::now() - chrono::Duration::seconds(1);
+            }
+            (first, (l.list_current)())
+        });
+        assert_eq!(answers, (true, false));
+        *MANIFEST.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn placing_stops_for_good_once_the_tree_is_another_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        stamp(&root, 1_000);
+        let started = Some(tree_key(&root, 0));
+        assert!(may_place(&started, &started, false).unwrap());
+        assert!(!may_place(&started, &started, true).unwrap());
+        // A Reinstall wrote a new record; or the tab said the tree changed.
+        stamp(&root, 2_000);
+        let now = Some(tree_key(&root, 0));
+        for current in [
+            now,
+            Some(tree_key(&root, 0)).map(|t| TreeKey { generation: 5, ..t }),
+            None,
+        ] {
+            assert!(matches!(
+                may_place(&started, &current, false),
+                Err(ContentError::TreeChanged)
+            ));
+        }
+    }
+
+    #[test]
+    fn nothing_is_placed_or_taken_from_the_old_build_while_a_switch_is_pending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        std::fs::create_dir_all(old_dir(&root)).unwrap();
+        stamp(&root, 1_000);
+        let started = Some(tree_key(&root, 0));
+        let listed = digest(0);
+        let previous =
+            |root: &Path| with_layout(root, listed, |l| l.previous.map(Path::to_path_buf));
+        assert!(!switch_pending(&root));
+        assert_eq!(previous(&root), Some(old_dir(&root)));
+        assert!(may_place(&started, &started, false).unwrap());
+        // A switch stopped after the new build became `game` and before the
+        // player's files were carried over from `game.old`: its journal is
+        // still there. Placing a file from `game.old` now would leave it in
+        // both trees, which recovery refuses to sort out.
+        std::fs::write(journal_path(&root), b"{}").unwrap();
+        assert!(switch_pending(&root));
+        assert_eq!(previous(&root), None, "game.old is not a source");
+        for running in [false, true] {
+            assert!(matches!(
+                may_place(&started, &started, running),
+                Err(ContentError::SwitchPending)
+            ));
+        }
+        assert_eq!(
+            error_text(&ContentError::SwitchPending),
+            "PG maps wait until the interrupted game update is finished. Click Check for updates to try again."
+        );
+        // Recovery finished and removed the journal: placing goes on.
+        std::fs::remove_file(journal_path(&root)).unwrap();
+        assert!(may_place(&started, &started, false).unwrap());
+        assert_eq!(previous(&root), Some(old_dir(&root)));
+    }
+
+    #[test]
+    fn nothing_is_placed_into_a_game_the_launcher_did_not_build() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        let started = Some(tree_key(&root, 0));
+        assert!(may_place(&started, &started, false).unwrap());
+        // Someone else's tree in its place: no record of the launcher's.
+        std::fs::write(game_dir(&root).join(RECORD_FILE), b"{}").unwrap();
+        let started = Some(tree_key(&root, 0));
+        for running in [false, true] {
+            assert!(matches!(
+                may_place(&started, &started, running),
+                Err(ContentError::NotOurs)
+            ));
+        }
+        std::fs::remove_file(game_dir(&root).join(RECORD_FILE)).unwrap();
+        let started = Some(tree_key(&root, 0));
+        assert!(matches!(
+            may_place(&started, &started, false),
+            Err(ContentError::NotOurs)
+        ));
+    }
+
+    // ---- texts ----
+
+    #[test]
+    fn the_check_counts_what_update_brings() {
+        assert_eq!(files_of(&totals()), Ut99Files::default());
+        let mut t = totals();
+        t.files_in_game = 60;
+        t.files_missing = 42;
+        t.files_ready = 1;
+        t.bytes_total = 351 * 1024 * 1024;
+        t.bytes_done = 231 * 1024 * 1024;
+        t.other = vec!["Maps/CTF-Mine.unr".into()];
+        let files = files_of(&t);
+        assert_eq!(files.files, 43);
+        assert_eq!(files.bytes, 120 * 1024 * 1024);
+        assert_eq!(files.differ, vec![r"Maps\CTF-Mine.unr".to_string()]);
+        assert_eq!(files.differ_more, 0);
+    }
+
+    #[test]
+    fn differing_files_are_listed_up_to_the_cap_and_counted_past_it() {
+        let mut t = totals();
+        t.other = (0..DIFFER_LISTED + 3)
+            .map(|i| format!("Maps/CTF-{i}.unr"))
+            .collect();
+        let files = files_of(&t);
+        assert_eq!(files.differ.len(), DIFFER_LISTED);
+        assert_eq!(files.differ[0], r"Maps\CTF-0.unr");
+        assert_eq!(files.differ_more, 3);
+    }
+
+    #[test]
+    fn an_update_says_what_is_still_missing_and_what_to_click() {
+        assert_eq!(after_update(&totals()), None);
+        let mut t = totals();
+        t.files_in_game = 100;
+        t.files_ready = 3;
+        assert_eq!(
+            after_update(&t).unwrap(),
+            "3 PG files are downloaded. They go into the game the next time you click Play."
+        );
+        t.files_ready = 0;
+        t.files_missing = 1;
+        t.maps_missing = 1;
+        assert_eq!(
+            after_update(&t).unwrap(),
+            "1 PG map couldn't be downloaded. Click Check for updates to try again."
+        );
+        t.files_missing = 3;
+        assert_eq!(
+            after_update(&t).unwrap(),
+            "3 PG files couldn't be downloaded. Click Check for updates to try again."
+        );
+        assert_eq!(
+            error_text(&ContentError::IndexDigestMismatch),
+            "Couldn't get PG's files: the PG maps list does not match the signed manifest. Click Check for updates to try again."
+        );
+    }
+
+    #[test]
+    fn low_space_is_one_plain_line() {
+        let e = ContentError::NoSpace {
+            needed: 600 * 1024 * 1024,
+            free: 100 * 1024 * 1024,
+        };
+        assert_eq!(
+            error_text(&e),
+            "Not enough free disk space for PG maps: about 600 MB needed, 100 MB free. Free some space, then click Update."
+        );
+    }
+
+    // ---- the check and Update ----
+
+    /// An installed tree at `dir/root` named by the state file `dir/state`,
+    /// and an index of one map (`MAP`, not in the game) with its entry,
+    /// noted as the newest verified manifest's.
+    fn installed_with_map(dir: &Path) -> (PathBuf, PathBuf, Artifact, Vec<u8>) {
+        let root = tree_at(&dir.join("root"));
+        let state_file = dir.join("state").join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
+        let map = MAP.as_bytes();
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-18T09:00:00Z",
+            "groups": [{ "id": "ctf", "label": "CTF" }],
+            "files": [{
+                "path": "Maps/CTF-Test.unr",
+                "guid": "0123456789abcdef0123456789abcdef",
+                "sha256": digest_of(dir, map).to_string(),
+                "size_bytes": map.len(),
+                "download": {
+                    "url": "https://launcher.test/ut99/content/1.zip",
+                    "sha256": digest(101).to_string(),
+                    "size_bytes": 3_000_000
+                },
+                "groups": ["ctf"]
+            }]
+        }))
+        .unwrap();
+        let entry = Artifact {
+            url: "https://launcher.test/ut99/content/index/2.json".into(),
+            sha256: digest_of(dir, &bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        *MANIFEST.lock().unwrap() = None;
+        note_manifest(Some(&entry), 5, Utc::now() + chrono::Duration::days(30));
+        (root, state_file, entry, bytes)
+    }
+
+    /// The map's bytes.
+    const MAP: &str = "a map";
+
+    /// A list fetch that counts its calls in `n` and answers `body`.
+    fn counting<'a>(
+        n: &'a std::sync::atomic::AtomicUsize,
+        body: &'a [u8],
+    ) -> impl FnOnce(String, u64) -> std::future::Ready<Result<Vec<u8>, ncp_net::NetError>> + 'a
+    {
+        move |_url, _limit| {
+            n.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(body.to_vec()))
+        }
+    }
+
+    /// `run` again until no tree change from another test (the install
+    /// tests make some) came in while it ran: such a change stops a step and
+    /// drops the kept list, as it should.
+    fn steady<T>(mut run: impl FnMut() -> T) -> T {
+        loop {
+            let generation = GENERATION.load(Ordering::SeqCst);
+            let out = run();
+            if GENERATION.load(Ordering::SeqCst) == generation {
+                return out;
+            }
+        }
+    }
+
+    #[test]
+    fn the_check_fetches_the_list_once_and_reads_the_installed_tree() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (root, state_file, entry, bytes) = installed_with_map(dir.path());
+        let fetched = std::sync::atomic::AtomicUsize::new(0);
+        let maps = game_dir(&root).join("Maps");
+        std::fs::create_dir_all(&maps).unwrap();
+        let map = maps.join("CTF-Test.unr");
+        let check = || {
+            tauri::async_runtime::block_on(check_files_with(
+                &state_file,
+                Some(&entry),
+                counting(&fetched, &bytes),
+            ))
+        };
+        let (missing, placed) = steady(|| {
+            fetched.store(0, Ordering::SeqCst);
+            *INDEX.lock().unwrap() = None;
+            let _ = std::fs::remove_file(&map);
+            let missing = check();
+            // The map is in the game now; the list is the one kept for the
+            // tree, not fetched again.
+            std::fs::write(&map, MAP).unwrap();
+            (missing, check())
+        });
+        let missing = missing.unwrap().unwrap();
+        assert_eq!((missing.files, missing.bytes), (1, 3_000_000));
+        assert_eq!(placed, Ok(Some(Ut99Files::default())));
+        assert_eq!(fetched.load(Ordering::SeqCst), 1);
+        // The player's own bytes under the map's name: nothing to bring, but
+        // not the clean answer either: the file is named.
+        std::fs::write(&map, "the player's map").unwrap();
+        let differs = steady(check).unwrap().unwrap();
+        assert_eq!(differs.files, 0);
+        assert_eq!(differs.differ, vec![r"Maps\CTF-Test.unr".to_string()]);
+        assert_ne!(differs, Ut99Files::default());
+        // No content in the manifest: nothing to bring. No install: no answer.
+        assert_eq!(
+            tauri::async_runtime::block_on(check_files_with(&state_file, None, never)),
+            Ok(Some(Ut99Files::default()))
+        );
+        let none = dir
+            .path()
+            .join("none")
+            .join(ncp_host::ut99::state::STATE_FILE);
+        assert_eq!(
+            tauri::async_runtime::block_on(check_files_with(&none, Some(&entry), never)),
+            Ok(None)
+        );
+        *MANIFEST.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn update_uses_the_kept_list_and_says_what_is_still_missing() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (root, state_file, entry, bytes) = installed_with_map(dir.path());
+        let listed = std::sync::atomic::AtomicUsize::new(0);
+        /// Every file download fails, as offline.
+        struct Offline(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl content::Fetch for Offline {
+            fn fetch(
+                &mut self,
+                _url: &str,
+                _size: u64,
+                _part: &Path,
+                _on_bytes: &mut dyn FnMut(u64),
+            ) -> Result<(), FetchError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(FetchError::Failed("offline".into()))
+            }
+        }
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let update = |cancelled: bool| {
+            tauri::async_runtime::block_on(update_files_with(
+                &state_file,
+                &root,
+                Some(&entry),
+                counting(&listed, &bytes),
+                Offline(std::sync::Arc::clone(&tries)),
+                |_| {},
+                move || cancelled,
+            ))
+        };
+        // Another test's cancel (the install tests take some) also stops a
+        // running step; such a stop is tried again, a few times at most.
+        let stopped = error_text(&ContentError::TreeChanged);
+        let after = (0..50)
+            .map(|_| steady(|| update(false)))
+            .find(|r| r.as_ref().err() != Some(&stopped))
+            .expect("stopped by other tests every time")
+            .unwrap();
+        assert!(tries.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            after_update(&after).unwrap(),
+            "1 PG map couldn't be downloaded. Click Check for updates to try again."
+        );
+        // A cancel taken before the step began: nothing is fetched.
+        tries.store(0, Ordering::SeqCst);
+        let cancelled = update(true);
+        assert_eq!(cancelled, Err("cancelled".to_string()));
+        assert_eq!(tries.load(Ordering::SeqCst), 0);
+        *MANIFEST.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+    }
+
+    /// Hands out the same zip for every file asked for; with none, every
+    /// download fails, as offline.
+    struct Serves(Option<Vec<u8>>);
+
+    impl content::Fetch for Serves {
+        fn fetch(
+            &mut self,
+            _url: &str,
+            _size: u64,
+            part: &Path,
+            on_bytes: &mut dyn FnMut(u64),
+        ) -> Result<(), FetchError> {
+            let Some(zip) = &self.0 else {
+                return Err(FetchError::Failed("offline".into()));
+            };
+            std::fs::write(part, zip).map_err(|e| FetchError::Failed(e.to_string()))?;
+            on_bytes(zip.len() as u64);
+            Ok(())
+        }
+    }
+
+    /// A map package of 64 bytes with the GUID 1-2-3-4, and that GUID.
+    fn map_package() -> (Vec<u8>, String) {
+        let mut map = vec![0x5A_u8; 64];
+        map[..4].copy_from_slice(&0x9E2A_83C1_u32.to_le_bytes());
+        map[4..6].copy_from_slice(&69u16.to_le_bytes());
+        map[6..36].fill(0);
+        for (i, w) in [1u32, 2, 3, 4].iter().enumerate() {
+            map[36 + i * 4..40 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        (map, "00000001000000020000000300000004".into())
+    }
+
+    /// Repair moves the player's file under a PG name into the kept folder
+    /// and places PG's bytes there; a differing file Verify did not name is
+    /// left as it is.
+    #[test]
+    fn repair_moves_the_players_copy_to_kept_and_places_pg_s() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(&dir.path().join("root"));
+        let state_file = dir
+            .path()
+            .join("state")
+            .join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
+        let (map, guid) = map_package();
+        let zip = {
+            use std::io::Write as _;
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            w.start_file("CTF-Test.unr", opts).unwrap();
+            w.write_all(&map).unwrap();
+            w.finish().unwrap().into_inner()
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-18T09:00:00Z",
+            "groups": [{ "id": "ctf", "label": "CTF" }],
+            "files": [{
+                "path": "Maps/CTF-Test.unr",
+                "guid": guid,
+                "sha256": digest_of(dir.path(), &map).to_string(),
+                "size_bytes": map.len(),
+                "download": {
+                    "url": "https://launcher.test/ut99/content/1.zip",
+                    "sha256": digest_of(dir.path(), &zip).to_string(),
+                    "size_bytes": zip.len()
+                },
+                "groups": ["ctf"]
+            }]
+        }))
+        .unwrap();
+        let entry = Artifact {
+            url: "https://launcher.test/ut99/content/index/3.json".into(),
+            sha256: digest_of(dir.path(), &bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        *MANIFEST.lock().unwrap() = None;
+        note_manifest(Some(&entry), 5, Utc::now() + chrono::Duration::days(30));
+        let maps = game_dir(&root).join("Maps");
+        std::fs::create_dir_all(&maps).unwrap();
+        let in_game = maps.join("CTF-Test.unr");
+        let listed = std::sync::atomic::AtomicUsize::new(0);
+        // The process probe: the game is started by hand while the list is
+        // fetched when `starts_game`.
+        let running = std::sync::Arc::new(AtomicBool::new(false));
+        let repair = |differ: &[String], starts_game: bool, online: bool| {
+            let probe = std::sync::Arc::clone(&running);
+            tauri::async_runtime::block_on(repair_files_with(
+                &state_file,
+                &root,
+                Some(&entry),
+                differ,
+                |_url: String, _limit: u64| {
+                    listed.fetch_add(1, Ordering::SeqCst);
+                    if starts_game {
+                        running.store(true, Ordering::SeqCst);
+                    }
+                    std::future::ready(Ok(bytes.clone()))
+                },
+                Serves(online.then(|| zip.clone())),
+                |_| {},
+                || false,
+                move |_: &Path| probe.load(Ordering::SeqCst),
+            ))
+        };
+
+        // Verify did not name it: left alone.
+        *INDEX.lock().unwrap() = None;
+        std::fs::write(&in_game, b"my own map").unwrap();
+        let (left, note) = steady(|| repair(&[], false, true)).unwrap();
+        assert_eq!(left.other, ["Maps/CTF-Test.unr"]);
+        assert_eq!(note, None);
+        assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
+        assert!(!kept_dir_of(&root).exists());
+
+        let differ = ["Maps/CTF-Test.unr".to_string()];
+        // Started between the survey and the move: nothing moves.
+        *INDEX.lock().unwrap() = None;
+        listed.store(0, Ordering::SeqCst);
+        let refused = steady(|| repair(&differ, true, true));
+        assert!(listed.load(Ordering::SeqCst) >= 1, "the list was fetched");
+        assert_eq!(refused.unwrap_err(), REPAIR_WHILE_OPEN);
+        assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
+        assert!(!kept_dir_of(&root).exists());
+        running.store(false, Ordering::SeqCst);
+
+        // PG's copy can't be downloaded: the player's map stays playable
+        // where it was, nothing goes into kept, and the tab says so.
+        let cache = root.join("downloads").join("content");
+        let _ = std::fs::remove_dir_all(&cache);
+        let (_, note) = steady(|| repair(&differ, false, false)).unwrap();
+        assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
+        assert!(!kept_dir_of(&root).exists());
+        assert_eq!(
+            note.as_deref(),
+            Some("PG's copy of Maps\\CTF-Test.unr couldn't be put in, so your file stayed in the game folder. Click Verify to check again.")
+        );
+
+        // Online again: moved and placed.
+        let (after, note) = steady(|| repair(&differ, false, true)).unwrap();
+        assert_eq!(note, None);
+        assert!(
+            after.other.is_empty() && after.absent.is_empty(),
+            "{after:?}"
+        );
+        assert_eq!(std::fs::read(&in_game).unwrap(), map);
+        let kept = kept_dir_of(&root)
+            .join("v469f-rc7-1")
+            .join("Maps")
+            .join("CTF-Test.unr");
+        assert_eq!(std::fs::read(kept).unwrap(), b"my own map");
+        *MANIFEST.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+    }
+
+    fn kept_dir_of(root: &Path) -> PathBuf {
+        ncp_host::ut99::switch::kept_dir(root)
+    }
+
+    // ---- sizing a fresh install ----
+
+    /// An index of one map and one add-on, its entry, and its bytes. Plain
+    /// sizes, zip sizes and the index's own size all differ.
+    fn sized_index(dir: &Path) -> (Artifact, Vec<u8>) {
+        let file = |path: &str, plain: u64, zip: u64, n: u8| {
+            serde_json::json!({
+                "path": path,
+                "guid": "0123456789abcdef0123456789abcdef",
+                "sha256": digest(n).to_string(),
+                "size_bytes": plain,
+                "download": {
+                    "url": format!("https://launcher.test/ut99/content/{n}.zip"),
+                    "sha256": digest(n + 100).to_string(),
+                    "size_bytes": zip
+                },
+                "groups": ["ctf"]
+            })
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-18T09:00:00Z",
+            "groups": [{ "id": "ctf", "label": "CTF" }],
+            "files": [
+                file("Maps/CTF-Test.unr", 9_000_000, 3_000_000, 1),
+                // A package named like a stock file of some build: sizing
+                // has no tree to check it against, so it still counts.
+                file("System/Botpack.u", 2_000_000, 700_000, 2)
+            ]
+        }))
+        .unwrap();
+        let entry = Artifact {
+            url: "https://launcher.test/ut99/content/index/1.json".into(),
+            sha256: digest_of(dir, &bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        (entry, bytes)
+    }
+
+    fn clear_sizes() {
+        *FRESH.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+    }
+
+    fn never(_url: String, _limit: u64) -> std::future::Ready<Result<Vec<u8>, ncp_net::NetError>> {
+        panic!("no fetch expected")
+    }
+
+    #[test]
+    fn fresh_content_is_the_zips_of_every_file_fetched_once() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_sizes();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (entry, bytes) = sized_index(dir.path());
+        let limit_seen = Mutex::new(0);
+        let fetch = |_url: String, limit: u64| {
+            *limit_seen.lock().unwrap() = limit;
+            let body = bytes.clone();
+            async move { Ok(body) }
+        };
+        let sized =
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), true, fetch));
+        assert_eq!(
+            sized,
+            Some(3_700_000),
+            "zip sizes, not plain or index sizes"
+        );
+        assert_eq!(*limit_seen.lock().unwrap(), entry.size_bytes);
+        // Known now: no second fetch, even where fetching is not allowed.
+        for may_fetch in [true, false] {
+            assert_eq!(
+                tauri::async_runtime::block_on(fresh_install_bytes_with(
+                    Some(&entry),
+                    may_fetch,
+                    never
+                )),
+                Some(3_700_000)
+            );
+        }
+        // Another index is not answered from it.
+        let other = Artifact {
+            sha256: digest(7),
+            ..entry
+        };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&other), false, never)),
+            None
+        );
+        clear_sizes();
+    }
+
+    #[test]
+    fn fresh_content_without_an_index_is_zero_and_unknown_without_a_fetch() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_sizes();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (entry, _) = sized_index(dir.path());
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(None, true, never)),
+            Some(0)
+        );
+        // An installed tab's refresh: nothing cached, nothing fetched.
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), false, never)),
+            None
+        );
+    }
+
+    #[test]
+    fn fresh_content_is_unknown_when_the_index_fails_and_is_tried_again() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_sizes();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (entry, bytes) = sized_index(dir.path());
+        let offline = |_url: String, _limit: u64| async { Err(ncp_net::NetError::Cancelled) };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), true, offline)),
+            None
+        );
+        // Bytes that are not the signed index.
+        let mut tampered = bytes.clone();
+        let last = tampered.len() - 2;
+        tampered[last] = b' ';
+        let wrong = |_url: String, _limit: u64| async move { Ok(tampered) };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), true, wrong)),
+            None
+        );
+        // An entry over the index cap is never fetched.
+        let huge = Artifact {
+            size_bytes: content::MAX_INDEX_BYTES + 1,
+            ..entry.clone()
+        };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&huge), true, never)),
+            None
+        );
+        // No failure is remembered: the next check fetches again.
+        assert!(FRESH.lock().unwrap().is_none());
+        let good = |_url: String, _limit: u64| async move { Ok(bytes) };
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), true, good)),
+            Some(3_700_000)
+        );
+        clear_sizes();
+    }
+
+    #[test]
+    fn fresh_content_reuses_the_index_a_round_verified() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        clear_sizes();
+        let dir = tempfile::TempDir::new().unwrap();
+        let (entry, bytes) = sized_index(dir.path());
+        let index = content::verify_index(&entry, &bytes, &BTreeSet::new()).unwrap();
+        *INDEX.lock().unwrap() = Some((tree_key(dir.path(), 3), entry.sha256, index));
+        assert_eq!(
+            tauri::async_runtime::block_on(fresh_install_bytes_with(Some(&entry), false, never)),
+            Some(3_700_000)
+        );
+        clear_sizes();
+    }
+}

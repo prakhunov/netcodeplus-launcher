@@ -1,0 +1,186 @@
+/* The UT99 view shares the shell's themes, not the UT4 install card layout. */
+#view-ut99 {
+  container-type: inline-size;
+  max-width: 1120px;
+  margin-inline: auto;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+  --ut99-error: #ff9090;
+}
+:root[data-theme="light"] #view-ut99 {
+  --ut99-error: #b42323;
+  color-scheme: light;
+}
+.ut99-header,
+.ut99-row,
+.ut99-advanced-row,
+.ut99-audio,
+.ut99-fps-limit,
+#ut99-steps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.ut99-header {
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+.ut99-header h2 {
+  color: var(--txt);
+  font-size: 23px;
+  letter-spacing: -.02em;
+  text-transform: none;
+  margin: 0;
+}
+.ut99-header h2 span {
+  font-size: 19px;
+  font-weight: 400;
+  color: var(--txt-dim);
+}
+#view-ut99 #ut99-help-toggle { margin: 0; }
+#ut99-panel button { margin: 0; }
+#ut99-panel button:disabled { opacity: .55; cursor: not-allowed; }
+#ut99-panel .link-btn { font-size: 13px; text-underline-offset: 3px; }
+#ut99-panel .src { color: var(--txt-dim); font-size: 13px; }
+#ut99-panel .ok { margin: 0; font-weight: 500; }
+#ut99-panel .ut99-danger, .ut99-blocker { color: var(--ut99-error); }
+.ut99-old-ini {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  column-gap: 16px;
+  margin-bottom: 18px;
+}
+.ut99-old-ini span { grid-column: 1; font-size: 13px; }
+.ut99-old-ini > button { grid-column: 2; grid-row: 1 / 3; }
+.ut99-card {
+  min-width: 0;
+  padding: 20px;
+  border: 1px solid var(--line-blue);
+  border-radius: 10px;
+  background: var(--panel-2);
+}
+.ut99-card h3, .ut99-section, #ut99-options h3 {
+  margin: 0 0 16px;
+  font-size: 16px;
+  font-weight: 600;
+}
+.ut99-primary, .ut99-secondary {
+  border-radius: 6px;
+  font-weight: 600;
+  min-height: 36px;
+}
+.ut99-primary {
+  min-width: 176px;
+  min-height: 48px;
+  font-size: 16px;
+  background: var(--accent);
+}
+.ut99-primary:hover:not(:disabled) { background: var(--accent-hi); }
+.ut99-secondary {
+  background: transparent;
+  color: var(--txt);
+  border: 1px solid var(--line-blue);
+}
+.ut99-secondary:hover:not(:disabled) { border-color: var(--accent-hi); background: var(--row-sep); }
+.ut99-setup-grid, .ut99-grid, .ut99-community dl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.ut99-setup-grid { grid-template-columns: 1.35fr 1fr; gap: 28px; }
+.ut99-setup-grid > div h3, .ut99-launch h3 { font-size: 20px; margin-bottom: 4px; }
+.ut99-setup p { margin: 8px 0 18px; color: var(--txt-dim); }
+.ut99-setup .ut99-row { margin-top: 12px; gap: 6px 12px; }
+.ut99-setup .ut99-row .src { min-width: 94px; }
+.ut99-setup code { min-width: 0; }
+.ut99-setup dl, .ut99-setup dd { margin: 0; }
+.ut99-card dt, .ut99-card dd {
+  font: inherit;
+  color: inherit;
+  letter-spacing: normal;
+  text-transform: none;
+  word-break: normal;
+}
+.ut99-sizes dl { display: block; }
+.ut99-sizes { border-left: 1px solid var(--line); padding-left: 24px; }
+.ut99-sizes h3 { margin-bottom: 8px; }
+.ut99-sizes dl > div { display: flex; justify-content: space-between; gap: 8px; padding: 2px 0; }
+.ut99-sizes dd { font-variant-numeric: tabular-nums; text-align: right; }
+.ut99-sizes dl > div:last-child { border-top: 1px solid var(--line); padding-top: 7px; margin: 6px 0; font-weight: 650; }
+.ut99-community {
+  border-block: 1px solid var(--line);
+  margin: 20px 0 16px;
+  padding: 16px 0 20px;
+}
+.ut99-community dl { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.ut99-community dl > div { border-left: 3px solid var(--accent); padding-left: 12px; }
+.ut99-community dt { font-weight: 650; font-size: 17px; }
+.ut99-community dd { color: var(--txt-dim); font-size: 13px; }
+.ut99-install, #ut99-steps, .ut99-audio { justify-content: space-between; }
+.ut99-install > div { flex: 1; }
+#ut99-steps { color: var(--txt-dim); }
+#ut99-steps [aria-current] { color: var(--txt); font-weight: 650; }
+#ut99-panel .game-progress { margin: 14px 0; background: var(--hub-sep); }
+#ut99-progress-label { margin-right: auto; }
+.ut99-launch { align-items: flex-start; }
+.ut99-launch > div:first-child { flex: 1; }
+#ut99-aimtrainer { text-align: center; max-width: 40%; }
+#ut99-aimtrainer:empty, #ut99-msg:empty { display: none; }
+#ut99-aimtrainer button { min-width: 155px; min-height: 48px; }
+#ut99-aimtrainer .src { margin-top: 4px; font-size: 12px; }
+#ut99-msg, .ut99-blocker { margin-top: 12px; }
+.ut99-health, .ut99-audio, .ut99-fps-limit, .ut99-advanced, #ut99-options h3 {
+  border-top: 1px solid var(--line);
+  margin-top: 16px;
+  padding-top: 16px;
+}
+.ut99-health { font-size: 13px; gap: 12px 24px; }
+#ut99-panel [data-ut99="folder"] { order: 1; margin-left: auto; }
+#ut99-check:has(.ut99-recommendations) { flex-basis: 100%; order: 2; }
+.ut99-recommendations { background: color-mix(in srgb, var(--orange) 6%, transparent); padding: 14px; border-radius: 6px; }
+.ut99-recommendations ul { list-style: none; padding: 0; margin: 10px 0; }
+.ut99-recommendations li { padding: 10px 0; border-top: 1px solid var(--hub-sep); }
+.ut99-comparison { display: grid; grid-template-columns: 1fr 16% 16% auto; gap: 12px; align-items: center; }
+.ut99-section { margin: 20px 0 10px; font-size: 17px; }
+.ut99-settings .controls label { font-size: 13px; text-transform: none; letter-spacing: normal; color: var(--txt); }
+.ut99-settings select { min-height: 36px; max-width: none; }
+.ut99-settings .src, .ut99-settings .warn { margin-top: 6px; }
+.ut99-audio { cursor: pointer; }
+.ut99-fps-limit input {
+  width: 7em;
+  margin-left: auto;
+  font: inherit;
+  padding: 0.4rem 0.5rem;
+  background: rgba(15, 17, 21, 0.8);
+  color: #e6e6e6;
+  border: 1px solid #2a2d33;
+  border-radius: 4px;
+}
+:root[data-theme="light"] .ut99-fps-limit input { background: #ffffff; color: #1a1f2b; border-color: #cdd4df; }
+#ut99-panel input[type="checkbox"] { accent-color: var(--accent); width: 17px; height: 17px; margin: 0; }
+.ut99-advanced { margin-top: 22px; }
+.ut99-advanced [data-ut99="advanced"] { background: none; color: var(--txt); font-weight: 600; padding: 4px 0; }
+.ut99-advanced [data-ut99="advanced"]::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin: 0 12px 1px 2px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.ut99-advanced [aria-expanded="true"]::before { transform: rotate(45deg); }
+.ut99-advanced-row { margin-top: 10px; gap: 8px 12px; }
+@container (max-width: 760px) {
+  .ut99-grid, .ut99-setup-grid { grid-template-columns: 1fr; }
+  .ut99-setup-grid { gap: 16px; }
+  .ut99-sizes { border: 0; padding: 0; }
+  .ut99-community dl { grid-template-columns: repeat(2, 1fr); }
+  .ut99-card { padding: 16px; }
+  .ut99-primary, #ut99-aimtrainer button { min-width: 132px; }
+  .ut99-comparison { grid-template-columns: 1fr 1fr auto; }
+  .ut99-comparison > div:first-child { grid-column: 1 / -1; }
+}

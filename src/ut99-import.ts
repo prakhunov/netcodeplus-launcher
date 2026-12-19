@@ -1,0 +1,549 @@
+// ---- UT99 tab: settings from another UT99 ---------------------------------
+//
+// A card under "Game settings" in the installed view. The player picks their
+// other UT99 folder; the backend (src-tauri ut99::import) reads its settings
+// files, which it never changes, and answers with a grouped list: this
+// install's value next to the old one, with a box per group and per row.
+// Import sends exactly the ticked rows as they were shown; the backend
+// refuses when anything changed since. Undo puts the settings files back as
+// they were before the import. Also reached from the message after a first
+// install and from the old-ini note.
+
+import { confirm, open } from "@tauri-apps/plugin-dialog";
+
+import { groupBox, picksOf, selectedText, setGroup } from "./ut99-import-pick";
+import { invoke } from "./ut99-log";
+import { refreshUt99Mouse } from "./ut99-sens";
+import "./ut99-import.css";
+
+// Mirrors ncp_host::ut99::import::plan::Entry.
+interface Entry {
+  file: string;
+  section: string;
+  key: string;
+  now: string | null;
+  // The value in the old folder's file; null when it has none there (a value
+  // the import works out, or a picture setting of another renderer).
+  old: string | null;
+  // What the import writes.
+  yours: string;
+}
+
+// Mirrors ncp_host::ut99::import::plan::Row.
+interface Row {
+  id: string;
+  group: string;
+  label: string;
+  unit: boolean;
+  entries: Entry[];
+  ticked: boolean;
+  note: string | null;
+  packs: { folder: string; name: string; bytes: number }[];
+  // Entries that keep this install's value, each with why.
+  left_out: string[];
+  // Lines under the row: for the picture rows, each renderer that can't
+  // draw it exactly.
+  lines: string[];
+}
+
+// Mirrors ncp_host::ut99::import::plan::Preview.
+interface Preview {
+  source: string;
+  found: string[];
+  unread: string[];
+  digest: string;
+  groups: { group: string; label: string; rows: Row[]; notes: string[] }[];
+  kept: string[];
+  demos: boolean;
+}
+
+// Mirrors src-tauri ut99::import::Ut99LastImport, part of the tab's status.
+export interface Ut99LastImport {
+  // Sent back with Undo: it refuses when the import or its files differ
+  // from what the question was asked about.
+  folder: string;
+  basis: string;
+  source: string;
+  at: string;
+  settings: number;
+  can_undo: boolean;
+  unfinished: boolean;
+  changed_since: boolean;
+  undone: boolean;
+}
+
+// The part of the tab's status this card reads. Returned whole by Import
+// and Undo, for the tab to draw again.
+export interface ImportStatus {
+  last_import: Ut99LastImport | null;
+}
+
+interface Done<S> {
+  status: S;
+  settings: number;
+}
+
+interface Undone<S> {
+  status: S;
+  backups: string[];
+}
+
+const imp = {
+  last: null as Ut99LastImport | null,
+  // A list is being read.
+  scanning: false,
+  // An Import or Undo from this window is running.
+  busy: false,
+  // The folder picked, as the player picked it.
+  path: null as string | null,
+  preview: null as Preview | null,
+  // Ids of the ticked rows.
+  ticked: new Set<string>(),
+  // Groups whose rows are shown.
+  open: new Set<string>(),
+  keptOpen: false,
+  // One-line result (already escaped HTML).
+  message: "",
+  // The tab disables its controls (an install or another change runs).
+  tabBusy: false,
+};
+
+let wired = false;
+let onChanged: (status: unknown) => void = () => {};
+
+function escape(value: string): string {
+  return value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+function when(at: string): string {
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return at;
+  const date = d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return `${date} at ${time}`;
+}
+
+function list(names: string[]): string {
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+function rows(p: Preview): Row[] {
+  return p.groups.flatMap((g) => g.rows);
+}
+
+function shown(value: string | null, bind: boolean): string {
+  if (value === null) return `<span class="src">not set</span>`;
+  if (value === "") return `<span class="src">${bind ? "unbound" : "empty"}</span>`;
+  return `<code>${escape(value)}</code>`;
+}
+
+function changes(n: number): string {
+  return `${n} change${n === 1 ? "" : "s"}`;
+}
+
+// "sensitivity 6 → 1.36, field of view 106 → 101" for the mouse group.
+function mouseSummary(group: Row[]): string {
+  const entries = group.flatMap((r) => r.entries);
+  const pick = (key: string) => entries.find((e) => e.key === key);
+  const num = (v: string | null) => (v === null ? "?" : String(Number.parseFloat(v)));
+  const parts: string[] = [];
+  const sens = pick("MouseSensitivity");
+  if (sens) parts.push(`sensitivity ${escape(num(sens.now))} → ${escape(num(sens.yours))}`);
+  const fov = pick("DefaultFOV") ?? pick("DesiredFOV");
+  if (fov) parts.push(`field of view ${escape(num(fov.now))} → ${escape(num(fov.yours))}`);
+  return parts.length ? parts.join(", ") : changes(entries.length);
+}
+
+// What a player calls the section a picture setting is in: the renderer, or
+// the game itself for the brightness slider.
+const SECTION_NAMES: Record<string, string> = {
+  "d3d11drv.d3d11renderdevice": "Direct3D 11",
+  "vulkandrv.vulkanrenderdevice": "Vulkan",
+  "icbindx11drv.icbindx11renderdevice": "ICBIND",
+  "opengldrv.openglrenderdevice": "OpenGL",
+  "xopengldrv.xopenglrenderdevice": "XOpenGL",
+  "d3d9drv.d3d9renderdevice": "Direct3D 9",
+  "windrv.windowsclient": "Game on Windows",
+  "sdldrv.sdlclient": "Game on Linux",
+};
+
+const CLIENT_SECTIONS = ["windrv.windowsclient", "sdldrv.sdlclient"];
+
+// The game's brightness slider is written into both client sections with
+// the same value; the list shows it once, from the client of the system
+// the launcher runs on.
+const OWN_CLIENT = navigator.userAgent.includes("Windows") ? "windrv.windowsclient" : "sdldrv.sdlclient";
+
+// The sub-rows a row shows: the picture rows show the game's brightness
+// once.
+function shownEntries(r: Row): Entry[] {
+  if (r.group !== "picture") return r.entries;
+  const clients = r.entries.filter((e) => CLIENT_SECTIONS.includes(e.section.toLowerCase()));
+  const keep = clients.find((e) => e.section.toLowerCase() === OWN_CLIENT) ?? clients[0];
+  return r.entries.filter((e) => !clients.includes(e) || e === keep);
+}
+
+// A sub-row's name: a picture setting names its renderer ("XOpenGL:
+// GammaMultiplier"), the game's brightness is "Brightness"; other keys
+// name their renderer only when the row has that key more than once.
+function subName(r: Row, e: Entry): string {
+  const section = e.section.toLowerCase();
+  if (CLIENT_SECTIONS.includes(section) && r.group === "picture") return e.key;
+  const where = SECTION_NAMES[section];
+  const repeats = r.entries.filter((x) => x.key === e.key).length > 1;
+  return where && (r.group === "picture" || repeats) ? `${where}: ${e.key}` : e.key;
+}
+
+// The old folder's value: an empty cell when it has none.
+function oldCell(e: Entry | undefined, bind: boolean): string {
+  return e?.old == null ? "<span></span>" : `<span>${shown(e.old, bind)}</span>`;
+}
+
+function rowHtml(r: Row, disabled: string): string {
+  const bind = r.group === "key_binds";
+  const box = `<input type="checkbox" data-ut99-import-row="${escape(r.id)}"${imp.ticked.has(r.id) ? " checked" : ""}${disabled} />`;
+  const packs = r.packs.length
+    ? `<div class="src">Also copied: ${r.packs
+        .map((p) => `${escape(p.name)} (${Math.max(1, Math.round(p.bytes / 1024))} KB) from your ${escape(p.folder)} folder`)
+        .join(", ")}.</div>`
+    : "";
+  const note = [r.note, ...r.left_out]
+    .filter((n): n is string => !!n)
+    .map((n) => `<div class="warn">${escape(n)}</div>`)
+    .join("") + r.lines.map((l) => `<div class="src">${escape(l)}</div>`).join("");
+  if (!r.unit) {
+    const e = r.entries[0];
+    return `<li class="ut99-import-row"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
+      <span>${shown(e?.now ?? null, bind)}</span>${oldCell(e, bind)}<span>${shown(e?.yours ?? "", bind)}</span>${note}${packs}</li>`;
+  }
+  const subs = shownEntries(r);
+  const inner = subs
+    .map((e) => {
+      const b = e.section === "Engine.Input";
+      return `<div class="ut99-import-sub"><span>${escape(subName(r, e))}</span><span>${shown(e.now, b)}</span>
+        ${oldCell(e, b)}<span>${shown(e.yours, b)}</span></div>`;
+    })
+    .join("");
+  return `<li class="ut99-import-row ut99-import-unit"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
+    <span class="src">${changes(subs.length)}, together</span>${note}${packs}<div class="ut99-import-subs">${inner}</div></li>`;
+}
+
+function previewHtml(p: Preview): string {
+  const dis = imp.busy || imp.tabBusy ? " disabled" : "";
+  const found = p.found.length
+    ? `Found ${list(p.found)}. That folder won't be changed.`
+    : "That folder won't be changed.";
+  const unread = p.unread.map((u) => `<div class="warn">${escape(u)}</div>`).join("");
+  const groups = p.groups
+    .map((g) => {
+      const state = groupBox(
+        g.rows.map((r) => r.id),
+        imp.ticked,
+      );
+      // A group with some rows ticked sends those rows: its box shows that
+      // (drawn mixed by markMixed), with the count beside it.
+      const mark = state.state === "all" ? " checked" : state.state === "some" ? ` data-ut99-import-mixed aria-checked="mixed"` : "";
+      const box = `<input type="checkbox" data-ut99-import-group="${escape(g.group)}"${mark}${dis} />`;
+      const count = selectedText(state);
+      const summary =
+        (g.group === "mouse" ? mouseSummary(g.rows) : changes(g.rows.reduce((n, r) => n + r.entries.length, 0))) +
+        (count ? `, ${count}` : "");
+      const isOpen = imp.open.has(g.group);
+      const body = isOpen
+        ? `<div class="ut99-import-head src"><span>Setting</span><span>This install</span><span>Folder you picked</span><span>After import</span></div>
+           <ul>${g.rows.map((r) => rowHtml(r, dis)).join("")}</ul>`
+        : "";
+      const notes = g.notes.map((n) => `<div class="src">${escape(n)}</div>`).join("");
+      return `<section class="ut99-import-group">
+        <div class="ut99-row"><label>${box}<strong>${escape(g.label)}</strong></label>
+          <span class="src">— ${summary}</span>
+          <button type="button" class="link-btn" data-ut99-import="toggle" data-group="${escape(g.group)}" aria-expanded="${isOpen}">${isOpen ? "Hide" : "Show"}</button></div>
+        ${notes}${body}</section>`;
+    })
+    .join("");
+  // "Already match" is only true when every file was read and nothing was
+  // held back; otherwise the list is empty for another reason, named below.
+  const nothingText =
+    p.unread.length === 0 && p.kept.length === 0
+      ? "The settings in the folder you picked already match this install. Nothing to import."
+      : "There are no settings to import from the folder you picked.";
+  const nothing = p.groups.length === 0 ? `<div class="${p.unread.length ? "warn" : "ok"}">${nothingText}</div>` : "";
+  const kept = p.kept.length
+    ? `<div class="ut99-row ut99-import-kept"><span>Kept as it is: ${p.kept.length} setting${p.kept.length === 1 ? "" : "s"}</span>
+        <button type="button" class="link-btn" data-ut99-import="kept" aria-expanded="${imp.keptOpen}">${imp.keptOpen ? "Hide" : "Show"}</button></div>
+        ${imp.keptOpen ? `<ul class="ut99-import-keptlist">${p.kept.map((k) => `<li>${escape(k)}</li>`).join("")}</ul>` : ""}`
+    : "";
+  const demos = p.demos
+    ? `<div class="ut99-row"><span class="src">Your demos and screenshots stay in the folder you picked.</span>
+        <button type="button" class="link-btn" data-ut99-import="source">Open the folder</button></div>`
+    : "";
+  const n = picksOf(p.groups, imp.ticked).reduce((sum, r) => sum + r.entries.length, 0);
+  const actions = p.groups.length
+    ? `<div class="src">Before importing, the launcher keeps a copy of your current settings files, so you can undo it.</div>
+       <div class="ut99-row ut99-import-actions">
+         <button type="button" class="ut99-secondary" data-ut99-import="apply"${n === 0 || dis ? " disabled" : ""}>Import ${n} setting${n === 1 ? "" : "s"}</button>
+         <button type="button" class="link-btn" data-ut99-import="cancel"${imp.busy ? " disabled" : ""}>Cancel</button></div>`
+    : `<div class="ut99-row ut99-import-actions"><button type="button" class="link-btn" data-ut99-import="cancel">Close</button></div>`;
+  return `<h3>Settings from <code>${escape(p.source)}</code></h3>
+    <div class="src">${found}</div>${unread}${nothing}${groups}${kept}${demos}${actions}`;
+}
+
+function idleHtml(): string {
+  const dis = imp.busy || imp.tabBusy || imp.scanning ? " disabled" : "";
+  const last = imp.last;
+  const choose = `<button type="button" class="ut99-secondary" data-ut99-import="pick"${dis}>Choose folder…</button>`;
+  if (imp.scanning) {
+    return `<h3>Settings from another UT99</h3><div class="src">Reading your settings…</div>`;
+  }
+  if (last?.unfinished && last.can_undo) {
+    return `<h3>Settings from another UT99</h3>
+      <div class="warn">The last import didn't finish. Undo it to get your settings back as they were.</div>
+      <div class="ut99-row ut99-import-actions"><button type="button" class="ut99-secondary ut99-import-undo" data-ut99-import="undo"${dis}>Undo the import</button></div>`;
+  }
+  if (last?.undone) {
+    return `<h3>Settings from another UT99</h3>
+      <div class="src">You undid the import from <code>${escape(last.source)}</code>. Your settings are as they were before it.</div>
+      <div class="src">Bring your key binds, mouse, name, crosshair, HUD, InstaGibPlus and picture settings from another UT99 folder: pick the folder that has the System folder inside it. That folder is only read.</div>
+      <div class="ut99-row ut99-import-actions">${choose}</div>`;
+  }
+  if (last) {
+    const undo = last.can_undo
+      ? `<button type="button" class="ut99-secondary ut99-import-undo" data-ut99-import="undo"${dis}>Undo the import</button>`
+      : "";
+    return `<h3>Settings from another UT99</h3>
+      <div class="src">Imported from <code>${escape(last.source)}</code> on ${escape(when(last.at))}.</div>
+      <div class="ut99-row ut99-import-actions">${undo}${choose}</div>`;
+  }
+  return `<h3>Settings from another UT99</h3>
+    <div class="src">Bring your key binds, mouse, name, crosshair, HUD, InstaGibPlus and picture settings from another UT99 folder: pick the folder that has the System folder inside it. That folder is only read.</div>
+    <div class="ut99-row ut99-import-actions">${choose}</div>`;
+}
+
+function inner(): string {
+  const body = imp.preview ? previewHtml(imp.preview) : idleHtml();
+  return `${body}<div id="ut99-import-msg" role="status">${imp.message}</div>`;
+}
+
+// The card, inside a holder that is drawn again in place. `last` comes with
+// the tab's status; `disabled` while another change or an install runs.
+export function importHtml(last: Ut99LastImport | null, disabled: boolean): string {
+  imp.last = last;
+  imp.tabBusy = disabled;
+  const wide = imp.preview ? " ut99-import-open" : "";
+  // The tab puts the returned markup in place right after this call.
+  queueMicrotask(markMixed);
+  return `<div id="ut99-import" class="ut99-card${wide}">${inner()}</div>`;
+}
+
+// A box's mixed look can only be set on the element, not in markup.
+function markMixed(): void {
+  document
+    .querySelectorAll<HTMLInputElement>("#ut99-import input[data-ut99-import-mixed]")
+    .forEach((box) => (box.indeterminate = true));
+}
+
+function redraw(): void {
+  const el = document.getElementById("ut99-import");
+  if (!el) return;
+  el.classList.toggle("ut99-import-open", imp.preview !== null);
+  el.innerHTML = inner();
+  markMixed();
+}
+
+// The tab's status read again, handed to the tab, and its import kept here.
+// `null` when it can't be read.
+async function refreshStatus(): Promise<Ut99LastImport | null | undefined> {
+  try {
+    const status = await invoke<ImportStatus>("ut99_status");
+    imp.last = status.last_import;
+    onChanged(status);
+    return status.last_import;
+  } catch (err) {
+    console.error("ut99 status after the import failed:", err);
+    return undefined;
+  }
+}
+
+// Ask for the other folder, then read it. Also called from the message
+// after a first install and from the old-ini note.
+export async function pickUt99ImportFolder(): Promise<void> {
+  if (imp.busy || imp.scanning) return;
+  let dir: string | string[] | null;
+  try {
+    dir = await open({ directory: true, multiple: false, title: "Choose your other UT99 folder, the one that has the System folder inside it" });
+  } catch (err) {
+    console.error("ut99 import folder dialog failed:", err);
+    return;
+  }
+  if (typeof dir !== "string") return;
+  document.getElementById("ut99-import")?.scrollIntoView({ block: "nearest" });
+  imp.path = dir;
+  await scan();
+}
+
+async function scan(): Promise<void> {
+  if (!imp.path) return;
+  imp.scanning = true;
+  imp.preview = null;
+  imp.message = "";
+  redraw();
+  try {
+    const p = await invoke<Preview>("ut99_import_scan", { path: imp.path });
+    imp.preview = p;
+    imp.ticked = new Set(rows(p).filter((r) => r.ticked).map((r) => r.id));
+    imp.open = new Set();
+    imp.keptOpen = false;
+  } catch (err) {
+    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+  } finally {
+    imp.scanning = false;
+  }
+  redraw();
+}
+
+async function apply(): Promise<void> {
+  const p = imp.preview;
+  if (!p || !imp.path || imp.busy) return;
+  const picks = picksOf(p.groups, imp.ticked);
+  if (picks.length === 0) return;
+  const before = imp.last?.folder ?? null;
+  imp.busy = true;
+  imp.message = "";
+  redraw();
+  try {
+    const done = await invoke<Done<ImportStatus>>("ut99_import_apply", {
+      path: imp.path,
+      digest: p.digest,
+      rows: picks,
+    });
+    imp.preview = null;
+    imp.message = `<span class="ok">✓ Imported ${done.settings} setting${done.settings === 1 ? "" : "s"}. Start the game to try them. To go back to your settings from before, click <strong>Undo the import</strong>.</span>`;
+    imp.last = done.status.last_import;
+    imp.busy = false;
+    onChanged(done.status);
+  } catch (err) {
+    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    // An import that stopped after it changed a settings file is the
+    // latest now: the list is out of date and Undo is offered.
+    const now = await refreshStatus();
+    if (now !== undefined && (now?.folder ?? null) !== before) imp.preview = null;
+    // User.ini may have changed before it stopped, as after a whole import.
+    void refreshUt99Mouse();
+  } finally {
+    imp.busy = false;
+  }
+  redraw();
+}
+
+async function undo(): Promise<void> {
+  if (!imp.last || imp.busy) return;
+  imp.busy = true;
+  imp.message = "";
+  redraw();
+  // The question is about the files as they are now, not as the tab last
+  // saw them: a change made since in this window goes too.
+  const last = await refreshStatus();
+  if (!last?.can_undo) {
+    imp.busy = false;
+    imp.message =
+      last === undefined
+        ? `<span class="warn">Couldn't check your settings files. Click <strong>Undo the import</strong> again.</span>`
+        : `<span class="warn">There's no import to undo.</span>`;
+    redraw();
+    return;
+  }
+  const body = last.changed_since
+    ? "You played or changed settings after the import. Undo puts your settings files back as they were before it, so those changes go too. Your current files are kept as dated copies."
+    : `Put your settings back as they were before the import of ${when(last.at)}?`;
+  const ok = await confirm(body, {
+    title: "Undo the import",
+    kind: "warning",
+    okLabel: "Undo",
+    cancelLabel: "Cancel",
+  });
+  if (!ok) {
+    imp.busy = false;
+    redraw();
+    return;
+  }
+  try {
+    // Refused when the import or its files changed after the question.
+    const r = await invoke<Undone<ImportStatus>>("ut99_import_undo", { folder: last.folder, basis: last.basis });
+    const kept = r.backups.length
+      ? ` Your current files were kept as ${list(r.backups.map((b) => `<code>${escape(b)}</code>`))}.`
+      : "";
+    imp.message = `<span class="ok">✓ Your settings are back as they were before the import.${kept}</span>`;
+    imp.last = r.status.last_import;
+    imp.busy = false;
+    onChanged(r.status);
+  } catch (err) {
+    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    await refreshStatus();
+  } finally {
+    imp.busy = false;
+  }
+  redraw();
+}
+
+function toggleGroup(group: string, on: boolean): void {
+  const g = imp.preview?.groups.find((x) => x.group === group);
+  if (!g) return;
+  imp.ticked = setGroup(
+    g.rows.map((r) => r.id),
+    imp.ticked,
+    on,
+  );
+  redraw();
+}
+
+// The installed tree changed: a list made for the old one is dropped.
+export function resetUt99Import(): void {
+  imp.preview = null;
+  imp.message = "";
+  redraw();
+}
+
+// Wires the card. `changed` gets the tab's status after an Import or Undo,
+// so the tab can draw it and check the settings again.
+export function initUt99Import(changed: (status: unknown) => void): void {
+  onChanged = changed;
+  if (wired) return;
+  wired = true;
+  const view = document.getElementById("view-ut99");
+  view?.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ut99-import]");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.ut99Import;
+    if (action === "pick") void pickUt99ImportFolder();
+    else if (action === "apply") void apply();
+    else if (action === "undo") void undo();
+    else if (action === "source") void invoke("ut99_import_open_source").catch(() => {});
+    else if (action === "cancel") {
+      imp.preview = null;
+      imp.message = "";
+      redraw();
+    } else if (action === "kept") {
+      imp.keptOpen = !imp.keptOpen;
+      redraw();
+    } else if (action === "toggle") {
+      const group = btn.dataset.group ?? "";
+      if (imp.open.has(group)) imp.open.delete(group);
+      else imp.open.add(group);
+      redraw();
+    }
+  });
+  view?.addEventListener("change", (ev) => {
+    const t = ev.target as HTMLInputElement | null;
+    if (!t || t.type !== "checkbox") return;
+    const row = t.dataset.ut99ImportRow;
+    const group = t.dataset.ut99ImportGroup;
+    if (row !== undefined) {
+      if (t.checked) imp.ticked.add(row);
+      else imp.ticked.delete(row);
+      redraw();
+    } else if (group !== undefined) {
+      toggleGroup(group, t.checked);
+    }
+  });
+}
