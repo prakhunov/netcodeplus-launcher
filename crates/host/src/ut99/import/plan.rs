@@ -14,14 +14,16 @@
 //! A unit is offered whole or not at all. What is not offered although it
 //! differs is named in the "Kept as it is" list, without its value.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::package::{self, Wanted};
+use super::package;
 use super::policy::{self, Group, Item, Key, Kind, Never};
 use super::read::{self, find_in, OldFolder};
 use crate::ut99::check::{same, Index};
@@ -43,10 +45,6 @@ pub const PRESET_PACKAGES: [&str; 7] = [
     "xgamesoundz",
     "InstaGibPlusAssets_v2",
 ];
-
-/// The folders the game finds packages in, and the extensions it finds there.
-const PACKAGE_FOLDERS: [&str; 5] = ["System", "Textures", "Sounds", "Music", "Maps"];
-const PACKAGE_EXTENSIONS: [&str; 5] = ["u", "utx", "uax", "umx", "unr"];
 
 /// Package names a copied pack may never take: every file of the current
 /// verified content index and every pack of the preset, compared without
@@ -96,9 +94,6 @@ pub struct Target {
     pub game: PathBuf,
     /// The three files, in [`SettingsFile::ALL`] order.
     pub files: Vec<TargetFile>,
-    /// Lower-case base names of the packages in each of the game's package
-    /// folders, by lower-case folder name.
-    packages: HashMap<String, HashSet<String>>,
 }
 
 impl Target {
@@ -136,27 +131,9 @@ impl Target {
                 doc,
             });
         }
-        let mut packages = HashMap::new();
-        for folder in PACKAGE_FOLDERS {
-            let mut names = HashSet::new();
-            if let Ok(Some(dir)) = find_in(game, folder) {
-                if let Ok(entries) = fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                        if let Some((stem, ext)) = name.rsplit_once('.') {
-                            if PACKAGE_EXTENSIONS.contains(&ext) {
-                                names.insert(format!("{stem}.{ext}"));
-                            }
-                        }
-                    }
-                }
-            }
-            packages.insert(folder.to_ascii_lowercase(), names);
-        }
         Ok(Self {
             game: game.to_path_buf(),
             files,
-            packages,
         })
     }
 
@@ -173,35 +150,6 @@ impl Target {
     #[must_use]
     pub fn get(&self, key: &Key) -> Option<String> {
         read::get(&self.file(key.file).doc, key.section, &key.key)
-    }
-
-    /// Whether the game finds the package `name` in this install where a
-    /// setting of `kind` looks for it.
-    fn has_package(&self, name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        [
-            ("system", "u"),
-            ("textures", "utx"),
-            ("sounds", "uax"),
-            ("music", "umx"),
-        ]
-        .iter()
-        .any(|(folder, ext)| {
-            self.packages
-                .get(*folder)
-                .is_some_and(|n| n.contains(&format!("{lower}.{ext}")))
-        })
-    }
-
-    /// Whether any package file of the base name `name` is in a folder the
-    /// game searches.
-    fn name_taken(&self, name: &str) -> bool {
-        let lower = name.to_ascii_lowercase();
-        self.packages.values().any(|names| {
-            PACKAGE_EXTENSIONS
-                .iter()
-                .any(|ext| names.contains(&format!("{lower}.{ext}")))
-        })
     }
 }
 
@@ -250,6 +198,8 @@ pub struct Row {
     pub note: Option<String>,
     /// Packs copied with it.
     pub packs: Vec<PackCopy>,
+    /// Entries of a list that keep this install's value, each with why.
+    pub left_out: Vec<String>,
 }
 
 /// A group of the list.
@@ -402,24 +352,79 @@ fn colour(value: &str) -> Option<Vec<(String, i64)>> {
         .collect()
 }
 
-/// The package a setting's value names, the object in it, what kind of
-/// object, and whether the import may copy the pack. `None` when the value
-/// names no package.
-fn names_package(key: &Key, value: &str) -> Option<(String, Vec<String>, Wanted, bool)> {
+/// What a setting's reference must name in its package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ref {
+    /// A texture (`Texture` or a subclass): a crosshair or crosshair layer.
+    Texture,
+    /// A `Sound`: a hit sound.
+    Sound,
+    /// A class: a player model or voice.
+    Class,
+    /// A skin: the base name of the model's textures (`blkt` for
+    /// `Blkt1` ... `Blkt4`).
+    Skin,
+    /// A face: the end of the name of the face's textures (`Othello` for
+    /// `blkt5Othello`).
+    Face,
+}
+
+impl Ref {
+    /// The folder and extension a pack of this kind is copied into;
+    /// `None` for what the import never copies (models, voices, skins).
+    fn copy_to(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Texture => Some(("Textures", "utx")),
+            Self::Sound => Some(("Sounds", "uax")),
+            Self::Class | Self::Skin | Self::Face => None,
+        }
+    }
+
+    /// Whether `e` is an object this reference can name by `object` (its
+    /// groups and name after the package name). A bare name matches that
+    /// name in any group, as the game's loader does; `(All)` is a real group
+    /// name. Names compare without regard to ASCII case.
+    fn matches(self, e: &package::Export, object: &[String]) -> bool {
+        let class = e.class.to_ascii_lowercase();
+        let Some(name) = e.path.last().map(|n| n.to_ascii_lowercase()) else {
+            return false;
+        };
+        let Some(last) = object.last().map(|n| n.to_ascii_lowercase()) else {
+            return false;
+        };
+        let same_path = e.path.len() == object.len()
+            && e.path
+                .iter()
+                .zip(object)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        let named = same_path || (object.len() == 1 && name == last);
+        match self {
+            Self::Texture => named && class.ends_with("texture"),
+            Self::Sound => named && class == "sound",
+            Self::Class => named && class == "class",
+            Self::Skin => class.ends_with("texture") && name.starts_with(&last),
+            Self::Face => class.ends_with("texture") && name.ends_with(&last),
+        }
+    }
+}
+
+/// The package a setting's value names, the object in it, and what kind of
+/// object. `None` when the value names no package.
+fn names_package(key: &Key, value: &str) -> Option<(String, Vec<String>, Ref)> {
     let lower = key.key.to_ascii_lowercase();
-    let (reference, wanted, copy) = if lower.starts_with("crosshairs[") {
-        (value.to_string(), Wanted::Texture, true)
+    let player = key.section == policy::DEFAULT_PLAYER;
+    let (reference, kind) = if lower.starts_with("crosshairs[") {
+        (value.to_string(), Ref::Texture)
     } else if lower.starts_with("crosshairlayers[") {
-        (layer_texture(value)?, Wanted::Texture, true)
+        (layer_texture(value)?, Ref::Texture)
     } else if lower.starts_with("shitsound[") {
-        (value.to_string(), Wanted::Sound, true)
-    } else if key.section == policy::DEFAULT_PLAYER
-        && matches!(
-            lower.as_str(),
-            "class" | "skin" | "face" | "voice" | "overrideclass"
-        )
-    {
-        (value.to_string(), Wanted::Texture, false)
+        (value.to_string(), Ref::Sound)
+    } else if player && matches!(lower.as_str(), "class" | "voice" | "overrideclass") {
+        (value.to_string(), Ref::Class)
+    } else if player && lower == "skin" {
+        (value.to_string(), Ref::Skin)
+    } else if player && lower == "face" {
+        (value.to_string(), Ref::Face)
     } else {
         return None;
     };
@@ -429,9 +434,32 @@ fn names_package(key: &Key, value: &str) -> Option<(String, Vec<String>, Wanted,
     }
     let mut parts = reference.split('.');
     let package = parts.next()?.to_string();
-    let object: Vec<String> = parts.map(str::to_string).collect();
-    Some((package, object, wanted, copy))
+    Some((package, parts.map(str::to_string).collect(), kind))
 }
+
+/// The file of the package `name` under the game folder `root`, in a folder
+/// and with an extension the game loads packages from (any ASCII case).
+fn package_file(root: &Path, name: &str) -> Option<PathBuf> {
+    [
+        ("System", "u"),
+        ("Textures", "utx"),
+        ("Sounds", "uax"),
+        ("Music", "umx"),
+        ("Maps", "unr"),
+    ]
+    .iter()
+    .find_map(|(folder, ext)| {
+        let dir = find_in(root, folder).ok().flatten()?;
+        find_in(&dir, &format!("{name}.{ext}"))
+            .ok()
+            .flatten()
+            .filter(|p| fs::metadata(p).is_ok_and(|m| m.is_file()))
+    })
+}
+
+/// The largest installed package whose table is read to look an object up
+/// (`Botpack.u` is about 7 MB).
+const MAX_LOOKUP_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The `Texture=` field of an InstaGibPlus crosshair layer.
 fn layer_texture(value: &str) -> Option<String> {
@@ -469,6 +497,9 @@ struct Builder<'a> {
     ctx: &'a Context<'a>,
     kept: Vec<String>,
     packs: Vec<PackSource>,
+    /// Export tables read for this list, by file; `None` for a file that
+    /// isn't a readable package.
+    exports: RefCell<HashMap<PathBuf, Option<Rc<Vec<package::Export>>>>>,
 }
 
 impl Builder<'_> {
@@ -522,95 +553,210 @@ impl Builder<'_> {
             .or_else(|| self.target.get(key))
     }
 
-    /// Whether this install's file names `package` in `section`.
-    fn target_names(&self, file: SettingsFile, section: &str, package: &str) -> bool {
-        let prefix = format!("{}.", package.to_ascii_lowercase());
-        self.target.file(file).doc.entries(section).any(|(_, v)| {
-            let v = v.to_ascii_lowercase();
-            v.starts_with(&prefix)
-                || v.contains(&format!("\"{prefix}"))
-                || v.contains(&format!("={prefix}"))
-        })
+    /// The export table of the package file at `path`, read once per list.
+    fn exports(&self, path: &Path) -> Option<Rc<Vec<package::Export>>> {
+        if let Some(found) = self.exports.borrow().get(path) {
+            return found.clone();
+        }
+        let read = fs::metadata(path)
+            .ok()
+            .filter(|m| m.len() <= MAX_LOOKUP_BYTES)
+            .and_then(|_| fs::read(path).ok())
+            .and_then(|bytes| package::read_exports(&bytes))
+            .map(Rc::new);
+        self.exports
+            .borrow_mut()
+            .insert(path.to_path_buf(), read.clone());
+        read
     }
 
-    /// The pack the entries of a row need copied, or why the row can't
-    /// come over.
-    fn packages(
+    /// Whether the package file at `path` has the object `object` of kind
+    /// `kind`.
+    fn has_object(&self, path: &Path, object: &[String], kind: Ref) -> bool {
+        self.exports(path)
+            .is_some_and(|exports| exports.iter().any(|e| kind.matches(e, object)))
+    }
+
+    /// What the setting `key` = `value` needs from a package (see
+    /// [`build`]): `Ok(None)` when it names no package, or its object is in
+    /// the package this install has; `Ok(Some(pack))` when the pack is
+    /// copied from the other folder, whose file has the object; otherwise
+    /// why the value is broken here and stays out.
+    fn entry_pack(&self, row: &str, key: &Key, value: &str) -> Result<Option<PackSource>, String> {
+        let Some((package, object, kind)) = names_package(key, value) else {
+            return Ok(None);
+        };
+        let what = match kind {
+            Ref::Texture => "texture",
+            Ref::Sound => "sound",
+            Ref::Class => "class",
+            Ref::Skin => "skin",
+            Ref::Face => "face",
+        };
+        let object_name = object.join(".");
+        if !plain_package_name(&package) || object.is_empty() {
+            return Err(format!("{value} isn't a {what} the game can find."));
+        }
+        let file_of = |path: &Path| {
+            path.file_name()
+                .map_or_else(|| package.clone(), |n| n.to_string_lossy().into_owned())
+        };
+        // The game uses this install's file when it has one.
+        if let Some(path) = package_file(&self.target.game, &package) {
+            return if self.has_object(&path, &object, kind) {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "{} in this install has no {what} {object_name}.",
+                    file_of(&path)
+                ))
+            };
+        }
+        let Some(source) = package_file(&self.old.root, &package) else {
+            return Err(format!(
+                "needs {package}, which neither this install nor your other folder has."
+            ));
+        };
+        let name = file_of(&source);
+        if !self.has_object(&source, &object, kind) {
+            return Err(format!(
+                "{name} in your other folder has no {what} {object_name}."
+            ));
+        }
+        let Some((folder, ext)) = kind.copy_to() else {
+            return Err(format!(
+                "needs {name}, which this install doesn't have. The launcher doesn't copy models, voices or skins."
+            ));
+        };
+        let Some(reserved) = self.ctx.reserved else {
+            return Err(format!(
+                "needs {name}. Try again when PG's files are up to date."
+            ));
+        };
+        if reserved.has(&package) {
+            return Err(format!(
+                "needs {name}, but a PG file has that name, so yours isn't copied. Try again when PG's files are up to date."
+            ));
+        }
+        let in_place = source
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+            && source
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|f| f.eq_ignore_ascii_case(folder));
+        if !in_place {
+            return Err(format!(
+                "needs {name}, which this install doesn't have. Only a {folder} pack (.{ext}) is copied."
+            ));
+        }
+        let size = fs::metadata(&source).map_or(u64::MAX, |m| m.len());
+        if size > package::MAX_PACK_BYTES {
+            return Err(format!(
+                "{name} isn't copied: {}.",
+                package::PackRefused::TooLarge
+            ));
+        }
+        let bytes = fs::read(&source).map_err(|e| format!("couldn't read {name}: {e}."))?;
+        package::check(&bytes).map_err(|why| format!("{name} isn't copied: {why}."))?;
+        Ok(Some(PackSource {
+            row: row.to_string(),
+            pack: PackCopy {
+                folder: folder.to_string(),
+                name,
+                bytes: bytes.len() as u64,
+            },
+            path: source,
+            sha256: Sha256::digest(&bytes).into(),
+        }))
+    }
+
+    /// The packs of a unit, entry by entry, following the rule that a
+    /// broken setting is not imported. Each value that changes and names a
+    /// package is checked ([`Self::entry_pack`]); one that is broken here is
+    /// taken out of `values`, so this install keeps its value for that key
+    /// (a list keeps every other entry in its slot). Then:
+    ///
+    /// - a model left out takes its skin and face with it;
+    /// - a pick into a list (`Crosshair`, the hit sound picks) whose slot
+    ///   was left out is left out too, so this install's pick stays and
+    ///   never points at another picture or sound than the player had.
+    ///
+    /// Returns the packs to copy and one sentence per entry left out.
+    fn unit_packages(
         &self,
         row: &str,
-        label: &str,
-        entries: &[(Key, String)],
-    ) -> Result<Vec<PackSource>, String> {
-        let mut out: Vec<PackSource> = Vec::new();
-        for (key, value) in entries {
-            let Some((package, object, wanted, copy)) = names_package(key, value) else {
-                continue;
-            };
-            if self.target.has_package(&package)
-                || self.target_names(key.file, key.section, &package)
-                || out
+        id: &str,
+        values: &mut Vec<(Key, String, bool)>,
+    ) -> (Vec<PackSource>, Vec<String>) {
+        let mut packs: Vec<PackSource> = Vec::new();
+        let mut left_out = Vec::new();
+        let mut dropped: Vec<String> = Vec::new();
+        values.retain(|(key, value, _)| {
+            if self.target.get(key).is_some_and(|n| same(&n, value)) {
+                return true;
+            }
+            match self.entry_pack(row, key, value) {
+                Ok(found) => {
+                    if let Some(pack) = found {
+                        if !packs
+                            .iter()
+                            .any(|p| p.pack.name.eq_ignore_ascii_case(&pack.pack.name))
+                        {
+                            packs.push(pack);
+                        }
+                    }
+                    true
+                }
+                Err(why) => {
+                    left_out.push(format!("{} ({value}): {why}", key.key));
+                    dropped.push(key.key.to_ascii_lowercase());
+                    false
+                }
+            }
+        });
+        if id == policy::CHARACTER_UNIT && dropped.iter().any(|k| k == "class") {
+            values.retain(|(key, _, _)| {
+                let looks = ["skin", "face"]
                     .iter()
-                    .any(|p| p.pack.name.split('.').next() == Some(package.as_str()))
-            {
-                continue;
-            }
-            let (folder, ext) = match wanted {
-                Wanted::Texture => ("Textures", "utx"),
-                Wanted::Sound => ("Sounds", "uax"),
-            };
-            let file_name = format!("{package}.{ext}");
-            let missing = format!("{label}: needs {file_name}, which this install doesn't have.");
-            if !copy || !plain_package_name(&package) {
-                return Err(missing);
-            }
-            let Some(reserved) = self.ctx.reserved else {
-                return Err(format!(
-                    "{label}: needs {file_name}. Try again when PG's files are up to date."
-                ));
-            };
-            if reserved.has(&package) {
-                return Err(format!(
-                    "{label}: needs {file_name}, but a PG file has that name, so yours isn't copied."
-                ));
-            }
-            if self.target.name_taken(&package) {
-                return Err(format!(
-                    "{label}: needs {file_name}, but this install has another file of that name."
-                ));
-            }
-            let source = find_in(&self.old.root, folder)
-                .ok()
-                .flatten()
-                .and_then(|dir| find_in(&dir, &file_name).ok().flatten());
-            let Some(source) = source else {
-                return Err(missing);
-            };
-            let size = fs::metadata(&source).map(|m| m.len()).unwrap_or(u64::MAX);
-            if !fs::metadata(&source).is_ok_and(|m| m.is_file()) {
-                return Err(missing);
-            }
-            if size > package::MAX_PACK_BYTES {
-                return Err(format!(
-                    "{label}: {file_name} wasn't copied: {}.",
-                    package::PackRefused::TooLarge
-                ));
-            }
-            let bytes = fs::read(&source).map_err(|_| missing.clone())?;
-            let object: Vec<&str> = object.iter().map(String::as_str).collect();
-            package::check(&bytes, &object, wanted)
-                .map_err(|why| format!("{label}: {file_name} wasn't copied: {why}."))?;
-            out.push(PackSource {
-                row: row.to_string(),
-                pack: PackCopy {
-                    folder: folder.to_string(),
-                    name: file_name,
-                    bytes: bytes.len() as u64,
-                },
-                path: source,
-                sha256: Sha256::digest(&bytes).into(),
+                    .any(|k| key.key.eq_ignore_ascii_case(k));
+                if looks {
+                    left_out.push(format!(
+                        "{}: it belongs to the model that couldn't come over.",
+                        key.key
+                    ));
+                }
+                !looks
             });
         }
-        Ok(out)
+        let (list, picks, what): (&str, &[&str], &str) = match id {
+            policy::CROSSHAIR_UNIT => ("CrossHairs", &["Crosshair"], "crosshair"),
+            policy::HIT_SOUND_UNIT => (
+                "sHitSound",
+                &[
+                    "SelectedHitSound",
+                    "SelectedTeamHitSound",
+                    "HitSound",
+                    "TeamHitSound",
+                ],
+                "hit sound",
+            ),
+            _ => return (packs, left_out),
+        };
+        values.retain(|(key, value, _)| {
+            let pick = picks.iter().any(|p| key.key.eq_ignore_ascii_case(p));
+            let slot = format!("{list}[{}]", value.trim()).to_ascii_lowercase();
+            if pick && dropped.contains(&slot) {
+                left_out.push(format!(
+                    "{}: your selected {what} (#{}) couldn't come over, so this install's pick stays.",
+                    key.key,
+                    value.trim()
+                ));
+                return false;
+            }
+            true
+        });
+        (packs, left_out)
     }
 
     fn entry(&self, key: &Key, yours: String) -> Entry {
@@ -644,11 +790,10 @@ impl Builder<'_> {
             return None;
         }
         let id = format!("{}|{}|{}", key.file.name(), key.section, key.key);
-        let entries = [(key.clone(), value.clone())];
-        let packs = match self.packages(&id, &key.key, &entries) {
-            Ok(packs) => packs,
+        let packs: Vec<PackSource> = match self.entry_pack(&id, key, &value) {
+            Ok(found) => found.into_iter().collect(),
             Err(why) => {
-                self.kept.push(why);
+                self.kept.push(format!("{}: {why}", key.key));
                 return None;
             }
         };
@@ -662,6 +807,7 @@ impl Builder<'_> {
             ticked: !fixed,
             note: fixed.then(|| "This key changes a setting PG keeps fixed.".to_string()),
             packs: packs.iter().map(|p| p.pack.clone()).collect(),
+            left_out: Vec::new(),
         };
         self.packs.extend(packs);
         Some(row)
@@ -718,16 +864,11 @@ impl Builder<'_> {
             }
             reads
         });
-        let changed: Vec<&(Key, String, bool)> = values
+        if values
             .iter()
-            .filter(|(k, v, _)| !self.target.get(k).is_some_and(|n| same(&n, v)))
-            .collect();
-        if changed.is_empty() {
+            .all(|(k, v, _)| self.target.get(k).is_some_and(|n| same(&n, v)))
+        {
             return None;
-        }
-        for key in unread {
-            self.kept
-                .push(format!("{key}: this version of the game doesn't use it."));
         }
         for (k, v, single_byte) in &values {
             if let Err(why) = validate(k, v, self.pg_value(k).as_deref(), *single_byte) {
@@ -735,6 +876,8 @@ impl Builder<'_> {
                 return None;
             }
         }
+        let row_id = format!("unit:{id}");
+        let (packs, left_out) = self.unit_packages(&row_id, id, &mut values);
         if id == policy::CROSSHAIR_UNIT {
             let value = |name: &str| {
                 values
@@ -756,18 +899,20 @@ impl Builder<'_> {
                 }
             }
         }
-        let row_id = format!("unit:{id}");
-        let pairs: Vec<(Key, String)> = values
+        let changed: Vec<&(Key, String, bool)> = values
             .iter()
-            .map(|(k, v, _)| (k.clone(), v.clone()))
+            .filter(|(k, v, _)| !self.target.get(k).is_some_and(|n| same(&n, v)))
             .collect();
-        let packs = match self.packages(&row_id, label, &pairs) {
-            Ok(packs) => packs,
-            Err(why) => {
-                self.kept.push(why);
-                return None;
-            }
-        };
+        for key in unread {
+            self.kept
+                .push(format!("{key}: this version of the game doesn't use it."));
+        }
+        if changed.is_empty() {
+            // Nothing comes over; what could not is still named.
+            self.kept
+                .extend(left_out.iter().map(|why| format!("{label}: {why}")));
+            return None;
+        }
         if let Some(note) = fov_note {
             notes.push(note);
         }
@@ -784,6 +929,7 @@ impl Builder<'_> {
             ticked: true,
             note: None,
             packs: packs.iter().map(|p| p.pack.clone()).collect(),
+            left_out,
         };
         self.packs.extend(packs);
         Some(row)
@@ -904,6 +1050,7 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
         ctx,
         kept: Vec::new(),
         packs: Vec::new(),
+        exports: RefCell::new(HashMap::new()),
     };
     let mut groups: Vec<GroupView> = Vec::new();
     for group in Group::ALL {

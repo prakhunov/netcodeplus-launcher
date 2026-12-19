@@ -8,14 +8,19 @@
 //! 1. a snapshot folder `game/LauncherImport/<stamp>` gets a byte-for-byte
 //!    copy of every settings file the import writes (only those), and the
 //!    record ([`super::Record`]) with `state: writing`;
-//! 2. each file is read once (the bytes just copied) and written once, every
-//!    value through [`IniDoc::set`] ([`tune::edit_doc`]); a section the file
-//!    lacks is added at its end;
-//! 3. packs to copy are placed with a move that never replaces a file;
+//! 2. every pack the ticked rows need is copied, each with a move that never
+//!    replaces a file. A file of that name that is already there counts
+//!    only when it holds the same bytes; otherwise the import stops, as the
+//!    list no longer matches. Any other failure stops it too, naming the
+//!    pack. Either way no settings file has been touched yet, and packs
+//!    already copied stay (they are the player's own and replace nothing);
+//! 3. only then each settings file is read once (the bytes just copied)
+//!    and written once, every value through [`IniDoc::set`]
+//!    ([`tune::edit_doc`]); a section the file lacks is added at its end;
 //! 4. the record gets the files' new digests and `state: done`.
 //!
-//! A failure part-way leaves `state: writing`, and Undo puts the copies
-//! back.
+//! A failure while writing the settings files leaves `state: writing`, and
+//! Undo puts the copies back.
 
 use std::collections::HashSet;
 use std::fs;
@@ -26,6 +31,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::package;
 use super::plan::{self, Context, Entry, Target};
 use super::policy::Group;
 use super::read::{self, find_in};
@@ -126,18 +132,34 @@ pub fn apply(
         ctx,
         (stamp, now),
         game_closed,
-        &mut |path, doc| doc.save(path),
+        &mut Steps {
+            place_pack: &mut |dir, target, bytes| write_file(dir, target, bytes, false),
+            write_ini: &mut |path, doc| doc.save(path),
+        },
     )
 }
 
-/// [`apply`] with the step that writes a settings file given.
+/// Place a pack's bytes at a target path, in the folder given, never over a
+/// file (an error of kind [`io::ErrorKind::AlreadyExists`]).
+pub(crate) type PlacePack<'a> = dyn FnMut(&Path, &Path, &[u8]) -> io::Result<()> + 'a;
+
+/// The two kinds of write [`apply_with`] makes, given so a test can watch
+/// or fail them.
+pub(crate) struct Steps<'a> {
+    /// Place a pack ([`PlacePack`]).
+    pub place_pack: &'a mut PlacePack<'a>,
+    /// Write a settings file.
+    pub write_ini: &'a mut dyn FnMut(&Path, &IniDoc) -> io::Result<()>,
+}
+
+/// [`apply`] with its writes given.
 pub(crate) fn apply_with(
     root: &Path,
     request: Request<'_>,
     ctx: &Context<'_>,
     (stamp, now): (&str, DateTime<Utc>),
     game_closed: &dyn Fn() -> bool,
-    write: &mut dyn FnMut(&Path, &IniDoc) -> io::Result<()>,
+    steps: &mut Steps<'_>,
 ) -> Result<Applied, ImportError> {
     let Request {
         picked,
@@ -181,15 +203,20 @@ pub(crate) fn apply_with(
     }
     groups.sort_by_key(|(g, _, _)| Group::ALL.iter().position(|x| x == g));
 
-    // The packs of the ticked rows, read and checked again now.
-    let mut packs = Vec::new();
+    // The packs of the ticked rows, once each, read and checked again now.
+    let mut packs: Vec<(plan::PackCopy, Vec<u8>, [u8; 32])> = Vec::new();
     for source in plan.packs.iter().filter(|p| seen.contains(p.row.as_str())) {
+        if packs.iter().any(|(p, _, _)| {
+            p.folder == source.pack.folder && p.name.eq_ignore_ascii_case(&source.pack.name)
+        }) {
+            continue;
+        }
         let bytes = fs::read(&source.path).map_err(|_| ImportError::Changed)?;
         let sha: [u8; 32] = Sha256::digest(&bytes).into();
-        if sha != source.sha256 {
+        if sha != source.sha256 || package::check(&bytes).is_err() {
             return Err(ImportError::Changed);
         }
-        packs.push((source.pack.clone(), bytes));
+        packs.push((source.pack.clone(), bytes, sha));
     }
 
     let edits: Vec<(SettingsFile, Edit<'_>)> = picks
@@ -258,22 +285,48 @@ pub(crate) fn apply_with(
     }
     record.save(&dir)?;
 
+    // Every pack first: no settings file may name a pack that isn't there.
+    for (pack, bytes, sha) in &packs {
+        let placed = game_folder(&game, &pack.folder).and_then(|folder_path| {
+            let target_path = folder_path.join(&pack.name);
+            match (steps.place_pack)(&folder_path, &target_path, bytes) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let there = find_in(&folder_path, &pack.name)?
+                        .map(fs::read)
+                        .transpose()?
+                        .map(|b| <[u8; 32]>::from(Sha256::digest(&b)));
+                    if there == Some(*sha) {
+                        Ok(false)
+                    } else {
+                        Err(io::Error::new(io::ErrorKind::AlreadyExists, "another file"))
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        });
+        match placed {
+            Ok(true) => record.packs.push(format!("{}/{}", pack.folder, pack.name)),
+            Ok(false) => {}
+            Err(e) => {
+                record.save(&dir)?;
+                return Err(if e.kind() == io::ErrorKind::AlreadyExists {
+                    ImportError::Changed
+                } else {
+                    ImportError::Io(format!(
+                        "Couldn't copy {} into this install ({e}). Your settings files weren't changed.",
+                        pack.name
+                    ))
+                });
+            }
+        }
+    }
     for (current, doc) in &docs {
         let path = current
             .path
             .clone()
             .unwrap_or_else(|| system.join(current.file.name()));
-        write(&path, doc).map_err(|e| ImportError::io(&e))?;
-    }
-    for (pack, bytes) in &packs {
-        let folder_path = game_folder(&game, &pack.folder).map_err(|e| ImportError::io(&e))?;
-        let target_path = folder_path.join(&pack.name);
-        match write_file(&folder_path, &target_path, bytes, false) {
-            Ok(()) => record.packs.push(format!("{}/{}", pack.folder, pack.name)),
-            // A file of that name appeared: it is never replaced.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(ImportError::io(&e)),
-        }
+        (steps.write_ini)(&path, doc).map_err(|e| ImportError::io(&e))?;
     }
     for (file, (_, doc)) in record.files.iter_mut().zip(&docs) {
         file.after = Some(Fingerprint::of(&doc.to_bytes()));

@@ -33,6 +33,8 @@ interface Row {
   ticked: boolean;
   note: string | null;
   packs: { folder: string; name: string; bytes: number }[];
+  // Entries that keep this install's value, each with why.
+  left_out: string[];
 }
 
 // Mirrors ncp_host::ut99::import::plan::Preview.
@@ -147,7 +149,10 @@ function rowHtml(r: Row, disabled: string): string {
         .map((p) => `${escape(p.name)} (${Math.max(1, Math.round(p.bytes / 1024))} KB) from your ${escape(p.folder)} folder`)
         .join(", ")}.</div>`
     : "";
-  const note = r.note ? `<div class="warn">${escape(r.note)}</div>` : "";
+  const note = [r.note, ...r.left_out]
+    .filter((n): n is string => !!n)
+    .map((n) => `<div class="warn">${escape(n)}</div>`)
+    .join("");
   if (!r.unit) {
     const e = r.entries[0];
     return `<li class="ut99-import-row"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
@@ -160,7 +165,7 @@ function rowHtml(r: Row, disabled: string): string {
     )
     .join("");
   return `<li class="ut99-import-row ut99-import-unit"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
-    <span class="src">${changes(r.entries.length)}, all or none</span>${note}${packs}<div class="ut99-import-subs">${inner}</div></li>`;
+    <span class="src">${changes(r.entries.length)}, together</span>${note}${packs}<div class="ut99-import-subs">${inner}</div></li>`;
 }
 
 function previewHtml(p: Preview): string {
