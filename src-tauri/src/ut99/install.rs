@@ -830,6 +830,31 @@ fn count_files(dir: &Path) -> u64 {
         .sum()
 }
 
+/// Bytes of the files under `dir`, recursively, without following links;
+/// 0 when it does not exist.
+fn tree_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| match entry.file_type() {
+            Ok(t) if t.is_dir() => tree_bytes(&entry.path()),
+            Ok(t) if t.is_file() => entry.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Space an install frees in `root` before it builds: an earlier build left
+/// in `game.new` and a tree left at `game.retired`, both deleted first
+/// ([`clear_for_staging`]). Their demos and screenshots are moved rather
+/// than deleted, so this can be more than is freed; the check right before
+/// the build counts what is free by then.
+fn reclaimable(root: &Path) -> u64 {
+    tree_bytes(&staging_dir(root)).saturating_add(tree_bytes(&retired_dir(root)))
+}
+
 /// Finish or undo a switch that was interrupted at `root` ([`recover`]), once
 /// [`owner::check`] has proved the root the launcher's: a root it can't
 /// prove is refused before anything in it is touched.
@@ -1369,8 +1394,11 @@ async fn install(
         None => true,
     };
     let tree = tree_estimate(image.size, patch.size);
+    // An earlier build left in the root is deleted before the new one is
+    // made, so its space counts as free here.
     check_space(
-        ncp_host::disk::available_space(&downloads),
+        ncp_host::disk::available_space(&downloads)
+            .map(|free| free.saturating_add(reclaimable(&root))),
         space_before_download(
             if image_ok { 0 } else { image.left() },
             (if patch_ok { 0 } else { patch.left() })
@@ -2526,6 +2554,31 @@ mod tests {
         assert!(check_space(Some(4), 5, "building UT99")
             .unwrap_err()
             .contains("building UT99"));
+    }
+
+    #[test]
+    fn an_earlier_build_left_in_the_root_counts_as_space_it_frees() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(staging_dir(root).join("Maps")).unwrap();
+        fs::write(staging_dir(root).join("Maps/A.unr"), vec![0; 300]).unwrap();
+        fs::write(staging_dir(root).join("B.u"), vec![0; 20]).unwrap();
+        fs::create_dir_all(retired_dir(root)).unwrap();
+        fs::write(retired_dir(root).join("C.u"), vec![0; 5]).unwrap();
+        // The game in use and the downloads are not freed.
+        fs::create_dir_all(game_dir(root)).unwrap();
+        fs::write(game_dir(root).join("D.u"), vec![0; 1000]).unwrap();
+        fs::create_dir_all(root.join(DOWNLOADS)).unwrap();
+        fs::write(root.join(DOWNLOADS).join("x.zip"), vec![0; 1000]).unwrap();
+        assert_eq!(reclaimable(root), 325);
+        // A link in it is not followed.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(game_dir(root), staging_dir(root).join("Linked")).unwrap();
+            assert_eq!(reclaimable(root), 325);
+        }
+        assert!(check_space(Some(100 + reclaimable(root)), 400, "x").is_ok());
+        assert!(check_space(Some(100), 400, "x").is_err());
     }
 
     #[test]
