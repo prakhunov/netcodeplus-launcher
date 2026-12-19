@@ -74,7 +74,7 @@ pub const GAME_INI: &str = "System/UnrealTournament.ini";
 
 /// Windows device names, which can't be used as a file name with any
 /// extension.
-const DEVICE_NAMES: [&str; 4] = ["con", "prn", "aux", "nul"];
+const DEVICE_NAMES: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
 
 /// Why a preset could not be written. Nothing is written for any error found
 /// while checking the archive ([`Self::Digest`], [`Self::Refused`],
@@ -696,13 +696,25 @@ fn classify(name: &str) -> Result<(usize, &str), &'static str> {
     Ok((index, file))
 }
 
-/// Whether `stem` is a Windows device name (`CON`, `COM1`, `LPT9`, ...).
+/// Whether `stem` is a Windows device name: `CON`, `PRN`, `AUX`, `NUL`,
+/// `CONIN$`, `CONOUT$`, or `COM`/`LPT` with one digit, the superscript digits
+/// `¹`, `²` and `³` included (Windows reserves those too).
 pub(super) fn is_device_name(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
     if DEVICE_NAMES.contains(&lower.as_str()) {
         return true;
     }
-    matches!(lower.as_bytes(), [b'c', b'o', b'm', d] | [b'l', b'p', b't', d] if d.is_ascii_digit())
+    let Some(number) = lower
+        .strip_prefix("com")
+        .or_else(|| lower.strip_prefix("lpt"))
+    else {
+        return false;
+    };
+    let mut chars = number.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some(c), None) if c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')
+    )
 }
 
 /// One of [`FOLDERS`] in the tree, with the files it already holds.

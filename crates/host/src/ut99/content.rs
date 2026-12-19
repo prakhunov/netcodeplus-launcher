@@ -441,6 +441,9 @@ fn refuse(what: impl Into<String>, rule: &'static str) -> ContentError {
 ///   most [`MAX_NAME_LEN`] characters (`[`, `]`, `(`, `)` are allowed);
 /// - not the name of a file the game ships (`stock`), and not an anticheat
 ///   package (`ACE*`, `IACE*`, `NPLoader*`);
+/// - a package's name without its extension is not that of a package the
+///   game ships, nor of another package of the index (ASCII case ignored):
+///   the game finds a package by that name alone, whatever its folder;
 /// - `guid` is 32 hex digits for a package and absent for a text file;
 /// - no path twice (ASCII case ignored);
 /// - each file and its zip at most [`MAX_FILE_BYTES`], all files together at
@@ -488,6 +491,12 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
         .iter()
         .map(|p| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase())
         .collect();
+    let stock_packages: HashSet<String> = stock
+        .iter()
+        .filter(|p| is_package_path(p))
+        .map(|p| base_name(p).to_ascii_lowercase())
+        .collect();
+    let mut packages = HashSet::new();
     let mut seen = HashSet::new();
     let mut total = 0u64;
     let mut texts = Vec::new();
@@ -523,6 +532,15 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
         }
         if !seen.insert(file.path.to_ascii_lowercase()) {
             return Err(refuse(what(), "the path appears twice"));
+        }
+        if package {
+            let stem = base_name(&file.path).to_ascii_lowercase();
+            if stock_packages.contains(&stem) {
+                return Err(refuse(what(), "the game ships a package of this name"));
+            }
+            if !packages.insert(stem) {
+                return Err(refuse(what(), "two packages have this name"));
+            }
         }
         if file.size_bytes > MAX_FILE_BYTES || file.download.size_bytes > MAX_FILE_BYTES {
             return Err(refuse(what(), "the file is larger than allowed"));
@@ -593,6 +611,16 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
 fn base_name(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
+/// Whether `path` names a package by its extension: one of [`FOLDERS`]'
+/// extensions, in any folder.
+fn is_package_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        FOLDERS
+            .iter()
+            .any(|&(_, e)| ext.eq_ignore_ascii_case(e))
+    })
 }
 
 /// Whether a package of base name `package` brings the text file of base
@@ -2133,7 +2161,9 @@ fn unpack(
     let Ok(mut archive) = zip::ZipArchive::new(reader) else {
         return Ok(Err("the download is not a zip".into()));
     };
-    if archive.len() != 1 {
+    // The `zip` crate keeps one entry per name: a second entry of the same
+    // name does not count in `len`, so it is asked for separately.
+    if archive.len() != 1 || archive.has_duplicate_names() {
         return Ok(Err("the zip must hold exactly one file".into()));
     }
     let (_, name) = file.folder_and_name();
@@ -2448,6 +2478,43 @@ mod tests {
         assert!(host.requests.borrow().is_empty());
         assert!(d.fetched.is_empty() && p.placed.is_empty());
         assert_eq!(p.totals.files_in_game, 4);
+    }
+
+    #[test]
+    fn a_zip_holding_one_name_twice_is_refused() {
+        let s = Setup::new();
+        let mut map = item("Maps/CTF-Twice.unr", 1);
+        // Two entries, then the second respelled to the first's name: the
+        // last one holds the right bytes.
+        let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored);
+        w.start_file("CTF-Twice.unr", opts).unwrap();
+        w.write_all(b"decoy").unwrap();
+        w.start_file("CTF-Twicf.unr", opts).unwrap();
+        w.write_all(&map.plain).unwrap();
+        let mut bytes = w.finish().unwrap().into_inner();
+        let (from, to) = (b"CTF-Twicf.unr", b"CTF-Twice.unr");
+        let mut at = 0;
+        while let Some(n) = bytes[at..].windows(from.len()).position(|w| w == from) {
+            bytes[at + n..at + n + to.len()].copy_from_slice(to);
+            at += n + to.len();
+        }
+        let archive = zip::ZipArchive::new(io::Cursor::new(bytes.clone())).unwrap();
+        assert!(archive.len() == 1 && archive.has_duplicate_names());
+        map.entry.download.sha256 = sha(&bytes);
+        map.entry.download.size_bytes = bytes.len() as u64;
+        map.zip = bytes;
+        let index = index_of(&[&map]);
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&[&map]));
+        assert_eq!(
+            p.failed,
+            vec![(
+                "Maps/CTF-Twice.unr".to_string(),
+                "the zip must hold exactly one file".to_string()
+            )]
+        );
+        assert!(tree(&s.game()).is_empty(), "{:?}", tree(&s.game()));
     }
 
     #[test]
@@ -3619,11 +3686,27 @@ mod tests {
             with_path("Maps/com1.unr"),
             "the file name is reserved by Windows"
         );
+        for device in [
+            "Maps/COM¹.unr",
+            "Maps/lpt³.unr",
+            "Maps/CONIN$.unr",
+            "Maps/conout$.x.unr",
+            "Maps/NUL .unr",
+        ] {
+            assert_eq!(
+                with_path(device),
+                "the file name is reserved by Windows",
+                "{device}"
+            );
+        }
         let long = format!("Maps/{}.unr", "A".repeat(61));
         assert_eq!(with_path(&long), "the file name is too long");
         for ok in [
             "Maps/DM-Cityzen(fix2).unr",
             "Maps/DOM-Curse][-sDOM-LE14.unr",
+            "Maps/COM10.unr",
+            "Maps/LPT.unr",
+            "Maps/CONSOLE.unr",
             &format!("Maps/{}.unr", "A".repeat(60)),
         ] {
             let mut index = good_index();
@@ -3642,6 +3725,27 @@ mod tests {
             with_path("System/Botpack.u"),
             "the game ships a file of this name"
         );
+    }
+
+    #[test]
+    fn rule_one_package_per_name() {
+        // The game finds a package by its name alone, whatever the folder.
+        assert_eq!(
+            with_path("Textures/botpack.utx"),
+            "the game ships a package of this name"
+        );
+        assert_eq!(
+            with_path("Maps/GenFX.unr"),
+            "the game ships a package of this name"
+        );
+        // The other entry of the index is `System/NewCTF_v19.u`.
+        assert_eq!(
+            with_path("Textures/newctf_v19.utx"),
+            "two packages have this name"
+        );
+        let mut index = good_index();
+        index.files[0].path = "Textures/NewCTF_v20.utx".into();
+        assert!(check_rules(&index, &stock()).is_ok());
     }
 
     #[test]
