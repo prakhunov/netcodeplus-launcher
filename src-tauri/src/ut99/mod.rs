@@ -197,6 +197,9 @@ pub struct Ut99SelectedBuild {
     pub arch: Arch,
     /// Download size in bytes of the patch archive.
     pub size_bytes: u64,
+    /// The build's own frame rate limiter is the weak one of releases
+    /// before 469f RC8 ([`weak_frame_limiter`]).
+    pub weak_frame_limiter: bool,
     /// What a fresh install of this build downloads besides the patch.
     pub downloads: Ut99FreshDownloads,
 }
@@ -285,6 +288,7 @@ fn status(
             tag: sel.build.tag.clone(),
             arch: sel.arch,
             size_bytes: sel.artifact.size_bytes,
+            weak_frame_limiter: weak_frame_limiter(&sel.build.tag),
             downloads: Ut99FreshDownloads {
                 base: manifest.base_game.size_bytes,
                 preset: [&sel.build.preset, &sel.build.preset_settings]
@@ -316,6 +320,19 @@ fn release_rank(tag: &str) -> Option<(u32, char, u32)> {
         .filter(char::is_ascii_lowercase)?;
     let number = release[..release.len() - 1].parse::<u32>().ok()?;
     Some((number, letter, candidate))
+}
+
+/// The first release whose own frame rate limiter PG recommends.
+const GOOD_FRAME_LIMITER: &str = "v469f-rc8";
+
+/// The game build `tag` has the weak frame rate limiter of every release
+/// before 469f RC8, by [`release_rank`]'s order. A tag it can't read counts
+/// as weak, so the tab keeps saying to cap the frame rate in the driver.
+pub(crate) fn weak_frame_limiter(tag: &str) -> bool {
+    match (release_rank(tag), release_rank(GOOD_FRAME_LIMITER)) {
+        (Some(build), Some(good)) => build < good,
+        _ => true,
+    }
 }
 
 /// Whether this machine can run the 64-bit game build. The one answer both
@@ -468,6 +485,7 @@ mod tests {
                 tag: "v469e".to_string(),
                 arch: Arch::WindowsX86,
                 size_bytes: 106165760,
+                weak_frame_limiter: true,
                 downloads: Ut99FreshDownloads {
                     base: 649633792,
                     preset: 0,
@@ -627,6 +645,20 @@ mod tests {
             "latest",
         ] {
             assert_eq!(release_rank(odd), None, "{odd}");
+        }
+    }
+
+    #[test]
+    fn the_frame_rate_limiter_is_weak_before_469f_rc8() {
+        assert!(weak_frame_limiter("v469e"));
+        assert!(weak_frame_limiter("v469f-rc7"));
+        assert!(!weak_frame_limiter("v469f-rc8"));
+        assert!(!weak_frame_limiter("v469f-rc10"));
+        assert!(!weak_frame_limiter("v469f"));
+        assert!(!weak_frame_limiter("v470a-rc1"));
+        // A tag this launcher can't read keeps the warnings.
+        for odd in ["", "nightly", "469f", "v469f-rcx"] {
+            assert!(weak_frame_limiter(odd), "{odd}");
         }
     }
 
