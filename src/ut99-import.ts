@@ -194,7 +194,13 @@ function previewHtml(p: Preview): string {
         ${notes}${body}</section>`;
     })
     .join("");
-  const nothing = p.groups.length === 0 ? `<div class="ok">The settings in that folder already match this install. Nothing to import.</div>` : "";
+  // "Already match" is only true when every file was read and nothing was
+  // held back; otherwise the list is empty for another reason, named below.
+  const nothingText =
+    p.unread.length === 0 && p.kept.length === 0
+      ? "The settings in that folder already match this install. Nothing to import."
+      : "There are no settings to import from that folder.";
+  const nothing = p.groups.length === 0 ? `<div class="${p.unread.length ? "warn" : "ok"}">${nothingText}</div>` : "";
   const kept = p.kept.length
     ? `<div class="ut99-row ut99-import-kept"><span>Kept as it is: ${p.kept.length} setting${p.kept.length === 1 ? "" : "s"}</span>
         <button type="button" class="link-btn" data-ut99-import="kept" aria-expanded="${imp.keptOpen}">${imp.keptOpen ? "Hide" : "Show"}</button></div>
