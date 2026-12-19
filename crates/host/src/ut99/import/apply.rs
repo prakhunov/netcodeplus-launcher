@@ -1,7 +1,8 @@
 //! Writing exactly the rows the player saw.
 //!
 //! [`apply`] works the list out again from the files as they are now and
-//! compares: the other folder's digest, and every ticked row's settings with
+//! compares: the digest of the other folder's settings files and of its
+//! active renderer's file, and every ticked row's settings with
 //! both values the player was shown. Any difference refuses, before anything
 //! is written. Then, with the game checked closed once more:
 //!
@@ -171,11 +172,13 @@ pub(crate) fn apply_with(
         .tag;
     let game = game_dir(root);
     let old = read::read_folder(picked, root).map_err(ImportError::Folder)?;
-    if old.digest != digest {
+    let target = Target::load(&game).map_err(ImportError::Target)?;
+    // The list is made again, so its digest also covers the old renderer
+    // and its file.
+    let plan = plan::build(&old, &target, ctx);
+    if plan.preview.digest != digest {
         return Err(ImportError::Changed);
     }
-    let target = Target::load(&game).map_err(ImportError::Target)?;
-    let plan = plan::build(&old, &target, ctx);
     if picks.is_empty() {
         return Err(ImportError::Nothing);
     }

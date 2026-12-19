@@ -35,6 +35,9 @@ interface Row {
   packs: { folder: string; name: string; bytes: number }[];
   // Entries that keep this install's value, each with why.
   left_out: string[];
+  // Lines under the row: for the picture rows, each renderer that can't
+  // draw it exactly.
+  lines: string[];
 }
 
 // Mirrors ncp_host::ut99::import::plan::Preview.
@@ -142,6 +145,27 @@ function mouseSummary(group: Row[]): string {
   return parts.length ? parts.join(", ") : changes(entries.length);
 }
 
+// What a player calls the section a picture setting is in: the renderer, or
+// the game itself for the brightness slider.
+const SECTION_NAMES: Record<string, string> = {
+  "d3d11drv.d3d11renderdevice": "Direct3D 11",
+  "vulkandrv.vulkanrenderdevice": "Vulkan",
+  "icbindx11drv.icbindx11renderdevice": "ICBIND",
+  "opengldrv.openglrenderdevice": "OpenGL",
+  "xopengldrv.xopenglrenderdevice": "XOpenGL",
+  "d3d9drv.d3d9renderdevice": "Direct3D 9",
+  "windrv.windowsclient": "Game on Windows",
+  "sdldrv.sdlclient": "Game on Linux",
+};
+
+// A sub-row's name: the key, with where it is when the row has that key
+// more than once (Brightness, GammaOffset, …).
+function subName(r: Row, e: Entry): string {
+  const repeats = r.entries.filter((x) => x.key === e.key).length > 1;
+  const where = SECTION_NAMES[e.section.toLowerCase()];
+  return repeats && where ? `${where}: ${e.key}` : e.key;
+}
+
 function rowHtml(r: Row, disabled: string): string {
   const bind = r.group === "key_binds";
   const box = `<input type="checkbox" data-ut99-import-row="${escape(r.id)}"${imp.ticked.has(r.id) ? " checked" : ""}${disabled} />`;
@@ -153,7 +177,7 @@ function rowHtml(r: Row, disabled: string): string {
   const note = [r.note, ...r.left_out]
     .filter((n): n is string => !!n)
     .map((n) => `<div class="warn">${escape(n)}</div>`)
-    .join("");
+    .join("") + r.lines.map((l) => `<div class="src">${escape(l)}</div>`).join("");
   if (!r.unit) {
     const e = r.entries[0];
     return `<li class="ut99-import-row"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
@@ -161,7 +185,7 @@ function rowHtml(r: Row, disabled: string): string {
   }
   const inner = r.entries
     .map(
-      (e) => `<div class="ut99-import-sub"><span>${escape(e.key)}</span><span>${shown(e.now, e.section === "Engine.Input")}</span>
+      (e) => `<div class="ut99-import-sub"><span>${escape(subName(r, e))}</span><span>${shown(e.now, e.section === "Engine.Input")}</span>
         <span>${shown(e.yours, e.section === "Engine.Input")}</span></div>`,
     )
     .join("");

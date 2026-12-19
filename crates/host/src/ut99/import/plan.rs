@@ -23,6 +23,7 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::look;
 use super::package;
 use super::policy::{self, Group, Item, Key, Kind, Never};
 use super::read::{self, find_in, OldFolder};
@@ -200,6 +201,9 @@ pub struct Row {
     pub packs: Vec<PackCopy>,
     /// Entries of a list that keep this install's value, each with why.
     pub left_out: Vec<String>,
+    /// Lines under the row: for the picture rows, each renderer that can't
+    /// draw it exactly.
+    pub lines: Vec<String>,
 }
 
 /// A group of the list.
@@ -960,6 +964,7 @@ impl Builder<'_> {
             note: fixed.then(|| "This key changes a setting PG keeps fixed.".to_string()),
             packs: packs.iter().map(|p| p.pack.clone()).collect(),
             left_out: Vec::new(),
+            lines: Vec::new(),
         };
         self.packs.extend(packs);
         Some(row)
@@ -1083,6 +1088,7 @@ impl Builder<'_> {
             note: None,
             packs: packs.iter().map(|p| p.pack.clone()).collect(),
             left_out,
+            lines: Vec::new(),
         };
         self.packs.extend(packs);
         Some(row)
@@ -1090,7 +1096,7 @@ impl Builder<'_> {
 
     /// The "Kept as it is" lines for everything of the other folder that is
     /// not on the list.
-    fn kept_off_list(&mut self, listed: &[Item]) {
+    fn kept_off_list(&mut self, listed: &[Item], picture: bool) {
         let on_list = |file: SettingsFile, section: &str, key: &str| {
             listed.iter().any(|item| {
                 let keys: Vec<&Key> = match &item.kind {
@@ -1175,8 +1181,12 @@ impl Builder<'_> {
         self.kept.extend(lines);
         if devices {
             self.kept.push(
-                "Brightness, renderer, display and sound device settings stay as they are here. You can change them in the launcher or in the game."
-                    .into(),
+                if picture {
+                    "Other renderer, display and sound device settings stay as they are here. You can change them in the launcher or in the game."
+                } else {
+                    "Brightness, renderer, display and sound device settings stay as they are here. You can change them in the launcher or in the game."
+                }
+                .into(),
             );
         }
         if secrets {
@@ -1291,7 +1301,19 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
             notes,
         });
     }
-    b.kept_off_list(&listed);
+    let prepared = look::prepare_known(old);
+    let picture = look::list(&prepared, target, ctx.index);
+    if !picture.rows.is_empty() {
+        groups.push(GroupView {
+            group: Group::Picture,
+            label: Group::Picture.label(),
+            rows: picture.rows,
+            notes: picture.note.into_iter().collect(),
+        });
+    }
+    let has_picture = groups.iter().any(|g| g.group == Group::Picture);
+    b.kept_off_list(&listed, has_picture);
+    b.kept.extend(picture.kept);
     let kept = b.kept;
     let packs = b.packs;
     Plan {
@@ -1303,7 +1325,7 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
                 .map(|f| f.file.name().to_string())
                 .collect(),
             unread: old.unread.iter().map(|(f, why)| why.sentence(*f)).collect(),
-            digest: old.digest.clone(),
+            digest: look::digest(&old.digest, &prepared.token),
             groups,
             kept,
             demos: has_demos(old),

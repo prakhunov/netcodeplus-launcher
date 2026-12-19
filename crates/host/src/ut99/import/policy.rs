@@ -329,11 +329,13 @@ pub enum Group {
     InstaGibPlus,
     /// Sound and music volume.
     Volume,
+    /// The look of the old renderer, set for every renderer.
+    Picture,
 }
 
 impl Group {
     /// Every group in the order the tab lists them.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::KeyBinds,
         Self::Mouse,
         Self::NameAndLook,
@@ -341,6 +343,7 @@ impl Group {
         Self::Gameplay,
         Self::InstaGibPlus,
         Self::Volume,
+        Self::Picture,
     ];
 
     /// What the tab calls it.
@@ -354,6 +357,7 @@ impl Group {
             Self::Gameplay => "Gameplay",
             Self::InstaGibPlus => "InstaGibPlus",
             Self::Volume => "Volume",
+            Self::Picture => "Picture",
         }
     }
 }
