@@ -672,14 +672,15 @@ mod tests {
         assert_eq!(user(&fx), USER);
         assert!(!game_dir(&fx.root).join("LauncherImport").exists());
         // The game is looked for after the list was compared, right before
-        // the snapshot, and again right before the first settings file.
+        // the snapshot, again right before the packs and again right before
+        // the first settings file.
         let asked = AtomicUsize::new(0);
         import(&fx, &preview, &|| {
             asked.fetch_add(1, Ordering::SeqCst);
             false
         })
         .unwrap();
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
         assert!(user(&fx).contains("HudMode=2"));
     }
 
@@ -858,9 +859,9 @@ mod tests {
         let fx = fixture3();
         import(&fx, &list(&fx), &|| false).unwrap();
         let shown = status(&fx).unwrap();
-        // The next import is refused right before its first settings file
-        // (the game started): no settings file changed, and Undo stays with
-        // the finished one.
+        // The next import is refused after its snapshot, before its packs
+        // and settings files (the game started): no settings file changed,
+        // and Undo stays with the finished one.
         fs::write(
             fx.old.join("System/User.ini"),
             "[Engine.HUD]\r\nHudMode=3\r\n",

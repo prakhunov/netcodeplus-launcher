@@ -10,7 +10,8 @@
 //! 1. a snapshot folder `game/LauncherImport/<stamp>` gets a byte-for-byte
 //!    copy of every settings file the import writes (only those), and the
 //!    record ([`super::Record`]) with `state: writing`;
-//! 2. every pack the ticked rows need is copied, each with a move that never
+//! 2. the game is looked for again (the copies take a moment); then every
+//!    pack the ticked rows need is copied, each with a move that never
 //!    replaces a file. A file of that name that is already there counts
 //!    only when it holds the same bytes; otherwise the import stops, as the
 //!    list no longer matches. Any other failure stops it too, naming the
@@ -314,6 +315,13 @@ pub fn apply_with(
         }
         record.save(inside, &dir)?;
 
+        // The boundary's checks again right before the first pack: the
+        // copies above take a moment, and a game started meanwhile gets no
+        // pack and no settings file.
+        if let Err(e) = inside.recheck() {
+            record.save(inside, &dir)?;
+            return Err(refused(e));
+        }
         // Every pack first: no settings file may name a pack that isn't there.
         for (pack, bytes, sha) in &packs {
             let placed = match dest::made(inside, &game, &pack.folder) {

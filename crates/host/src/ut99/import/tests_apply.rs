@@ -427,6 +427,40 @@ fn a_read_only_other_folder_still_imports() {
 
 // ---- files changed while packs are copied ---------------------------------------
 
+/// The game starts after the other folder is read and the list made again,
+/// and before the first pack is copied: the look right before the first
+/// pack sees it. No pack is copied and no settings file is written.
+#[test]
+fn a_game_started_before_the_first_pack_gets_no_pack_and_no_settings_file() {
+    let fx = with_pack();
+    let plan = fx.plan();
+    let before = fx.system_bytes();
+    let looks = std::cell::Cell::new(0);
+    // Closed at the entry, the first look; running from then on.
+    let closed = || {
+        looks.set(looks.get() + 1);
+        looks.get() == 1
+    };
+    let mut placed = 0;
+    let err = fx
+        .import_with(
+            &plan,
+            &closed,
+            &mut Steps {
+                place_pack: &mut |g, dir, target, bytes| {
+                    placed += 1;
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |_, path, doc| doc.save(path),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, ImportError::GameRunning);
+    assert_eq!(placed, 0, "no pack copied");
+    assert!(!fx.game().join("Sounds").join("MySounds.uax").exists());
+    assert_eq!(fx.system_bytes(), before, "no settings file written");
+}
+
 #[test]
 fn a_settings_file_saved_while_packs_are_copied_stops_the_import() {
     let fx = with_pack();
