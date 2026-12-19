@@ -439,7 +439,7 @@ fn a_key_the_build_does_not_read_is_kept_with_the_reason() {
     assert!(plan
         .preview
         .kept
-        .contains(&"HudScale: this version of the game doesn't use it.".to_string()));
+        .contains(&"HudScale is left out: this version of the game doesn't use it.".to_string()));
 }
 
 #[test]
@@ -579,11 +579,8 @@ fn an_enum_value_must_be_a_member_of_the_build() {
     let plan = plan_of(&fx);
     assert!(row(&plan, "InstaGibPlus.ini|ClientSettings|HitSoundSource").is_some());
     assert!(row(&plan, "InstaGibPlus.ini|ClientSettings|HeadshotSource").is_none());
-    assert!(plan
-        .preview
-        .kept
-        .iter()
-        .any(|k| k.starts_with("HeadshotSource: this version of InstaGibPlus")));
+    assert!(plan.preview.kept.iter().any(|k| k
+        == "HeadshotSource is left out: it is a value this version of InstaGibPlus doesn't use."));
     // Another case of a member is not assumed to work.
     fx.write_old(
         "InstaGibPlus.ini",
@@ -623,10 +620,9 @@ fn a_single_byte_file_brings_ascii_values_only() {
     let plan = plan_of(&fx);
     assert!(row(&plan, "User.ini|DefaultPlayer|Name").is_none());
     assert!(row(&plan, "User.ini|Engine.HUD|HudMode").is_some());
-    assert!(plan
-        .preview
-        .kept
-        .contains(&"Name: it has characters the launcher can't read safely.".to_string()));
+    assert!(plan.preview.kept.contains(
+        &"Your name is left out: it has characters the launcher can't read safely.".to_string()
+    ));
     fx.write_old(
         "User.ini",
         b"[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nName=Jorg\r\n",
@@ -797,7 +793,7 @@ fn a_crosshair_whose_pack_is_nowhere_is_left_out_and_the_rest_comes_over() {
     assert_eq!(keys, ["Crosshair", "CrossHairs[0]"]);
     assert_eq!(
         unit.left_out,
-        ["CrossHairs[1] (DewXHair.Cross): needs DewXHair, which neither this install nor your other folder has."]
+        ["Crosshair 1 is left out: its file DewXHair is in neither this install nor the folder you picked."]
     );
     assert_eq!(unit.packs[0].name, "MyXHair.utx");
     import(&fx, &plan, &[]).unwrap();
@@ -832,7 +828,7 @@ fn a_crosshair_whose_pack_is_nowhere_is_left_out_and_the_rest_comes_over() {
     assert!(!unit.entries.iter().any(|e| e.key == "Crosshair"));
     assert_eq!(
         unit.left_out[1],
-        "Crosshair: your selected crosshair couldn't come over, so this install's crosshair stays selected."
+        "Your selected crosshair couldn't come over, so this install's crosshair stays selected."
     );
     import(&fx, &plan, &[]).unwrap();
     assert_eq!(
@@ -900,7 +896,7 @@ fn a_pick_left_out_goes_to_its_own_slot_when_this_install_s_crosshair_is_gone() 
     assert_eq!(pick.yours, "1");
     assert_eq!(
         unit.left_out[1],
-        "Crosshair: your selected crosshair couldn't come over, and this install's crosshair isn't in your list, so the crosshair in that place, Botpack.CHair2, is selected."
+        "Your selected crosshair couldn't come over, and this install's crosshair isn't in your list any more, so Crosshair 1 is selected."
     );
     import(&fx, &plan, &[]).unwrap();
     assert_eq!(
@@ -946,7 +942,7 @@ fn a_hit_sound_pick_left_out_follows_this_install_s_sound() {
     assert_eq!(pick.yours, "2");
     assert_eq!(
         unit.left_out[1],
-        "SelectedHitSound: your selected hit sound couldn't come over, so this install's hit sound stays selected."
+        "Your selected hit sound couldn't come over, so this install's hit sound stays selected."
     );
     import(&fx, &plan, &[]).unwrap();
     assert_eq!(igplus(&fx).as_deref(), Some("2"));
@@ -962,7 +958,7 @@ fn a_hit_sound_pick_left_out_follows_this_install_s_sound() {
     );
     let plan = plan_of(&fx);
     assert!(left_out(&plan, "unit:hit_sounds")[1]
-        .ends_with("so the hit sound in that place, finalzjehitsounds.(All).clack, is selected."));
+        .ends_with("isn't in your list any more, so Hit sound 1 is selected."));
     import(&fx, &plan, &[]).unwrap();
     assert_eq!(igplus(&fx).as_deref(), Some("1"));
     assert_eq!(
@@ -992,7 +988,7 @@ fn the_named_object_is_looked_up_in_the_pack_that_will_be_used() {
     let plan = plan_of(&fx);
     assert_eq!(
         left_out(&plan, "unit:crosshairs"),
-        ["CrossHairs[0] (ZaxXHair.Nope): ZaxXHair.utx in this install has no texture Nope."]
+        ["Crosshair 0 is left out: this install's file ZaxXHair.utx has no picture named Nope."]
     );
     let keys: Vec<&str> = row(&plan, "unit:crosshairs")
         .unwrap()
@@ -1019,7 +1015,7 @@ fn the_named_object_is_looked_up_in_the_pack_that_will_be_used() {
     assert!(unit.entries.iter().any(|e| e.key == "CrossHairs[0]"));
     assert_eq!(
         unit.left_out,
-        ["CrossHairs[1] (MyXHair.Missing): MyXHair.utx in your other folder has no texture Missing."]
+        ["Crosshair 1 is left out: the file MyXHair.utx in the folder you picked has no picture named Missing."]
     );
     assert_eq!(unit.packs.len(), 1);
     // A texture reference into a sound is not a texture.
@@ -1047,14 +1043,16 @@ fn a_hit_sound_and_a_crosshair_layer_go_entry_by_entry_too() {
         "SelectedTeamHitSound=0 is this install's already"
     );
     assert_eq!(sounds.left_out.len(), 2);
-    assert!(sounds.left_out[0].starts_with("sHitSound[1] (Gone.(All).Bell): needs Gone"));
-    assert!(sounds.left_out[1]
-        .starts_with("SelectedHitSound: your selected hit sound couldn't come over"));
+    assert_eq!(
+        sounds.left_out[0],
+        "Hit sound 1 is left out: its file Gone is in neither this install nor the folder you picked."
+    );
+    assert!(sounds.left_out[1].starts_with("Your selected hit sound couldn't come over"));
     let layers = row(&plan, "unit:igplus_crosshair").unwrap();
     let keys: Vec<&str> = layers.entries.iter().map(|e| e.key.as_str()).collect();
     assert_eq!(keys, ["bUseCrosshairFactory", "CrosshairLayers[0]"]);
     assert_eq!(layers.left_out.len(), 1);
-    assert!(layers.left_out[0].starts_with("CrosshairLayers[1]"));
+    assert!(layers.left_out[0].starts_with("IG+ crosshair layer 1 is left out: "));
 }
 
 #[test]
@@ -1068,18 +1066,31 @@ fn a_character_part_that_is_nowhere_stays_this_install_s() {
         ),
     )
     .unwrap();
-    // A model that is nowhere takes its skin and face with it.
+    // A model that is nowhere takes its skin and face with it, though this
+    // install has them.
+    fs::write(
+        fx.game().join("Textures/NinjaSkins.utx"),
+        pack(&["Ninja1", "ninja5Shadow"], &[]),
+    )
+    .unwrap();
     fx.write_old(
         "User.ini",
-        "[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nClass=CustomModels.Ninja\r\nskin=CustomSkins.ninja\r\n\
-         Face=CustomSkins.Shadow\r\nteam=1\r\nVoice=BotPack.VoiceMaleTwo\r\n",
+        "[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nClass=CustomModels.Ninja\r\nskin=NinjaSkins.ninja\r\n\
+         Face=NinjaSkins.Shadow\r\nteam=1\r\nVoice=BotPack.VoiceMaleTwo\r\n",
     );
     let plan = plan_of(&fx);
     let unit = row(&plan, "unit:character").unwrap();
     let keys: Vec<&str> = unit.entries.iter().map(|e| e.key.as_str()).collect();
     assert_eq!(keys, ["team"]);
     assert_eq!(unit.left_out.len(), 3);
-    assert!(unit.left_out[0].starts_with("Class (CustomModels.Ninja): needs CustomModels"));
+    assert_eq!(
+        unit.left_out,
+        [
+            "Your model is left out: its file CustomModels is in neither this install nor the folder you picked.",
+            "Your skin is left out, because your model is left out.",
+            "Your face is left out, because your model is left out.",
+        ]
+    );
     // A voice class the installed package has comes over; one it lacks
     // doesn't.
     fx.write_old(
@@ -1092,7 +1103,7 @@ fn a_character_part_that_is_nowhere_stays_this_install_s() {
         .preview
         .kept
         .iter()
-        .any(|k| k.contains("Botpack.u in this install has no class VoiceFemaleOne")));
+        .any(|k| k == "Your voice is left out: this install's file Botpack.u has no voice named VoiceFemaleOne."));
     // A model only the other folder has is never copied.
     fs::create_dir_all(fx.old.join("System")).unwrap();
     fs::write(
@@ -1121,9 +1132,8 @@ fn a_pack_is_copied_only_under_a_free_name_with_a_verified_index() {
     let index = index_of(&fx);
     // Without a verified content index nothing is copied.
     let plan = plan_with(&fx, &index, None);
-    assert!(
-        left_out(&plan, "unit:crosshairs")[0].contains("Try again when PG's files are up to date")
-    );
+    assert!(left_out(&plan, "unit:crosshairs")[0]
+        .ends_with("can be copied only when PG's files are up to date. Try again later."));
     // With it, the pack comes along, spelled as on disk.
     let plan = plan_of(&fx);
     assert_eq!(
@@ -1134,11 +1144,16 @@ fn a_pack_is_copied_only_under_a_free_name_with_a_verified_index() {
     // in another folder and case, is not taken.
     let reserved = Reserved::new(["Music/MYXHAIR.umx"]);
     let plan = plan_with(&fx, &index, Some(&reserved));
-    assert!(left_out(&plan, "unit:crosshairs")[0].contains("a PG file has that name"));
+    assert_eq!(
+        left_out(&plan, "unit:crosshairs")[0],
+        "Crosshair 0 is left out: PG has a file of the same name as myxhair.UTX, so yours isn't copied."
+    );
     // A preset pack name is reserved too.
     fx.write_old("User.ini", crosshair_old(1, &[(0, "CrossDot.Cross")]));
     fs::write(fx.old.join("Textures/CrossDot.utx"), pack(&["Cross"], &[])).unwrap();
-    assert!(left_out(&plan_of(&fx), "unit:crosshairs")[0].contains("a PG file has that name"));
+    assert!(
+        left_out(&plan_of(&fx), "unit:crosshairs")[0].contains("PG has a file of the same name")
+    );
     // A custom pack made in the editor (with a class in it) is the player's
     // own and comes over.
     let with_class = super::package::tests::package(
@@ -1306,7 +1321,7 @@ fn a_same_name_pack_counts_only_with_the_same_bytes() {
         .preview
         .kept
         .iter()
-        .any(|k| k.contains("MySounds.uax in this install has no sound (All).Ding")));
+        .any(|k| k == "Hit sound 0 is left out: this install's file MySounds.uax has no sound named (All).Ding."));
 }
 
 /// A file of a pack's name that shows up while the import copies it.
@@ -1946,7 +1961,7 @@ fn real_old_installs_in_counts() {
             .preview
             .kept
             .iter()
-            .filter(|k| k.contains(" has no ") || k.contains("needs "))
+            .filter(|k| k.contains(" has no ") || k.contains(" in neither "))
         {
             println!("   kept: {line}");
         }

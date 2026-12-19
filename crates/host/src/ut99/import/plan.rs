@@ -263,9 +263,10 @@ fn validate(
     pg: Option<&str>,
     single_byte: bool,
 ) -> Result<(), &'static str> {
-    const UNSAFE: &str = "it has characters the launcher can't read safely.";
+    // Each reason completes "<setting> …" or "it …".
+    const UNSAFE: &str = "has characters the launcher can't read safely.";
     if value.chars().count() > MAX_VALUE_CHARS {
-        return Err("it is too long.");
+        return Err("is too long.");
     }
     if single_byte && !value.is_ascii() {
         return Err(UNSAFE);
@@ -276,9 +277,9 @@ fn validate(
     if value.starts_with([' ', '\t'])
         || (value.len() >= 2 && value.starts_with('"') && value.ends_with('"'))
     {
-        return Err("it can't be written so the game reads it the same.");
+        return Err("can't be written so the game reads it the same.");
     }
-    let invalid = "it isn't a value this setting takes.";
+    let invalid = "isn't a value this setting takes.";
     if let Some(members) = (key.file == SettingsFile::InstaGibPlus)
         .then(|| policy::enum_members(&key.key))
         .flatten()
@@ -286,7 +287,7 @@ fn validate(
         return if members.contains(&value) {
             Ok(())
         } else {
-            Err("this version of InstaGibPlus doesn't use that value.")
+            Err("is a value this version of InstaGibPlus doesn't use.")
         };
     }
     let name = key.key.to_ascii_lowercase();
@@ -587,15 +588,18 @@ impl Builder<'_> {
             return Ok(None);
         };
         let what = match kind {
-            Ref::Texture => "texture",
+            Ref::Texture => "picture",
             Ref::Sound => "sound",
-            Ref::Class => "class",
+            Ref::Class if key.key.eq_ignore_ascii_case("Voice") => "voice",
+            Ref::Class => "model",
             Ref::Skin => "skin",
             Ref::Face => "face",
         };
         let object_name = object.join(".");
         if !plain_package_name(&package) || object.is_empty() {
-            return Err(format!("{value} isn't a {what} the game can find."));
+            return Err(format!(
+                "its value doesn't name a {what} the game can find."
+            ));
         }
         let file_of = |path: &Path| {
             path.file_name()
@@ -607,35 +611,35 @@ impl Builder<'_> {
                 Ok(None)
             } else {
                 Err(format!(
-                    "{} in this install has no {what} {object_name}.",
+                    "this install's file {} has no {what} named {object_name}.",
                     file_of(&path)
                 ))
             };
         }
         let Some(source) = package_file(&self.old.root, &package) else {
             return Err(format!(
-                "needs {package}, which neither this install nor your other folder has."
+                "its file {package} is in neither this install nor the folder you picked."
             ));
         };
         let name = file_of(&source);
         if !self.has_object(&source, &object, kind) {
             return Err(format!(
-                "{name} in your other folder has no {what} {object_name}."
+                "the file {name} in the folder you picked has no {what} named {object_name}."
             ));
         }
         let Some((folder, ext)) = kind.copy_to() else {
             return Err(format!(
-                "needs {name}, which this install doesn't have. The launcher doesn't copy models, voices or skins."
+                "its file {name} is only in the folder you picked, and the launcher doesn't copy models, voices or skins."
             ));
         };
         let Some(reserved) = self.ctx.reserved else {
             return Err(format!(
-                "needs {name}. Try again when PG's files are up to date."
+                "its file {name} can be copied only when PG's files are up to date. Try again later."
             ));
         };
         if reserved.has(&package) {
             return Err(format!(
-                "needs {name}, but a PG file has that name, so yours isn't copied. Try again when PG's files are up to date."
+                "PG has a file of the same name as {name}, so yours isn't copied."
             ));
         }
         let in_place = source
@@ -647,18 +651,20 @@ impl Builder<'_> {
                 .is_some_and(|f| f.eq_ignore_ascii_case(folder));
         if !in_place {
             return Err(format!(
-                "needs {name}, which this install doesn't have. Only a {folder} pack (.{ext}) is copied."
+                "its file {name} isn't a .{ext} file in {folder}, so it isn't copied."
             ));
         }
         let size = fs::metadata(&source).map_or(u64::MAX, |m| m.len());
         if size > package::MAX_PACK_BYTES {
             return Err(format!(
-                "{name} isn't copied: {}.",
-                package::PackRefused::TooLarge
+                "its file {name} is larger than 16 MB, so it isn't copied."
             ));
         }
-        let bytes = fs::read(&source).map_err(|e| format!("couldn't read {name}: {e}."))?;
-        package::check(&bytes).map_err(|why| format!("{name} isn't copied: {why}."))?;
+        let bytes = fs::read(&source)
+            .map_err(|e| format!("the launcher couldn't read its file {name} ({e})."))?;
+        package::check(&bytes).map_err(|_| {
+            format!("its file {name} isn't a package the game can read, so it isn't copied.")
+        })?;
         Ok(Some(PackSource {
             row: row.to_string(),
             pack: PackCopy {
@@ -709,7 +715,7 @@ impl Builder<'_> {
                     true
                 }
                 Err(why) => {
-                    left_out.push(format!("{} ({value}): {why}", key.key));
+                    left_out.push(format!("{} is left out: {why}", player_name(key)));
                     dropped.push(key.key.to_ascii_lowercase());
                     false
                 }
@@ -722,8 +728,8 @@ impl Builder<'_> {
                     .any(|k| key.key.eq_ignore_ascii_case(k));
                 if looks {
                     left_out.push(format!(
-                        "{}: it belongs to the model that couldn't come over.",
-                        key.key
+                        "{} is left out, because your model is left out.",
+                        player_name(key)
                     ));
                 }
                 !looks
@@ -849,34 +855,36 @@ impl Builder<'_> {
                 .chain(0..spec.size)
                 .find(|&i| usable(i) && merged[i].as_deref().is_some_and(|m| same(m, shown)))
         });
-        let what = spec.what;
+        let picked = player_name(&pick_key);
+        let noun = match pick_key.key.to_ascii_lowercase().as_str() {
+            "selectedteamhitsound" | "teamhitsound" => "team hit sound",
+            _ => spec.what,
+        };
         let (slot, line) = if let Some(i) = found {
             (
                 i,
-                format!(
-                    "{pick}: your selected {what} couldn't come over, so this install's {what} stays selected."
-                ),
+                format!("{picked} couldn't come over, so this install's {noun} stays selected."),
             )
         } else if let Some(i) = old_slot.parse::<usize>().ok().filter(|&i| usable(i)) {
             (
                 i,
                 format!(
-                    "{pick}: your selected {what} couldn't come over, and this install's {what} isn't in your list, so the {what} in that place, {}, is selected.",
-                    merged[i].as_deref().unwrap_or_default().trim()
+                    "{picked} couldn't come over, and this install's {noun} isn't in your list any more, so {} is selected.",
+                    player_name(&key(i))
                 ),
             )
         } else if let Some(i) = (0..spec.size).find(|&i| usable(i)) {
             (
                 i,
                 format!(
-                    "{pick}: your selected {what} couldn't come over, so the first {what} of your list, {}, is selected.",
-                    merged[i].as_deref().unwrap_or_default().trim()
+                    "{picked} couldn't come over, so {}, the first in your list, is selected.",
+                    player_name(&key(i))
                 ),
             )
         } else {
             values.remove(at);
             return Some(format!(
-                "{pick}: your selected {what} couldn't come over, so this install's pick stays."
+                "{picked} couldn't come over, so this install's pick stays."
             ));
         };
         if now_slot == Some(slot) {
@@ -922,20 +930,22 @@ impl Builder<'_> {
         }
         if !self.reads(key) {
             self.kept.push(format!(
-                "{}: this version of the game doesn't use it.",
-                key.key
+                "{} is left out: this version of the game doesn't use it.",
+                player_name(key)
             ));
             return None;
         }
         if let Err(why) = validate(key, &value, self.pg_value(key).as_deref(), single_byte) {
-            self.kept.push(format!("{}: {why}", key.key));
+            self.kept
+                .push(format!("{} is left out: it {why}", player_name(key)));
             return None;
         }
         let id = format!("{}|{}|{}", key.file.name(), key.section, key.key);
         let packs: Vec<PackSource> = match self.entry_pack(&id, key, &value) {
             Ok(found) => found.into_iter().collect(),
             Err(why) => {
-                self.kept.push(format!("{}: {why}", key.key));
+                self.kept
+                    .push(format!("{} is left out: {why}", player_name(key)));
                 return None;
             }
         };
@@ -1002,7 +1012,7 @@ impl Builder<'_> {
         values.retain(|(k, v, _)| {
             let reads = self.reads(k);
             if !reads && !self.target.get(k).is_some_and(|n| same(&n, v)) {
-                unread.push(k.key.clone());
+                unread.push(player_name(k));
             }
             reads
         });
@@ -1014,7 +1024,8 @@ impl Builder<'_> {
         }
         for (k, v, single_byte) in &values {
             if let Err(why) = validate(k, v, self.pg_value(k).as_deref(), *single_byte) {
-                self.kept.push(format!("{label}: {} {why}", k.key));
+                self.kept
+                    .push(format!("{label} is left out: {} {why}", player_name(k)));
                 return None;
             }
         }
@@ -1035,7 +1046,7 @@ impl Builder<'_> {
             if let (Some(pick), Some(count)) = (value("Crosshair"), value("CrosshairCount")) {
                 if pick >= count && count > 0.0 {
                     self.kept.push(format!(
-                        "{label}: the crosshair it picks isn't in the list."
+                        "{label} is left out: the crosshair you picked isn't in your list."
                     ));
                     return None;
                 }
@@ -1045,14 +1056,14 @@ impl Builder<'_> {
             .iter()
             .filter(|(k, v, _)| !self.target.get(k).is_some_and(|n| same(&n, v)))
             .collect();
-        for key in unread {
-            self.kept
-                .push(format!("{key}: this version of the game doesn't use it."));
+        for name in unread {
+            self.kept.push(format!(
+                "{name} is left out: this version of the game doesn't use it."
+            ));
         }
         if changed.is_empty() {
             // Nothing comes over; what could not is still named.
-            self.kept
-                .extend(left_out.iter().map(|why| format!("{label}: {why}")));
+            self.kept.extend(left_out);
             return None;
         }
         if let Some(note) = fov_note {
@@ -1142,7 +1153,15 @@ impl Builder<'_> {
                         ) if differs => {
                             let line = match why {
                                 Never::Forced(sentence) => sentence.to_string(),
-                                other => format!("{key}: {}", other.reason()),
+                                other => format!(
+                                    "{} {}",
+                                    player_name(&Key {
+                                        file: old.file,
+                                        section: "",
+                                        key: key.to_string(),
+                                    }),
+                                    other.reason()
+                                ),
                             };
                             if !lines.contains(&line) {
                                 lines.push(line);
@@ -1156,7 +1175,7 @@ impl Builder<'_> {
         self.kept.extend(lines);
         if devices {
             self.kept.push(
-                "Brightness, renderer, display and sound device settings: set them in this tab or in the game."
+                "Brightness, renderer, display and sound device settings stay as they are here. You can change them in the launcher or in the game."
                     .into(),
             );
         }
@@ -1165,11 +1184,56 @@ impl Builder<'_> {
         }
         if mods {
             self.kept.push(
-                "Settings of server mods (ACE, map vote, NewNet, …): the servers send them again."
+                "Settings of server mods (ACE, map vote, NewNet, …) stay out: the servers send them again."
                     .into(),
             );
         }
     }
+}
+
+/// The setting `key` as a player knows it, to start a sentence:
+/// "Crosshair 18", "Hit sound 3", "Your model", "The F key".
+fn player_name(key: &Key) -> String {
+    let lower = key.key.to_ascii_lowercase();
+    let index = |prefix: &str| {
+        lower
+            .strip_prefix(prefix)
+            .and_then(|r| r.strip_suffix(']'))
+            .map(str::to_string)
+    };
+    let listed = [
+        ("crosshairs[", "Crosshair"),
+        ("shitsound[", "Hit sound"),
+        ("crosshairlayers[", "IG+ crosshair layer"),
+        ("weaponpriority[", "Weapon order place"),
+        ("aliases[", "Alias"),
+        ("skinenemyindexmap[", "Enemy skin map entry"),
+        ("skinteamindexmap[", "Team skin map entry"),
+    ];
+    if let Some(name) = listed
+        .iter()
+        .find_map(|(prefix, name)| index(prefix).map(|n| format!("{name} {n}")))
+    {
+        return name;
+    }
+    let player = key.section == policy::DEFAULT_PLAYER;
+    let named = match lower.as_str() {
+        "class" if player => "Your model",
+        "skin" if player => "Your skin",
+        "face" if player => "Your face",
+        "voice" if player => "Your voice",
+        "overrideclass" if player => "Your forced model",
+        "team" if player => "Your team",
+        "name" if player => "Your name",
+        "crosshair" => "Your selected crosshair",
+        "selectedhitsound" => "Your selected hit sound",
+        "selectedteamhitsound" => "Your selected team hit sound",
+        "hitsound" => "Your selected hit sound (older InstaGibPlus)",
+        "teamhitsound" => "Your selected team hit sound (older InstaGibPlus)",
+        _ if key.section == policy::INPUT => return format!("The {} key", key.key),
+        _ => return key.key.clone(),
+    };
+    named.to_string()
 }
 
 /// Whether the other folder has demos or screenshots.

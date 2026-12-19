@@ -52,13 +52,15 @@ impl Unread {
     pub fn sentence(&self, file: SettingsFile) -> String {
         let name = file.name();
         match self {
-            Self::TooLarge => {
-                format!("{name} in that folder is larger than 1 MB, so it wasn't read.")
-            }
-            Self::Failed(reason) => format!("Couldn't read {name} in that folder: {reason}."),
-            Self::NotText => {
-                format!("{name} in that folder isn't a valid text file, so it wasn't read.")
-            }
+            Self::TooLarge => format!(
+                "{name} in the folder you picked is left out: it is larger than 1 MB."
+            ),
+            Self::Failed(reason) => format!(
+                "{name} in the folder you picked is left out: the launcher couldn't read it ({reason})."
+            ),
+            Self::NotText => format!(
+                "{name} in the folder you picked is left out: it isn't a valid text file."
+            ),
         }
     }
 }
