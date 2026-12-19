@@ -191,6 +191,16 @@ impl IsoImage {
     /// cannot read.
     pub fn open(path: &Path) -> Result<Self, IsoError> {
         let file = File::open(path).map_err(io_error("open ISO image", path))?;
+        Self::from_file(file, path)
+    }
+
+    /// [`Self::open`] on an image already open as `file`, found at `path`
+    /// (for messages): one whose digest was checked through that handle.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn from_file(file: File, path: &Path) -> Result<Self, IsoError> {
         let len = file
             .metadata()
             .map_err(io_error("read ISO image metadata", path))?

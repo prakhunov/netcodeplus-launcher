@@ -547,18 +547,17 @@ fn apply_with(
     tree: &Path,
     limits: Limits,
 ) -> Result<Applied, PresetError> {
-    let actual = hash_file(archive)?;
-    if actual != *sha256 {
-        return Err(PresetError::Digest {
+    // Checked and read through one handle ([`super::verified`]).
+    let file = super::verified::open(archive, sha256)
+        .map_err(io_error("open settings preset", archive))?
+        .map_err(|actual| PresetError::Digest {
             expected: *sha256,
             actual,
-        });
-    }
+        })?;
     let zip_error = |source| PresetError::Zip {
         path: archive.to_path_buf(),
         source,
     };
-    let file = File::open(archive).map_err(io_error("open settings preset", archive))?;
     let mut zip = zip::ZipArchive::new(file).map_err(zip_error)?;
     let planned = check(&mut zip, tree, limits).map_err(|e| match e {
         Checked::Zip(source) => zip_error(source),
@@ -826,7 +825,8 @@ pub(super) fn persist_replace(mut tmp: TempPath, target: &Path) -> io::Result<()
     }
 }
 
-/// SHA-256 of the file at `path`.
+/// SHA-256 of the file at `path`, as the signed manifest names it.
+#[cfg(test)]
 fn hash_file(path: &Path) -> Result<Sha256Digest, PresetError> {
     let mut file = File::open(path).map_err(io_error("open settings preset", path))?;
     let mut hasher = Sha256::new();

@@ -46,6 +46,8 @@
 //!   on, put back after the aim trainer.
 //! - [`import`]: bringing a player's settings over from another UT99
 //!   folder, which is only read, with an undo.
+//! - [`verified`]: a downloaded file read through the handle its digest was
+//!   checked on.
 
 pub mod aimtrainer;
 pub mod check;
@@ -66,5 +68,6 @@ pub mod state;
 pub mod switch;
 pub mod tune;
 pub mod vcruntime;
+pub mod verified;
 
 pub use self::state::{BuildOptions, InstalledBuild, Ut99State};

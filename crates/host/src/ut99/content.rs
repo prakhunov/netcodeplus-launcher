@@ -2154,10 +2154,12 @@ fn unpack(
     file: &ContentFile,
     to: &mut NamedTempFile,
 ) -> Result<Result<(), String>, ContentError> {
-    if sha256_of(zip_path)? != file.download.sha256 {
+    // Checked and read through one handle ([`super::verified`]).
+    let Ok(reader) = super::verified::open(zip_path, &file.download.sha256)
+        .map_err(io_error("open", zip_path))?
+    else {
         return Ok(Err("the download does not match the signed list".into()));
-    }
-    let reader = File::open(zip_path).map_err(io_error("open", zip_path))?;
+    };
     let Ok(mut archive) = zip::ZipArchive::new(reader) else {
         return Ok(Err("the download is not a zip".into()));
     };

@@ -85,6 +85,7 @@ use ncp_host::ut99::switch::{
 };
 use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
 use ncp_host::ut99::vcruntime::{self, Remedy, RuntimeState};
+use ncp_host::ut99::verified;
 use ncp_host::{BuildOptions, InstalledBuild, Ut99State};
 use ncp_manifest::ut99::{Arch, Artifact, Ut99Manifest};
 use ncp_manifest::Sha256Digest;
@@ -1414,6 +1415,7 @@ async fn install(
     }
 
     let image_path = image.path.clone();
+    let image_sha256 = image.sha256;
     let patch_path = patch.path.clone();
     let preset_bg = preset.as_ref().map(|p| (p.path.clone(), p.sha256));
     let app_bg = app.clone();
@@ -1431,6 +1433,7 @@ async fn install(
         let mut runner = CancellableRunner(ProcessRunner::new());
         let staged = stage(
             &image_path,
+            &image_sha256,
             &PatchArchive {
                 path: &patch_path,
                 tag: &tag,
@@ -1596,7 +1599,22 @@ async fn install_vc_runtime(
     emit(app, "runtime", 0, 0);
     tracing::info!("VC runtime installer starts");
     let exe = file.path.clone();
-    let ran = tauri::async_runtime::spawn_blocking(move || run_vc_installer(&exe)).await;
+    let sha256 = redist.sha256;
+    let ran = tauri::async_runtime::spawn_blocking(move || {
+        // A program can only be started by its path. The file is checked
+        // once more through a handle that stays open while it runs: on
+        // Windows that handle lets no one write, rename or delete the file
+        // meanwhile, so what runs is what was checked. Elsewhere the
+        // installer does not run at all.
+        let _held = verified::open(&exe, &sha256)
+            .map_err(|e| format!("couldn't read the Visual C++ runtime installer: {e}"))?
+            .map_err(|_| {
+                "the Visual C++ runtime installer changed after it was checked — try again"
+                    .to_string()
+            })?;
+        run_vc_installer(&exe)
+    })
+    .await;
     // Only needed once; should the runtime go missing again, it is fetched again.
     let _ = std::fs::remove_file(&file.path);
     let code = ran.map_err(|e| format!("the runtime install step failed to run: {e}"))??;
