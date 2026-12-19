@@ -31,6 +31,7 @@ use sha2::{Digest as _, Sha256};
 use super::read::{self, find_in};
 use super::{dest, latest};
 use super::{write_file, Fingerprint, ImportError, Record, State};
+use crate::ut99::boundary::Door;
 use crate::ut99::owner;
 use crate::ut99::preset::{write_backup, SettingsFile};
 use crate::ut99::switch::game_dir;
@@ -134,9 +135,10 @@ pub fn latest(root: &Path) -> Option<Last> {
     last(root, &latest::folder(&game_dir(root))?)
 }
 
-/// Undo the import in the snapshot folder `folder` of the install at
-/// `root` (see the module docs). `game_closed` is asked right before the
-/// first write; `stamp` dates the backups.
+/// Undo the import in the snapshot folder `folder` of the install behind
+/// `door` (see the module docs). Every copy is read and checked first; the
+/// writes run inside the boundary ([`Door::enter`]); `stamp` dates the
+/// backups.
 ///
 /// # Errors
 ///
@@ -146,13 +148,8 @@ pub fn latest(root: &Path) -> Option<Last> {
 /// record names, or a folder that is a link; nothing is written for any of
 /// them. [`ImportError::Io`] while writing, or for a folder swapped for a
 /// link after an earlier file, naming the files already put back.
-pub fn undo(
-    root: &Path,
-    folder: &str,
-    stamp: &str,
-    game_closed: &dyn Fn() -> bool,
-) -> Result<Undone, ImportError> {
-    undo_with(root, (folder, None), stamp, game_closed, &mut |_| {})
+pub fn undo(door: &Door<'_>, folder: &str, stamp: &str) -> Result<Undone, ImportError> {
+    undo_with(door, (folder, None), stamp, &mut |_| {})
 }
 
 /// [`undo`] for the latest import, only when it is still the snapshot
@@ -164,16 +161,15 @@ pub fn undo(
 /// As [`undo`]; [`ImportError::Io`] with [`MOVED`] when the latest import
 /// or its files changed since, with nothing written.
 pub fn undo_latest(
-    root: &Path,
+    door: &Door<'_>,
     folder: &str,
     basis: &str,
     stamp: &str,
-    game_closed: &dyn Fn() -> bool,
 ) -> Result<Undone, ImportError> {
-    if latest::folder(&game_dir(root)).as_deref() != Some(folder) {
+    if latest::folder(&game_dir(door.root())).as_deref() != Some(folder) {
         return Err(ImportError::Io(MOVED.into()));
     }
-    undo_with(root, (folder, Some(basis)), stamp, game_closed, &mut |_| {})
+    undo_with(door, (folder, Some(basis)), stamp, &mut |_| {})
 }
 
 /// The refusal for Undo stopped by `error` after the files `restored` were
@@ -200,12 +196,12 @@ fn part_way(error: &str, restored: &[&str], left: &[&str]) -> ImportError {
 /// any), with `before_file` called with each file's name right before that
 /// file is changed, so a test can change the folders in between.
 pub(crate) fn undo_with(
-    root: &Path,
+    door: &Door<'_>,
     (folder, basis): (&str, Option<&str>),
     stamp: &str,
-    game_closed: &dyn Fn() -> bool,
     before_file: &mut dyn FnMut(&str),
 ) -> Result<Undone, ImportError> {
+    let root = door.root();
     let build = owner::installed(root)
         .map_err(|e| ImportError::NotOurs(e.to_string()))?
         .tag;
@@ -248,9 +244,6 @@ pub(crate) fn undo_with(
             return Err(ImportError::Io(MOVED.into()));
         }
     }
-    if !game_closed() {
-        return Err(ImportError::GameRunning);
-    }
     // Only the files that differ from the copies are changed.
     let todo: Vec<_> = work
         .into_iter()
@@ -260,53 +253,60 @@ pub(crate) fn undo_with(
         })
         .collect();
     let names: Vec<&str> = todo.iter().map(|(kind, _, _)| kind.name()).collect();
-    let mut done = Undone {
-        backups: Vec::new(),
-        restored: Vec::new(),
-    };
-    for (i, (kind, copy, now)) in todo.into_iter().enumerate() {
-        let stop = |e: String| part_way(&e, &names[..i], &names[i..]);
-        // System and the snapshot folder are looked at again right before
-        // each change: one swapped for a link after an earlier file stops
-        // Undo there.
-        let plain = || {
-            dest::still(&game, &[system.as_path(), dir.as_path()]).map_err(|e| stop(e.to_string()))
+    door.enter(|inside| {
+        let mut done = Undone {
+            backups: Vec::new(),
+            restored: Vec::new(),
         };
-        before_file(kind.name());
-        if let Some((path, _)) = &now {
+        for (i, (kind, copy, now)) in todo.into_iter().enumerate() {
+            let stop = |e: String| part_way(&e, &names[..i], &names[i..]);
+            // System and the snapshot folder are looked at again right
+            // before each change: one swapped for a link after an earlier
+            // file stops Undo there.
+            let plain = || {
+                dest::still(&game, &[system.as_path(), dir.as_path()])
+                    .map_err(|e| stop(e.to_string()))
+            };
+            before_file(kind.name());
+            if let Some((path, _)) = &now {
+                plain()?;
+                let backup = write_backup(inside, path, &system, kind, stamp)
+                    .map_err(|e| stop(e.to_string()))?;
+                done.backups.push(
+                    backup
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                );
+            }
             plain()?;
-            let backup =
-                write_backup(path, &system, kind, stamp).map_err(|e| stop(e.to_string()))?;
-            done.backups.push(
-                backup
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            );
+            match (copy, now) {
+                (Some(bytes), Some((path, _))) => {
+                    write_file(inside, &system, &path, &bytes, true)
+                        .map_err(|e| stop(e.to_string()))?;
+                }
+                (Some(bytes), None) => {
+                    let path = system.join(kind.name());
+                    write_file(inside, &system, &path, &bytes, false)
+                        .map_err(|e| stop(e.to_string()))?;
+                }
+                // Created by the import: its bytes are in the backup just made.
+                (None, Some((path, _))) => {
+                    let made = inside.file_at(&path).map_err(|e| stop(e.to_string()))?;
+                    fs::remove_file(made.path()).map_err(|e| stop(e.to_string()))?;
+                }
+                (None, None) => {}
+            }
+            done.restored.push(kind.name().to_string());
         }
-        plain()?;
-        match (copy, now) {
-            (Some(bytes), Some((path, _))) => {
-                write_file(&system, &path, &bytes, true).map_err(|e| stop(e.to_string()))?;
-            }
-            (Some(bytes), None) => {
-                let path = system.join(kind.name());
-                write_file(&system, &path, &bytes, false).map_err(|e| stop(e.to_string()))?;
-            }
-            // Created by the import: its bytes are in the backup just made.
-            (None, Some((path, _))) => {
-                fs::remove_file(&path).map_err(|e| stop(e.to_string()))?;
-            }
-            (None, None) => {}
-        }
-        done.restored.push(kind.name().to_string());
-    }
-    dest::still(&game, &[dir.as_path()]).map_err(|e| {
-        ImportError::Io(format!(
-            "{e}. Your settings files are back as they were before the import, but Undo couldn't note that it finished."
-        ))
-    })?;
-    record.state = State::Undone;
-    record.save(&dir)?;
-    Ok(done)
+        dest::still(&game, &[dir.as_path()]).map_err(|e| {
+            ImportError::Io(format!(
+                "{e}. Your settings files are back as they were before the import, but Undo couldn't note that it finished."
+            ))
+        })?;
+        record.state = State::Undone;
+        record.save(inside, &dir)?;
+        Ok(done)
+    })
+    .map_err(super::apply::refused)?
 }

@@ -10,12 +10,13 @@ use chrono::Utc;
 use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 
-use super::apply::{apply, apply_with, Pick, Request};
+use super::apply::{Pick, Request};
 use super::look;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::policy::{self, Group};
 use super::read::read_folder;
-use super::undo::{last, undo};
+use super::shim::{apply, apply_with, undo};
+use super::undo::last;
 use super::{ImportError, Record, State, SNAPSHOTS};
 use crate::ut99::check::{Checked, ForceMark, Index, Known};
 use crate::ut99::ini::IniDoc;
@@ -1208,7 +1209,7 @@ fn import_logged(
         (STAMP, Utc::now()),
         &|| true,
         &mut super::apply::Steps {
-            place_pack: &mut |dir, target, bytes| {
+            place_pack: &mut |g, dir, target, bytes| {
                 let name = target.file_name().unwrap().to_string_lossy().into_owned();
                 packs.borrow_mut().push(format!("pack {name}"));
                 if fail_pack == Some(name.as_str()) {
@@ -1217,9 +1218,9 @@ fn import_logged(
                 if let Some(theirs) = race {
                     fs::write(target, theirs)?;
                 }
-                super::write_file(dir, target, bytes, false)
+                super::write_file(g, dir, target, bytes, false)
             },
-            write_ini: &mut |path, doc| {
+            write_ini: &mut |_, path, doc| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 inis.borrow_mut().push(format!("ini {name}"));
                 doc.save(path)
@@ -1683,8 +1684,10 @@ fn a_failure_on_the_second_file_leaves_writing_and_undo_restores_all() {
         (STAMP, Utc::now()),
         &|| true,
         &mut super::apply::Steps {
-            place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
-            write_ini: &mut |path, doc| {
+            place_pack: &mut |g, dir, target, bytes| {
+                super::write_file(g, dir, target, bytes, false)
+            },
+            write_ini: &mut |_, path, doc| {
                 writes += 1;
                 if writes == 2 {
                     return Err(std::io::Error::other("disk full"));

@@ -414,6 +414,7 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
         let done = content::repair_files(
             &state_file,
             &root,
+            &slot,
             manifest.content.as_ref(),
             &found.pg_differ,
             move |p: &ncp_host::ut99::content::Progress| {
@@ -435,11 +436,11 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
     let runtime_note = if found.runtime {
         let downloads = root.join(ncp_host::ut99::owner::DOWNLOADS);
         repair_runtime(&game, record.arch, system_runtime(), || async {
-            std::fs::create_dir_all(&downloads)
+            super::install::make_downloads(&downloads)
                 .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
             let client =
                 super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-            place_runtime_files(&app, &manifest, &downloads, &client, &game).await
+            place_runtime_files(&app, &manifest, &downloads, &client, &root, &slot).await
         })
         .await?
     } else {

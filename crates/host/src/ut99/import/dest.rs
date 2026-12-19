@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use super::read::find_in;
 use super::{snapshot_dir, ImportError, SNAPSHOTS};
+use crate::ut99::boundary::Closed;
 use crate::ut99::links;
 
 /// The refusal for a folder that is a link or a file: the sentence names
@@ -45,9 +46,10 @@ pub(crate) fn checked(game: &Path, name: &str) -> Result<PathBuf, ImportError> {
 /// # Errors
 ///
 /// [`ImportError::Io`] naming the folder.
-pub(crate) fn made(game: &Path, name: &str) -> Result<PathBuf, ImportError> {
+pub(crate) fn made(inside: &Closed<'_>, game: &Path, name: &str) -> Result<PathBuf, ImportError> {
     let dir = checked(game, name)?;
-    match fs::create_dir(&dir) {
+    let dest = inside.folder_at(&dir).map_err(|e| refused(&e))?;
+    match fs::create_dir(dest.path()) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(ImportError::io(&e)),

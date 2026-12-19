@@ -127,8 +127,9 @@ pub fn write(path: &Path, state: &Ut99State) -> Result<()> {
     fs::create_dir_all(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(&json)?;
-    tmp.as_file_mut().sync_all()?;
-    tmp.persist(path).map_err(|e| StateError::Io(e.error))?;
+    super::commit::finish(tmp)?
+        .persist(path)
+        .map_err(|e| StateError::Io(e.error))?;
     Ok(())
 }
 

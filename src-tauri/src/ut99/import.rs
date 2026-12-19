@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{Local, Utc};
+use ncp_host::ut99::boundary::{Door, GameProbe, Ownership, SlotHeld};
 use ncp_host::ut99::check::Index;
 use ncp_host::ut99::import::apply::{self, Applied, Pick, Request};
 use ncp_host::ut99::import::plan::{self, Context, Preview, Reserved, Target};
@@ -284,6 +285,7 @@ pub async fn ut99_import_apply(
     let slot = claim(|| game_running_at(&state_file))?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let file = state_file.clone();
+    let held = slot.share();
     let applied = tauri::async_runtime::spawn_blocking(move || {
         apply_held(
             &file,
@@ -295,9 +297,8 @@ pub async fn ut99_import_apply(
             check::session_index,
             reserved_for,
             |root, request, ctx| {
-                apply::apply(root, request, ctx, &stamp, Utc::now(), &|| {
-                    !game_running_in(root)
-                })
+                let door = Door::new(root, &held, &game_running_in, Ownership::Installed);
+                apply::apply(&door, request, ctx, &stamp, Utc::now())
             },
         )
     })
@@ -318,15 +319,15 @@ fn undo_held(
     state_file: &Path,
     folder: &str,
     basis: &str,
-    game_running: &dyn Fn(&Path) -> bool,
+    (slot, probe): (&dyn SlotHeld, &dyn GameProbe),
     stamp: &str,
 ) -> Result<Undone, String> {
     let (root, _) = installed_root(state_file)?;
-    let undone =
-        undo::undo_latest(&root, folder, basis, stamp, &|| !game_running(&root)).map_err(|e| {
-            tracing::warn!(error = %e, "settings import undo: refused or stopped");
-            e.to_string()
-        })?;
+    let door = Door::new(&root, slot, probe, Ownership::Installed);
+    let undone = undo::undo_latest(&door, folder, basis, stamp).map_err(|e| {
+        tracing::warn!(error = %e, "settings import undo: refused or stopped");
+        e.to_string()
+    })?;
     tracing::info!(
         restored = ?undone.restored,
         backups = ?undone.backups,
@@ -350,8 +351,9 @@ pub async fn ut99_import_undo(
     let slot = claim(|| game_running_at(&state_file))?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let file = state_file.clone();
+    let held = slot.share();
     let undone = tauri::async_runtime::spawn_blocking(move || {
-        undo_held(&file, &folder, &basis, &game_running_in, &stamp)
+        undo_held(&file, &folder, &basis, (&held, &game_running_in), &stamp)
     })
     .await
     .map_err(|e| format!("the undo failed to run: {e}"))?;
@@ -394,6 +396,8 @@ mod tests {
     use ncp_manifest::ut99::Arch;
 
     use super::*;
+    use crate::ut99::boundary_tests::Slot;
+    use ncp_host::ut99::boundary::Closed;
 
     const TAG: &str = "v469f-rc7";
     const STAMP: &str = "20261218-140200";
@@ -537,7 +541,9 @@ mod tests {
         game_running: &'a dyn Fn() -> bool,
     ) -> impl FnOnce(&Path, Request<'_>, &Context<'_>) -> Result<Applied, ImportError> + 'a {
         move |root, request, ctx| {
-            apply::apply(root, request, ctx, stamp, Utc::now(), &|| !game_running())
+            let probe = |_: &Path| game_running();
+            let door = Door::new(root, &Slot, &probe, Ownership::Installed);
+            apply::apply(&door, request, ctx, stamp, Utc::now())
         }
     }
 
@@ -549,24 +555,25 @@ mod tests {
     ) -> impl FnOnce(&Path, Request<'_>, &Context<'_>) -> Result<Applied, ImportError> + 'a {
         move |root, request, ctx| {
             let mut n = 0;
-            let mut place = |_: &Path, target: &Path, bytes: &[u8]| fs::write(target, bytes);
-            let mut write = |path: &Path, doc: &ncp_host::ut99::ini::IniDoc| {
+            let mut place =
+                |_: &Closed<'_>, _: &Path, target: &Path, bytes: &[u8]| fs::write(target, bytes);
+            let mut write = |_: &Closed<'_>, path: &Path, doc: &ncp_host::ut99::ini::IniDoc| {
                 n += 1;
                 if n == fail_at {
                     return Err(io::Error::other("disk full"));
                 }
-                doc.save(path)?;
+                fs::write(path, doc.to_bytes())?;
                 if n == 3 {
                     after_writes();
                 }
                 Ok(())
             };
+            let closed = |_: &Path| false;
             apply::apply_with(
-                root,
+                &Door::new(root, &Slot, &closed, Ownership::Installed),
                 request,
                 ctx,
                 (STAMP, Utc::now()),
-                &|| true,
                 &mut apply::Steps {
                     place_pack: &mut place,
                     write_ini: &mut write,
@@ -619,7 +626,13 @@ mod tests {
 
     /// Undo what `shown` shows, as the tab sends it.
     fn undo_shown(fx: &Fx, shown: &Ut99LastImport, stamp: &str) -> Result<Undone, String> {
-        undo_held(&fx.state, &shown.folder, &shown.basis, &|_| false, stamp)
+        undo_held(
+            &fx.state,
+            &shown.folder,
+            &shown.basis,
+            (&Slot, &|_: &Path| false),
+            stamp,
+        )
     }
 
     fn system(fx: &Fx) -> PathBuf {
@@ -659,14 +672,15 @@ mod tests {
         assert_eq!(user(&fx), USER);
         assert!(!game_dir(&fx.root).join("LauncherImport").exists());
         // The game is looked for after the list was compared, right before
-        // the snapshot, and again right before the first settings file.
+        // the snapshot, again right before the packs and again right before
+        // the first settings file.
         let asked = AtomicUsize::new(0);
         import(&fx, &preview, &|| {
             asked.fetch_add(1, Ordering::SeqCst);
             false
         })
         .unwrap();
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
         assert!(user(&fx).contains("HudMode=2"));
     }
 
@@ -750,7 +764,7 @@ mod tests {
             &fx.state,
             &shown.folder,
             &shown.basis,
-            &|_| true,
+            (&Slot, &|_: &Path| true),
             "20261218-150000",
         )
         .unwrap_err();
@@ -845,9 +859,9 @@ mod tests {
         let fx = fixture3();
         import(&fx, &list(&fx), &|| false).unwrap();
         let shown = status(&fx).unwrap();
-        // The next import is refused right before its first settings file
-        // (the game started): no settings file changed, and Undo stays with
-        // the finished one.
+        // The next import is refused after its snapshot, before its packs
+        // and settings files (the game started): no settings file changed,
+        // and Undo stays with the finished one.
         fs::write(
             fx.old.join("System/User.ini"),
             "[Engine.HUD]\r\nHudMode=3\r\n",

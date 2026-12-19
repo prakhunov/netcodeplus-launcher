@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
+use ncp_host::ut99::boundary::{self, Closed, Ownership, Refused};
 use ncp_host::ut99::check::{self, Client, Flag, Index, IndexError, PlayerFiles};
 use ncp_host::ut99::force::{self, Fix};
 use ncp_host::ut99::owner;
@@ -40,7 +41,7 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use super::fetch_verify;
-use super::install::{installed_root, write_installed, InstallSlot, NOT_INSTALLED};
+use super::install::{installed_root, write_installed, CallerHolds, InstallSlot, NOT_INSTALLED};
 use super::process::game_running_in;
 use super::state;
 
@@ -307,24 +308,17 @@ fn damaged_text(file: &str, stops: &str) -> String {
     )
 }
 
-/// Keep the settings PG's servers require in the installed game in `game`
-/// ([`force::enforce`]). The caller holds the install slot, so no install,
-/// update, reset or other write runs meanwhile. With the game running
-/// nothing is written. A damaged file the rules cover is the one error: it
-/// would read as having nothing to change, so the call fails with a message
-/// naming the file, and Play stops on it; the file keeps its bytes. Any
-/// other error is only logged, so Play goes on. `when` names the moment for
-/// the log.
-pub(super) fn enforce_installed(
-    game: &Path,
-    when: &'static str,
-    game_running: impl FnOnce() -> bool,
-) -> Result<(), String> {
-    if game_running() {
-        tracing::info!(when, "required settings not checked: the game is running");
-        return Ok(());
-    }
-    match force::enforce(&game.join("System")) {
+/// Keep the settings PG's servers require in the game in use
+/// ([`force::enforce`]), read and written inside the boundary (`inside`):
+/// the root proved the launcher's and the game closed at the entry, and the
+/// game looked for again right before a file is replaced. A damaged file the
+/// rules cover is the one error: it would read as having nothing to change,
+/// so the call fails with a message naming the file, and Play stops on it;
+/// the file keeps its bytes. Any other error is only logged, so Play goes
+/// on. `when` names the moment for the log.
+pub(super) fn enforce_installed(inside: &Closed<'_>, when: &'static str) -> Result<(), String> {
+    let game = inside.game();
+    match force::enforce(inside) {
         Ok(fixes) if fixes.is_empty() => {
             tracing::info!(when, "required settings: nothing to change");
         }
@@ -340,7 +334,7 @@ pub(super) fn enforce_installed(
                     "required setting set"
                 );
             }
-            note(game, &fixes);
+            note(&game, &fixes);
         }
         Err(TuneError::Damaged { file }) => {
             tracing::warn!(
@@ -353,6 +347,9 @@ pub(super) fn enforce_installed(
                 "the launcher can't keep the settings PG's servers require and the game won't start",
             ));
         }
+        Err(TuneError::Refused(Refused::GameRunning)) => {
+            tracing::info!(when, "required settings not checked: the game is running");
+        }
         Err(e) => tracing::warn!(when, error = %e, "couldn't set the required settings"),
     }
     Ok(())
@@ -361,15 +358,15 @@ pub(super) fn enforce_installed(
 /// Right before a normal Play (never before the aim trainer's own start):
 /// put the game type the game's Practice Session window opens on back to
 /// PG's when the aim trainer left its own there
-/// ([`ncp_host::ut99::practice`]). The caller holds the install slot. Never
-/// fails: with the game running nothing is written, and an error is only
-/// logged.
-pub(super) fn reset_practice_session(game: &Path, game_running: impl FnOnce() -> bool) {
-    if game_running() {
+/// ([`ncp_host::ut99::practice`]), inside Play's boundary entry (`inside`,
+/// `None` while the game runs). Never fails: with the game running nothing
+/// is written, and an error is only logged.
+pub(super) fn reset_practice_session(inside: Option<&Closed<'_>>) {
+    let Some(inside) = inside else {
         tracing::info!("practice session not checked: the game is running");
         return;
-    }
-    match practice::reset(&game.join("System")) {
+    };
+    match practice::reset(inside) {
         Ok(None) => tracing::info!("practice session: nothing to change"),
         Ok(Some(saved)) => tracing::info!(
             saved = ?saved,
@@ -377,6 +374,9 @@ pub(super) fn reset_practice_session(game: &Path, game_running: impl FnOnce() ->
             map = practice::MAP,
             "practice session game type put back"
         ),
+        Err(TuneError::Refused(Refused::GameRunning)) => {
+            tracing::info!("practice session not checked: the game is running");
+        }
         Err(e) => tracing::warn!(error = %e, "couldn't put the practice session game type back"),
     }
 }
@@ -483,9 +483,25 @@ pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, St
 /// a game the launcher did not build is not written. The caller holds the
 /// install slot. Never fails: what stops it is only logged, and a damaged
 /// file is then reported by the check itself ([`check_now`]).
-fn enforce_held(state_file: &Path, game_running: impl FnOnce(&Path) -> bool) {
+fn enforce_held(state_file: &Path, game_running: impl Fn(&Path) -> bool) {
     let kept = installed_root(state_file).and_then(|(root, _)| {
-        enforce_installed(&game_dir(&root), "settings check", || game_running(&root))
+        match boundary::with_closed_owned_game(
+            &root,
+            &CallerHolds,
+            &game_running,
+            Ownership::Installed,
+            |inside| enforce_installed(inside, "settings check"),
+        ) {
+            Ok(kept) => kept,
+            Err(Refused::GameRunning) => {
+                tracing::info!(
+                    when = "settings check",
+                    "required settings not checked: the game is running"
+                );
+                Ok(())
+            }
+            Err(e @ Refused::NotOurs(_)) => Err(e.to_string()),
+        }
     });
     if let Err(e) = kept {
         tracing::info!(error = %e, "required settings not checked");
@@ -698,7 +714,7 @@ fn use_pg_held(
     asked: &str,
     pick: &Pick<'_>,
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
-    game_running: impl FnOnce(&Path) -> bool,
+    game_running: impl Fn(&Path) -> bool,
 ) -> Result<Ut99SettingsCheck, String> {
     let (root, _) = installed_root(state_file)?;
     let tag = state::read(state_file)?
@@ -841,6 +857,40 @@ mod tests {
     use ncp_manifest::ut99::{Arch, Artifact, Build};
 
     use super::*;
+
+    /// [`enforce_installed`] in Play's boundary entry for the install whose
+    /// game folder is `game`, the game `running` or not.
+    fn enforce_at(game: &Path, running: bool) -> Result<(), String> {
+        let probe = move |_: &Path| running;
+        match boundary::with_closed_owned_game(
+            game.parent().unwrap(),
+            &crate::ut99::boundary_tests::Slot,
+            &probe,
+            Ownership::Installed,
+            |inside| enforce_installed(inside, "test"),
+        ) {
+            Ok(kept) => kept,
+            Err(Refused::GameRunning) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// [`reset_practice_session`] as Play calls it for the install at
+    /// `root`, the game `running` or not.
+    fn practice_at(root: &Path, running: bool) {
+        let probe = move |_: &Path| running;
+        match boundary::with_closed_owned_game(
+            root,
+            &crate::ut99::boundary_tests::Slot,
+            &probe,
+            Ownership::Installed,
+            |inside| reset_practice_session(Some(inside)),
+        ) {
+            Ok(()) => {}
+            Err(Refused::GameRunning) => reset_practice_session(None),
+            Err(e) => panic!("{e}"),
+        }
+    }
 
     fn index(key: &str) -> Index {
         Index {
@@ -1514,13 +1564,13 @@ mod tests {
         let here = game_dir(&root);
         take_notice(None);
         // With the game running: nothing.
-        enforce_installed(&here, "test", || true).unwrap();
+        enforce_at(&here, true).unwrap();
         let system = here.join("System");
         assert_eq!(
             fs::read_to_string(system.join("UnrealTournament.ini")).unwrap(),
             game
         );
-        enforce_installed(&here, "test", || false).unwrap();
+        enforce_at(&here, false).unwrap();
         let ut = fs::read_to_string(system.join("UnrealTournament.ini")).unwrap();
         assert_eq!(ut.matches("LODBias=0.000000").count(), 2);
         assert_eq!(
@@ -1545,7 +1595,7 @@ mod tests {
         let (_dir, _state_file, root) = installed_game(&game, USER, None);
         let here = game_dir(&root);
         take_notice(None);
-        enforce_installed(&here, "test", || false).unwrap();
+        enforce_at(&here, false).unwrap();
         assert!(NOTICE.lock().unwrap().is_some());
         // Another tree switched in: its own build record (another size, so
         // it differs on every file system).
@@ -1562,7 +1612,7 @@ mod tests {
         assert_eq!(NOTICE.lock().unwrap().clone(), None);
         // No install at all: nothing shown.
         fs::write(here.join("System/UnrealTournament.ini"), &game).unwrap();
-        enforce_installed(&here, "test", || false).unwrap();
+        enforce_at(&here, false).unwrap();
         assert_eq!(take_notice(None), None);
     }
 
@@ -1582,7 +1632,7 @@ mod tests {
             let (_dir, _state_file, root) = installed_game(GAME, USER, None);
             let path = game_dir(&root).join("System").join(name);
             fs::write(&path, DAMAGED).unwrap();
-            let err = enforce_installed(&game_dir(&root), "test", || false).unwrap_err();
+            let err = enforce_at(&game_dir(&root), false).unwrap_err();
             assert!(err.contains(name), "{err}");
             assert!(err.contains("Restore PG settings"), "{err}");
             assert!(err.contains("won't start"), "{err}");
@@ -1665,9 +1715,9 @@ mod tests {
         let game = format!("{GAME}\r\n[UTMenu.UTMenuBotmatchCW]\r\nGameType=AimTrainer.ATGame\r\nMap=DM-Agony.unr\r\n");
         let (_dir, _state_file, root) = installed_game(&game, USER, None);
         let path = game_dir(&root).join("System/UnrealTournament.ini");
-        reset_practice_session(&game_dir(&root), || true);
+        practice_at(&root, true);
         assert_eq!(fs::read_to_string(&path).unwrap(), game);
-        reset_practice_session(&game_dir(&root), || false);
+        practice_at(&root, false);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             game.replace("AimTrainer.ATGame", "Botpack.DeathMatchPlus")

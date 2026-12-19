@@ -57,6 +57,9 @@ pub mod process;
 pub mod state;
 pub mod verify;
 
+#[cfg(test)]
+mod boundary_tests;
+
 /// The UT99 manifest's minisign (Ed25519) public key, base64: the second line
 /// of the `.pub` file.
 pub const PUBLIC_KEY_B64: &str = "RWQx9fyXNuDqxVyZxpTHTlfHKp5GNce2X0IxEwUl+sCEjz7lNzuoLjGc";

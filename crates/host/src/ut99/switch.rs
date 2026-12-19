@@ -76,7 +76,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use crate::fs_util::{annotate, rename_with_retry};
+use crate::fs_util::annotate;
+use crate::ut99::boundary::{Closed, Refused};
+use crate::ut99::commit;
 use crate::ut99::links;
 use crate::ut99::no_replace;
 use crate::ut99::record::{BuildRecord, RECORD_FILE};
@@ -425,8 +427,18 @@ pub struct KeptFile {
 /// [`Self::NotRecovered`] can leave the trees part-way (each of the player's
 /// files still in one place); every other variant leaves the game in use and
 /// the player's files where they were before the call.
+/// The checks of the boundary, asked again right before the first move after
+/// a long step ([`Closed::recheck`]).
+type Still<'a> = &'a dyn Fn() -> Result<(), SwitchError>;
+
 #[derive(Debug, Error)]
 pub enum SwitchError {
+    /// Unreal Tournament was started from the install (or the install stopped
+    /// being the launcher's) after the operation began, before anything
+    /// moved. Nothing was changed.
+    #[error("Unreal Tournament was started, so nothing was moved")]
+    GameRunning,
+
     /// The tree to move into place has no valid build record, so it is not a
     /// complete build. Nothing was changed.
     #[error("no complete game build at {}: {source}", .path.display())]
@@ -612,8 +624,15 @@ pub enum SwitchError {
 /// fails (a file already at a destination included) and every move was
 /// undone; [`SwitchError::NotRestored`] when undoing failed too, in which
 /// case the journal is kept for [`recover`].
-pub fn switch(root: &Path) -> Result<SwitchSummary, SwitchError> {
-    replace(root, Operation::Switch, move_entry)
+pub fn switch(inside: &Closed<'_>) -> Result<SwitchSummary, SwitchError> {
+    let still = || recheck(inside);
+    replace_with(
+        inside.root(),
+        Operation::Switch,
+        move_entry,
+        Journal::save,
+        &still,
+    )
 }
 
 /// Go back to the tree at [`old_dir`] when the new build will not start.
@@ -640,8 +659,34 @@ pub fn switch(root: &Path) -> Result<SwitchSummary, SwitchError> {
 ///
 /// As [`switch`]; [`SwitchError::Incoming`] names `game.old` (also when there
 /// is none to go back to).
-pub fn revert(root: &Path) -> Result<SwitchSummary, SwitchError> {
-    replace(root, Operation::Revert, move_entry)
+pub fn revert(inside: &Closed<'_>) -> Result<SwitchSummary, SwitchError> {
+    let still = || recheck(inside);
+    replace_with(
+        inside.root(),
+        Operation::Revert,
+        move_entry,
+        Journal::save,
+        &still,
+    )
+}
+
+/// The boundary's checks asked again ([`Closed::recheck`]) right before the
+/// first move after a long step: a game started or a root changed since the
+/// entry stops the operation there, nothing moved.
+fn recheck(inside: &Closed<'_>) -> Result<(), SwitchError> {
+    inside.recheck().map_err(|e| match e {
+        Refused::GameRunning => SwitchError::GameRunning,
+        Refused::NotOurs(e) => SwitchError::Refused {
+            path: e.path,
+            reason: e.reason,
+        },
+    })
+}
+
+/// The checks of a call that is not in the boundary: none (tests).
+#[cfg(test)]
+fn unchecked() -> Result<(), SwitchError> {
+    Ok(())
 }
 
 /// Whether an update or a reinstall ([`switch`]) may replace the tree at
@@ -683,13 +728,22 @@ pub fn check_previous_build(root: &Path) -> Result<(), SwitchError> {
 /// [`SwitchError::Salvage`] when a demo or screenshot can't be moved, in
 /// which case the tree is not deleted; [`SwitchError::Discard`] for any other
 /// I/O error, annotated with its path.
-pub fn discard_old(root: &Path) -> Result<(), SwitchError> {
-    discard_old_with(root, move_entry)
+pub fn discard_old(inside: &Closed<'_>) -> Result<(), SwitchError> {
+    discard_old_checked(inside.root(), move_entry, &|| recheck(inside))
 }
 
 /// [`discard_old`], with `rename` doing every move so tests can make any of
 /// them fail.
-fn discard_old_with<F>(root: &Path, mut rename: F) -> Result<(), SwitchError>
+#[cfg(test)]
+fn discard_old_with<F>(root: &Path, rename: F) -> Result<(), SwitchError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    discard_old_checked(root, rename, &unchecked)
+}
+
+/// [`discard_old`] with `still` asked right before the moves after a long step.
+fn discard_old_checked<F>(root: &Path, mut rename: F, still: Still<'_>) -> Result<(), SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
@@ -697,11 +751,11 @@ where
     let game = launcher_game(root)?;
     let old = old_dir(root);
     if !exists(&old).map_err(SwitchError::Discard)? {
-        return clear_retired(root, Some(game.as_path()), &mut rename);
+        return clear_retired(root, Some(game.as_path()), &mut rename, still);
     }
     plain_dir(&old)?;
     previous_build(&old)?;
-    retire(root, &old, Some(game.as_path()), &mut rename)
+    retire(root, &old, Some(game.as_path()), &mut rename, still)
 }
 
 /// Delete the tree at [`staging_dir`] (an unfinished build, or one kept there
@@ -725,13 +779,27 @@ where
 /// [`SwitchError::Salvage`] when a demo or screenshot can't be moved, in
 /// which case the tree is not deleted; [`SwitchError::Discard`] for any other
 /// I/O error.
-pub fn discard_staged(root: &Path) -> Result<(), SwitchError> {
-    discard_staged_with(root, move_entry)
+pub fn discard_staged(inside: &Closed<'_>) -> Result<(), SwitchError> {
+    discard_staged_checked(inside.root(), move_entry, &|| recheck(inside))
 }
 
 /// [`discard_staged`], with `rename` doing every move so tests can make any
 /// of them fail.
-fn discard_staged_with<F>(root: &Path, mut rename: F) -> Result<(), SwitchError>
+#[cfg(test)]
+fn discard_staged_with<F>(root: &Path, rename: F) -> Result<(), SwitchError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    discard_staged_checked(root, rename, &unchecked)
+}
+
+/// [`discard_staged`] with `still` asked right before the moves after a
+/// long step.
+fn discard_staged_checked<F>(
+    root: &Path,
+    mut rename: F,
+    still: Still<'_>,
+) -> Result<(), SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
@@ -742,11 +810,11 @@ where
     let staging = staging_dir(root);
     if !exists(&staging).map_err(SwitchError::Discard)? {
         remove_mark(&staging_mark(root));
-        return clear_retired(root, live, &mut rename);
+        return clear_retired(root, live, &mut rename, still);
     }
     plain_dir(&staging)?;
     staged_by_launcher(root, &staging)?;
-    retire(root, &staging, live, &mut rename)?;
+    retire(root, &staging, live, &mut rename, still)?;
     remove_mark(&staging_mark(root));
     Ok(())
 }
@@ -766,7 +834,8 @@ where
 /// installed or a path names the build's own file or leaves the game folder,
 /// before anything moves; [`SwitchError::Keep`] when a move fails (the ones
 /// before it stay made).
-pub fn keep_aside(root: &Path, relatives: &[String]) -> Result<Vec<KeptFile>, SwitchError> {
+pub fn keep_aside(inside: &Closed<'_>, relatives: &[String]) -> Result<Vec<KeptFile>, SwitchError> {
+    let root = inside.root();
     refuse_pending(root)?;
     let game = launcher_game(root)?;
     let record = BuildRecord::load(&game).map_err(|e| SwitchError::Current {
@@ -791,8 +860,11 @@ pub fn keep_aside(root: &Path, relatives: &[String]) -> Result<Vec<KeptFile>, Sw
     for (relative, key) in planned {
         let from = game.join(&relative);
         let to_rel = folders.place(&relative, key).map_err(SwitchError::Keep)?;
-        links::plain_below(&game, from.parent().unwrap_or(&game))
-            .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?;
+        // The player's file, by plain names with no link on the way.
+        let from = inside
+            .file(key)
+            .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?
+            .into_path();
         let is_file = fs::symlink_metadata(&from)
             .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?
             .is_file();
@@ -819,12 +891,16 @@ pub fn keep_aside(root: &Path, relatives: &[String]) -> Result<Vec<KeptFile>, Sw
                     .map_err(|e| SwitchError::Keep(annotate(e, "create folder", &dir)))?;
             }
         }
-        let to = kept_root.join(&to_rel);
-        no_replace::move_without_replacing(&from, &to)
+        // Where it goes, made by the guard from the root: plain names, no
+        // link on the way, looked at after the folders were made.
+        let to = slash_path(&to_rel)
+            .and_then(|to_rel| inside.in_root(&format!("{KEPT}/{to_rel}")))
+            .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?;
+        no_replace::move_without_replacing(&from, to.path())
             .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?;
         kept.push(KeptFile {
             original: relative,
-            kept_at: to,
+            kept_at: to.into_path(),
         });
     }
     Ok(kept)
@@ -898,8 +974,8 @@ pub enum Recovery {
 /// both before anything is touched; [`SwitchError::NotRecovered`] when a step
 /// fails part-way. The journal is kept in every case, so a later call can try
 /// again.
-pub fn recover(root: &Path) -> Result<Recovery, SwitchError> {
-    recover_with(root, move_entry)
+pub fn recover(inside: &Closed<'_>) -> Result<Recovery, SwitchError> {
+    recover_checked(inside.root(), move_entry, &|| recheck(inside))
 }
 
 /// The trees a pending journal at `root` names: [`game_dir`] and the two
@@ -1006,11 +1082,12 @@ impl Trees {
 /// across. `rename` does every move, including the ones that undo a failed
 /// switch, so tests can make any of them fail; it must never move a file over
 /// another (see [`move_entry`]).
+#[cfg(test)]
 fn replace<F>(root: &Path, operation: Operation, rename: F) -> Result<SwitchSummary, SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    replace_with(root, operation, rename, Journal::save)
+    replace_with(root, operation, rename, Journal::save, &unchecked)
 }
 
 /// [`replace`], with `save` writing the journal so tests can make that fail
@@ -1020,6 +1097,7 @@ fn replace_with<F, S>(
     operation: Operation,
     mut rename: F,
     save: S,
+    still: Still<'_>,
 ) -> Result<SwitchSummary, SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
@@ -1044,6 +1122,7 @@ where
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // A tree moving into place has its record, which is all the
             // proof of it needed from here on.
+            still()?;
             if operation == Operation::Switch {
                 remove_mark(&staging_mark(root));
             }
@@ -1092,9 +1171,9 @@ where
     // tree in `outgoing` stays until this operation is done, but gives its
     // demos and screenshots to the game in use now, which carries them on
     // with the rest.
-    clear_retired(root, Some(game), &mut rename)?;
+    clear_retired(root, Some(game), &mut rename, still)?;
     if leftover {
-        salvage(root, outgoing, Some(game), &mut rename)?;
+        salvage(root, outgoing, Some(game), &mut rename, still)?;
     }
     // A clean tree gets only the player's demos and screenshots, on its way
     // in or out; the plan goes into the journal like any other.
@@ -1111,6 +1190,9 @@ where
         .map_err(SwitchError::NotStarted)?;
     let journal =
         Journal::new(operation, leftover, &plan.moves).map_err(SwitchError::NotStarted)?;
+    // The walk and the deletions above take time: the boundary's checks are
+    // asked again right before the first move.
+    still()?;
     // From here until the trees are whole again, done or undone, the journal
     // lets the next start put them in order. Nothing has moved yet.
     if let Err(e) = save(&journal, root) {
@@ -1121,7 +1203,7 @@ where
     let mut done = Done::default();
     match move_trees(root, &trees, leftover, &plan.moves, &mut done, &mut rename) {
         Ok(()) => {
-            finish(root, game, &mut rename);
+            finish(root, game, &mut rename, still);
             // Any build staged before is gone or in use, or is the tree just
             // moved aside, which has its record.
             remove_mark(&staging_mark(root));
@@ -1200,7 +1282,7 @@ where
 /// a journal left behind describes trees that are whole and [`recover`]
 /// finishes it, and a tree left at [`retired_dir`] is deleted by the next
 /// operation.
-fn finish<F>(root: &Path, game: &Path, rename: &mut F)
+fn finish<F>(root: &Path, game: &Path, rename: &mut F, still: Still<'_>)
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
@@ -1208,7 +1290,7 @@ where
         tracing::warn!("{e}");
         return;
     }
-    if let Err(e) = clear_retired(root, Some(game), rename) {
+    if let Err(e) = clear_retired(root, Some(game), rename, still) {
         tracing::warn!("{e}");
     }
 }
@@ -1562,7 +1644,16 @@ where
 
 /// [`recover`], with `rename` doing every move so tests can make any of them
 /// fail.
-fn recover_with<F>(root: &Path, mut rename: F) -> Result<Recovery, SwitchError>
+#[cfg(test)]
+fn recover_with<F>(root: &Path, rename: F) -> Result<Recovery, SwitchError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    recover_checked(root, rename, &unchecked)
+}
+
+/// [`recover`] with `still` asked right before the moves after a long step.
+fn recover_checked<F>(root: &Path, mut rename: F, still: Still<'_>) -> Result<Recovery, SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
@@ -1730,7 +1821,7 @@ where
         // Done, so the tree moved out of the way can go, its demos and
         // screenshots first. A failure leaves it at `game.retired` for the
         // next operation; what was recovered stands.
-        if let Err(e) = clear_retired(root, Some(trees.game.as_path()), &mut rename) {
+        if let Err(e) = clear_retired(root, Some(trees.game.as_path()), &mut rename, still) {
             tracing::warn!("{e}");
         }
     }
@@ -1811,6 +1902,7 @@ fn salvage<F>(
     tree: &Path,
     live: Option<&Path>,
     rename: &mut F,
+    still: Still<'_>,
 ) -> Result<(), SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
@@ -1828,6 +1920,10 @@ where
         Scope::DemosAndScreenshots,
     )
     .map_err(failed)?;
+    // The game in use gets files: asked again after the walk.
+    if live.is_some() {
+        still()?;
+    }
     // Without a game every move is a kept one, which goes under `root`.
     let into = live.unwrap_or(root);
     carry(tree, into, root, &plan.moves, &mut Done::default(), rename).map_err(failed)
@@ -1841,18 +1937,20 @@ fn retire<F>(
     tree: &Path,
     live: Option<&Path>,
     rename: &mut F,
+    still: Still<'_>,
 ) -> Result<(), SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    clear_retired(root, live, rename)?;
-    salvage(root, tree, live, rename)?;
+    clear_retired(root, live, rename, still)?;
+    salvage(root, tree, live, rename, still)?;
+    still()?;
     mark_tree(tree, &retiring_mark(root)).map_err(SwitchError::Discard)?;
     rename(tree, &retired_dir(root)).map_err(|e| {
         unmark(root, tree);
         SwitchError::Discard(annotate(e, "move it away to delete it", tree))
     })?;
-    clear_retired(root, live, rename)
+    clear_retired(root, live, rename, still)
 }
 
 /// Delete the tree at [`retired_dir`], if one is there, once its demos and
@@ -1860,7 +1958,12 @@ where
 /// matches [`retiring_mark`] (or an empty folder with the note) is touched;
 /// any other is refused, left as it is. With no tree there, a note left
 /// behind is removed.
-fn clear_retired<F>(root: &Path, live: Option<&Path>, rename: &mut F) -> Result<(), SwitchError>
+fn clear_retired<F>(
+    root: &Path,
+    live: Option<&Path>,
+    rename: &mut F,
+    still: Still<'_>,
+) -> Result<(), SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
@@ -1878,7 +1981,7 @@ where
                 .to_string(),
         });
     }
-    salvage(root, &retired, live, rename)?;
+    salvage(root, &retired, live, rename, still)?;
     delete_marked(&retired).map_err(SwitchError::Discard)?;
     remove_mark(&mark);
     Ok(())
@@ -1888,15 +1991,18 @@ where
 /// a folder (on Windows also not a junction), which deleting or emptying
 /// would reach through.
 fn plain_dir(path: &Path) -> Result<(), SwitchError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| SwitchError::Discard(annotate(e, "inspect", path)))?;
-    if meta.file_type().is_dir() {
-        Ok(())
-    } else {
-        Err(SwitchError::Refused {
+    match links::kind(path) {
+        Ok(links::Kind::Folder) => Ok(()),
+        Ok(links::Kind::Link | links::Kind::File) => Err(SwitchError::Refused {
             path: path.to_path_buf(),
             reason: "it is a link or a file, not a folder".to_string(),
-        })
+        }),
+        Ok(links::Kind::Missing) => Err(SwitchError::Discard(annotate(
+            io::ErrorKind::NotFound.into(),
+            "inspect",
+            path,
+        ))),
+        Err(e) => Err(SwitchError::Discard(annotate(e, "inspect", path))),
     }
 }
 
@@ -1971,7 +2077,7 @@ fn fold(name: &str) -> String {
 
 /// Every move this module makes, unless a test puts its own in. A folder it
 /// moves is always one of its trees (it carries files, never folders), which
-/// is renamed whole, retried while Windows holds it ([`rename_with_retry`]).
+/// is renamed whole, retried while Windows holds it ([`commit::rename`]).
 /// Anything else is one of the player's files, moved only to a free name
 /// ([`no_replace::move_without_replacing`]): a name the plan took for free
 /// can be a file on a drive that compares names differently, or have
@@ -1979,7 +2085,7 @@ fn fold(name: &str) -> String {
 fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
     let tree = fs::symlink_metadata(from).is_ok_and(|meta| meta.file_type().is_dir());
     if tree {
-        rename_with_retry(from, to)
+        commit::rename(from, to)
     } else {
         no_replace::move_without_replacing(from, to)
     }
@@ -2056,10 +2162,10 @@ impl Journal {
             .map_err(|e| annotate(e, "create temp switch journal", root))?;
         tmp.write_all(&json)
             .map_err(|e| annotate(e, "write switch journal", tmp.path()))?;
-        tmp.as_file()
-            .sync_all()
-            .map_err(|e| annotate(e, "sync switch journal", tmp.path()))?;
-        tmp.persist(&path)
+        let at = tmp.path().to_path_buf();
+        super::commit::finish(tmp)
+            .map_err(|e| annotate(e, "sync switch journal", &at))?
+            .persist(&path)
             .map_err(|e| annotate(e.error, "put switch journal in place", &path))?;
         sync_dir(root)
     }
@@ -2320,7 +2426,9 @@ mod tests {
         // A kept folder of an earlier switch is never written into.
         put(&kept_dir(root), "v469f-rc7-1/System/User.ini", "earlier");
 
-        let kept = keep_aside(root, &["Maps/CTF-PG.unr".to_string()]).unwrap();
+        let kept = crate::ut99::boundary::testing::guarded(root, |g| {
+            keep_aside(g, &["Maps/CTF-PG.unr".to_string()]).unwrap()
+        });
         let at = kept_dir(root)
             .join("v469f-rc7-2")
             .join("Maps")
@@ -2350,7 +2458,10 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    keep_aside(root, &[path.to_string()]),
+                    crate::ut99::boundary::testing::guarded(root, |g| keep_aside(
+                        g,
+                        &[path.to_string()]
+                    )),
                     Err(SwitchError::Refused { .. })
                 ),
                 "{path}"
@@ -2362,7 +2473,10 @@ mod tests {
         );
         // A missing file is an error, not a silent pass.
         assert!(matches!(
-            keep_aside(root, &["Maps/Gone.unr".to_string()]),
+            crate::ut99::boundary::testing::guarded(root, |g| keep_aside(
+                g,
+                &["Maps/Gone.unr".to_string()]
+            )),
             Err(SwitchError::Keep(_))
         ));
     }
@@ -2424,7 +2538,7 @@ mod tests {
     fn first_install_moves_the_staged_tree_into_place() {
         let root = tempfile::tempdir().unwrap();
         build(&staging_dir(root.path()), "v469f", NEW_OWNED, &[]);
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         assert_eq!(summary.old_tag, None);
         assert_eq!(summary.new_tag, "v469f");
         assert_eq!(summary.carried, 0);
@@ -2440,7 +2554,7 @@ mod tests {
     fn update_carries_the_players_files_and_drops_the_old_builds() {
         let root = tempfile::tempdir().unwrap();
         installed(root.path());
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         assert_eq!(
             summary,
             SwitchSummary {
@@ -2478,7 +2592,7 @@ mod tests {
         build(&old_dir(root), "v469d", OLD_OWNED, &[]);
         let recorded = demo_and_screenshot("v469d", 9);
         put_files(&old_dir(root), &recorded);
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         assert_eq!(BuildRecord::load(&old_dir(root)).unwrap().tag, "v469e");
         assert!(!retired_dir(root).exists());
         assert!(!retiring_mark(root).exists());
@@ -2521,7 +2635,7 @@ mod tests {
                 unproven_previous_build(root, record);
                 let before = snapshot(root);
                 let context = format!("{name}, record {record:?}");
-                let err = switch(root).unwrap_err();
+                let err = crate::ut99::boundary::testing::guarded(root, switch).unwrap_err();
                 assert!(
                     matches!(&err, SwitchError::Refused { path, .. } if *path == old_dir(root)),
                     "{context}: {err}"
@@ -2564,7 +2678,7 @@ mod tests {
                 "{record:?}: {err}"
             );
             assert_eq!(snapshot(root), before, "{record:?}");
-            let by_update = switch(root).unwrap_err();
+            let by_update = crate::ut99::boundary::testing::guarded(root, switch).unwrap_err();
             assert_eq!(err.to_string(), by_update.to_string(), "{record:?}");
             assert_eq!(snapshot(root), before, "{record:?}");
         }
@@ -2626,7 +2740,7 @@ mod tests {
         let others: Vec<&str> = anti_cheat.iter().chain(&kept).copied().collect();
         build(&game_dir(root.path()), "v469e", OLD_OWNED, &others);
         build(&staging_dir(root.path()), "v469f", NEW_OWNED, &[]);
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         assert_eq!(summary.anti_cheat_dropped, anti_cheat.len());
         assert_eq!(summary.carried, kept.len());
         let game = game_dir(root.path());
@@ -2679,7 +2793,7 @@ mod tests {
             &["maps/ctf-coret.unr", "Textures/New.utx"],
             &[],
         );
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         assert_eq!((summary.carried, summary.left_behind), (1, 1));
         let kept_at = kept_dir(root.path()).join("v469e-1/Maps/CTF-Coret.unr");
         assert_eq!(
@@ -2717,7 +2831,7 @@ mod tests {
             &["help", "music/Track.umx"],
             &[],
         );
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         assert_eq!((summary.carried, summary.left_behind), (0, 2));
         let kept = kept_dir(root.path()).join("v469e-1");
         assert_eq!(read(&kept.join("Help/ReadMe.txt")), "v469e:Help/ReadMe.txt");
@@ -2744,7 +2858,7 @@ mod tests {
             &["Textures/New.utx"],
             &[],
         );
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         assert_eq!((summary.carried, summary.left_behind), (0, 0));
         assert!(!game_dir(root.path()).join("System").exists());
         assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
@@ -2756,7 +2870,7 @@ mod tests {
         installed(root.path());
         fs::remove_file(staging_dir(root.path()).join(RECORD_FILE)).unwrap();
         let before = snapshot(root.path());
-        let err = switch(root.path()).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap_err();
         assert!(matches!(err, SwitchError::Incoming { .. }), "{err}");
         assert_eq!(snapshot(root.path()), before);
     }
@@ -2768,7 +2882,7 @@ mod tests {
         put(&old_dir(root.path()), "stale.txt", "stale");
         fs::remove_file(game_dir(root.path()).join(RECORD_FILE)).unwrap();
         let before = snapshot(root.path());
-        let err = switch(root.path()).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap_err();
         assert!(matches!(err, SwitchError::Current { .. }), "{err}");
         assert_eq!(snapshot(root.path()), before);
     }
@@ -2845,13 +2959,13 @@ mod tests {
     fn revert_brings_back_the_old_build_with_changes_made_on_the_new_one() {
         let root = tempfile::tempdir().unwrap();
         installed(root.path());
-        switch(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         let game = game_dir(root.path());
         put(&game, "System/User.ini", "changed on v469f");
         put(&game, "Maps/Downloaded.unr", "downloaded on v469f");
         put(&game, "System/ACEv14h_C.u", "sent for v469f");
 
-        revert(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), revert).unwrap();
         assert_eq!(BuildRecord::load(&game).unwrap().tag, "v469e");
         assert_eq!(read(&game.join("System/User.ini")), "changed on v469f");
         assert_eq!(
@@ -2873,11 +2987,11 @@ mod tests {
     fn discard_old_deletes_the_previous_tree_and_tolerates_none() {
         let root = tempfile::tempdir().unwrap();
         installed(root.path());
-        switch(root.path()).unwrap();
-        discard_old(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), discard_old).unwrap();
         assert!(!old_dir(root.path()).exists());
         assert!(game_dir(root.path()).join("System/User.ini").is_file());
-        discard_old(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), discard_old).unwrap();
     }
 
     type Snapshot = BTreeMap<String, Option<Vec<u8>>>;
@@ -2893,7 +3007,7 @@ mod tests {
     /// a revert starts.
     fn switched(root: &Path) {
         installed(root);
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         put(
             &game_dir(root),
             "Maps/Downloaded.unr",
@@ -3012,7 +3126,11 @@ mod tests {
         kept: &[(String, String)],
     ) {
         assert!(journal_path(root).is_file(), "{context}: no journal");
-        assert_eq!(recover(root).unwrap(), expected, "{context}");
+        assert_eq!(
+            crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+            expected,
+            "{context}"
+        );
         assert!(!journal_path(root).exists(), "{context}");
         BuildRecord::load(&game_dir(root)).unwrap();
         assert_in_game_once(root, files, context);
@@ -3026,7 +3144,7 @@ mod tests {
         if !staging_dir(root).exists() {
             build(&staging_dir(root), "v469f", NEW_OWNED, &[]);
         }
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         let context = format!("{context}, then switch");
         assert_in_game_once(root, files, &context);
         let everything = snapshot(root);
@@ -3104,7 +3222,7 @@ mod tests {
         let before = install_snapshot(installed);
         let finished = install_snapshot(|root| {
             installed(root);
-            switch(root).unwrap();
+            crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         });
         // The third carry (call 5) fails; the roll back then puts the second
         // and the first carried file back (6, 7), moves the new build back
@@ -3134,7 +3252,7 @@ mod tests {
     fn failed_roll_back_keeps_the_journal_for_recover() {
         let finished = install_snapshot(|root| {
             installed(root);
-            switch(root).unwrap();
+            crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         });
         let root = tempfile::tempdir().unwrap();
         installed(root.path());
@@ -3142,7 +3260,7 @@ mod tests {
         assert!(matches!(err, SwitchError::NotRestored { .. }), "{err}");
         assert!(journal_path(root.path()).is_file());
         assert_eq!(
-            recover(root.path()).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
             Recovery::Finished(Operation::Switch)
         );
         assert_eq!(snapshot(root.path()), finished);
@@ -3152,7 +3270,7 @@ mod tests {
     fn recover_failing_part_way_keeps_the_journal_and_can_run_again() {
         let finished = install_snapshot(|root| {
             installed(root);
-            switch(root).unwrap();
+            crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         });
         let root = tempfile::tempdir().unwrap();
         installed(root.path());
@@ -3162,7 +3280,7 @@ mod tests {
         assert!(matches!(err, SwitchError::NotRecovered { .. }), "{err}");
         assert!(journal_path(root.path()).is_file());
         assert_eq!(
-            recover(root.path()).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
             Recovery::Finished(Operation::Switch)
         );
         assert_eq!(snapshot(root.path()), finished);
@@ -3173,7 +3291,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         switched(root.path());
         let before = snapshot(root.path());
-        assert_eq!(recover(root.path()).unwrap(), Recovery::Nothing);
+        assert_eq!(
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            Recovery::Nothing
+        );
         assert_eq!(snapshot(root.path()), before);
     }
 
@@ -3183,11 +3304,14 @@ mod tests {
         installed(root.path());
         crash(root.path(), Operation::Switch, 4);
         assert_eq!(
-            recover(root.path()).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
             Recovery::Finished(Operation::Switch)
         );
         let after = snapshot(root.path());
-        assert_eq!(recover(root.path()).unwrap(), Recovery::Nothing);
+        assert_eq!(
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            Recovery::Nothing
+        );
         assert_eq!(snapshot(root.path()), after);
     }
 
@@ -3218,13 +3342,13 @@ mod tests {
         for (i, bytes) in damaged.iter().enumerate() {
             fs::write(&path, bytes).unwrap();
             let before = snapshot(root.path());
-            let err = recover(root.path()).unwrap_err();
+            let err = crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap_err();
             assert!(matches!(err, SwitchError::BadJournal { .. }), "#{i}: {err}");
             assert_eq!(snapshot(root.path()), before, "#{i}");
         }
         fs::write(&path, &original).unwrap();
         assert_eq!(
-            recover(root.path()).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
             Recovery::Finished(Operation::Switch)
         );
     }
@@ -3238,7 +3362,7 @@ mod tests {
         crash(root.path(), Operation::Switch, 4);
         damage(root.path());
         let before = snapshot(root.path());
-        let err = recover(root.path()).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap_err();
         assert!(matches!(err, SwitchError::Unresolved { .. }), "{err}");
         assert_eq!(snapshot(root.path()), before);
     }
@@ -3314,7 +3438,7 @@ mod tests {
         put(&staging_dir(root.path()), "Maps", "a file");
         std::os::unix::fs::symlink(outside.path(), kept_dir(root.path())).unwrap();
         let before = snapshot(root.path());
-        let err = switch(root.path()).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap_err();
         assert!(matches!(err, SwitchError::RolledBack(_)), "{err}");
         assert_eq!(snapshot(root.path()), before);
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
@@ -3329,26 +3453,26 @@ mod tests {
         // and delete `game.old`, which still holds most of the player's files.
         build(&staging_dir(root.path()), "v469g", NEW_OWNED, &[]);
         let before = snapshot(root.path());
-        let err = switch(root.path()).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap_err();
         assert!(matches!(err, SwitchError::Interrupted { .. }), "{err}");
-        let err = revert(root.path()).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root.path(), revert).unwrap_err();
         assert!(matches!(err, SwitchError::Interrupted { .. }), "{err}");
-        let err = discard_old(root.path()).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root.path(), discard_old).unwrap_err();
         assert!(matches!(err, SwitchError::Interrupted { .. }), "{err}");
-        let err = discard_staged(root.path()).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root.path(), discard_staged).unwrap_err();
         assert!(matches!(err, SwitchError::Interrupted { .. }), "{err}");
         assert_eq!(snapshot(root.path()), before);
 
         // Recovery leaves the staged build alone, and it can go in next.
         assert_eq!(
-            recover(root.path()).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
             Recovery::Finished(Operation::Switch)
         );
         let files = installed_players_files();
         assert_in_game_once(root.path(), &files, "recovered");
         let staged = BuildRecord::load(&staging_dir(root.path())).unwrap();
         assert_eq!(staged.tag, "v469g");
-        switch(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         let game = BuildRecord::load(&game_dir(root.path())).unwrap();
         assert_eq!(game.tag, "v469g");
         assert_in_game_once(root.path(), &files, "switched again");
@@ -3366,7 +3490,7 @@ mod tests {
             &["Maps/X.unr", "maps/X.unr"],
         );
         build(&staging_dir(root.path()), "v469f", NEW_OWNED, &[]);
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         assert_eq!((summary.carried, summary.left_behind), (1, 1));
         assert_eq!(
             read(&game_dir(root.path()).join("Maps/X.unr")),
@@ -3392,7 +3516,7 @@ mod tests {
     fn colliding_players_files_are_kept_and_outlive_the_old_tree() {
         let root = tempfile::tempdir().unwrap();
         installed_with_collisions(root.path());
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         let kept = kept_dir(root.path()).join("v469e-1");
         assert_eq!(
             (summary.carried, summary.left_behind),
@@ -3421,14 +3545,14 @@ mod tests {
         let files = colliding_players_files();
         assert_kept_once(root.path(), &files, true, "switched");
 
-        discard_old(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), discard_old).unwrap();
         assert_kept_once(root.path(), &files, true, "old build discarded");
 
         build(&staging_dir(root.path()), "v469g", NEW_OWNED, &[]);
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         assert!(summary.kept.is_empty());
         assert_moved_aside_holds_only_its_build(root.path(), Operation::Switch);
-        discard_old(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), discard_old).unwrap();
         assert_kept_once(root.path(), &files, true, "switched to a third build");
         for relative in COLLIDING {
             assert_eq!(read(&kept.join(relative)), format!("v469e:{relative}"));
@@ -3445,12 +3569,12 @@ mod tests {
             &["Textures/Custom.utx"],
         );
         build(&staging_dir(root.path()), "v469f", NEW_OWNED, &[]);
-        switch(root.path()).unwrap();
-        revert(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), revert).unwrap();
         let game = game_dir(root.path());
         put(&game, "Textures/Custom.utx", "second copy");
 
-        let summary = switch(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         let kept = kept_dir(root.path());
         assert_eq!(
             summary.kept,
@@ -3474,11 +3598,11 @@ mod tests {
     fn revert_keeps_a_players_file_the_old_build_has_a_file_for() {
         let root = tempfile::tempdir().unwrap();
         installed(root.path());
-        switch(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
         let game = game_dir(root.path());
         put(&game, "systemlocalized/OLD.INT", "made on v469f");
 
-        let summary = revert(root.path()).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root.path(), revert).unwrap();
         let kept_at = kept_dir(root.path()).join("v469f-1/systemlocalized/OLD.INT");
         assert_eq!(
             summary.kept,
@@ -3500,8 +3624,8 @@ mod tests {
 
         // Switching to the new build again and discarding the old one leaves
         // it alone.
-        switch(root.path()).unwrap();
-        discard_old(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), switch).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), discard_old).unwrap();
         assert_eq!(read(&kept_at), "made on v469f");
     }
 
@@ -3592,13 +3716,13 @@ mod tests {
         for (i, bytes) in damaged.iter().enumerate() {
             fs::write(&path, bytes).unwrap();
             let before = snapshot(root.path());
-            let err = recover(root.path()).unwrap_err();
+            let err = crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap_err();
             assert!(matches!(err, SwitchError::BadJournal { .. }), "#{i}: {err}");
             assert_eq!(snapshot(root.path()), before, "#{i}");
         }
         fs::write(&path, &original).unwrap();
         assert_eq!(
-            recover(root.path()).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
             Recovery::Finished(Operation::Switch)
         );
         assert_kept_once(root.path(), &colliding_players_files(), true, "recovered");
@@ -3636,7 +3760,7 @@ mod tests {
     /// changed in the clean tree. Where going back starts.
     fn reinstalled(root: &Path) {
         reinstall_staged(root);
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         put(
             &game_dir(root),
             "Maps/NewOnly.unr",
@@ -3664,7 +3788,7 @@ mod tests {
         let clean_tree = snapshot(&staging_dir(root));
         let (shot, shot_content) = players_screenshot();
 
-        let summary = switch(root).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         assert_eq!(
             (
                 summary.carried,
@@ -3702,7 +3826,7 @@ mod tests {
             "changed after the reinstall",
         );
         let played = snapshot(&game_dir(root));
-        let summary = revert(root).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
         assert_eq!((summary.carried, summary.left_behind), (1, 0));
         // The old tree is back exactly as it was, its screenshot too: its own
         // User.ini, no other file of the clean tree's.
@@ -3726,7 +3850,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         reinstalled(root.path());
         let game = snapshot(&game_dir(root.path()));
-        discard_old(root.path()).unwrap();
+        crate::ut99::boundary::testing::guarded(root.path(), discard_old).unwrap();
         assert!(!old_dir(root.path()).exists());
         assert_eq!(snapshot(&game_dir(root.path())), game);
     }
@@ -3737,7 +3861,7 @@ mod tests {
         let root = root.path();
         reinstalled(root);
         build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
-        let summary = switch(root).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         // The files made on the clean tree, and the screenshot the reinstall
         // carried into it, are the player's now: carried.
         assert_eq!(summary.carried, 4);
@@ -3758,7 +3882,7 @@ mod tests {
             .any(|b| b.as_deref() == Some(b"the player's mod")));
 
         // Going back from the ordinary tree into the clean one carries.
-        let summary = revert(root).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
         assert_eq!(summary.carried, 4);
         assert_eq!(
             read(&game_dir(root).join("System/User.ini")),
@@ -3798,14 +3922,21 @@ mod tests {
             } else {
                 (Recovery::Finished(operation), &finished)
             };
-            assert_eq!(recover(root.path()).unwrap(), expected, "{context}");
+            assert_eq!(
+                crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+                expected,
+                "{context}"
+            );
             assert!(!journal_path(root.path()).exists(), "{context}");
             assert_eq!(&snapshot(root.path()), want, "{context}");
         }
         let root = tempfile::tempdir().unwrap();
         setup(root.path());
         crash_before_removing_the_journal(root.path(), operation);
-        assert_eq!(recover(root.path()).unwrap(), Recovery::Finished(operation));
+        assert_eq!(
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            Recovery::Finished(operation)
+        );
         assert_eq!(snapshot(root.path()), finished);
     }
 
@@ -3872,7 +4003,7 @@ mod tests {
         let on_new = demo_and_screenshot("v469f", 3);
         put_files(&staging_dir(root), &on_new);
 
-        let summary = switch(root).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         assert!(summary.kept.is_empty());
         let all = [on_old, on_previous, on_new, vec![players_screenshot()]].concat();
         assert_in_game_once(root, &all, "updated");
@@ -3891,7 +4022,7 @@ mod tests {
         let on_clean = demo_and_screenshot("v469f", 2);
         put_files(&staging_dir(root), &on_clean);
 
-        let summary = switch(root).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         assert_eq!(
             (summary.carried, summary.left_behind),
             (on_old.len() + 1, 0)
@@ -3920,7 +4051,7 @@ mod tests {
         installed(root);
         let on_old = demo_and_screenshot("v469e", 1);
         put_files(&game_dir(root), &on_old);
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         let on_new = demo_and_screenshot("v469f", 2);
         put_files(&game_dir(root), &on_new);
         // A build staged since, with some of its own, is replaced by going
@@ -3929,7 +4060,7 @@ mod tests {
         let on_staged = demo_and_screenshot("v469g", 3);
         put_files(&staging_dir(root), &on_staged);
 
-        let summary = revert(root).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
         assert!(summary.kept.is_empty());
         let all = [on_old, on_new, on_staged, vec![players_screenshot()]].concat();
         assert_in_game_once(root, &all, "went back");
@@ -3946,7 +4077,7 @@ mod tests {
         reinstall_staged(root);
         let on_old = demo_and_screenshot("v469e", 1);
         put_files(&game_dir(root), &on_old);
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         let on_clean = demo_and_screenshot("v469f", 2);
         put_files(&game_dir(root), &on_clean);
         // The old tree has a screenshot by the same name as one taken on the
@@ -3964,7 +4095,7 @@ mod tests {
         put(&old_dir(root), &older.0, &older.1);
         put(&game_dir(root), &newer.0, &newer.1);
 
-        let summary = revert(root).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
         assert_eq!(
             summary.kept,
             [KeptFile {
@@ -3993,7 +4124,7 @@ mod tests {
         installed(root);
         let on_old = demo_and_screenshot("v469e", 1);
         put_files(&game_dir(root), &on_old);
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         let on_new = demo_and_screenshot("v469f", 2);
         put_files(&game_dir(root), &on_new);
         // Left in the previous build, as a reinstall by an earlier launcher
@@ -4006,7 +4137,7 @@ mod tests {
         );
         put(&old_dir(root), &same_name.0, &same_name.1);
 
-        discard_old(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_old).unwrap();
         assert!(!old_dir(root).exists());
         assert!(!retired_dir(root).exists());
         let in_game = [on_old, on_new, left, vec![players_screenshot()]].concat();
@@ -4019,7 +4150,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         installed(root);
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         let left = demo_and_screenshot("left", 3);
         put_files(&old_dir(root), &left);
 
@@ -4031,7 +4162,7 @@ mod tests {
         assert!(!retired_dir(root).exists());
         assert_each_once(root, &left, "failed");
 
-        discard_old(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_old).unwrap();
         assert!(!old_dir(root).exists());
         assert_in_game_once(root, &left, "deleted");
     }
@@ -4046,12 +4177,12 @@ mod tests {
         let left = demo_and_screenshot("v469f", 2);
         put_files(&staging_dir(root), &left);
 
-        discard_staged(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
         assert!(!staging_dir(root).exists());
         assert!(!retired_dir(root).exists());
         assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
         assert_in_game_once(root, &left, "deleted the staged build");
-        discard_staged(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
     }
 
     #[test]
@@ -4067,7 +4198,7 @@ mod tests {
             "a demo found in an unfinished build",
         );
 
-        discard_staged(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
         assert!(!staging_dir(root).exists());
         assert_eq!(
             read(&kept_dir(root).join("build-1/Demos/found.dem")),
@@ -4081,7 +4212,7 @@ mod tests {
     fn update_with_demos_everywhere(root: &Path) {
         installed(root);
         put_files(&game_dir(root), &demo_and_screenshot("v469e", 1));
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         put_files(&game_dir(root), &demo_and_screenshot("v469f", 2));
         put_files(&old_dir(root), &demo_and_screenshot("left", 3));
         build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
@@ -4103,7 +4234,7 @@ mod tests {
     fn an_update_killed_at_any_step_keeps_every_demo_and_screenshot() {
         let finished = install_snapshot(|root| {
             update_with_demos_everywhere(root);
-            switch(root).unwrap();
+            crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         });
         let files = demos_everywhere();
         // Renames 1 and 2 move the previous build's demo and screenshot into
@@ -4121,14 +4252,18 @@ mod tests {
                 3..=5 => Recovery::RolledBack(Operation::Switch),
                 _ => Recovery::Finished(Operation::Switch),
             };
-            assert_eq!(recover(root).unwrap(), expected, "{context}");
+            assert_eq!(
+                crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+                expected,
+                "{context}"
+            );
             assert!(!journal_path(root).exists(), "{context}");
             assert_each_once(root, &files, &context);
             if !matches!(expected, Recovery::Finished(_)) {
                 // The previous build is whole until the switch is done.
                 let previous = BuildRecord::load(&old_dir(root)).unwrap();
                 assert_eq!(previous.tag, "v469e", "{context}");
-                switch(root).unwrap();
+                crate::ut99::boundary::testing::guarded(root, switch).unwrap();
             }
             assert_in_game_once(root, &files, &context);
             assert_eq!(snapshot(root), finished, "{context}");
@@ -4149,7 +4284,7 @@ mod tests {
         .unwrap();
         assert!(retired_dir(root).is_dir());
         assert_eq!(
-            recover(root).unwrap(),
+            crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
             Recovery::Finished(Operation::Switch)
         );
         assert!(!retired_dir(root).exists());
@@ -4173,7 +4308,7 @@ mod tests {
         update_after_a_reinstall(root);
         let before = snapshot(root);
         let fail = |_: &Journal, _: &Path| Err(io::Error::other("injected failure"));
-        let err = replace_with(root, Operation::Switch, move_entry, fail).unwrap_err();
+        let err = replace_with(root, Operation::Switch, move_entry, fail, &unchecked).unwrap_err();
         assert!(matches!(err, SwitchError::NotStarted(_)), "{err}");
         assert_eq!(snapshot(root), before);
     }
@@ -4215,7 +4350,7 @@ mod tests {
         assert!(retired_dir(root).is_dir());
         assert!(!old_dir(root).exists());
         assert_eq!(
-            recover(root).unwrap(),
+            crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
             Recovery::RolledBack(Operation::Switch)
         );
         assert_eq!(snapshot(root), before);
@@ -4236,7 +4371,7 @@ mod tests {
 
         // Going back takes `game.old`, never the tree being deleted, and
         // finishes deleting that once its files are out.
-        revert(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, revert).unwrap();
         assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
         assert!(!retired_dir(root).exists());
         assert_in_game_once(root, &left, "went back");
@@ -4246,7 +4381,7 @@ mod tests {
         mark_tree(&retired_dir(root), &retiring_mark(root)).unwrap();
         let more = demo_and_screenshot("v469c", 5);
         put_files(&retired_dir(root), &more);
-        discard_old(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_old).unwrap();
         assert!(!retired_dir(root).exists());
         assert!(!retiring_mark(root).exists());
         assert_in_game_once(root, &[left, more].concat(), "deleted");
@@ -4271,14 +4406,14 @@ mod tests {
         switched(root);
         foreign(&staging_dir(root));
         let before = snapshot(root);
-        let err = discard_staged(root).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap_err();
         assert!(
             matches!(&err, SwitchError::Refused { path, .. } if *path == staging_dir(root)),
             "{err}"
         );
         assert!(err.to_string().contains("didn't build it"), "{err}");
         // Going back would retire it: refused too.
-        let err = revert(root).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root, revert).unwrap_err();
         assert!(matches!(err, SwitchError::Refused { .. }), "{err}");
         assert_eq!(snapshot(root), before);
     }
@@ -4291,9 +4426,9 @@ mod tests {
         foreign(&retired_dir(root));
         let before = snapshot(root);
         for err in [
-            discard_staged(root).unwrap_err(),
-            discard_old(root).unwrap_err(),
-            revert(root).unwrap_err(),
+            crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap_err(),
+            crate::ut99::boundary::testing::guarded(root, discard_old).unwrap_err(),
+            crate::ut99::boundary::testing::guarded(root, revert).unwrap_err(),
         ] {
             assert!(
                 matches!(&err, SwitchError::Refused { path, .. } if *path == retired_dir(root)),
@@ -4313,7 +4448,7 @@ mod tests {
         put(&staging_dir(root), "System/Core.dll", "half unpacked");
         let left = demo_and_screenshot("half", 6);
         put_files(&staging_dir(root), &left);
-        discard_staged(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
         assert!(!staging_dir(root).exists());
         assert!(!staging_mark(root).exists());
         assert_in_game_once(root, &left, "deleted the unfinished build");
@@ -4327,7 +4462,7 @@ mod tests {
         let root = root.path();
         installed(root);
         assert!(!staging_mark(root).exists());
-        discard_staged(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
         assert!(!staging_dir(root).exists());
     }
 
@@ -4343,15 +4478,15 @@ mod tests {
         foreign(&staging_dir(root));
         foreign(&retired_dir(root));
         let before = snapshot(root);
-        assert!(discard_staged(root).is_err());
-        assert!(discard_old(root).is_err());
-        assert!(revert(root).is_err());
+        assert!(crate::ut99::boundary::testing::guarded(root, discard_staged).is_err());
+        assert!(crate::ut99::boundary::testing::guarded(root, discard_old).is_err());
+        assert!(crate::ut99::boundary::testing::guarded(root, revert).is_err());
         assert_eq!(snapshot(root), before);
         // Even a sentinel with another nonce is no proof.
         fs::write(sentinel(&retired_dir(root)), "another").unwrap();
         fs::write(sentinel(&staging_dir(root)), "another").unwrap();
         let before = snapshot(root);
-        assert!(discard_staged(root).is_err());
+        assert!(crate::ut99::boundary::testing::guarded(root, discard_staged).is_err());
         assert_eq!(snapshot(root), before);
     }
 
@@ -4367,7 +4502,7 @@ mod tests {
         put_files(&retired_dir(root), &left);
         mark_tree(&retired_dir(root), &retiring_mark(root)).unwrap();
         fs::remove_file(retired_dir(root).join("System/Core.dll")).unwrap();
-        discard_staged(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
         assert!(!retired_dir(root).exists());
         assert!(!retiring_mark(root).exists());
         assert_in_game_once(root, &left, "finished a deletion");
@@ -4375,7 +4510,7 @@ mod tests {
         // Killed after the sentinel went, before the folder did.
         fs::create_dir(retired_dir(root)).unwrap();
         write_nonce(&retiring_mark(root), &nonce()).unwrap();
-        discard_staged(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
         assert!(!retired_dir(root).exists());
         assert!(!retiring_mark(root).exists());
     }
@@ -4391,7 +4526,7 @@ mod tests {
         begin_staging(root).unwrap();
         build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
         assert_ne!(old.tag, "v469g");
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         assert!(!staging_mark(root).exists());
         assert!(!retiring_mark(root).exists());
         assert!(!retired_dir(root).exists());
@@ -4407,7 +4542,7 @@ mod tests {
         fs::remove_file(old_dir(root).join(RECORD_FILE)).unwrap();
         put(&old_dir(root), "Demos/mine.dem", "my demo");
         let before = snapshot(root);
-        let err = discard_old(root).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root, discard_old).unwrap_err();
         assert!(matches!(err, SwitchError::Refused { .. }), "{err}");
         assert_eq!(snapshot(root), before);
     }
@@ -4419,7 +4554,7 @@ mod tests {
         switched(root);
         fs::remove_file(game_dir(root).join(RECORD_FILE)).unwrap();
         let before = snapshot(root);
-        let err = discard_old(root).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root, discard_old).unwrap_err();
         assert!(matches!(err, SwitchError::Refused { .. }), "{err}");
         assert_eq!(snapshot(root), before);
     }
@@ -4429,10 +4564,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let top = dir.path().ancestors().last().unwrap().to_path_buf();
         for root in [PathBuf::new(), PathBuf::from("ut99"), top] {
-            let err = discard_old(&root).unwrap_err();
+            let err = crate::ut99::boundary::testing::guarded(&root, discard_old).unwrap_err();
             let at = root.display();
             assert!(matches!(err, SwitchError::Refused { .. }), "{at}: {err}");
-            let err = discard_staged(&root).unwrap_err();
+            let err = crate::ut99::boundary::testing::guarded(&root, discard_staged).unwrap_err();
             assert!(matches!(err, SwitchError::Refused { .. }), "{at}: {err}");
         }
     }
@@ -4449,7 +4584,7 @@ mod tests {
         fs::rename(old_dir(root), &target).unwrap();
         std::os::unix::fs::symlink(&target, old_dir(root)).unwrap();
         let before = (snapshot(root), snapshot(&target));
-        let err = discard_old(root).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root, discard_old).unwrap_err();
         assert!(matches!(err, SwitchError::Refused { .. }), "{err}");
         assert_eq!((snapshot(root), snapshot(&target)), before);
     }
@@ -4495,7 +4630,7 @@ mod tests {
         put_files(&old_dir(root), &left);
         put_files(&game_dir(root), &in_game);
 
-        discard_old(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_old).unwrap();
         assert!(!old_dir(root).exists());
         assert_in_game_once(root, &in_game, "deleted the previous build");
         assert_kept_once(root, &left, true, "deleted the previous build");
@@ -4512,7 +4647,7 @@ mod tests {
         let in_game = accented_pair("the game", false);
         put_files(&game_dir(root), &in_game);
 
-        switch(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         assert_in_game_once(root, &in_game, "switched");
         assert_kept_once(root, &left, true, "switched");
 
@@ -4520,7 +4655,7 @@ mod tests {
         build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
         let staged = accented_pair("a build staged since", true);
         put_files(&staging_dir(root), &staged);
-        revert(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, revert).unwrap();
         assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
         assert_in_game_once(root, &in_game, "went back");
         assert_kept_once(root, &[left, staged].concat(), true, "went back");
@@ -4554,9 +4689,13 @@ mod tests {
                 3..=5 => Recovery::RolledBack(Operation::Switch),
                 _ => Recovery::Finished(Operation::Switch),
             };
-            assert_eq!(recover(root).unwrap(), expected, "{context}");
+            assert_eq!(
+                crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+                expected,
+                "{context}"
+            );
             if !matches!(expected, Recovery::Finished(_)) {
-                switch(root).unwrap();
+                crate::ut99::boundary::testing::guarded(root, switch).unwrap();
             }
             assert_in_game_once(root, &in_game, &context);
             assert_kept_once(root, &left, true, &context);
@@ -4579,7 +4718,7 @@ mod tests {
             return;
         }
         build(&staging_dir(root), "v469f", NEW_OWNED, &[]);
-        let summary = switch(root).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, switch).unwrap();
         assert_eq!((summary.carried, summary.left_behind), (2, 2));
         assert_each_once(root, &both, "switched");
     }
@@ -4654,7 +4793,7 @@ mod tests {
             assert_each_once(root, &all, relative);
             // Asked again, the game's file stays and the previous build's
             // goes aside.
-            discard_old(root).unwrap();
+            crate::ut99::boundary::testing::guarded(root, discard_old).unwrap();
             assert!(!old_dir(root).exists());
             assert_each_once(root, &all, relative);
             assert_eq!(read(&game_dir(root).join(relative)), late.1);
@@ -4680,7 +4819,7 @@ mod tests {
             assert_eq!(read(&staging_dir(root).join(relative)), *content);
             let all = [half.clone(), vec![late.clone()]].concat();
             assert_each_once(root, &all, relative);
-            discard_staged(root).unwrap();
+            crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
             assert!(!staging_dir(root).exists());
             assert_each_once(root, &all, relative);
             assert_eq!(read(&game_dir(root).join(relative)), late.1);
@@ -4716,7 +4855,7 @@ mod tests {
         assert_each_once(root, &all, "not put back");
         // Recovery won't choose between the two: nothing changes.
         let before = snapshot(root);
-        let err = recover(root).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root, recover).unwrap_err();
         assert!(matches!(err, SwitchError::Unresolved { .. }), "{err}");
         assert_eq!(snapshot(root), before);
     }
@@ -4737,7 +4876,7 @@ mod tests {
         let all = [mine, vec![late]].concat();
         assert_each_once(root, &all, "recovery stopped");
         let before = snapshot(root);
-        let err = recover(root).unwrap_err();
+        let err = crate::ut99::boundary::testing::guarded(root, recover).unwrap_err();
         assert!(matches!(err, SwitchError::Unresolved { .. }), "{err}");
         assert_eq!(snapshot(root), before);
     }
@@ -4771,7 +4910,7 @@ mod tests {
         assert!(!retiring_mark(root).exists());
 
         // Tried again once it is free.
-        discard_staged(root).unwrap();
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
         assert!(!staging_dir(root).exists());
         assert!(!staging_mark(root).exists());
         assert!(!retired_dir(root).exists());
@@ -4798,7 +4937,7 @@ mod tests {
             assert!(unfinished_build(root), "{calls:?}");
 
             // Going back again works, and deletes it once done.
-            revert(root).unwrap();
+            crate::ut99::boundary::testing::guarded(root, revert).unwrap();
             assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
             assert_eq!(BuildRecord::load(&staging_dir(root)).unwrap().tag, "v469f");
             assert!(!retired_dir(root).exists(), "{calls:?}");
@@ -4811,7 +4950,7 @@ mod tests {
     fn going_back_killed_with_an_unfinished_build_is_put_in_order() {
         let finished = install_snapshot(|root| {
             switched_with_unfinished_build(root);
-            revert(root).unwrap();
+            crate::ut99::boundary::testing::guarded(root, revert).unwrap();
         });
         let files = switched_players_files();
         // 1 moves the unfinished build out of the way, 2 the game aside, 3
@@ -4836,14 +4975,51 @@ mod tests {
             } else {
                 Recovery::Finished(Operation::Revert)
             };
-            assert_eq!(recover(root).unwrap(), expected, "{context}");
+            assert_eq!(
+                crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+                expected,
+                "{context}"
+            );
             if undone {
                 assert_eq!(snapshot(root), before, "{context}");
                 assert!(unfinished_build(root), "{context}");
-                revert(root).unwrap();
+                crate::ut99::boundary::testing::guarded(root, revert).unwrap();
             }
             assert_in_game_once(root, &files, &context);
             assert_eq!(snapshot(root), finished, "{context}");
         }
+    }
+
+    /// The game is started while the switch walks the trees (after the
+    /// boundary was entered, before the first move): the check asked again
+    /// right before the first move stops it, nothing moved and no journal
+    /// is left. The same for going back and deleting the previous build.
+    #[test]
+    fn a_game_started_during_the_walk_stops_every_operation_before_its_first_move() {
+        use crate::ut99::boundary::testing::Slot;
+        use crate::ut99::boundary::{Door, Ownership};
+        use std::cell::Cell;
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        installed(root);
+        build(&old_dir(root), "v469d", OLD_OWNED, &["Demos/old.dem"]);
+        let before = snapshot(root);
+        // Closed when the boundary is entered, running from the next look.
+        let asked = Cell::new(0);
+        let probe = |_: &Path| {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let door = Door::new(root, &Slot, &probe, Ownership::Root);
+        let err = door.enter(switch).unwrap().unwrap_err();
+        assert!(matches!(err, SwitchError::GameRunning), "{err:?}");
+        assert_eq!(snapshot(root), before);
+        assert!(!journal_path(root).exists());
+
+        asked.set(0);
+        let err = door.enter(discard_old).unwrap().unwrap_err();
+        assert!(matches!(err, SwitchError::GameRunning), "{err:?}");
+        assert_eq!(snapshot(root), before);
     }
 }

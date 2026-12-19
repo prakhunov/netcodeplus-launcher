@@ -627,7 +627,7 @@ mod tests {
         std::fs::write(&ini, &fov110).unwrap();
         let m = Ut99Mouse::load(dir.path()).unwrap().unwrap();
         let new = m.sensitivity_for(44.38, 1600.0).unwrap();
-        tune::apply(dir.path(), &[sensitivity_edit(new)]).unwrap();
+        tune::apply_in_build(dir.path(), &[sensitivity_edit(new)]).unwrap();
         let text = sens::ut99_sensitivity_text(new);
         assert_eq!(text, "1.248845");
         assert_eq!(
@@ -695,7 +695,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("User.ini"), stock_saved()).unwrap();
-        tune::apply(dir.path(), &[sensitivity_edit(s)]).unwrap();
+        tune::apply_in_build(dir.path(), &[sensitivity_edit(s)]).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("User.ini")).unwrap(),
             stock_saved().replace("MouseSensitivity=3.000000", "MouseSensitivity=1.806403")

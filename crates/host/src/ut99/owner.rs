@@ -20,11 +20,11 @@
 //! part-way never makes a root look like someone else's.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use super::links::Kind;
 use super::record::{BuildRecord, RECORD_FILE};
 use super::switch::{self, game_dir, old_dir, staging_dir};
 
@@ -76,10 +76,10 @@ fn not_ours(path: &Path, reason: impl Into<String>) -> NotOurs {
 /// Whether anything is at `path`, refusing a link or a file where a folder
 /// of the launcher's belongs. A link is not followed.
 fn plain_dir(path: &Path) -> Result<bool, NotOurs> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_dir() => Ok(true),
-        Ok(_) => Err(not_ours(path, "it is a link or a file, not a folder")),
-        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound) => Ok(false),
+    match super::links::kind(path) {
+        Ok(Kind::Folder) => Ok(true),
+        Ok(Kind::Missing) => Ok(false),
+        Ok(Kind::Link | Kind::File) => Err(not_ours(path, "it is a link or a file, not a folder")),
         Err(e) => Err(not_ours(path, format!("it can't be looked at ({e})"))),
     }
 }

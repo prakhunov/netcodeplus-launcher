@@ -1084,7 +1084,7 @@ mod tests {
                 max_hz: 240,
             }),
         };
-        tune::apply(dir.path(), &tune::pc_edits(&pc)).unwrap();
+        tune::apply_in_build(dir.path(), &tune::pc_edits(&pc)).unwrap();
         let files = PlayerFiles::load(dir.path()).unwrap();
         for client in [Client::Windows, Client::Linux] {
             assert_eq!(check(&list, &files, client), [], "{client:?}");
@@ -1093,7 +1093,7 @@ mod tests {
         assert_eq!(super::super::force::fixes(&files), []);
         // Each offered renderer, picked in the tab, has nothing to flag either.
         for r in &tune::RENDERERS {
-            tune::apply(dir.path(), &tune::renderer_edits(r.id).unwrap()).unwrap();
+            tune::apply_in_build(dir.path(), &tune::renderer_edits(r.id).unwrap()).unwrap();
             let files = PlayerFiles::load(dir.path()).unwrap();
             assert_eq!(check(&list, &files, Client::Windows), [], "{}", r.id);
         }

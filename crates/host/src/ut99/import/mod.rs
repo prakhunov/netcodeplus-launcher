@@ -30,6 +30,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::fs_util::annotate;
+use crate::ut99::boundary::Closed;
 
 pub mod apply;
 mod dest;
@@ -39,6 +40,8 @@ pub mod package;
 pub mod plan;
 pub mod policy;
 pub mod read;
+#[cfg(test)]
+mod shim;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -184,9 +187,10 @@ impl Record {
     /// # Errors
     ///
     /// [`ImportError::Io`] when it can't be written.
-    pub fn save(&self, dir: &Path) -> Result<(), ImportError> {
+    pub fn save(&self, inside: &Closed<'_>, dir: &Path) -> Result<(), ImportError> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| ImportError::Io(e.to_string()))?;
-        write_file(dir, &dir.join(RECORD_FILE), &json, true).map_err(|e| ImportError::io(&e))
+        write_file(inside, dir, &dir.join(RECORD_FILE), &json, true)
+            .map_err(|e| ImportError::io(&e))
     }
 }
 
@@ -204,19 +208,27 @@ pub fn snapshot_dir(game: &Path, name: &str) -> Option<PathBuf> {
 /// Write `bytes` to `target` through a temporary file in `dir`, flushed
 /// and moved into place: over a file there when `replace`, otherwise never
 /// (an error of kind [`io::ErrorKind::AlreadyExists`] then).
-pub(crate) fn write_file(dir: &Path, target: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
+pub(crate) fn write_file(
+    inside: &Closed<'_>,
+    dir: &Path,
+    target: &Path,
+    bytes: &[u8],
+    replace: bool,
+) -> io::Result<()> {
+    let dest = inside
+        .file_at(target)
+        .map_err(|e| annotate(e, "place file", target))?;
     let mut tmp =
         NamedTempFile::new_in(dir).map_err(|e| annotate(e, "create temporary file", dir))?;
     tmp.write_all(bytes)
         .map_err(|e| annotate(e, "write temporary file", tmp.path()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| annotate(e, "sync temporary file", tmp.path()))?;
-    let tmp = tmp.into_temp_path();
+    let path = tmp.path().to_path_buf();
+    let tmp =
+        crate::ut99::commit::finish(tmp).map_err(|e| annotate(e, "sync temporary file", &path))?;
     let placed = if replace {
-        crate::ut99::preset::persist_replace(tmp, target)
+        crate::ut99::commit::replace_atomic(inside, tmp, &dest)
     } else {
-        crate::ut99::preset::persist_noclobber(tmp, target)
+        crate::ut99::commit::place_new(inside, tmp, &dest)
     };
     placed.map_err(|e| annotate(e, "place file", target))
 }

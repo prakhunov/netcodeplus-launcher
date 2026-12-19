@@ -51,12 +51,6 @@ pub(super) fn game_running_in(root: &Path) -> bool {
     running_in(root, &processes(), cfg!(windows))
 }
 
-/// Whether the game runs from inside the install whose game folder is
-/// `game` (its root is the folder above).
-pub(super) fn game_running_from(game: &Path) -> bool {
-    game_running_in(game.parent().unwrap_or(game))
-}
-
 /// Whether a process of `procs` is the game inside `root` (see the module
 /// documentation). `fold_case` compares paths without regard to ASCII case,
 /// as Windows does.

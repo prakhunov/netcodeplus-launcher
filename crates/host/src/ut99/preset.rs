@@ -41,9 +41,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use ncp_manifest::Sha256Digest;
 use sha2::{Digest, Sha256};
@@ -51,9 +50,10 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
+use super::boundary::Closed;
+use super::commit;
 use super::record::{BuildRecord, RECORD_FILE};
 use super::tune::{self, PcSettings, TuneError};
-use crate::fs_util::is_transient_lock;
 use crate::zip_safety::{is_safe_entry, joined_is_within};
 
 /// Most entries a preset may have. The preset is three ini files and a
@@ -270,10 +270,11 @@ fn apply_to_staged_inner(
 }
 
 /// Write `pc` into the `UnrealTournament.ini` at `ini` (just written from the
-/// preset) through [`tune::apply`].
+/// preset into a tree being built or the scratch copy, never the game in
+/// use) through [`tune::apply_in_build`].
 fn write_pc_settings(ini: &Path, pc: &PcSettings) -> Result<(), PresetError> {
     let system = ini.parent().unwrap_or(Path::new("."));
-    tune::apply(system, &tune::pc_edits(pc))?;
+    tune::apply_in_build(system, &tune::pc_edits(pc))?;
     Ok(())
 }
 
@@ -310,7 +311,7 @@ impl SettingsFile {
     }
 }
 
-/// What [`reset_file`] did.
+/// What [`commit_reset`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reset {
     /// The dated copy of the file that was replaced; `None` when the game
@@ -324,45 +325,50 @@ pub struct Reset {
     pub kept: Vec<String>,
 }
 
-/// Replace the one settings file `file` in the game tree at `tree` with the
-/// preset's, produced the way a first install writes it: the preset at
-/// `archive` (checked against `sha256` and every rule of [`apply`]) is
-/// unpacked into a scratch folder beside the tree, this PC's values `pc` are
-/// written into [`GAME_INI`] ([`tune::pc_edits`]), and only `file` and the
-/// preset's packages are taken from there.
-///
-/// Every package (`Textures/*.utx`, `Sounds/*.uax`) of the preset the tree
-/// lacks is placed first, the way [`apply`] places it, so the new file never
-/// names a package that is missing. A package of that name already there is
-/// never replaced: with the same bytes it is left alone, with other bytes it
-/// is reported in [`Reset::kept`]. Packages the preset no longer has stay.
-///
-/// The file in use (found under any spelling) is then copied beside itself
-/// as `<name>.backup-<stamp>.ini`, or `<name>.backup-<stamp>-2.ini` and up
-/// when that is taken, so no backup is ever overwritten; the game reads no
-/// file of that name. Then the new file replaces it in one step. When the
-/// tree has no such file yet, it is written with no backup. `stamp` is the
-/// local time as `YYYYMMDD-HHMMSS`.
+/// The preset unpacked and checked for one settings file, waiting in a
+/// scratch folder beside the game for [`commit_reset`]. Dropped, the scratch
+/// folder is deleted.
+pub struct PreparedReset {
+    scratch: tempfile::TempDir,
+    file: SettingsFile,
+    /// The settings file in the scratch folder.
+    source: PathBuf,
+    /// What [`apply`] wrote there.
+    written: Vec<String>,
+}
+
+/// The first half of putting the one settings file `file` of the game at
+/// `tree` back to the preset's, with nothing in the game changed: the
+/// preset at `archive` (checked against `sha256` and every rule of
+/// [`apply`]) is unpacked into a scratch folder of the launcher's beside the
+/// tree (the install root, refused when it is a link), and this PC's values
+/// `pc` are written into [`GAME_INI`] there ([`tune::pc_edits`]), so the
+/// file is produced the way a first install writes it.
 ///
 /// # Errors
 ///
 /// Every error of [`apply`], [`PresetError::Tune`], and
-/// [`PresetError::Missing`] when the preset has no such file, all before the
-/// tree is touched; [`PresetError::Io`] while writing. A failure while
-/// placing a package leaves the settings file as it was.
-pub fn reset_file(
+/// [`PresetError::Missing`] when the preset has no such file.
+pub fn prepare_reset(
     archive: &Path,
     sha256: &Sha256Digest,
     tree: &Path,
     file: SettingsFile,
     pc: &PcSettings,
-    stamp: &str,
-) -> Result<Reset, PresetError> {
+) -> Result<PreparedReset, PresetError> {
     let scratch_parent = tree.parent().unwrap_or(tree);
+    super::links::plain_folder(scratch_parent).map_err(io_error("use folder", scratch_parent))?;
     let scratch = tempfile::Builder::new()
         .prefix(".preset-reset")
         .tempdir_in(scratch_parent)
         .map_err(io_error("create scratch folder", scratch_parent))?;
+    // The scratch folder and the root, looked at right before each write
+    // into the scratch folder: never through a link.
+    let still = || {
+        super::links::plain_below(scratch_parent, scratch.path())
+            .map_err(io_error("use folder", scratch.path()))
+    };
+    still()?;
     let applied = apply(archive, sha256, scratch.path())?;
     let relative = format!("System/{}", file.name());
     let Some(written) = applied
@@ -374,24 +380,62 @@ pub fn reset_file(
     };
     let source = on_disk(scratch.path(), written);
     if file == SettingsFile::UnrealTournament {
+        still()?;
         write_pc_settings(&source, pc)?;
     }
+    Ok(PreparedReset {
+        file,
+        source,
+        written: applied.written,
+        scratch,
+    })
+}
 
-    let (placed, kept) = place_packages(scratch.path(), &applied.written, tree)?;
+/// The second half, inside the boundary: replace the settings file of the
+/// game in use with the one [`prepare_reset`] made.
+///
+/// Every package (`Textures/*.utx`, `Sounds/*.uax`) of the preset the game
+/// lacks is placed first, the way [`apply`] places it, so the new file never
+/// names a package that is missing. A package of that name already there is
+/// never replaced: with the same bytes it is left alone, with other bytes it
+/// is reported in [`Reset::kept`]. Packages the preset no longer has stay.
+///
+/// The file in use (found under any spelling) is then copied beside itself
+/// as `<name>.backup-<stamp>.ini`, or `<name>.backup-<stamp>-2.ini` and up
+/// when that is taken, so no backup is ever overwritten; the game reads no
+/// file of that name. Then the new file replaces it in one step
+/// ([`commit::replace_atomic`]). When the game has no such file yet, it is
+/// written with no backup. `stamp` is the local time as `YYYYMMDD-HHMMSS`.
+///
+/// # Errors
+///
+/// [`PresetError::Io`] while writing. A failure while placing a package
+/// leaves the settings file as it was.
+pub fn commit_reset(
+    inside: &Closed<'_>,
+    prepared: &PreparedReset,
+    stamp: &str,
+) -> Result<Reset, PresetError> {
+    let tree = inside.game();
+    let file = prepared.file;
+    let (placed, kept) = place_packages(inside, prepared.scratch.path(), &prepared.written)?;
 
-    let system = Folder::open(tree, 0)?;
+    let system = Folder::open(&tree, 0)?;
     let existing = system
         .files
         .contains(&file.name().to_ascii_lowercase())
         .then(|| spelled_in(&system.path, file.name()))
         .transpose()?;
-    let tmp = copy_to_temp(&source, &system.path)?;
+    let tmp = copy_to_temp(&prepared.source, &system.path)?;
     let backup = match &existing {
-        Some(current) => Some(write_backup(current, &system.path, file, stamp)?),
+        Some(current) => Some(write_backup(inside, current, &system.path, file, stamp)?),
         None => None,
     };
     let target = existing.unwrap_or_else(|| system.path.join(file.name()));
-    persist_replace(tmp, &target).map_err(io_error("place file", &target))?;
+    let dest = inside
+        .file_at(&target)
+        .map_err(io_error("place file", &target))?;
+    commit::replace_atomic(inside, tmp, &dest).map_err(io_error("place file", &target))?;
     Ok(Reset {
         backup,
         placed,
@@ -400,14 +444,17 @@ pub fn reset_file(
 }
 
 /// Copy every package among `written` (paths [`apply`] wrote into `scratch`)
-/// that `tree` lacks into `tree`, each through a temporary file moved into
-/// place without replacing anything. Returns the packages placed (relative
-/// paths) and the file names of those the tree has with other bytes.
+/// that the game in use lacks into it, each through a temporary file moved
+/// into place without replacing anything ([`commit::place_new`]). Returns
+/// the packages placed (relative paths) and the file names of those the
+/// game has with other bytes.
 fn place_packages(
+    inside: &Closed<'_>,
     scratch: &Path,
     written: &[String],
-    tree: &Path,
 ) -> Result<(Vec<String>, Vec<String>), PresetError> {
+    let tree = inside.game();
+    let tree = tree.as_path();
     let mut placed = Vec::new();
     let mut kept = Vec::new();
     let mut folders: HashMap<usize, Folder> = HashMap::new();
@@ -430,8 +477,11 @@ fn place_packages(
         let key = name.to_ascii_lowercase();
         if !folder.files.contains(&key) {
             let target = folder.path.join(name);
+            let dest = inside
+                .file_at(&target)
+                .map_err(io_error("place file", &target))?;
             let tmp = copy_to_temp(&source, &folder.path)?;
-            match persist_noclobber(tmp, &target) {
+            match commit::place_new(inside, tmp, &dest) {
                 Ok(()) => {
                     placed.push(format!("{}/{name}", folder.name));
                     folder.files.insert(key);
@@ -479,11 +529,8 @@ fn copy_to_temp(source: &Path, dir: &Path) -> Result<TempPath, PresetError> {
     let mut tmp = NamedTempFile::new_in(dir).map_err(io_error("create temporary file", dir))?;
     let mut from = File::open(source).map_err(io_error("open", source))?;
     io::copy(&mut from, &mut tmp).map_err(io_error("write temporary file", tmp.path()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(io_error("sync temporary file", tmp.path()))?;
-    // Closed before the move; Windows refuses to move an open file.
-    Ok(tmp.into_temp_path())
+    let path = tmp.path().to_path_buf();
+    commit::finish(tmp).map_err(io_error("write temporary file", &path))
 }
 
 /// The path of the file `name` in `dir` as spelled on disk; it is known to
@@ -507,6 +554,7 @@ fn spelled_in(dir: &Path, name: &str) -> Result<PathBuf, PresetError> {
 /// Copy `current` to a new file `<stem>.backup-<stamp>[-n].ini` in `dir`,
 /// never over an existing one, flushed to disk. Returns its path.
 pub(super) fn write_backup(
+    inside: &Closed<'_>,
     current: &Path,
     dir: &Path,
     file: SettingsFile,
@@ -521,10 +569,13 @@ pub(super) fn write_backup(
             format!("{stem}.backup-{stamp}-{n}.ini")
         };
         let path = dir.join(name);
+        let dest = inside
+            .file_at(&path)
+            .map_err(io_error("create backup", &path))?;
         let mut out = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
+            .open(dest.path())
         {
             Ok(out) => out,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -580,7 +631,7 @@ fn apply_with(
         let target = folder.path.join(&p.file);
         let entry = zip.by_index(p.index).map_err(zip_error)?;
         let tmp = write_temp(entry, &p, &folder.path)?;
-        match persist_noclobber(tmp, &target) {
+        match commit::persist_new(tmp, &target) {
             Ok(()) => applied.written.push(relative),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => applied.skipped.push(relative),
             Err(e) => return Err(io_error("place file", &target)(e)),
@@ -772,54 +823,8 @@ fn write_temp(mut entry: impl Read, p: &Planned, dir: &Path) -> Result<TempPath,
             entry: p.name.clone(),
         });
     }
-    tmp.flush()
-        .map_err(io_error("write temporary file", tmp.path()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(io_error("sync temporary file", tmp.path()))?;
-    // Closed before the move; Windows refuses to move an open file.
-    Ok(tmp.into_temp_path())
-}
-
-/// Move `tmp` to `target` unless something is there already (an error of
-/// kind [`io::ErrorKind::AlreadyExists`] then), retried briefly on a
-/// transient lock like [`crate::fs_util::rename_with_retry`]. The temporary
-/// file is deleted when the move fails.
-pub(super) fn persist_noclobber(mut tmp: TempPath, target: &Path) -> io::Result<()> {
-    const BACKOFFS_MS: [u64; 5] = [50, 100, 200, 400, 800];
-    let mut delays = BACKOFFS_MS.iter();
-    loop {
-        match tmp.persist_noclobber(target) {
-            Ok(()) => return Ok(()),
-            Err(e) => match delays.next() {
-                Some(&ms) if is_transient_lock(&e.error) => {
-                    tmp = e.path;
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
-                _ => return Err(e.error),
-            },
-        }
-    }
-}
-
-/// Move `tmp` to `target`, replacing any file there in one step, retried
-/// briefly on a transient lock like [`persist_noclobber`]. The temporary file
-/// is deleted when the move fails.
-pub(super) fn persist_replace(mut tmp: TempPath, target: &Path) -> io::Result<()> {
-    const BACKOFFS_MS: [u64; 5] = [50, 100, 200, 400, 800];
-    let mut delays = BACKOFFS_MS.iter();
-    loop {
-        match tmp.persist(target) {
-            Ok(()) => return Ok(()),
-            Err(e) => match delays.next() {
-                Some(&ms) if is_transient_lock(&e.error) => {
-                    tmp = e.path;
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
-                _ => return Err(e.error),
-            },
-        }
-    }
+    let path = tmp.path().to_path_buf();
+    commit::finish(tmp).map_err(io_error("write temporary file", &path))
 }
 
 /// SHA-256 of the file at `path`, as the signed manifest names it.
@@ -855,6 +860,8 @@ mod tests {
     use super::*;
     use crate::ut99::switch::{game_dir, staging_dir, switch, SwitchError};
     use ncp_manifest::ut99::Arch;
+    use std::io::Write;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     const UT_INI: &[u8] = b"[WinDrv.WindowsClient]\r\n; Fullscreen resolution.\r\nFullscreenViewportX=1920\r\nFullscreenViewportY=1080\r\nFullscreenColorBits=32\r\n\r\n[SDLDrv.SDLClient]\r\nFullscreenViewportX=1920\r\nFullscreenViewportY=1080\r\n";
@@ -1083,7 +1090,7 @@ mod tests {
             "{err:?}"
         );
         assert!(!staging.join(RECORD_FILE).exists());
-        assert!(switch(&root).is_err());
+        assert!(crate::ut99::boundary::testing::guarded(&root, switch).is_err());
     }
 
     /// A complete staged tree in `root` with a record owning one program.
@@ -1122,7 +1129,7 @@ mod tests {
         let ini = fs::read_to_string(staging.join("System/UnrealTournament.ini")).unwrap();
         assert!(ini.contains("FullscreenViewportX=3440\r\nFullscreenViewportY=1440\r\n"));
         assert!(!ini.contains("1920"));
-        switch(&root).unwrap();
+        crate::ut99::boundary::testing::guarded(&root, switch).unwrap();
         assert!(game_dir(&root).join("System/User.ini").is_file());
     }
 
@@ -1158,7 +1165,7 @@ mod tests {
             apply_to_staged(&staging, &zip, &sha, &PcSettings::default()).unwrap_err();
             assert!(!staging.join(RECORD_FILE).exists());
             assert!(!staging.join("System/User.ini").exists());
-            let err = switch(&root).unwrap_err();
+            let err = crate::ut99::boundary::testing::guarded(&root, switch).unwrap_err();
             assert!(matches!(err, SwitchError::Incoming { .. }), "{err:?}");
             assert!(!game_dir(&root).exists());
         }
@@ -1240,6 +1247,22 @@ mod tests {
         }
         let (zip, sha) = preset_zip(dir, &standard_entries());
         (game, zip, sha)
+    }
+
+    /// [`prepare_reset`], then [`commit_reset`] inside a test guard of the
+    /// root above `tree`.
+    fn reset_file(
+        archive: &Path,
+        sha256: &Sha256Digest,
+        tree: &Path,
+        file: SettingsFile,
+        pc: &PcSettings,
+        stamp: &str,
+    ) -> Result<Reset, PresetError> {
+        let prepared = prepare_reset(archive, sha256, tree, file, pc)?;
+        crate::ut99::boundary::testing::guarded(tree.parent().unwrap(), |g| {
+            commit_reset(g, &prepared, stamp)
+        })
     }
 
     fn mine(game: &Path, name: &str) -> String {

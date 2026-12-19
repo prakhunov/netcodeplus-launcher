@@ -19,6 +19,35 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path};
 
+/// What is at a path, looked at without following a link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A plain folder.
+    Folder,
+    /// Nothing.
+    Missing,
+    /// A symbolic link or, on Windows, a junction.
+    Link,
+    /// Anything else: a file.
+    File,
+}
+
+/// What is at `path` ([`Kind`]): the one look every "is this a plain
+/// folder" check of the launcher makes, each in its own words.
+///
+/// # Errors
+///
+/// When it can't be looked at (not when nothing is there).
+pub(crate) fn kind(path: &Path) -> io::Result<Kind> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(Kind::Folder),
+        Ok(meta) if meta.file_type().is_symlink() => Ok(Kind::Link),
+        Ok(_) => Ok(Kind::File),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Kind::Missing),
+        Err(e) => Err(e),
+    }
+}
+
 /// Refuse `dir` when it is a link or not a folder; `Ok(false)` when nothing
 /// is there.
 ///
@@ -26,18 +55,17 @@ use std::path::{Component, Path};
 ///
 /// A link or a file at `dir`, or one that can't be looked at.
 pub fn plain_folder(dir: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => Ok(true),
-        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::other(format!(
+    match kind(dir)? {
+        Kind::Folder => Ok(true),
+        Kind::Missing => Ok(false),
+        Kind::Link => Err(io::Error::other(format!(
             "{} is a link or junction, which the launcher does not write through",
             dir.display()
         ))),
-        Ok(_) => Err(io::Error::other(format!(
+        Kind::File => Err(io::Error::other(format!(
             "{} is a file where a folder belongs",
             dir.display()
         ))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
     }
 }
 

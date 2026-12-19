@@ -83,9 +83,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ncp_host::ut99::boundary::{self, Closed, GameProbe, Ownership, Refused, SlotHeld};
 use ncp_host::ut99::owner::{self, NotOurs, Owned, DOWNLOADS, MARKER};
 use ncp_host::ut99::pc::{self, Display};
-use ncp_host::ut99::preset::{apply_to_staged, reset_file, SettingsFile};
+use ncp_host::ut99::preset::{apply_to_staged, commit_reset, prepare_reset, Reset, SettingsFile};
 use ncp_host::ut99::record::{BuildRecord, SettingsFrom, RECORD_FILE};
 use ncp_host::ut99::stage::{
     image_approved, stage, PatchArchive, ProcessRunner, StagePhase, UccRunner, GAME_EXE,
@@ -116,12 +117,26 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 /// ([`ut99_install`], [`ut99_reinstall`], [`ut99_install_vc_runtime`],
 /// [`ut99_revert`], [`ut99_discard_previous`], [`ut99_reset_settings`], and
 /// [`ut99_launch`] while it puts the runtime files in place). Claimed by
-/// compare-exchange; released by [`InstallSlot`]'s `Drop`
-/// on every exit path.
+/// compare-exchange; released when the last [`InstallSlot`] of the claim is
+/// dropped, on every exit path.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// RAII release for [`ACTIVE`].
-pub(super) struct InstallSlot;
+/// A held claim of [`ACTIVE`]: the install slot. [`InstallSlot::share`]
+/// gives a blocking thread its own handle of the same claim, so the slot
+/// stays held until that thread is done with the game folder, even when the
+/// command that claimed it is gone.
+pub(super) struct InstallSlot {
+    claim: std::sync::Arc<Claim>,
+}
+
+/// Releases [`ACTIVE`] when the last handle of a claim goes.
+struct Claim;
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 impl InstallSlot {
     pub(super) fn claim() -> Result<Self, String> {
@@ -131,15 +146,50 @@ impl InstallSlot {
         {
             return Err(SLOT_TAKEN.into());
         }
-        Ok(Self)
+        Ok(Self {
+            claim: std::sync::Arc::new(Claim),
+        })
+    }
+
+    /// Another handle of this claim, for a blocking thread.
+    pub(super) fn share(&self) -> Self {
+        Self {
+            claim: std::sync::Arc::clone(&self.claim),
+        }
     }
 }
 
-impl Drop for InstallSlot {
-    fn drop(&mut self) {
-        ACTIVE.store(false, Ordering::Release);
-    }
-}
+impl SlotHeld for InstallSlot {}
+
+/// The install slot as the functions that document "the caller holds the
+/// install slot" see it: held by their caller, which does not pass it down.
+///
+/// It is not checked: every function that passes it is private to the tab
+/// (`pub(super)` at most), documents the rule, and each of its callers
+/// outside tests claims [`InstallSlot`] first and keeps it until it
+/// returns:
+///
+/// - [`recover_owned`], under [`installed_root`] (commands that claim the
+///   slot: Verify & Repair, Update's content step, Restore PG settings,
+///   import and Undo, Use PG's value, the mouse row, the settings check),
+///   [`adopt`] and [`settle_root`] (Install and Update, slot claimed at
+///   their start), [`status_recovery`] (the status claims it with
+///   `InstallSlot::claim` and skips the recovery when it can't),
+///   [`recover_before_play`] (Play, slot claimed at the start of
+///   [`start_from`]), `ut99_revert` and [`discard_previous`] (their
+///   commands claim it);
+/// - [`build_and_switch`] (called only from the install and update flow,
+///   which holds the slot for the whole operation) and
+///   [`clear_for_staging`] under it;
+/// - [`write_installed`] (its commands claim the slot in
+///   [`edit_installed`] and `ut99_settings_use_pg*`), `enforce_held`
+///   (`enforce_now` claims it) and the mouse row's `set_mouse`
+///   (`ut99_set_mouse` claims it).
+///
+/// Play passes the slot it holds itself.
+pub(super) struct CallerHolds;
+
+impl SlotHeld for CallerHolds {}
 
 /// What a command says while another one holds the install slot. The slot
 /// is held by installs and updates, and briefly by placing maps, Play and
@@ -614,7 +664,7 @@ fn choose_root(
 fn prepare_fresh_root(state_file: &Path, root: &Path) -> Result<(), String> {
     check_fresh_root(root)?;
     let downloads = root.join(DOWNLOADS);
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     if !ncp_host::dir_writable(&downloads) {
         return Err(
@@ -640,11 +690,7 @@ fn prepare_fresh_root(state_file: &Path, root: &Path) -> Result<(), String> {
 /// was interrupted there (only with the game closed, see [`recover_owned`]),
 /// then record the root and the build in use, with the boxes that selected
 /// it and its preset. Nothing in the tree changes otherwise.
-fn adopt(
-    state_file: &Path,
-    root: &Path,
-    game_running: impl FnOnce() -> bool,
-) -> Result<(), String> {
+fn adopt(state_file: &Path, root: &Path, game_running: impl Fn() -> bool) -> Result<(), String> {
     recover_owned(root, game_running)?;
     let record = owner::installed(root).map_err(|e| not_ours(root, &e))?;
     state::update(state_file, |s| {
@@ -1008,19 +1054,35 @@ impl From<RecoverError> for String {
 /// and a running game holds files in them open and writes its settings back
 /// when it closes. `game_running` is asked only while a journal is pending,
 /// so a root with nothing to put in order never looks for the game.
-fn recover_owned(
-    root: &Path,
-    game_running: impl FnOnce() -> bool,
-) -> Result<Recovery, RecoverError> {
+fn recover_owned(root: &Path, game_running: impl Fn() -> bool) -> Result<Recovery, RecoverError> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     // Anything at the journal's name counts as pending, a broken link
     // included: `recover` decides what it is, and only with the game closed.
-    let pending = std::fs::symlink_metadata(journal_path(root)).is_ok();
-    if pending && game_running() {
-        tracing::info!(root = %root.display(), "UT99 switch pending; waiting for the game to close");
-        return Err(RecoverError::GameOpen);
+    // Without one there is nothing to put in order and the game is not
+    // looked for (the status asks this on every refresh).
+    if std::fs::symlink_metadata(journal_path(root)).is_err() {
+        return Ok(Recovery::Nothing);
     }
-    let recovery = recover(root).map_err(|e| e.to_string())?;
+    let probe = |_: &Path| game_running();
+    let recovery = match boundary::with_closed_owned_game(
+        root,
+        &CallerHolds,
+        &probe,
+        Ownership::Root,
+        recover,
+    ) {
+        Ok(done) => done,
+        Err(Refused::GameRunning) => Err(SwitchError::GameRunning),
+        Err(Refused::NotOurs(e)) => return Err(not_ours(root, &e).into()),
+    };
+    let recovery = match recovery {
+        Ok(recovery) => recovery,
+        Err(SwitchError::GameRunning) => {
+            tracing::info!(root = %root.display(), "UT99 switch pending; waiting for the game to close");
+            return Err(RecoverError::GameOpen);
+        }
+        Err(e) => return Err(e.to_string().into()),
+    };
     if recovery != Recovery::Nothing {
         super::content::tree_changed();
     }
@@ -1034,7 +1096,7 @@ fn recover_owned(
 fn recover_and_sync_with(
     state_file: &Path,
     root: &Path,
-    game_running: impl FnOnce() -> bool,
+    game_running: impl Fn() -> bool,
 ) -> Result<Option<String>, RecoverError> {
     let recovery = recover_owned(root, game_running)?;
     let live = owner::installed(root).ok();
@@ -1075,7 +1137,7 @@ pub(super) fn installed_root(state_file: &Path) -> Result<(PathBuf, BuildRecord)
 /// in the recorded root (only while a switch is pending).
 fn installed_root_with(
     state_file: &Path,
-    game_running: impl FnOnce(&Path) -> bool,
+    game_running: impl Fn(&Path) -> bool,
 ) -> Result<(PathBuf, BuildRecord), String> {
     let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
     recover_and_sync_with(state_file, &root, || game_running(&root))?;
@@ -1242,6 +1304,38 @@ fn installed_settings(game: &Path) -> Option<Ut99Settings> {
         .map(|s| Ut99Settings::from_game(&s))
 }
 
+/// Make the launcher's `downloads` folder `dir` (`<root>/downloads`) when it
+/// is missing, refused when it or the root above it is a link or junction or
+/// a file ([`plain_downloads`], looked at before and after).
+pub(super) fn make_downloads(dir: &Path) -> io::Result<()> {
+    plain_downloads(dir)?;
+    std::fs::create_dir_all(dir)?;
+    plain_downloads(dir)
+}
+
+/// Refuse the launcher's `downloads` folder `dir` when it, or the install
+/// root above it, is a link or junction or a file, looked at now
+/// ([`ncp_host::ut99::links::plain_below`]): nothing is written, renamed or
+/// deleted behind one. Asked right before each such change in it; a folder
+/// not there yet is fine.
+pub(super) fn plain_downloads(dir: &Path) -> io::Result<()> {
+    ncp_host::ut99::links::plain_below(dir.parent().unwrap_or(dir), dir)
+}
+
+/// Delete the launcher's own file `path` of its `downloads` folder, best
+/// effort, unless that folder is a link now ([`plain_downloads`]).
+fn remove_download(path: &Path) {
+    let folder = path.parent().unwrap_or(path);
+    match plain_downloads(folder) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "a download is kept, its folder is a link")
+        }
+    }
+}
+
 /// Delete the patch archives in `downloads` that belong to neither `current`
 /// nor the build kept in `<root>/game.old`. Best-effort.
 fn prune_downloads(root: &Path, downloads: &Path, current: String) {
@@ -1257,7 +1351,7 @@ fn prune_downloads(root: &Path, downloads: &Path, current: String) {
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     for name in patches_to_prune(names.iter().map(String::as_str), &keep) {
-        let _ = std::fs::remove_file(downloads.join(name));
+        remove_download(&downloads.join(name));
     }
 }
 
@@ -1300,6 +1394,12 @@ impl Download {
         PathBuf::from(format!("{}.part", self.path.to_string_lossy()))
     }
 
+    /// Its folder looked at right before a file in it is written, renamed
+    /// or deleted ([`plain_downloads`]).
+    fn plain(&self) -> Result<(), String> {
+        plain_downloads(self.path.parent().unwrap_or(&self.path)).map_err(|e| e.to_string())
+    }
+
     /// Whether the kept file is still exactly the signed one. A file that is
     /// not is deleted.
     async fn kept_is_good(&self, app: &AppHandle) -> Result<bool, String> {
@@ -1316,6 +1416,7 @@ impl Download {
                 return Ok(true);
             }
         }
+        self.plain()?;
         std::fs::remove_file(&self.path).map_err(|e| e.to_string())?;
         Ok(false)
     }
@@ -1372,6 +1473,7 @@ impl Download {
         let phase = self.download_phase;
         let report = progress.clone();
         tracing::info!(phase, url, bytes = self.size, "download starts");
+        self.plain()?;
         let fetched = super::log::scope(ncp_net::download_resumable(
             client,
             url,
@@ -1385,7 +1487,8 @@ impl Download {
             if matches!(
                 e,
                 ncp_net::NetError::OversizeBody { .. } | ncp_net::NetError::SizeMismatch { .. }
-            ) {
+            ) && self.plain().is_ok()
+            {
                 let _ = std::fs::remove_file(&part);
             }
             let e = download_error(e);
@@ -1403,12 +1506,15 @@ impl Download {
                 url,
                 "download does not match the signed manifest, discarded"
             );
-            let _ = std::fs::remove_file(&part);
+            if self.plain().is_ok() {
+                let _ = std::fs::remove_file(&part);
+            }
             return Err(
                 "the download failed verification (its contents don't match the signed manifest) — it was discarded. Try again."
                     .into(),
             );
         }
+        self.plain()?;
         std::fs::rename(&part, &self.path).map_err(|e| e.to_string())
     }
 }
@@ -1448,7 +1554,7 @@ pub fn ut99_status(app: AppHandle) -> Result<Ut99Status, String> {
 fn status_recovery(
     state_file: &Path,
     root: &Path,
-    game_running: impl FnOnce() -> bool,
+    game_running: impl Fn() -> bool,
 ) -> Result<Option<String>, String> {
     match recover_and_sync_with(state_file, root, game_running) {
         Ok(sentence) => Ok(sentence),
@@ -1676,14 +1782,12 @@ fn previous_build_ours(root: &Path, reinstall: bool) -> Result<(), String> {
 /// ([`commit`]) and switch it in, calling `switching` with 0 before and 1
 /// after.
 ///
-/// The game can be started by hand at any time, a long download or build
-/// included, so `game_running` is asked again right before the trees move:
-/// before clearing (which moves an earlier build's demos and screenshots into
-/// the game in use) and right before the commit. While it runs nothing is
-/// switched; a built tree waits in `game.new`, and the next attempt clears
-/// it. A start between the last look and the switch can't be seen. The
-/// previous build is checked again here too: the folder can change during
-/// the download.
+/// `game_running` is asked again right before the trees move, after the
+/// long download and build: before clearing (which moves an earlier build's
+/// demos and screenshots into the game in use) and at the switch's boundary
+/// entry. While it runs nothing is switched; a built tree waits in
+/// `game.new`, and the next attempt clears it. The previous build is checked
+/// again here too: the folder can change during the download.
 fn build_and_switch(
     root: &Path,
     reinstall: bool,
@@ -1696,7 +1800,8 @@ fn build_and_switch(
         return Err(STARTED_DURING_INSTALL.into());
     }
     previous_build_ours(root, reinstall)?;
-    clear_for_staging(root)?;
+    let probe = |_: &Path| game_running();
+    clear_for_staging(root, &probe)?;
     let record = build(&staging_dir(root))?;
     if game_running() {
         return Err(STARTED_DURING_INSTALL.into());
@@ -1705,7 +1810,12 @@ fn build_and_switch(
     // is taken after it.
     commit()?;
     switching(0);
-    switch(root).map_err(|e| e.to_string())?;
+    boundary::with_closed_owned_game(root, &CallerHolds, &probe, Ownership::Root, switch)
+        .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
+        .map_err(|e| match e {
+            SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
+            other => other.to_string(),
+        })?;
     super::content::tree_changed();
     switching(1);
     Ok(record)
@@ -1934,7 +2044,7 @@ async fn install(
     let state_file = state::path(&app)?;
     let (manifest, state) = fetch_verify(&app).await?;
     if !reinstall && repair_only(&state, &manifest) {
-        let (runtime_note, files_note) = repair(&app, &state_file, &manifest).await?;
+        let (runtime_note, files_note) = repair(&app, &state_file, &manifest, &slot).await?;
         // Released first: the status reports a running install as "busy".
         drop(installing);
         drop(slot);
@@ -2024,7 +2134,7 @@ async fn install(
     .await?;
     let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
 
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
 
     let base = &manifest.base_game;
@@ -2161,7 +2271,7 @@ async fn install(
             }
             Remedy::GameFiles => {
                 runtime_note =
-                    place_runtime_files(&app, &manifest, &downloads, &client, &game_dir(&root))
+                    place_runtime_files(&app, &manifest, &downloads, &client, &root, &slot)
                         .await
                         .err()
                         .inspect(|e| tracing::warn!(error = %e, "VC runtime files not placed"));
@@ -2170,7 +2280,7 @@ async fn install(
     }
     // PG's maps and files, the last step of the bar. When they can't all be
     // had, the game just installed stands and the tab says what to click.
-    let files_note = files_step(&app, &state_file, &root, manifest.content.as_ref())
+    let files_note = files_step(&app, &state_file, &root, &slot, manifest.content.as_ref())
         .await
         .unwrap_or_else(Some);
     // Released first: the status reports a running install as "busy".
@@ -2192,6 +2302,7 @@ async fn files_step(
     app: &AppHandle,
     state_file: &Path,
     root: &Path,
+    slot: &InstallSlot,
     entry: Option<&Artifact>,
 ) -> Result<Option<String>, String> {
     emit(app, "content", 0, 0);
@@ -2199,6 +2310,7 @@ async fn files_step(
     let done = super::content::update_files(
         state_file,
         root,
+        slot,
         entry,
         move |p: &ncp_host::ut99::content::Progress| {
             emit(&app_p, "content", p.bytes_done, p.bytes_total);
@@ -2261,6 +2373,7 @@ async fn repair(
     app: &AppHandle,
     state_file: &Path,
     manifest: &Ut99Manifest,
+    slot: &InstallSlot,
 ) -> Result<(Option<String>, Option<String>), String> {
     let (root, record) = installed_root(state_file)?;
     // Finishing an interrupted switch may have put another build in place.
@@ -2275,14 +2388,14 @@ async fn repair(
     let game = game_dir(&root);
     let runtime_note = repair_runtime(&game, record.arch, system_runtime(), || async {
         let downloads = root.join(DOWNLOADS);
-        std::fs::create_dir_all(&downloads)
+        make_downloads(&downloads)
             .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
         let client =
             super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-        place_runtime_files(app, manifest, &downloads, &client, &game).await
+        place_runtime_files(app, manifest, &downloads, &client, &root, slot).await
     })
     .await?;
-    let files_note = files_step(app, state_file, &root, manifest.content.as_ref()).await?;
+    let files_note = files_step(app, state_file, &root, slot, manifest.content.as_ref()).await?;
     Ok((runtime_note, files_note))
 }
 
@@ -2423,7 +2536,7 @@ pub(super) async fn repair_game(
         } else {
             None
         };
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     let patch = Download {
         sha256: record.sha256,
@@ -2518,11 +2631,14 @@ pub(super) async fn repair_game(
 /// to be deleted. A folder of someone else's under either name stops the
 /// install with a message naming it, left as it is. From the note on, a
 /// build that stops part-way is still known as the launcher's.
-fn clear_for_staging(root: &Path) -> Result<(), String> {
-    discard_staged(root).map_err(|e| match e {
-        SwitchError::Refused { .. } => e.to_string(),
-        other => format!("couldn't clear the previous unfinished build: {other}"),
-    })?;
+fn clear_for_staging(root: &Path, probe: &dyn GameProbe) -> Result<(), String> {
+    boundary::with_closed_owned_game(root, &CallerHolds, probe, Ownership::Root, discard_staged)
+        .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
+        .map_err(|e| match e {
+            SwitchError::Refused { .. } => e.to_string(),
+            SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
+            other => format!("couldn't clear the previous unfinished build: {other}"),
+        })?;
     begin_staging(root)
         .map_err(|e| format!("couldn't prepare the new build ({e}). Nothing was changed."))
 }
@@ -2584,7 +2700,7 @@ async fn install_vc_runtime(
     })
     .await;
     // Only needed once; should the runtime go missing again, it is fetched again.
-    let _ = std::fs::remove_file(&file.path);
+    remove_download(&file.path);
     let code = ran.map_err(|e| format!("the runtime install step failed to run: {e}"))??;
     let outcome = vcruntime::outcome(code).map_err(|e| e.to_string());
     tracing::info!(exit_code = ?code, ok = outcome.is_ok(), "VC runtime installer finished");
@@ -2663,15 +2779,17 @@ fn runtime_files_name(sha256: &Sha256Digest) -> String {
 
 /// Download the zip of Microsoft's runtime files the manifest names
 /// (resumable, cancellable, verified like the patch), put the three DLLs into
-/// the `System` folder of the tree at `game`, and delete the zip again.
-/// Refused, before anything is downloaded, when the manifest names none or
-/// one whose digest this launcher was not built to trust.
+/// the `System` folder of the game at `root` as one set, and delete the zip
+/// again. Refused, before anything is downloaded, when the manifest names
+/// none or one whose digest this launcher was not built to trust. `slot` is
+/// the install slot the caller holds.
 pub(super) async fn place_runtime_files(
     app: &AppHandle,
     manifest: &Ut99Manifest,
     downloads: &Path,
     client: &ncp_net::Client,
-    game: &Path,
+    root: &Path,
+    slot: &InstallSlot,
 ) -> Result<(), String> {
     let files = manifest
         .vc_runtime_files_amd64
@@ -2695,35 +2813,50 @@ pub(super) async fn place_runtime_files(
     }
     let archive = file.path.clone();
     let sha256 = files.sha256;
-    let game = game.to_path_buf();
+    let root = root.to_path_buf();
+    let held = slot.share();
     tauri::async_runtime::spawn_blocking(move || {
-        // The game can be started by hand during the download.
-        let running = || super::process::game_running_from(&game);
-        place_downloaded_runtime(&archive, &game, running, |system| {
-            vcruntime::place_files(&archive, &sha256, system).map_err(|e| e.to_string())
-        })
+        place_downloaded_runtime(
+            &archive,
+            &root,
+            &held,
+            &game_running_in,
+            |system| vcruntime::stage_files(&archive, &sha256, system).map_err(|e| e.to_string()),
+            |inside, staged| vcruntime::commit_files(inside, staged).map_err(|e| e.to_string()),
+        )
     })
     .await
     .map_err(|e| format!("the runtime files step failed to run: {e}"))?
 }
 
 /// Put the runtime files of the checked zip `archive` into the `System`
-/// folder of the tree at `game` (`place`), unless the game runs from that
-/// install (`running`, asked right before the first write): then nothing is
-/// written and the zip stays for the next Update. Once placing ran, the zip
-/// is deleted: it is only needed once, and fetched again should the files
-/// go missing again.
-fn place_downloaded_runtime(
+/// folder of the game at `root`: `stage` unpacks and checks them there under
+/// temporary names, then `commit` puts them in place inside the boundary
+/// (the game closed by `probe`, the root the launcher's). While the game
+/// runs nothing is written and the zip stays for the next Update. Once
+/// placing ran, or the zip turned out unusable, the zip is deleted: it is
+/// only needed once, and fetched again should the files go missing again.
+fn place_downloaded_runtime<S>(
     archive: &Path,
-    game: &Path,
-    running: impl FnOnce() -> bool,
-    place: impl FnOnce(&Path) -> Result<(), String>,
+    root: &Path,
+    slot: &dyn SlotHeld,
+    probe: &dyn GameProbe,
+    stage: impl FnOnce(&Path) -> Result<S, String>,
+    commit: impl FnOnce(&Closed<'_>, S) -> Result<(), String>,
 ) -> Result<(), String> {
-    if running() {
-        return Err(REPAIR_WHILE_OPEN.into());
-    }
-    let placed = place(&game.join("System"));
-    let _ = std::fs::remove_file(archive);
+    let staged = match stage(&game_dir(root).join("System")) {
+        Ok(staged) => staged,
+        Err(e) => {
+            remove_download(archive);
+            return Err(e);
+        }
+    };
+    let placed =
+        boundary::with_closed_owned_game(root, slot, probe, Ownership::Installed, |inside| {
+            commit(inside, staged)
+        })
+        .map_err(|e| refused_text(root, &e, REPAIR_WHILE_OPEN))?;
+    remove_download(archive);
     placed
 }
 
@@ -2768,7 +2901,7 @@ pub async fn ut99_install_vc_runtime(app: AppHandle) -> Result<Ut99Status, Strin
     // Its downloads folder is written to: only in the launcher's own root.
     owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
     let downloads = root.join(DOWNLOADS);
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
     install_vc_runtime(&app, redist, &downloads, &client).await?;
@@ -2784,10 +2917,15 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     let path = state::path(&app)?;
     let root = state::read(&path)?.install_path.ok_or(NOT_INSTALLED)?;
     if game_running_in(&root) {
-        return Err("Close Unreal Tournament first — going back replaces its files.".into());
+        return Err(REVERT_WHILE_OPEN.into());
     }
     recover_owned(&root, || game_running_in(&root))?;
-    revert(&root).map_err(|e| e.to_string())?;
+    boundary::with_closed_owned_game(&root, &slot, &game_running_in, Ownership::Root, revert)
+        .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
+        .map_err(|e| match e {
+            SwitchError::GameRunning => REVERT_WHILE_OPEN.to_string(),
+            other => other.to_string(),
+        })?;
     super::content::tree_changed();
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     state::update(&path, |s| went_back_to(s, &record))?;
@@ -2802,11 +2940,14 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
 pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(&app)?;
-    discard_previous(&path, game_running_in)?;
+    discard_previous(&path, &slot, game_running_in)?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)
 }
+
+/// What going back says while the game runs.
+const REVERT_WHILE_OPEN: &str = "Close Unreal Tournament first — going back replaces its files.";
 
 /// What Delete previous build says while the game runs.
 const DISCARD_WHILE_OPEN: &str = "Close Unreal Tournament first — deleting the previous build moves its demos and screenshots into the game you play.";
@@ -2816,13 +2957,19 @@ const DISCARD_WHILE_OPEN: &str = "Close Unreal Tournament first — deleting the
 /// moves the previous build's demos and screenshots into the game in use
 /// before it deletes anything, so it waits for the game to close too
 /// (`game_running`).
-fn discard_previous(state_file: &Path, game_running: impl Fn(&Path) -> bool) -> Result<(), String> {
+fn discard_previous(
+    state_file: &Path,
+    slot: &dyn SlotHeld,
+    game_running: impl Fn(&Path) -> bool,
+) -> Result<(), String> {
     let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
     recover_owned(&root, || game_running(&root))?;
-    if game_running(&root) {
-        return Err(DISCARD_WHILE_OPEN.into());
-    }
-    discard_old(&root).map_err(|e| e.to_string())?;
+    boundary::with_closed_owned_game(&root, slot, &game_running, Ownership::Root, discard_old)
+        .map_err(|e| refused_text(&root, &e, DISCARD_WHILE_OPEN))?
+        .map_err(|e| match e {
+            SwitchError::GameRunning => DISCARD_WHILE_OPEN.to_string(),
+            other => other.to_string(),
+        })?;
     tracing::info!("UT99 previous build deleted");
     Ok(())
 }
@@ -2897,9 +3044,8 @@ pub struct Ut99Reset {
 /// `User.ini`) of the installed game back to PG's settings: the preset the
 /// manifest names for the installed build, written as a first install writes
 /// it (this PC's values included), after a dated copy of the file is
-/// kept beside it ([`ncp_host::ut99::preset::reset_file`]). When the preset
-/// can't be downloaded or verified, nothing changes. Emits `ut99-progress`
-/// events.
+/// kept beside it ([`reset_installed`]). When the preset can't be downloaded
+/// or verified, nothing changes. Emits `ut99-progress` events.
 #[tauri::command]
 pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Reset, String> {
     let file = SettingsFile::from_name(&file)
@@ -2920,7 +3066,7 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
         )
     })?;
     let downloads = root.join(DOWNLOADS);
-    std::fs::create_dir_all(&downloads)
+    make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     let download = Download {
         sha256: preset.sha256,
@@ -2940,13 +3086,7 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let archive = download.path.clone();
     let sha256 = preset.sha256;
-    let game = game_dir(&root);
-    // Looked for again: the download took time, and the game can also be
-    // started by hand, which the slot does not see.
-    if game_running_in(&root) {
-        let _ = std::fs::remove_file(&download.path);
-        return Err(GAME_RUNNING.into());
-    }
+    let held = slot.share();
     emit(&app, "preset", 0, 0);
     let reset = tauri::async_runtime::spawn_blocking(move || {
         // Only the game's own file holds this PC's values.
@@ -2955,14 +3095,20 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
         } else {
             PcSettings::default()
         };
-        reset_file(&archive, &sha256, &game, file, &pc, &stamp)
+        reset_installed(
+            &root,
+            &held,
+            &game_running_in,
+            (&archive, &sha256),
+            file,
+            &pc,
+            &stamp,
+        )
     })
     .await;
     // Fetched again for the next reset; the install's own copy is pruned too.
-    let _ = std::fs::remove_file(&download.path);
-    let reset = reset
-        .map_err(|e| format!("the reset step failed to run: {e}"))?
-        .map_err(|e| format!("couldn't reset {}: {e}", file.name()))?;
+    remove_download(&download.path);
+    let reset = reset.map_err(|e| format!("the reset step failed to run: {e}"))??;
     tracing::info!(
         file = file.name(),
         backup = ?reset.backup.as_ref().and_then(|p| p.file_name()),
@@ -2980,39 +3126,79 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     })
 }
 
+/// What [`ut99_reset_settings`] does once the preset is downloaded and
+/// verified at `archive`: unpack it and make the file outside the game
+/// ([`prepare_reset`]), then, inside the boundary of `root` (the game closed
+/// by `probe`, the root the launcher's), keep the dated copy and replace the
+/// file ([`commit_reset`]). The game is looked for after the unpacking, not
+/// before.
+pub(super) fn reset_installed(
+    root: &Path,
+    slot: &dyn SlotHeld,
+    probe: &dyn GameProbe,
+    (archive, sha256): (&Path, &Sha256Digest),
+    file: SettingsFile,
+    pc: &PcSettings,
+    stamp: &str,
+) -> Result<Reset, String> {
+    let failed =
+        |e: ncp_host::ut99::preset::PresetError| format!("couldn't reset {}: {e}", file.name());
+    let prepared = prepare_reset(archive, sha256, &game_dir(root), file, pc).map_err(failed)?;
+    boundary::with_closed_owned_game(root, slot, probe, Ownership::Installed, |inside| {
+        commit_reset(inside, &prepared, stamp)
+    })
+    .map_err(|e| refused_text(root, &e, GAME_RUNNING))?
+    .map_err(failed)
+}
+
+/// What a command says when the boundary refused it: `running` (its own
+/// sentence) for the game, else the root not proved the launcher's.
+pub(super) fn refused_text(root: &Path, refused: &Refused, running: &str) -> String {
+    match refused {
+        Refused::GameRunning => running.to_string(),
+        Refused::NotOurs(e) => not_ours(root, e),
+    }
+}
+
 /// The refusal a renderer or 3D headphone audio change gives while the game
 /// runs.
 pub(super) const GAME_RUNNING_CHANGE: &str =
     "Close Unreal Tournament first — it saves its settings when it closes and would undo the change.";
 
 /// Write `edits` into the installed game's ini files ([`tune::apply`]). The
-/// caller holds the install slot, so no install, update, switch, reset or
-/// Play runs meanwhile. Refused while the game runs (`game_running`), which
-/// is looked for right before the write: the game saves its settings when it
-/// closes and would undo the change, and it can be started by hand, which
-/// the slot does not see.
+/// caller holds the install slot ([`CallerHolds`]), so no install, update,
+/// switch, reset or Play runs meanwhile. A switch that was interrupted is
+/// put in order first ([`installed_root_with`], which looks for the game
+/// itself while one is pending). The files are then read, edited and
+/// written inside the boundary: refused while the game runs
+/// (`game_running`, asked fresh at the entry and again right before the
+/// write), because the game saves its settings when it closes and would
+/// undo the change.
 pub(super) fn write_installed(
     state_file: &Path,
     edits: &[Edit],
-    game_running: impl FnOnce(&Path) -> bool,
+    game_running: impl Fn(&Path) -> bool,
 ) -> Result<(), String> {
-    // One look serves both rules: a pending switch is put in order only with
-    // the game closed, and the write needs it closed. Taken when the first
-    // of them asks, which is right before the write when nothing is pending.
-    // Both looks are about the recorded root, the one written to.
-    let mut probe = Some(game_running);
-    let mut running = None;
-    let mut ask =
-        |root: &Path| *running.get_or_insert_with(|| probe.take().is_some_and(|f| f(root)));
-    let (root, _) = installed_root_with(state_file, &mut ask)?;
-    if ask(&root) {
-        return Err(GAME_RUNNING_CHANGE.into());
-    }
-    tune::apply(&game_dir(&root).join("System"), edits).map_err(|e| match e {
+    let (root, _) = installed_root_with(state_file, &game_running)?;
+    boundary::with_closed_owned_game(
+        &root,
+        &CallerHolds,
+        &game_running,
+        Ownership::Installed,
+        |inside| tune::apply(inside, edits),
+    )
+    .map_err(|e| refused_text(&root, &e, GAME_RUNNING_CHANGE))?
+    .map_err(|e| tune_text(&root, e))
+}
+
+/// What a settings change says when [`tune::apply`] wrote nothing.
+pub(super) fn tune_text(root: &Path, e: tune::TuneError) -> String {
+    match e {
+        tune::TuneError::Refused(refused) => refused_text(root, &refused, GAME_RUNNING_CHANGE),
         // Its sentence already says what to do.
         tune::TuneError::MissingFile { .. } => e.to_string(),
         other => format!("couldn't change the setting: {other}"),
-    })
+    }
 }
 
 /// [`write_installed`] with the install slot held, then the tab's status.
@@ -3086,9 +3272,9 @@ pub fn ut99_set_frame_rate_limit(app: AppHandle, limit: Option<f64>) -> Result<U
 /// game (Update puts them back).
 #[tauri::command]
 pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
-    start_game(&app, &[], |game| {
+    start_game(&app, &[], |_, inside| {
         // Only a normal Play: the aim trainer's start keeps its own game type.
-        super::check::reset_practice_session(game, || super::process::game_running_from(game));
+        super::check::reset_practice_session(inside);
         Ok(())
     })
 }
@@ -3102,13 +3288,15 @@ const RUNTIME_MISSING: &str =
 const RUNTIME_FILES_MISSING: &str = "The Visual C++ runtime files are missing from the game folder. Click Update in the UT99 tab to put them back.";
 
 /// What Play does, with `args` for the game. `ready` is asked last, with
-/// the game folder, after the files are placed and right before the start;
-/// an error from it stops the start. A switch that was interrupted is put in
-/// order first ([`recover_before_play`]). No network.
+/// the game folder and the boundary's guard (`None` while the game runs),
+/// after the files are placed and right before the start, inside the same
+/// boundary entry as the settings PG's servers require; an error from it
+/// stops the start. A switch that was interrupted is put in order first
+/// ([`recover_before_play`]). No network.
 pub(super) fn start_game(
     app: &AppHandle,
     args: &[&str],
-    ready: impl FnOnce(&Path) -> Result<(), String>,
+    ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
 ) -> Result<(), String> {
     let path = state::path(app)?;
     start_from(&path, args, system_runtime(), ready, |exe, work, args| {
@@ -3122,7 +3310,19 @@ fn start_from(
     state_file: &Path,
     args: &[&str],
     system: Option<RuntimeState>,
-    ready: impl FnOnce(&Path) -> Result<(), String>,
+    ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
+    spawn: impl FnOnce(&Path, &Path, &[&str]) -> Result<(), String>,
+) -> Result<(), String> {
+    start_from_with(state_file, args, system, &game_running_in, ready, spawn)
+}
+
+/// [`start_from`] with `probe` looking for the game.
+fn start_from_with(
+    state_file: &Path,
+    args: &[&str],
+    system: Option<RuntimeState>,
+    probe: &dyn GameProbe,
+    ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
     spawn: impl FnOnce(&Path, &Path, &[&str]) -> Result<(), String>,
 ) -> Result<(), String> {
     // Held until the game has been started, so a settings reset can't
@@ -3132,7 +3332,7 @@ fn start_from(
     let root = state::read(state_file)?
         .install_path
         .ok_or("install UT99 first — there's nothing to launch")?;
-    recover_before_play(state_file, &root, || game_running_in(&root))?;
+    recover_before_play(state_file, &root, || probe.running_in(&root))?;
     let game = game_dir(&root);
     let record = owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
     match runtime_remedy(&game, record.arch, system) {
@@ -3148,20 +3348,50 @@ fn start_from(
         .parent()
         .ok_or("the game exe has no containing folder")?
         .to_path_buf();
-    // PG's preset records demos into `..\Demos\` (IG+'s `DemoPath`), and the
-    // game does not create that folder: an install without it recorded none.
-    // A failure here only costs the demo, so it is ignored: it must not stop
-    // the game.
-    std::fs::create_dir_all(game.join("Demos")).ok();
     // What an earlier Update downloaded and could not place yet, from the
-    // index it verified: no network.
-    super::content::place_before_play(&root, &slot);
-    // A damaged settings file stops the start: its forced settings can't be
-    // kept.
-    super::check::enforce_installed(&game, "before Play", || game_running_in(&root))?;
-    ready(&game)?;
+    // index it verified: no network. One boundary entry per file or set.
+    super::content::place_before_play(&root, &slot, probe);
+    // One entry for the rest: the `Demos` folder, the settings PG's servers
+    // require and `ready`; the start itself comes after it, outside.
+    let mut ready = Some(ready);
+    let entered =
+        boundary::with_closed_owned_game(&root, &slot, probe, Ownership::Installed, |inside| {
+            demos_folder(inside);
+            // A damaged settings file stops the start: its forced settings
+            // can't be kept.
+            super::check::enforce_installed(inside, "before Play")?;
+            ready
+                .take()
+                .map_or(Ok(()), |ready| ready(&game, Some(inside)))
+        });
+    match entered {
+        Ok(done) => done?,
+        Err(Refused::GameRunning) => {
+            tracing::info!("required settings not checked: the game is running");
+            if let Some(ready) = ready.take() {
+                ready(&game, None)?;
+            }
+        }
+        Err(Refused::NotOurs(e)) => return Err(not_ours(&root, &e)),
+    }
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
     spawn(&exe, &work, args)
+}
+
+/// PG's preset records demos into `..\Demos\` (IG+'s `DemoPath`), and the
+/// game does not create that folder: an install without it recorded none.
+/// Made inside the boundary, as a plain folder of the game in use. A failure
+/// only costs the demo, so it is logged: it must not stop the game.
+fn demos_folder(inside: &Closed<'_>) {
+    let made = inside
+        .folder("Demos")
+        .and_then(|dest| match std::fs::create_dir(dest.path()) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            other => other,
+        });
+    if let Err(e) = made {
+        tracing::warn!(error = %e, "couldn't make the Demos folder");
+    }
 }
 
 /// What Play says while a switch that was interrupted can't be put in order
@@ -3178,7 +3408,7 @@ const PLAY_WHILE_PENDING: &str = "An update of UT99 was interrupted and has to b
 fn recover_before_play(
     state_file: &Path,
     root: &Path,
-    game_running: impl FnOnce() -> bool,
+    game_running: impl Fn() -> bool,
 ) -> Result<(), String> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     recover_and_sync_with(state_file, root, game_running).map_err(|e| match e {
@@ -4068,7 +4298,15 @@ mod tests {
             recover_owned(&root, || panic!("looked for the game")),
             Ok(Recovery::Nothing)
         );
-        switch(&root).unwrap();
+        boundary::with_closed_owned_game(
+            &root,
+            &crate::ut99::boundary_tests::Slot,
+            &|_: &Path| false,
+            Ownership::Root,
+            switch,
+        )
+        .unwrap()
+        .unwrap();
         // ... and the state write never happens.
         let mut expected = pending(&root);
         expected.prefer_32bit = true;
@@ -4560,7 +4798,7 @@ mod tests {
             fs::write(theirs.join("MyBackup.dat"), b"backup").unwrap();
             fs::write(theirs.join("Demos").join("mine.dem"), b"demo").unwrap();
             let before = snapshot(&root);
-            let err = clear_for_staging(&root).unwrap_err();
+            let err = clear_for_staging(&root, &|_: &Path| false).unwrap_err();
             assert!(err.contains(&theirs.display().to_string()), "{err}");
             assert!(err.contains("move or rename it"), "{err}");
             assert_eq!(snapshot(&root), before);
@@ -4585,7 +4823,7 @@ mod tests {
         demo(&retired_dir(&root), "retired.dem");
         fs::write(sentinel(&retired_dir(&root)), "nonce").unwrap();
         fs::write(retiring_mark(&root), "nonce").unwrap();
-        clear_for_staging(&root).unwrap();
+        clear_for_staging(&root, &|_: &Path| false).unwrap();
         assert!(!retired_dir(&root).exists());
         assert!(!retiring_mark(&root).exists());
         // Only the new build's folder is left, holding its sentinel alone.
@@ -4606,7 +4844,7 @@ mod tests {
         fs::remove_file(sentinel(&staging_dir(&root))).unwrap();
         demo(&staging_dir(&root), "kept.dem");
         record(&[]).save(&staging_dir(&root)).unwrap();
-        clear_for_staging(&root).unwrap();
+        clear_for_staging(&root, &|_: &Path| false).unwrap();
         assert!(!staging_dir(&root).join("Demos").exists());
         assert!(game.join("Demos/kept.dem").is_file());
     }
@@ -4742,7 +4980,8 @@ mod tests {
             PENDING_WHILE_OPEN
         );
         assert_eq!(
-            discard_previous(&state_file, |_| true).unwrap_err(),
+            discard_previous(&state_file, &crate::ut99::boundary_tests::Slot, |_| true)
+                .unwrap_err(),
             PENDING_WHILE_OPEN
         );
         let built_anyway = build_and_switch(
@@ -4787,12 +5026,13 @@ mod tests {
         let trees = snapshot(&root);
 
         assert_eq!(
-            discard_previous(&state_file, |_| true).unwrap_err(),
+            discard_previous(&state_file, &crate::ut99::boundary_tests::Slot, |_| true)
+                .unwrap_err(),
             DISCARD_WHILE_OPEN
         );
         assert_eq!(snapshot(&root), trees, "nothing moved");
 
-        discard_previous(&state_file, |_| false).unwrap();
+        discard_previous(&state_file, &crate::ut99::boundary_tests::Slot, |_| false).unwrap();
         assert!(!old_dir(&root).exists());
         assert_eq!(
             fs::read(game_dir(&root).join("Demos").join("match.dem")).unwrap(),
@@ -5554,7 +5794,7 @@ mod tests {
                 state_file,
                 &[],
                 system,
-                |_| Ok(()),
+                |_, _| Ok(()),
                 |_, _, _| {
                     started.set(true);
                     Ok(())
@@ -5714,10 +5954,11 @@ mod tests {
         );
     }
 
-    /// The game is started by hand while the runtime files download: right
-    /// before the first write it is found running from the install, so
-    /// nothing goes into `System`, the closed-game sentence is returned and
-    /// the download stays. Once it is closed, the next Update places them.
+    /// The game is started by hand while the runtime files download or are
+    /// unpacked: right before the first move it is found running from the
+    /// install, so nothing goes into `System` under its own name, the
+    /// closed-game sentence is returned and the download stays. Once it is
+    /// closed, the next Update places them.
     #[test]
     fn runtime_files_wait_for_a_game_started_during_their_download() {
         let dir = tempfile::tempdir().unwrap();
@@ -5725,34 +5966,41 @@ mod tests {
         let game = game_dir(&root);
         let system = game.join("System");
         fs::create_dir_all(&system).unwrap();
+        record(&[]).save(&game).unwrap();
         let archive = abs(&dir, "vc-runtime-000000000000.zip");
         fs::write(&archive, b"zip").unwrap();
         let ours = super::super::process::Running {
             name: "UnrealTournament.exe".into(),
             exe: Some(system.join("UnrealTournament.exe")),
         };
-        let running = |procs: &[super::super::process::Running]| {
-            super::super::process::running_in(&root, procs, false)
+        // Started while the files are unpacked.
+        let unpacked = std::cell::Cell::new(false);
+        let running = |r: &Path| {
+            unpacked.get()
+                && super::super::process::running_in(r, std::slice::from_ref(&ours), false)
         };
-        let place = |system: &Path| {
+        let stage = |system: &Path| {
+            unpacked.set(true);
+            Ok(system.to_path_buf())
+        };
+        let place = |_: &Closed<'_>, system: PathBuf| {
             vcruntime::DLLS
                 .iter()
                 .try_for_each(|dll| fs::write(system.join(dll), good_dll()))
                 .map_err(|e| e.to_string())
         };
+        let slot = super::super::boundary_tests::Slot;
 
-        let refused = place_downloaded_runtime(
-            &archive,
-            &game,
-            || running(std::slice::from_ref(&ours)),
-            |_| panic!("wrote into a running game"),
-        );
+        let refused = place_downloaded_runtime(&archive, &root, &slot, &running, stage, |_, _| {
+            panic!("wrote into a running game")
+        });
         assert_eq!(refused, Err(REPAIR_WHILE_OPEN.to_string()));
         assert_eq!(fs::read_dir(&system).unwrap().count(), 0);
         assert!(archive.is_file(), "the download is kept");
 
+        let closed = |_: &Path| false;
         assert_eq!(
-            place_downloaded_runtime(&archive, &game, || running(&[]), place),
+            place_downloaded_runtime(&archive, &root, &slot, &closed, stage, place),
             Ok(())
         );
         assert_eq!(
@@ -5760,5 +6008,139 @@ mod tests {
             Remedy::Nothing
         );
         assert!(!archive.exists(), "the download is deleted once placed");
+    }
+
+    /// A setting changed while a switch is pending: the recovery looks for
+    /// the game while the journal is there (closed), and the game starts
+    /// once it is put in order. The write looks again, fresh, and writes
+    /// nothing: no answer of the recovery's look is reused for it.
+    #[test]
+    fn a_game_started_after_the_recovery_gets_no_setting_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = interrupted_switch(&dir);
+        let ini = game_dir(&root).join("System").join("UnrealTournament.ini");
+        fs::write(&ini, GAME_INI).unwrap();
+        let journal = journal_path(&root);
+        let running = |_: &Path| !journal.exists();
+        let err = write_installed(&state_file, &[tune::hrtf_edit(false)], running).unwrap_err();
+        assert_eq!(err, GAME_RUNNING_CHANGE);
+        assert!(!journal.exists(), "the switch was put in order");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
+    }
+
+    /// Play's one boundary entry: the game is closed when it is entered and
+    /// starts after the required settings are read. The look again right
+    /// before the write sees it: no settings file changes. Play itself never
+    /// refused a running game, so the start still happens.
+    #[test]
+    fn a_game_started_inside_plays_entry_gets_nothing_written() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
+        let (_dir, state_file, ini) = installed_with(&broken);
+        let system = ini.parent().unwrap().to_path_buf();
+        fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
+        let looks = std::cell::Cell::new(0);
+        // The first look is the entry's; every later one sees the game.
+        let probe = |_: &Path| {
+            looks.set(looks.get() + 1);
+            looks.get() > 1
+        };
+        let guarded = std::cell::Cell::new(None);
+        let started = std::cell::Cell::new(false);
+        let played = loop {
+            // Another test may hold the install slot for a moment.
+            looks.set(0);
+            let played = start_from_with(
+                &state_file,
+                &[],
+                None,
+                &probe,
+                |_, inside| {
+                    guarded.set(Some(inside.is_some()));
+                    Ok(())
+                },
+                |_, _, _| {
+                    started.set(true);
+                    Ok(())
+                },
+            );
+            if !played
+                .as_ref()
+                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
+            {
+                break played;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(played, Ok(()));
+        assert!(started.get());
+        assert_eq!(guarded.get(), Some(true), "ready ran inside the entry");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), broken);
+        assert!(game_dir(
+            state::read(&state_file)
+                .unwrap()
+                .install_path
+                .as_ref()
+                .unwrap()
+        )
+        .join("Demos")
+        .is_dir());
+
+        // Closed throughout: the required setting is written in the same
+        // entry, before the start.
+        let closed = |_: &Path| false;
+        while let Err(e) = start_from_with(
+            &state_file,
+            &[],
+            None,
+            &closed,
+            |_, _| Ok(()),
+            |_, _, _| Ok(()),
+        ) {
+            assert!(e.starts_with("wait for the UT99 install"), "{e}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!fs::read_to_string(&ini).unwrap().contains("LODBias=2\r\n"));
+    }
+
+    /// The launcher's `downloads` folder is a link to a folder elsewhere:
+    /// it is not made or used, and nothing behind it is written or deleted,
+    /// not even an old patch archive a prune would delete in the real one.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_downloads_folder_is_refused_and_nothing_behind_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        fs::create_dir_all(&root).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let downloads = root.join(DOWNLOADS);
+        std::os::unix::fs::symlink(outside.path(), &downloads).unwrap();
+        let old = patch_file_name("v469e", Arch::WindowsAmd64, &digest(7));
+        fs::write(outside.path().join(&old), b"old patch").unwrap();
+        let current = patch_file_name("v469f-rc7", Arch::WindowsAmd64, &digest(1));
+        let before = snapshot(outside.path());
+
+        assert!(make_downloads(&downloads).is_err());
+        prune_downloads(&root, &downloads, current.clone());
+        remove_download(&downloads.join(&old));
+        let download = Download {
+            sha256: digest(1),
+            size: 9,
+            path: downloads.join(&current),
+            download_phase: "download_patch",
+            verify_phase: "verify_patch",
+        };
+        assert!(download.plain().is_err());
+        assert_eq!(snapshot(outside.path()), before);
+
+        // A plain folder is made and used.
+        fs::remove_file(&downloads).unwrap();
+        make_downloads(&downloads).unwrap();
+        fs::write(downloads.join(&old), b"old patch").unwrap();
+        prune_downloads(&root, &downloads, current);
+        assert!(!downloads.join(&old).exists());
+        assert!(download.plain().is_ok());
     }
 }

@@ -11,8 +11,6 @@ use std::path::Path;
 
 use tempfile::TempPath;
 
-use crate::fs_util::is_transient_lock;
-
 /// Move `from` to `to` with a move that can't replace anything: `Ok(false)`,
 /// and nothing moved, when `to` is taken. It is `tempfile`'s no-clobber
 /// persist applied to `from` without ever deleting it: on Windows one
@@ -44,22 +42,11 @@ pub(crate) fn move_to_free_name(from: &Path, to: &Path) -> io::Result<bool> {
 }
 
 /// [`move_to_free_name`], retried briefly while Windows holds the file
-/// (File Explorer showing the folder, an antivirus scan, a sync client): the
-/// same waits as [`crate::fs_util::rename_with_retry`], about 1.5 s at most.
-/// A taken `to` is an error of kind [`io::ErrorKind::AlreadyExists`] that
-/// names it, and is not retried; nothing moved and both files are as they
-/// were.
+/// ([`super::commit::retrying`], about 1.5 s at most). A taken `to` is an
+/// error of kind [`io::ErrorKind::AlreadyExists`] that names it, and is not
+/// retried; nothing moved and both files are as they were.
 pub(crate) fn move_without_replacing(from: &Path, to: &Path) -> io::Result<()> {
-    const BACKOFFS_MS: [u64; 5] = [50, 100, 200, 400, 800];
-    let mut attempt = move_to_free_name(from, to);
-    for delay in BACKOFFS_MS {
-        if !attempt.as_ref().is_err_and(is_transient_lock) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(delay));
-        attempt = move_to_free_name(from, to);
-    }
-    if attempt? {
+    if super::commit::retrying(|| move_to_free_name(from, to))? {
         Ok(())
     } else {
         Err(io::Error::new(
