@@ -162,8 +162,31 @@ impl InstallSlot {
 impl SlotHeld for InstallSlot {}
 
 /// The install slot as the functions that document "the caller holds the
-/// install slot" see it ([`installed_root`] and the recovery under it): held by
-/// their caller, which does not pass it down.
+/// install slot" see it: held by their caller, which does not pass it down.
+///
+/// It is not checked: every function that passes it is private to the tab
+/// (`pub(super)` at most), documents the rule, and each of its callers
+/// outside tests claims [`InstallSlot`] first and keeps it until it
+/// returns:
+///
+/// - [`recover_owned`], under [`installed_root`] (commands that claim the
+///   slot: Verify & Repair, Update's content step, Restore PG settings,
+///   import and Undo, Use PG's value, the mouse row, the settings check),
+///   [`adopt`] and [`settle_root`] (Install and Update, slot claimed at
+///   their start), [`status_recovery`] (the status claims it with
+///   `InstallSlot::claim` and skips the recovery when it can't),
+///   [`recover_before_play`] (Play, slot claimed at the start of
+///   [`start_from`]), `ut99_revert` and [`discard_previous`] (their
+///   commands claim it);
+/// - [`build_and_switch`] (called only from the install and update flow,
+///   which holds the slot for the whole operation) and
+///   [`clear_for_staging`] under it;
+/// - [`write_installed`] (its commands claim the slot in
+///   [`edit_installed`] and `ut99_settings_use_pg*`), `enforce_held`
+///   (`enforce_now` claims it) and the mouse row's `set_mouse`
+///   (`ut99_set_mouse` claims it).
+///
+/// Play passes the slot it holds itself.
 pub(super) struct CallerHolds;
 
 impl SlotHeld for CallerHolds {}
@@ -3150,7 +3173,7 @@ pub(super) const GAME_RUNNING_CHANGE: &str =
 /// put in order first ([`installed_root_with`], which looks for the game
 /// itself while one is pending). The files are then read, edited and
 /// written inside the boundary: refused while the game runs
-/// (`game_running`, asked at the entry and again right before the
+/// (`game_running`, asked fresh at the entry and again right before the
 /// write), because the game saves its settings when it closes and would
 /// undo the change.
 pub(super) fn write_installed(
@@ -3158,22 +3181,14 @@ pub(super) fn write_installed(
     edits: &[Edit],
     game_running: impl Fn(&Path) -> bool,
 ) -> Result<(), String> {
-    // One look serves both rules: a pending switch is put in order only with
-    // the game closed, and the write needs it closed. Taken when the first
-    // of them asks.
-    let running = std::cell::Cell::new(None);
-    let ask = |root: &Path| match running.get() {
-        Some(r) => r,
-        None => {
-            let r = game_running(root);
-            running.set(Some(r));
-            r
-        }
-    };
-    let (root, _) = installed_root_with(state_file, ask)?;
-    boundary::with_closed_owned_game(&root, &CallerHolds, &ask, Ownership::Installed, |inside| {
-        tune::apply(inside, edits)
-    })
+    let (root, _) = installed_root_with(state_file, &game_running)?;
+    boundary::with_closed_owned_game(
+        &root,
+        &CallerHolds,
+        &game_running,
+        Ownership::Installed,
+        |inside| tune::apply(inside, edits),
+    )
     .map_err(|e| refused_text(&root, &e, GAME_RUNNING_CHANGE))?
     .map_err(|e| tune_text(&root, e))
 }
@@ -5995,6 +6010,24 @@ mod tests {
             Remedy::Nothing
         );
         assert!(!archive.exists(), "the download is deleted once placed");
+    }
+
+    /// A setting changed while a switch is pending: the recovery looks for
+    /// the game while the journal is there (closed), and the game starts
+    /// once it is put in order. The write looks again, fresh, and writes
+    /// nothing: no answer of the recovery's look is reused for it.
+    #[test]
+    fn a_game_started_after_the_recovery_gets_no_setting_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = interrupted_switch(&dir);
+        let ini = game_dir(&root).join("System").join("UnrealTournament.ini");
+        fs::write(&ini, GAME_INI).unwrap();
+        let journal = journal_path(&root);
+        let running = |_: &Path| !journal.exists();
+        let err = write_installed(&state_file, &[tune::hrtf_edit(false)], running).unwrap_err();
+        assert_eq!(err, GAME_RUNNING_CHANGE);
+        assert!(!journal.exists(), "the switch was put in order");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
     }
 
     /// Play's one boundary entry: the game is closed when it is entered and

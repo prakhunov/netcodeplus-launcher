@@ -442,7 +442,12 @@ fn stage_files_with(
     }
 
     // A `System` that is a link or junction is never written through, and
-    // one that is missing is not made here: every build has it.
+    // one that is missing is not made here: every build has it. The files
+    // go only into the game in use, a tree switched in after its signed
+    // file list (with files in `System`) was checked; Verify & Repair
+    // rebuilds a tree with files missing before it places them. A missing
+    // `System` is a damaged install, and making it here would put three
+    // DLLs into a game that can't start.
     if !super::links::plain_folder(system).map_err(io_error("use folder", system))? {
         return Err(io_error("use folder", system)(
             io::ErrorKind::NotFound.into(),
