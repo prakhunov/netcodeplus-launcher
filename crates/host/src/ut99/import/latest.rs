@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use super::read::find_in;
 use super::{snapshot_dir, write_file, ImportError, SNAPSHOTS};
+use crate::ut99::boundary::Closed;
 
 /// The file in `LauncherImport` naming the latest import. Its dot keeps it
 /// apart from the snapshot folders, whose names have none.
@@ -43,13 +44,17 @@ struct Latest {
 /// # Errors
 ///
 /// [`ImportError::Io`] when it can't be written.
-pub(crate) fn point(snapshots: &Path, folder: &str) -> Result<(), ImportError> {
+pub(crate) fn point(
+    inside: &Closed<'_>,
+    snapshots: &Path,
+    folder: &str,
+) -> Result<(), ImportError> {
     let json = serde_json::to_vec_pretty(&Latest {
         schema: LATEST_SCHEMA,
         folder: folder.to_string(),
     })
     .map_err(|e| ImportError::Io(e.to_string()))?;
-    write_file(snapshots, &snapshots.join(LATEST_FILE), &json, true)
+    write_file(inside, snapshots, &snapshots.join(LATEST_FILE), &json, true)
         .map_err(|e| ImportError::io(&e))
 }
 

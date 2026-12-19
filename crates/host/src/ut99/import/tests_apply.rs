@@ -11,13 +11,13 @@ use chrono::Utc;
 use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 
-use super::apply::{apply_with, Applied, Pick, Request, Steps};
+use super::apply::{Applied, Pick, Request, Steps};
 use super::package::tests::sound_pack;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::read::read_folder;
+use super::shim::{apply_with, undo_latest, undo_with};
 #[cfg(unix)]
-use super::undo::undo_with;
-use super::undo::{latest, undo_latest};
+use super::undo::latest;
 use super::{ImportError, State};
 #[cfg(unix)]
 use super::{Record, SNAPSHOTS};
@@ -132,8 +132,10 @@ impl Fx {
             plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
-                write_ini: &mut |path, doc| doc.save(path),
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |_, path, doc| doc.save(path),
             },
         )
     }
@@ -435,11 +437,11 @@ fn a_settings_file_saved_while_packs_are_copied_stops_the_import() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |dir, target, bytes| {
+                place_pack: &mut |g, dir, target, bytes| {
                     fx.write("User.ini", &edited);
-                    super::write_file(dir, target, bytes, false)
+                    super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |path, doc| doc.save(path),
+                write_ini: &mut |_, path, doc| doc.save(path),
             },
         )
         .unwrap_err();
@@ -464,11 +466,11 @@ fn a_settings_file_made_while_packs_are_copied_stops_the_import() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |dir, target, bytes| {
+                place_pack: &mut |g, dir, target, bytes| {
                     fx.write("UnrealTournament.ini", THEIRS);
-                    super::write_file(dir, target, bytes, false)
+                    super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |path, doc| doc.save(path),
+                write_ini: &mut |_, path, doc| doc.save(path),
             },
         )
         .unwrap_err();
@@ -491,8 +493,10 @@ fn a_missing_settings_file_is_made_without_replacing_one_that_showed_up() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
-                write_ini: &mut |path, doc| {
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |_, path, doc| {
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
                     }
@@ -534,8 +538,10 @@ fn a_failure_on_the_second_file_is_what_undo_finds() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
-                write_ini: &mut |path, doc| {
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |_, path, doc| {
                     writes += 1;
                     if writes == 2 {
                         return Err(io::Error::other("disk full"));
@@ -580,8 +586,8 @@ fn a_pack_that_fails_leaves_undo_with_the_import_before() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |_, _, _| Err(io::Error::other("disk full")),
-                write_ini: &mut |path, doc| doc.save(path),
+                place_pack: &mut |_, _, _, _| Err(io::Error::other("disk full")),
+                write_ini: &mut |_, path, doc| doc.save(path),
             },
         )
         .unwrap_err();
@@ -737,8 +743,10 @@ fn an_import_stops_when_system_turns_into_a_link_after_the_first_file() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
-                write_ini: &mut |path, doc| {
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |_, path, doc| {
                     doc.save(path)?;
                     // Right after the first file, System becomes a link.
                     if path.ends_with("InstaGibPlus.ini") {

@@ -118,3 +118,15 @@ outside), import apply/undo.
 8. Ini writers and the Play path (rows 17 to 21).
 9. `downloads` link checks (rows 31 to 34, 36).
 10. Deduplication leftovers; final table.
+
+## 6. Status (end of this run)
+
+Done (commits 1 to 6): boundary, commit primitives, Restore PG settings,
+runtime files, PG files (download, place, Play placement, Repair), import
+apply and undo. Not yet migrated: switch/revert/discard/recover (rows 22 to
+25: still enter with the old closed check, no `&Closed`), the ini writers
+`tune::apply`/`force::enforce`/`practice::reset`/mouse/renderer (rows 18 to
+21, still fresh-by-sequence but not guard-typed), `Demos` in Play (row 17),
+`downloads` link checks (rows 31 to 34, 36), and the deduplication leftovers
+(two `plain_dir`s, `IniDoc::save` still `pub`, `state::write` and
+`Journal::save` temp code).

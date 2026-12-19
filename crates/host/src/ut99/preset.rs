@@ -419,7 +419,7 @@ pub fn commit_reset(
         .transpose()?;
     let tmp = copy_to_temp(&prepared.source, &system.path)?;
     let backup = match &existing {
-        Some(current) => Some(write_backup(current, &system.path, file, stamp)?),
+        Some(current) => Some(write_backup(inside, current, &system.path, file, stamp)?),
         None => None,
     };
     let target = existing.unwrap_or_else(|| system.path.join(file.name()));
@@ -539,6 +539,7 @@ fn spelled_in(dir: &Path, name: &str) -> Result<PathBuf, PresetError> {
 /// Copy `current` to a new file `<stem>.backup-<stamp>[-n].ini` in `dir`,
 /// never over an existing one, flushed to disk. Returns its path.
 pub(super) fn write_backup(
+    _inside: &Closed<'_>,
     current: &Path,
     dir: &Path,
     file: SettingsFile,
