@@ -41,9 +41,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use ncp_manifest::Sha256Digest;
 use sha2::{Digest, Sha256};
@@ -51,9 +50,9 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
+use super::commit;
 use super::record::{BuildRecord, RECORD_FILE};
 use super::tune::{self, PcSettings, TuneError};
-use crate::fs_util::is_transient_lock;
 use crate::zip_safety::{is_safe_entry, joined_is_within};
 
 /// Most entries a preset may have. The preset is three ini files and a
@@ -391,7 +390,7 @@ pub fn reset_file(
         None => None,
     };
     let target = existing.unwrap_or_else(|| system.path.join(file.name()));
-    persist_replace(tmp, &target).map_err(io_error("place file", &target))?;
+    commit::persist_over(tmp, &target).map_err(io_error("place file", &target))?;
     Ok(Reset {
         backup,
         placed,
@@ -431,7 +430,7 @@ fn place_packages(
         if !folder.files.contains(&key) {
             let target = folder.path.join(name);
             let tmp = copy_to_temp(&source, &folder.path)?;
-            match persist_noclobber(tmp, &target) {
+            match commit::persist_new(tmp, &target) {
                 Ok(()) => {
                     placed.push(format!("{}/{name}", folder.name));
                     folder.files.insert(key);
@@ -479,11 +478,8 @@ fn copy_to_temp(source: &Path, dir: &Path) -> Result<TempPath, PresetError> {
     let mut tmp = NamedTempFile::new_in(dir).map_err(io_error("create temporary file", dir))?;
     let mut from = File::open(source).map_err(io_error("open", source))?;
     io::copy(&mut from, &mut tmp).map_err(io_error("write temporary file", tmp.path()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(io_error("sync temporary file", tmp.path()))?;
-    // Closed before the move; Windows refuses to move an open file.
-    Ok(tmp.into_temp_path())
+    let path = tmp.path().to_path_buf();
+    commit::finish(tmp).map_err(io_error("write temporary file", &path))
 }
 
 /// The path of the file `name` in `dir` as spelled on disk; it is known to
@@ -580,7 +576,7 @@ fn apply_with(
         let target = folder.path.join(&p.file);
         let entry = zip.by_index(p.index).map_err(zip_error)?;
         let tmp = write_temp(entry, &p, &folder.path)?;
-        match persist_noclobber(tmp, &target) {
+        match commit::persist_new(tmp, &target) {
             Ok(()) => applied.written.push(relative),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => applied.skipped.push(relative),
             Err(e) => return Err(io_error("place file", &target)(e)),
@@ -772,54 +768,8 @@ fn write_temp(mut entry: impl Read, p: &Planned, dir: &Path) -> Result<TempPath,
             entry: p.name.clone(),
         });
     }
-    tmp.flush()
-        .map_err(io_error("write temporary file", tmp.path()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(io_error("sync temporary file", tmp.path()))?;
-    // Closed before the move; Windows refuses to move an open file.
-    Ok(tmp.into_temp_path())
-}
-
-/// Move `tmp` to `target` unless something is there already (an error of
-/// kind [`io::ErrorKind::AlreadyExists`] then), retried briefly on a
-/// transient lock like [`crate::fs_util::rename_with_retry`]. The temporary
-/// file is deleted when the move fails.
-pub(super) fn persist_noclobber(mut tmp: TempPath, target: &Path) -> io::Result<()> {
-    const BACKOFFS_MS: [u64; 5] = [50, 100, 200, 400, 800];
-    let mut delays = BACKOFFS_MS.iter();
-    loop {
-        match tmp.persist_noclobber(target) {
-            Ok(()) => return Ok(()),
-            Err(e) => match delays.next() {
-                Some(&ms) if is_transient_lock(&e.error) => {
-                    tmp = e.path;
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
-                _ => return Err(e.error),
-            },
-        }
-    }
-}
-
-/// Move `tmp` to `target`, replacing any file there in one step, retried
-/// briefly on a transient lock like [`persist_noclobber`]. The temporary file
-/// is deleted when the move fails.
-pub(super) fn persist_replace(mut tmp: TempPath, target: &Path) -> io::Result<()> {
-    const BACKOFFS_MS: [u64; 5] = [50, 100, 200, 400, 800];
-    let mut delays = BACKOFFS_MS.iter();
-    loop {
-        match tmp.persist(target) {
-            Ok(()) => return Ok(()),
-            Err(e) => match delays.next() {
-                Some(&ms) if is_transient_lock(&e.error) => {
-                    tmp = e.path;
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
-                _ => return Err(e.error),
-            },
-        }
-    }
+    let path = tmp.path().to_path_buf();
+    commit::finish(tmp).map_err(io_error("write temporary file", &path))
 }
 
 /// SHA-256 of the file at `path`, as the signed manifest names it.
@@ -852,6 +802,8 @@ fn io_error<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::time::Duration;
     use super::*;
     use crate::ut99::switch::{game_dir, staging_dir, switch, SwitchError};
     use ncp_manifest::ut99::Arch;

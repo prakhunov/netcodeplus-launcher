@@ -76,7 +76,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use crate::fs_util::{annotate, rename_with_retry};
+use crate::fs_util::annotate;
+use crate::ut99::commit;
 use crate::ut99::links;
 use crate::ut99::no_replace;
 use crate::ut99::record::{BuildRecord, RECORD_FILE};
@@ -1971,7 +1972,7 @@ fn fold(name: &str) -> String {
 
 /// Every move this module makes, unless a test puts its own in. A folder it
 /// moves is always one of its trees (it carries files, never folders), which
-/// is renamed whole, retried while Windows holds it ([`rename_with_retry`]).
+/// is renamed whole, retried while Windows holds it ([`commit::rename`]).
 /// Anything else is one of the player's files, moved only to a free name
 /// ([`no_replace::move_without_replacing`]): a name the plan took for free
 /// can be a file on a drive that compares names differently, or have
@@ -1979,7 +1980,7 @@ fn fold(name: &str) -> String {
 fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
     let tree = fs::symlink_metadata(from).is_ok_and(|meta| meta.file_type().is_dir());
     if tree {
-        rename_with_retry(from, to)
+        commit::rename(from, to)
     } else {
         no_replace::move_without_replacing(from, to)
     }

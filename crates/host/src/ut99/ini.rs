@@ -43,7 +43,7 @@ use std::path::Path;
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
-use crate::fs_util::{annotate, rename_with_retry};
+use crate::fs_util::annotate;
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 const UTF16_LE_BOM: &[u8] = &[0xFF, 0xFE];
@@ -223,6 +223,17 @@ impl IniDoc {
     /// Any I/O error creating, writing or syncing the temp file, or renaming
     /// it into place, annotated with the step and path that failed.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        let tmp = self.staged_beside(path)?;
+        super::commit::persist_over(tmp, path).map_err(|e| annotate(e, "replace ini", path))
+    }
+
+    /// The file's bytes in a temporary file beside `path`, flushed to disk
+    /// and closed, ready to be moved over it.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error creating, writing or syncing the temp file, annotated.
+    pub(crate) fn staged_beside(&self, path: &Path) -> io::Result<tempfile::TempPath> {
         let dir = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
@@ -231,16 +242,8 @@ impl IniDoc {
             NamedTempFile::new_in(dir).map_err(|e| annotate(e, "create temp ini", dir))?;
         tmp.write_all(&self.to_bytes())
             .map_err(|e| annotate(e, "write temp ini", tmp.path()))?;
-        tmp.as_file()
-            .sync_all()
-            .map_err(|e| annotate(e, "sync temp ini", tmp.path()))?;
-        // Close the handle before the rename; Windows refuses to move an open
-        // file. The temp path still deletes itself if the rename fails.
-        let tmp = tmp.into_temp_path();
-        rename_with_retry(&tmp, path).map_err(|e| annotate(e, "replace ini", path))?;
-        // Already renamed away, so there is nothing left to clean up.
-        let _ = tmp.keep();
-        Ok(())
+        let at = tmp.path().to_path_buf();
+        super::commit::finish(tmp).map_err(|e| annotate(e, "sync temp ini", &at))
     }
 
     /// The names of the file's section headers in file order, as written

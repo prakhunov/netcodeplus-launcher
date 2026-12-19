@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -42,9 +42,9 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
+use super::commit;
 use super::links;
-use super::preset::{is_device_name, persist_noclobber};
-use crate::fs_util::rename_with_retry;
+use super::preset::is_device_name;
 
 /// Schema version of [`ContentIndex`] this launcher understands.
 pub const INDEX_SCHEMA_VERSION: u32 = 1;
@@ -1929,7 +1929,7 @@ fn place_one(
     if (layout.game_running)() {
         return Ok(None);
     }
-    match persist_noclobber(staged.tmp, &staged.target) {
+    match commit::persist_new(staged.tmp, &staged.target) {
         Ok(()) => Ok(Some(Ok(()))),
         // Something got there first (under this spelling): it stays.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Some(Ok(()))),
@@ -2077,7 +2077,7 @@ pub fn replace_differing(
         }
         let Some(existing) = find_file(layout.game, &file.path)? else {
             // Gone meanwhile: nothing of the player's to keep.
-            match persist_noclobber(staged.tmp, &staged.target) {
+            match commit::persist_new(staged.tmp, &staged.target) {
                 Ok(()) => {
                     remove_own(&zip);
                     out.replaced.push(file.path.clone());
@@ -2104,7 +2104,7 @@ pub fn replace_differing(
             }
         };
         let placed = before_repair_place(&staged.tmp, &staged.target)
-            .and_then(|()| persist_noclobber(staged.tmp, &staged.target));
+            .and_then(|()| commit::persist_new(staged.tmp, &staged.target));
         match placed {
             Ok(()) => {
                 remove_own(&zip);
@@ -2230,7 +2230,7 @@ fn move_aside(k: usize, old: &Path, file: &ContentFile) -> Result<PathBuf, Stopp
     let (_, name) = file.folder_and_name();
     let aside = reserve_aside(folder, name).map_err(Stopped::Failed)?;
     // Replaces the empty file just made under that name.
-    if let Err(e) = before_move(k, old).and_then(|()| rename_with_retry(old, &aside)) {
+    if let Err(e) = before_move(k, old).and_then(|()| commit::rename(old, &aside)) {
         remove_own(&aside);
         return Err(Stopped::Failed(io_error("move aside", old)(e)));
     }
@@ -2279,7 +2279,7 @@ fn move_in<'a>(
             (old, Some(aside))
         }
     };
-    match persist_noclobber(staged.tmp, &target) {
+    match commit::persist_new(staged.tmp, &target) {
         Ok(()) => Ok(Some(Moved {
             file,
             at: target,
@@ -2390,7 +2390,7 @@ fn undo_one(m: &Moved<'_>) {
         }
     };
     // Replaces the empty file just made under that name.
-    if let Err(e) = rename_with_retry(&m.at, &out) {
+    if let Err(e) = commit::rename(&m.at, &out) {
         remove_own(&out);
         warn(&m.at, &e);
         return;
@@ -2574,13 +2574,9 @@ fn place_set(
 
 /// Flush the temporary file to disk and close it (Windows refuses to move an
 /// open file).
-fn finish_temp(mut tmp: NamedTempFile) -> Result<TempPath, ContentError> {
-    tmp.flush()
-        .map_err(io_error("write temporary file", tmp.path()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(io_error("sync temporary file", tmp.path()))?;
-    Ok(tmp.into_temp_path())
+fn finish_temp(tmp: NamedTempFile) -> Result<TempPath, ContentError> {
+    let path = tmp.path().to_path_buf();
+    commit::finish(tmp).map_err(io_error("write temporary file", &path))
 }
 
 /// Copy at most one byte more than the file's size; another length fails.
@@ -2666,6 +2662,7 @@ fn unpack(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 

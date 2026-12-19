@@ -27,14 +27,14 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use ncp_manifest::Sha256Digest;
 use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 
-use super::preset::persist_replace;
+use super::commit;
 use crate::zip_safety::{is_safe_entry, joined_is_within};
 
 /// SHA-256 of every Microsoft installer this launcher is willing to run.
@@ -413,7 +413,7 @@ fn place_files_with(
         unpacked.push((write_temp(entry, dll, size, system)?, target));
     }
     for (tmp, target) in unpacked {
-        persist_replace(tmp, &target).map_err(io_error("place file", &target))?;
+        commit::persist_over(tmp, &target).map_err(io_error("place file", &target))?;
     }
     Ok(())
 }
@@ -436,13 +436,8 @@ fn write_temp(
             reason: "it doesn't hold the size it declares",
         });
     }
-    tmp.flush()
-        .map_err(io_error("write temporary file", tmp.path()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(io_error("sync temporary file", tmp.path()))?;
-    // Closed before the move; Windows refuses to move an open file.
-    Ok(tmp.into_temp_path())
+    let path = tmp.path().to_path_buf();
+    commit::finish(tmp).map_err(io_error("write temporary file", &path))
 }
 
 fn io_error<'a>(
@@ -540,6 +535,7 @@ pub(crate) mod fixture {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
     use super::fixture::{dll, good, wine};
     use super::*;
     use tempfile::TempDir;

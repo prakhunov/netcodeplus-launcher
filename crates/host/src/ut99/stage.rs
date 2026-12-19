@@ -70,11 +70,11 @@ use ncp_manifest::Sha256Digest;
 use thiserror::Error;
 use zip::CompressionMethod;
 
+use super::commit;
 use super::iso::{IsoError, IsoImage};
 use super::record::{is_launcher_marker, BuildRecord, RECORD_FILE};
 use super::state::BuildOptions;
 use super::verified;
-use crate::fs_util::rename_with_retry;
 use crate::zip_safety::{is_safe_entry, joined_is_within};
 
 /// The image's top-level folders that make up the game.
@@ -626,7 +626,7 @@ fn decompress_maps(
             }
         } else if produced.is_file() {
             let target_path = tree.on_disk(&target);
-            rename_with_retry(&produced, &target_path)
+            commit::rename(&produced, &target_path)
                 .map_err(io_error("move decompressed map", &produced))?;
             tree.insert(&target, false);
             decompressed.insert(target);

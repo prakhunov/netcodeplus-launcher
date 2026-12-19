@@ -21,6 +21,8 @@
 //! - [`boundary`]: the one way into the live game folder: every change to
 //!   it runs inside [`boundary::with_closed_owned_game`], with the root
 //!   proved the launcher's and the game closed right then.
+//! - [`commit`]: putting staged and checked bytes in place inside the
+//!   boundary, with a policy for what becomes of the file they replace.
 //! - [`links`]: the folders inside the install the launcher writes into,
 //!   refused when one is a link or junction.
 //! - [`preset`]: writing PG's settings preset into the tree of a first
@@ -59,6 +61,7 @@
 pub mod aimtrainer;
 pub mod boundary;
 pub mod check;
+pub mod commit;
 pub mod content;
 pub mod force;
 pub mod help;

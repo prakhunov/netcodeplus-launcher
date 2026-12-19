@@ -209,14 +209,13 @@ pub(crate) fn write_file(dir: &Path, target: &Path, bytes: &[u8], replace: bool)
         NamedTempFile::new_in(dir).map_err(|e| annotate(e, "create temporary file", dir))?;
     tmp.write_all(bytes)
         .map_err(|e| annotate(e, "write temporary file", tmp.path()))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| annotate(e, "sync temporary file", tmp.path()))?;
-    let tmp = tmp.into_temp_path();
+    let path = tmp.path().to_path_buf();
+    let tmp =
+        crate::ut99::commit::finish(tmp).map_err(|e| annotate(e, "sync temporary file", &path))?;
     let placed = if replace {
-        crate::ut99::preset::persist_replace(tmp, target)
+        crate::ut99::commit::persist_over(tmp, target)
     } else {
-        crate::ut99::preset::persist_noclobber(tmp, target)
+        crate::ut99::commit::persist_new(tmp, target)
     };
     placed.map_err(|e| annotate(e, "place file", target))
 }
