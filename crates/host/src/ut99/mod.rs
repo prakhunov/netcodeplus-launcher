@@ -50,6 +50,8 @@
 //!   folder, which is only read, with an undo.
 //! - [`verified`]: a downloaded file read through the handle its digest was
 //!   checked on.
+//! - [`tree`]: the sizes and digests of a built tree's own files, PG's
+//!   published list of them, and the checks of a tree against both.
 
 pub mod aimtrainer;
 pub mod check;
@@ -70,6 +72,7 @@ pub mod record;
 pub mod stage;
 pub mod state;
 pub mod switch;
+pub mod tree;
 pub mod tune;
 pub mod vcruntime;
 pub mod verified;

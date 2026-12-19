@@ -126,6 +126,17 @@ pub struct Build {
     /// when none is published; manifests signed before it existed have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_settings: Option<Artifact>,
+    /// PG's list of every file a tree built from [`Self::windows_amd64`]
+    /// holds, with its size and SHA-256: a JSON document the launcher
+    /// compares a freshly built tree with before it is put in use, and an
+    /// installed tree with on Verify. Read only, never run; checked against
+    /// this digest before reading it. `None` when none is published;
+    /// manifests signed before it existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_amd64_tree: Option<Artifact>,
+    /// The same list for a tree built from [`Self::windows_x86`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_x86_tree: Option<Artifact>,
 }
 
 /// One downloadable archive.
@@ -169,6 +180,16 @@ impl Build {
             Arch::WindowsX86 => self.windows_x86.as_ref(),
         }
     }
+
+    /// PG's file list of a tree built from this release's archive for
+    /// `arch` ([`Self::windows_amd64_tree`], [`Self::windows_x86_tree`]).
+    #[must_use]
+    pub fn tree(&self, arch: Arch) -> Option<&Artifact> {
+        match arch {
+            Arch::WindowsAmd64 => self.windows_amd64_tree.as_ref(),
+            Arch::WindowsX86 => self.windows_x86_tree.as_ref(),
+        }
+    }
 }
 
 impl Ut99Manifest {
@@ -180,6 +201,19 @@ impl Ut99Manifest {
             .into_iter()
             .flatten()
             .find(|build| build.tag == tag)
+    }
+
+    /// The patch archive of this manifest (stable or testing) whose release
+    /// tag is `tag`, for `arch`, with the digest `sha256`: the exact patch an
+    /// installed build was made from, when the manifest still offers it.
+    #[must_use]
+    pub fn patch_offered(&self, tag: &str, arch: Arch, sha256: &Sha256Digest) -> Option<&Artifact> {
+        [Some(&self.stable), self.testing.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|build| build.tag == tag)
+            .filter_map(|build| build.artifact(arch))
+            .find(|artifact| artifact.sha256 == *sha256)
     }
 
     /// Choose the build to install.
@@ -293,6 +327,14 @@ impl Ut99Manifest {
             }
             if let Some(index) = &build.preset_settings {
                 require_https(&format!("{name}.preset_settings"), &index.url)?;
+            }
+            for (arch, tree) in [
+                ("windows_amd64_tree", build.windows_amd64_tree.as_ref()),
+                ("windows_x86_tree", build.windows_x86_tree.as_ref()),
+            ] {
+                if let Some(tree) = tree {
+                    require_https(&format!("{name}.{arch}"), &tree.url)?;
+                }
             }
         }
         if let Some(redist) = &self.vc_redist_amd64 {

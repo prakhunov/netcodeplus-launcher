@@ -210,6 +210,7 @@ fn fixture() -> Fx {
         arch: Arch::WindowsAmd64,
         sha256: Sha256Digest::from_bytes([1; 32]),
         files: BTreeSet::from(["System/UnrealTournament.exe".to_string()]),
+        hashes: Default::default(),
         options: None,
         preset: None,
         clean_install: false,

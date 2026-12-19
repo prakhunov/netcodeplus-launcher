@@ -253,6 +253,10 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::install::ut99_open_folder,
             #[cfg(feature = "ut99")]
+            ut99::verify::ut99_verify,
+            #[cfg(feature = "ut99")]
+            ut99::verify::ut99_repair,
+            #[cfg(feature = "ut99")]
             ut99::help::ut99_help,
             #[cfg(feature = "ut99")]
             ut99::import::ut99_import_scan,

@@ -2879,6 +2879,7 @@ dependencies = [
  "tracing",
  "windows-sys 0.59.0",
  "x11rb",
+ "zip",
 ]
 
 [[package]]

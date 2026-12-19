@@ -7,7 +7,7 @@
 //! (settings, downloaded maps, the player's own mods) is the player's and is
 //! carried over, and everything on it is dropped with the old build.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
@@ -35,6 +35,14 @@ pub struct BuildRecord {
     /// file is stable from one build to the next. [`RECORD_FILE`] itself is
     /// not listed.
     pub files: BTreeSet<String>,
+    /// The size and SHA-256 of every file of [`Self::files`], by the same
+    /// path, taken from the tree's final bytes when it was built: after the
+    /// patch went over the image and the maps were decompressed, before any
+    /// settings preset was written and before any file of the player's was
+    /// carried in. What Verify compares the installed tree with. Empty for a
+    /// tree recorded before this was.
+    #[serde(default)]
+    pub hashes: BTreeMap<String, FileHash>,
     /// The testing and 32-bit boxes as they stood when this tree was built.
     /// `None` for a tree built before this was recorded.
     #[serde(default)]
@@ -60,6 +68,15 @@ pub struct BuildRecord {
     /// (see [`Self::settings_origin`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_from: Option<SettingsFrom>,
+}
+
+/// The size and digest of one file of a built tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileHash {
+    /// Its length in bytes.
+    pub size_bytes: u64,
+    /// SHA-256 of its bytes, written as 64 lower-case hex digits.
+    pub sha256: Sha256Digest,
 }
 
 /// Where the settings of a tree came from.
@@ -134,6 +151,17 @@ mod tests {
             files: ["System/Core.dll", "Maps/CTF-Face.unr"]
                 .map(String::from)
                 .into(),
+            hashes: [("System/Core.dll", 4), ("Maps/CTF-Face.unr", 6)]
+                .map(|(path, fill)| {
+                    (
+                        path.to_string(),
+                        FileHash {
+                            size_bytes: u64::from(fill) * 100,
+                            sha256: Sha256Digest::from_bytes([fill; 32]),
+                        },
+                    )
+                })
+                .into(),
             options: Some(BuildOptions {
                 testing_channel: true,
                 prefer_32bit: false,
@@ -144,6 +172,18 @@ mod tests {
                 preset: Some(Sha256Digest::from_bytes([5; 32])),
             }),
         }
+    }
+
+    #[test]
+    fn the_hashes_are_written_as_the_contract_names_them() {
+        let json = serde_json::to_value(record()).unwrap();
+        assert_eq!(
+            json["hashes"]["System/Core.dll"],
+            serde_json::json!({
+                "size_bytes": 400,
+                "sha256": "04".repeat(32),
+            })
+        );
     }
 
     #[test]
@@ -192,12 +232,14 @@ mod tests {
         object.remove("options");
         object.remove("preset");
         object.remove("settings_from");
+        object.remove("hashes");
         std::fs::write(dir.path().join(RECORD_FILE), old.to_string()).unwrap();
         let loaded = BuildRecord::load(dir.path()).unwrap();
         assert_eq!(loaded.options, None);
         assert_eq!(loaded.preset, None);
         assert_eq!(loaded.settings_from, None);
         assert_eq!(loaded.files, record().files);
+        assert!(loaded.hashes.is_empty());
     }
 
     #[test]

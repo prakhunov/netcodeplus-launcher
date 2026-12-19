@@ -39,9 +39,10 @@
 //!    map the patch already ships decompressed is never run per map and is
 //!    just deleted (`install.php:354-358`), and any output UCC wrote for it
 //!    is removed from `System`.
-//! 4. Last, the tree must hold the game program ([`GAME_EXE`]); then the
-//!    [`BuildRecord`] listing every file is written, which is what marks
-//!    the tree complete.
+//! 4. Last, the tree must hold the game program ([`GAME_EXE`]); then every
+//!    file in it is hashed from its final bytes, and the [`BuildRecord`]
+//!    listing every file with its size and SHA-256 is written, which is what
+//!    marks the tree complete.
 //!
 //! UCC writes files of its own while it runs (`System/UnrealTournament.ini`,
 //! `System/User.ini`, `System/UCC.log`, possibly a `Cache` folder). Before
@@ -212,6 +213,9 @@ pub enum StagePhase {
     UnpackPatch,
     /// Decompressing the maps; progress in files.
     DecompressMaps,
+    /// Reading every file of the finished tree for its digest; progress in
+    /// bytes.
+    HashFiles,
 }
 
 /// The patch archive a tree is built from, and what its record says about it.
@@ -399,11 +403,18 @@ pub fn stage(
     if !files.iter().any(|path| path.eq_ignore_ascii_case(GAME_EXE)) {
         return Err(StageError::Incomplete(GAME_EXE));
     }
+    // Taken from the bytes as they are now, after the patch overwrote image
+    // files and UCC rewrote the maps, so each digest is the file's final one.
+    let hashes = super::tree::hash_files(dest, &files, |done, total| {
+        on_progress(StagePhase::HashFiles, done, total);
+    })
+    .map_err(io_error("read the built tree", dest))?;
     let record = BuildRecord {
         tag: patch.tag.to_owned(),
         arch: patch.arch,
         sha256: patch.sha256,
         files,
+        hashes,
         options: Some(patch.options),
         preset: None,
         clean_install: false,
@@ -1335,6 +1346,29 @@ mod tests {
     }
 
     #[test]
+    fn record_hashes_every_file_from_its_final_bytes() {
+        let fx = Fixture::new(&sample_patch());
+        let record = fx.stage(&mut fake_ucc).unwrap();
+
+        let keys: BTreeSet<String> = record.hashes.keys().cloned().collect();
+        assert_eq!(keys, record.files);
+        let of = |bytes: &[u8]| {
+            use sha2::{Digest, Sha256};
+            super::super::record::FileHash {
+                size_bytes: bytes.len() as u64,
+                sha256: Sha256Digest::from_bytes(Sha256::digest(bytes).into()),
+            }
+        };
+        // The patch's copy replaced the image's: its digest is the patch's.
+        assert_eq!(record.hashes["System/Botpack.u"], of(b"patch botpack"));
+        // A map UCC wrote: the decompressed bytes, not the `.uz`.
+        assert_eq!(record.hashes["Maps/CTF-Face.unr"], of(b"decompressed face"));
+        // An image file the patch left alone.
+        assert_eq!(record.hashes["System/Core.u"], of(b"image core"));
+        assert_eq!(BuildRecord::load(&fx.dest).unwrap().hashes, record.hashes);
+    }
+
+    #[test]
     fn record_lists_exactly_the_files_on_disk() {
         let fx = Fixture::new(&sample_patch());
         let record = fx.stage(&mut fake_ucc).unwrap();
@@ -1741,14 +1775,16 @@ mod tests {
             [
                 StagePhase::CopyImage,
                 StagePhase::UnpackPatch,
-                StagePhase::DecompressMaps
+                StagePhase::DecompressMaps,
+                StagePhase::HashFiles
             ]
         );
         for phase in phases {
             let (_, done, total) = *calls.iter().rfind(|c| c.0 == phase).unwrap();
             assert_eq!(done, total, "{phase:?}");
         }
-        assert_eq!(calls.last(), Some(&(StagePhase::DecompressMaps, 2, 2)));
+        assert!(calls.contains(&(StagePhase::DecompressMaps, 2, 2)));
+        assert_eq!(calls.last().map(|c| c.0), Some(StagePhase::HashFiles));
     }
 
     #[test]

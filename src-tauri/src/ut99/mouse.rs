@@ -682,6 +682,7 @@ mod tests {
             files: ["System/UnrealTournament.exe".to_string()]
                 .into_iter()
                 .collect::<BTreeSet<_>>(),
+            hashes: Default::default(),
             options: None,
             preset: None,
             clean_install: false,

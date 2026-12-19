@@ -563,6 +563,11 @@ pub enum SwitchError {
         /// The step that failed.
         source: io::Error,
     },
+    /// A file of the player's could not be moved into [`kept_dir`] by
+    /// [`keep_aside`]. The files moved before it are in their kept folder;
+    /// this one and the ones after it are where they were.
+    #[error("couldn't move your file into the kept folder: {0}")]
+    Keep(io::Error),
 }
 
 /// Move the freshly built tree at [`staging_dir`] into place at
@@ -744,6 +749,85 @@ where
     retire(root, &staging, live, &mut rename)?;
     remove_mark(&staging_mark(root));
     Ok(())
+}
+
+/// Move the files of the game in use at `relatives` (paths from its folder,
+/// `/`-separated, spelled as on disk) into one new folder of [`kept_dir`],
+/// named as described there after the game's patch tag, each under its
+/// path, so the place they had is free. For a repair that puts a file of
+/// PG's in their place: the player's file is moved, never deleted, and no
+/// move replaces a file. Files of the game's own build ([`BuildRecord::owns`])
+/// are refused: they are not the player's.
+///
+/// # Errors
+///
+/// [`SwitchError::Interrupted`] while a journal is pending, and
+/// [`SwitchError::Refused`] when the game in use is not one the launcher
+/// installed or a path names the build's own file or leaves the game folder,
+/// before anything moves; [`SwitchError::Keep`] when a move fails (the ones
+/// before it stay made).
+pub fn keep_aside(root: &Path, relatives: &[String]) -> Result<Vec<KeptFile>, SwitchError> {
+    refuse_pending(root)?;
+    let game = launcher_game(root)?;
+    let record = BuildRecord::load(&game).map_err(|e| SwitchError::Current {
+        path: game.clone(),
+        source: e,
+    })?;
+    let planned: Vec<(PathBuf, &String)> = relatives
+        .iter()
+        .map(|relative| match inside_tree(relative) {
+            Some(path) if !record.owns(relative) && !relative.eq_ignore_ascii_case(RECORD_FILE) => {
+                Ok((path, relative))
+            }
+            _ => Err(SwitchError::Refused {
+                path: game.join(relative),
+                reason: "it is not a file of yours in the game folder".to_string(),
+            }),
+        })
+        .collect::<Result<_, _>>()?;
+    let kept_root = kept_dir(root);
+    let mut folders = KeptFolders::new(kept_root.clone(), &record.tag);
+    let mut kept = Vec::with_capacity(planned.len());
+    for (relative, key) in planned {
+        let from = game.join(&relative);
+        let to_rel = folders.place(&relative, key).map_err(SwitchError::Keep)?;
+        links::plain_below(&game, from.parent().unwrap_or(&game))
+            .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?;
+        let is_file = fs::symlink_metadata(&from)
+            .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?
+            .is_file();
+        if !is_file {
+            return Err(SwitchError::Keep(annotate(
+                io::Error::new(io::ErrorKind::InvalidInput, "it is not a file"),
+                "keep your file aside",
+                &from,
+            )));
+        }
+        let mut dir = kept_root.clone();
+        if !links::plain_folder(&dir)
+            .map_err(|e| SwitchError::Keep(annotate(e, "create folder", &dir)))?
+        {
+            fs::create_dir(&dir)
+                .map_err(|e| SwitchError::Keep(annotate(e, "create folder", &dir)))?;
+        }
+        for component in to_rel.parent().into_iter().flat_map(Path::components) {
+            dir.push(component);
+            if !links::plain_folder(&dir)
+                .map_err(|e| SwitchError::Keep(annotate(e, "create folder", &dir)))?
+            {
+                fs::create_dir(&dir)
+                    .map_err(|e| SwitchError::Keep(annotate(e, "create folder", &dir)))?;
+            }
+        }
+        let to = kept_root.join(&to_rel);
+        no_replace::move_without_replacing(&from, &to)
+            .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?;
+        kept.push(KeptFile {
+            original: relative,
+            kept_at: to,
+        });
+    }
+    Ok(kept)
 }
 
 /// What [`recover`] did.
@@ -2131,6 +2215,7 @@ mod tests {
             arch: Arch::WindowsAmd64,
             sha256: Sha256Digest::from_bytes([7; 32]),
             files: owned.iter().map(|f| (*f).to_string()).collect(),
+            hashes: Default::default(),
             options: None,
             preset: None,
             clean_install: false,
@@ -2219,6 +2304,67 @@ mod tests {
                 .count();
             assert_eq!(copies, 1, "{context}: {relative}");
         }
+    }
+
+    #[test]
+    fn keeping_aside_moves_the_players_files_into_a_new_kept_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let game = game_dir(root);
+        build(
+            &game,
+            "v469f-rc7",
+            &["System/Core.dll"],
+            &["Maps/CTF-PG.unr"],
+        );
+        // A kept folder of an earlier switch is never written into.
+        put(&kept_dir(root), "v469f-rc7-1/System/User.ini", "earlier");
+
+        let kept = keep_aside(root, &["Maps/CTF-PG.unr".to_string()]).unwrap();
+        let at = kept_dir(root)
+            .join("v469f-rc7-2")
+            .join("Maps")
+            .join("CTF-PG.unr");
+        assert_eq!(
+            kept,
+            [KeptFile {
+                original: PathBuf::from("Maps").join("CTF-PG.unr"),
+                kept_at: at.clone(),
+            }]
+        );
+        assert_eq!(read(&at), "v469f-rc7:Maps/CTF-PG.unr");
+        assert!(!game.join("Maps/CTF-PG.unr").exists());
+        assert_eq!(
+            read(&kept_dir(root).join("v469f-rc7-1/System/User.ini")),
+            "earlier"
+        );
+
+        // The build's own files, the record and paths out of the game are not
+        // the player's: refused before anything moves.
+        for path in [
+            "System/Core.dll",
+            "system/core.dll",
+            RECORD_FILE,
+            "../x",
+            "Maps/../../x",
+        ] {
+            assert!(
+                matches!(
+                    keep_aside(root, &[path.to_string()]),
+                    Err(SwitchError::Refused { .. })
+                ),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            read(&game.join("System/Core.dll")),
+            "v469f-rc7:System/Core.dll"
+        );
+        // A missing file is an error, not a silent pass.
+        assert!(matches!(
+            keep_aside(root, &["Maps/Gone.unr".to_string()]),
+            Err(SwitchError::Keep(_))
+        ));
     }
 
     const OLD_OWNED: &[&str] = &[

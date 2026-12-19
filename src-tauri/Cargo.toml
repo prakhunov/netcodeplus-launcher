@@ -91,6 +91,10 @@ tempfile = { workspace = true }
 fips205 = { workspace = true }
 rand_core = { workspace = true }
 base64 = { workspace = true }
+# Test-only: the UT99 Repair test (src/ut99/content.rs) downloads one of PG's
+# files, which arrive as a zip. Same version and features as ncp-host's, so
+# it adds no new crate to the build.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # WebView2-runtime pre-flight (src/webview2.rs): a Tauri app's UI is rendered by
 # the Edge WebView2 runtime; debloated Windows images strip it, which makes the

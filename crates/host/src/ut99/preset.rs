@@ -1096,6 +1096,7 @@ mod tests {
             arch: Arch::WindowsAmd64,
             sha256: Sha256Digest::from_bytes([7; 32]),
             files: ["System/UnrealTournament.exe".to_string()].into(),
+            hashes: Default::default(),
             options: None,
             preset: None,
             clean_install: false,
