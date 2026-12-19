@@ -3566,6 +3566,36 @@ mod tests {
         }
     }
 
+    /// The process a real start makes has the priority class asked for: a
+    /// short-lived stock program started through [`spawn_game`].
+    #[cfg(windows)]
+    #[test]
+    #[allow(unsafe_code)] // One GetPriorityClass call on the child's own handle.
+    fn the_started_process_has_the_priority_class_asked_for() {
+        use std::os::windows::io::AsRawHandle;
+
+        // `GetPriorityClass` needs a `windows-sys` feature the launcher does
+        // not otherwise enable; this one test declares it instead.
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetPriorityClass(process: *mut std::ffi::c_void) -> u32;
+        }
+
+        let system = std::path::PathBuf::from(
+            std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()),
+        )
+        .join("System32");
+        let ping = system.join("PING.EXE");
+        for (on, class) in [(true, 0x0000_0080), (false, 0x0000_0020)] {
+            let mut child = spawn_game(&ping, &system, &["-n", "3", "127.0.0.1"], on).unwrap();
+            // SAFETY: the handle is the child's own, open until `child` drops.
+            let got = unsafe { GetPriorityClass(child.as_raw_handle().cast()) };
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(got, class, "high priority {on}");
+        }
+    }
+
     /// [`set_high_priority_with`], waiting while another test holds the
     /// install slot.
     fn set_priority(state_file: &Path, on: bool, running: bool) -> Result<(), String> {
