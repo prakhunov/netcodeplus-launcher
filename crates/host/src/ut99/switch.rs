@@ -1328,31 +1328,44 @@ where
 fn clear_displaced(root: &Path) -> Result<(), SwitchError> {
     let dir = root.join(DISPLACED);
     let mark = displaced_mark(root);
-    if !exists(&dir).map_err(SwitchError::NotStarted)? {
+    if !displaced_is_ours(root)? {
         remove_mark(&mark);
         return Ok(());
-    }
-    plain_dir(&dir)?;
-    if !vouched(&dir, &mark) {
-        return Err(SwitchError::Refused {
-            path: dir,
-            reason: "the launcher didn't put it there, so it was left as it is; move or rename it, then try again"
-                .to_string(),
-        });
     }
     delete_marked(&dir).map_err(SwitchError::Discard)?;
     remove_mark(&mark);
     Ok(())
 }
 
+/// Whether [`DISPLACED`] is under `root` (`false` when it is not), refusing
+/// it unless it is a plain folder [`displaced_mark`] vouches for. Asked
+/// before anything is read from, moved out of or deleted in it.
+fn displaced_is_ours(root: &Path) -> Result<bool, SwitchError> {
+    let dir = root.join(DISPLACED);
+    if !exists(&dir).map_err(SwitchError::NotStarted)? {
+        return Ok(false);
+    }
+    plain_dir(&dir)?;
+    if !vouched(&dir, &displaced_mark(root)) {
+        return Err(SwitchError::Refused {
+            path: dir,
+            reason: "the launcher didn't put it there, so it was left as it is; move or rename it, then try again"
+                .to_string(),
+        });
+    }
+    Ok(true)
+}
+
 /// Create [`DISPLACED`] under `root` as the launcher's: the note
 /// ([`displaced_mark`]) first, then the folder with its [`sentinel`] holding
 /// the same nonce, each on disk before the next step. A folder already there
-/// is one [`clear_displaced`] or recovery found vouched for.
+/// is used only when it is the launcher's ([`displaced_is_ours`]).
 fn begin_displaced(root: &Path) -> io::Result<()> {
     let dir = root.join(DISPLACED);
-    if exists(&dir)? {
-        return Ok(());
+    match displaced_is_ours(root) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, e.to_string())),
     }
     let nonce = nonce();
     write_nonce(&displaced_mark(root), &nonce)?;
@@ -1927,6 +1940,11 @@ where
     // in [`DISPLACED`]. Once it is there, the player's copy may be at its
     // place in the incoming tree; before, what is there is the build's.
     let displaced_dir = root.join(DISPLACED);
+    // Nothing is taken from a folder of that name the launcher didn't make:
+    // the journal stays, and recovery runs again once it is moved away.
+    if !displaced.is_empty() {
+        displaced_is_ours(root)?;
+    }
     let incoming_record = if displaced.is_empty() {
         None
     } else {
@@ -3023,6 +3041,92 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469e");
+    }
+
+    /// An update with a displacement, killed before it made its folder for
+    /// the incoming build's stock copy (after the game went aside and the new
+    /// build in).
+    fn killed_before_displacing(root: &Path) {
+        edited_with_stock_staged(root);
+        crash(root, Operation::Switch, 3);
+        let journal = Journal::load(&journal_path(root)).unwrap().unwrap();
+        assert_eq!(journal.displaced, [UNREALED]);
+        // As if killed before the launcher's own folder was made.
+        assert!(displaced_is_ours(root).unwrap());
+        fs::remove_dir_all(root.join(DISPLACED)).unwrap();
+        fs::remove_file(displaced_mark(root)).unwrap();
+    }
+
+    /// Recovery refuses with what is at `game.displaced`, leaves everything
+    /// as it was, and finishes once it is moved away.
+    fn recovery_refuses_then_finishes(root: &Path, move_away: impl FnOnce()) {
+        let before = snapshot(root);
+        let err = recover_with(root, move_entry).unwrap_err();
+        assert!(
+            matches!(&err, SwitchError::Refused { path, .. } if path == &root.join(DISPLACED)),
+            "{err}"
+        );
+        assert_eq!(snapshot(root), before);
+        assert!(journal_path(root).exists());
+        move_away();
+        assert_eq!(
+            recover_with(root, move_entry).unwrap(),
+            Recovery::Finished(Operation::Switch)
+        );
+        assert_eq!(
+            read(&game_dir(root).join(UNREALED)),
+            format!("v469e:{UNREALED}{GAME_LOG}")
+        );
+        assert_eq!(
+            read(&old_dir(root).join("System/Core.dll")),
+            "v469e:System/Core.dll"
+        );
+        assert!(!root.join(DISPLACED).exists());
+        assert!(!journal_path(root).exists());
+    }
+
+    #[test]
+    fn recovery_takes_nothing_from_a_game_displaced_folder_the_launcher_did_not_make() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        killed_before_displacing(root);
+        put(&root.join(DISPLACED), UNREALED, "someone else's file");
+        let aside = tempfile::tempdir().unwrap();
+        recovery_refuses_then_finishes(root, || {
+            fs::rename(root.join(DISPLACED), aside.path().join("moved")).unwrap();
+        });
+        assert_eq!(
+            read(&aside.path().join("moved").join(UNREALED)),
+            "someone else's file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_takes_nothing_through_a_link_named_game_displaced() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        killed_before_displacing(root);
+        let elsewhere = tempfile::tempdir().unwrap();
+        put(elsewhere.path(), UNREALED, "someone else's file");
+        std::os::unix::fs::symlink(elsewhere.path(), root.join(DISPLACED)).unwrap();
+        let target = snapshot(elsewhere.path());
+        recovery_refuses_then_finishes(root, || fs::remove_file(root.join(DISPLACED)).unwrap());
+        assert_eq!(snapshot(elsewhere.path()), target);
+    }
+
+    #[test]
+    fn displacing_refuses_a_game_displaced_folder_without_its_mark() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        put(&root.join(DISPLACED), "notes.txt", "the player's own file");
+        let err = begin_displaced(root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!displaced_mark(root).exists());
+        assert_eq!(
+            read(&root.join(DISPLACED).join("notes.txt")),
+            "the player's own file"
+        );
     }
 
     #[test]
