@@ -3388,8 +3388,8 @@ fn start_from_with(
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
     // Requested only: Windows (or Wine) may accept the flag and change nothing.
     tracing::info!(
-        requested_priority = if high_priority { "high" } else { "normal" },
-        "Play requests the game's priority"
+        priority_asked = if high_priority { "high" } else { "none" },
+        "Play starts the game with this priority request (none: Windows decides)"
     );
     spawn(&exe, &work, args, high_priority)
 }
