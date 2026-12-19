@@ -233,11 +233,11 @@ function idleHtml(): string {
   if (last?.unfinished && last.can_undo) {
     return `<h3>Settings from another UT99</h3>
       <div class="warn">The last import didn't finish. Undo it to get your settings back as they were.</div>
-      <div class="ut99-row ut99-import-actions"><button type="button" class="ut99-secondary" data-ut99-import="undo"${dis}>Undo the import</button></div>`;
+      <div class="ut99-row ut99-import-actions"><button type="button" class="ut99-secondary ut99-import-undo" data-ut99-import="undo"${dis}>Undo the import</button></div>`;
   }
   if (last) {
     const undo = last.can_undo
-      ? `<button type="button" class="ut99-secondary" data-ut99-import="undo"${dis}>Undo the import</button>`
+      ? `<button type="button" class="ut99-secondary ut99-import-undo" data-ut99-import="undo"${dis}>Undo the import</button>`
       : "";
     return `<h3>Settings from another UT99</h3>
       <div class="src">Imported from <code>${escape(last.source)}</code> on ${escape(when(last.at))}.</div>

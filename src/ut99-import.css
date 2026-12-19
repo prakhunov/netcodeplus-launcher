@@ -6,6 +6,17 @@
 #ut99-import.ut99-import-open {
   grid-column: 1 / -1;
 }
+/* Undo stands apart from the card's other buttons: the launcher's warning
+   orange as border and tint, the text in the theme's own colour so it reads
+   in the light and the dark theme. */
+#ut99-import .ut99-import-undo {
+  border-color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 16%, transparent);
+}
+#ut99-import .ut99-import-undo:hover:not(:disabled) {
+  border-color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 28%, transparent);
+}
 #ut99-import .src,
 #ut99-import .warn {
   margin: 6px 0 0;
