@@ -375,16 +375,22 @@ pub fn stage(
     Ok(record)
 }
 
-/// Create `dest` if it does not exist, or refuse it if it holds anything.
+/// Create `dest` if it does not exist, or refuse it if it holds anything but
+/// the launcher's own sentinel, which the switch writes into it first
+/// ([`super::switch::begin_staging`]).
 fn ensure_empty(dest: &Path) -> Result<(), StageError> {
     match fs::read_dir(dest) {
-        Ok(mut entries) => match entries.next() {
-            None => Ok(()),
-            Some(Ok(_)) => Err(StageError::NotEmpty {
-                path: dest.to_path_buf(),
-            }),
-            Some(Err(e)) => Err(io_error("read staging directory", dest)(e)),
-        },
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(io_error("read staging directory", dest))?;
+                if entry.file_name() != super::switch::SENTINEL {
+                    return Err(StageError::NotEmpty {
+                        path: dest.to_path_buf(),
+                    });
+                }
+            }
+            Ok(())
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(dest).map_err(io_error("create staging directory", dest))
         }
