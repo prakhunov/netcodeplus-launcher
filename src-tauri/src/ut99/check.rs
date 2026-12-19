@@ -22,6 +22,7 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use ncp_host::ut99::check::{self, Client, Flag, Index, IndexError, PlayerFiles};
 use ncp_host::ut99::force::{self, Fix};
@@ -89,18 +90,29 @@ const INSTALL_CHANGED: &str = "Your install changed. Check again.";
 /// game saved its settings, a renderer was picked, a file was edited).
 const SETTINGS_CHANGED: &str = "Your settings changed since the check. Check again.";
 
-/// The last index read this session: its digest, its build tag and what the
-/// launcher reads from it.
+/// The last index read this session: its digest, the build tag and the
+/// preset digest it was checked against, and what the launcher reads from
+/// it.
 #[derive(Default)]
-struct IndexCache(Option<(Sha256Digest, String, Arc<Index>)>);
+struct IndexCache(Option<(Sha256Digest, String, Option<Sha256Digest>, Arc<Index>)>);
 
 impl IndexCache {
-    /// The index with `digest`, if that is the one kept.
-    fn get(&self, digest: &Sha256Digest) -> Option<Arc<Index>> {
+    /// The index with `digest`, if that is the one kept and it was checked
+    /// against the build `tag` and the preset `preset`: a manifest that
+    /// names the same index for another build or preset gets it checked
+    /// again, as a launcher that never read it would.
+    fn get(
+        &self,
+        digest: &Sha256Digest,
+        tag: &str,
+        preset: Option<&Sha256Digest>,
+    ) -> Option<Arc<Index>> {
         self.0
             .as_ref()
-            .filter(|(kept, _, _)| kept == digest)
-            .map(|(_, _, index)| Arc::clone(index))
+            .filter(|(kept, kept_tag, kept_preset, _)| {
+                kept == digest && kept_tag == tag && kept_preset.as_ref() == preset
+            })
+            .map(|(_, _, _, index)| Arc::clone(index))
     }
 
     /// The index kept for the build `tag`, whatever its digest, with its
@@ -108,15 +120,21 @@ impl IndexCache {
     fn for_tag(&self, tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
         self.0
             .as_ref()
-            .filter(|(_, kept, _)| kept == tag)
-            .map(|(digest, _, index)| (*digest, Arc::clone(index)))
+            .filter(|(_, kept, _, _)| kept == tag)
+            .map(|(digest, _, _, index)| (*digest, Arc::clone(index)))
     }
 
-    /// Keep `index`, read from the index with `digest` for the build `tag`,
-    /// in place of any other.
-    fn put(&mut self, digest: Sha256Digest, tag: &str, index: Index) -> Arc<Index> {
+    /// Keep `index`, read from the index with `digest` and checked against
+    /// the build `tag` and the preset `preset`, in place of any other.
+    fn put(
+        &mut self,
+        digest: Sha256Digest,
+        tag: &str,
+        preset: Option<Sha256Digest>,
+        index: Index,
+    ) -> Arc<Index> {
         let index = Arc::new(index);
-        self.0 = Some((digest, tag.to_string(), Arc::clone(&index)));
+        self.0 = Some((digest, tag.to_string(), preset, Arc::clone(&index)));
         index
     }
 }
@@ -124,34 +142,63 @@ impl IndexCache {
 static INDEX: Mutex<IndexCache> = Mutex::new(IndexCache(None));
 
 /// What the launcher set to keep the required settings and the tab has not
-/// shown yet.
-static NOTICE: Mutex<Option<Ut99Enforced>> = Mutex::new(None);
+/// shown yet, with the tree it was set in: shown only while that tree is
+/// installed.
+static NOTICE: Mutex<Option<(TreeStamp, Ut99Enforced)>> = Mutex::new(None);
 
-/// Add `fixes` to the notice the tab shows next.
-fn note(fixes: &[Fix]) {
+/// A tree as it is on disk ([`tree_stamp`]).
+type TreeStamp = (PathBuf, Option<(u64, Option<SystemTime>, u64)>);
+
+/// The tree whose game folder is `game`, as it is on disk.
+fn tree_of_game(game: &Path) -> TreeStamp {
+    tree_stamp(game.parent().unwrap_or(game))
+}
+
+/// Add `fixes`, set in the game in `game`, to the notice the tab shows
+/// next. A notice about another tree is dropped.
+fn note(game: &Path, fixes: &[Fix]) {
+    let tree = tree_of_game(game);
     let mut notice = NOTICE.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut merged = notice.take().unwrap_or(Ut99Enforced {
-        count: 0,
-        reasons: Vec::new(),
-    });
+    let mut merged = notice.take().filter(|(kept, _)| *kept == tree).map_or(
+        Ut99Enforced {
+            count: 0,
+            reasons: Vec::new(),
+        },
+        |(_, n)| n,
+    );
     merged.count += fixes.len();
     for fix in fixes {
         if !merged.reasons.iter().any(|r| r == fix.rule.sentence) {
             merged.reasons.push(fix.rule.sentence.to_string());
         }
     }
-    *notice = Some(merged);
+    *notice = Some((tree, merged));
 }
 
-/// The notice the tab has not shown yet; it is then shown.
-fn take_notice() -> Option<Ut99Enforced> {
-    NOTICE.lock().unwrap_or_else(PoisonError::into_inner).take()
+/// The notice the tab has not shown yet about the game in `game`, the one
+/// installed now; it is then shown. A notice about another tree is dropped.
+fn take_notice(game: Option<&Path>) -> Option<Ut99Enforced> {
+    let kept = NOTICE.lock().unwrap_or_else(PoisonError::into_inner).take();
+    kept.filter(|(tree, _)| game.is_some_and(|g| *tree == tree_of_game(g)))
+        .map(|(_, n)| n)
 }
 
-/// `result` with the notice the tab has not shown yet.
-fn with_notice(result: Result<Ut99SettingsCheck, String>) -> Result<Ut99SettingsCheck, String> {
+/// The game folder of the install the state file at `state_file` names.
+fn installed_game(state_file: &Path) -> Option<PathBuf> {
+    state::read(state_file)
+        .ok()?
+        .install_path
+        .map(|root| game_dir(&root))
+}
+
+/// `result` with the notice the tab has not shown yet about the game
+/// installed now (`game`).
+fn with_notice(
+    game: Option<&Path>,
+    result: Result<Ut99SettingsCheck, String>,
+) -> Result<Ut99SettingsCheck, String> {
     result.map(|check| Ut99SettingsCheck {
-        enforced: take_notice(),
+        enforced: take_notice(game),
         ..check
     })
 }
@@ -197,7 +244,7 @@ pub(super) fn enforce_installed(
                     "required setting set"
                 );
             }
-            note(&fixes);
+            note(game, &fixes);
         }
         Err(TuneError::Damaged { file }) => {
             tracing::warn!(
@@ -248,16 +295,21 @@ fn installed(state_file: &Path) -> Result<Option<(PathBuf, String)>, String> {
         .zip(ut99.installed_build.map(|b| b.tag)))
 }
 
-/// What a check of the tree at `root`, on build `tag`, against the index
-/// with `digest` is about ([`Ut99SettingsCheck::basis`]): the root, the
-/// tree's build record as it is on disk (every tree the launcher builds or
-/// switches in has its own, as `content` keys its trees), the tag and the
-/// index.
-fn basis(root: &Path, tag: &str, digest: &Sha256Digest) -> String {
+/// The tree at `root` as it is on disk: the root and its build record's
+/// size, time of change and file number (every tree the launcher builds or
+/// switches in has its own record, as `content` keys its trees).
+fn tree_stamp(root: &Path) -> TreeStamp {
     let record = std::fs::metadata(game_dir(root).join(RECORD_FILE)).ok();
     let stamp = record.map(|m| (m.len(), m.modified().ok(), file_id(&m)));
+    (root.to_path_buf(), stamp)
+}
+
+/// What a check of the tree at `root`, on build `tag`, against the index
+/// with `digest` is about ([`Ut99SettingsCheck::basis`]): the tree as it is
+/// on disk ([`tree_stamp`]), the tag and the index.
+fn basis(root: &Path, tag: &str, digest: &Sha256Digest) -> String {
     let mut hasher = DefaultHasher::new();
-    (root, stamp, tag, digest.to_string()).hash(&mut hasher);
+    (tree_stamp(root), tag, digest.to_string()).hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }
 
@@ -325,7 +377,9 @@ fn check_now(root: &Path, index: &Index, about: String) -> Result<Ut99SettingsCh
 /// files from the game's `System` folder.
 #[tauri::command]
 pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, String> {
-    with_notice(settings_check(&app).await)
+    let checked = settings_check(&app).await;
+    let game = state::path(&app).ok().and_then(|f| installed_game(&f));
+    with_notice(game.as_deref(), checked)
 }
 
 /// Keep the required settings in the installed game for the settings check,
@@ -381,10 +435,12 @@ pub(super) async fn index_for_build(
         Err(IndexError::NotPublished) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    let cached = INDEX
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&entry.sha256);
+    let preset = build.and_then(|b| b.preset.as_ref()).map(|p| p.sha256);
+    let cached = INDEX.lock().unwrap_or_else(PoisonError::into_inner).get(
+        &entry.sha256,
+        tag,
+        preset.as_ref(),
+    );
     let index = match cached {
         Some(index) => index,
         None => {
@@ -398,12 +454,14 @@ pub(super) async fn index_for_build(
                     Err(e) => return Err(e.to_string()),
                 };
             check::verify(entry, &bytes).map_err(|e| e.to_string())?;
-            let preset = build.and_then(|b| b.preset.as_ref()).map(|p| &p.sha256);
-            let index = check::parse_index(&bytes, tag, preset).map_err(|e| e.to_string())?;
-            INDEX
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .put(entry.sha256, tag, index)
+            let index =
+                check::parse_index(&bytes, tag, preset.as_ref()).map_err(|e| e.to_string())?;
+            INDEX.lock().unwrap_or_else(PoisonError::into_inner).put(
+                entry.sha256,
+                tag,
+                preset,
+                index,
+            )
         }
     };
     Ok(Some((entry.sha256, index)))
@@ -578,13 +636,8 @@ pub fn ut99_settings_use_pg(
         section: &section,
         key: &key,
     };
-    with_notice(use_pg_held(
-        &state_file,
-        &basis,
-        &pick,
-        session_index,
-        game_running,
-    ))
+    let answer = use_pg_held(&state_file, &basis, &pick, session_index, game_running);
+    with_notice(installed_game(&state_file).as_deref(), answer)
 }
 
 /// Set every setting the check lists now to PG's value (the renderer lines
@@ -597,13 +650,8 @@ pub fn ut99_settings_use_pg_all(
 ) -> Result<Ut99SettingsCheck, String> {
     let state_file = state::path(&app)?;
     let _slot = InstallSlot::claim()?;
-    with_notice(use_pg_held(
-        &state_file,
-        &basis,
-        &Pick::All,
-        session_index,
-        game_running,
-    ))
+    let answer = use_pg_held(&state_file, &basis, &Pick::All, session_index, game_running);
+    with_notice(installed_game(&state_file).as_deref(), answer)
 }
 
 #[cfg(test)]
@@ -633,22 +681,38 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_answers_for_its_digest_and_its_build() {
+    fn the_cache_answers_for_its_digest_build_and_preset() {
         let (a, b) = (
             Sha256Digest::from_bytes([1; 32]),
             Sha256Digest::from_bytes([2; 32]),
         );
+        let (p, q) = (
+            Sha256Digest::from_bytes([3; 32]),
+            Sha256Digest::from_bytes([4; 32]),
+        );
+        let tag = "v469f-rc7";
         let mut cache = IndexCache::default();
-        assert!(cache.get(&a).is_none() && cache.for_tag("v469f-rc7").is_none());
-        cache.put(a, "v469f-rc7", index("bNoMouseSmoothing"));
-        assert_eq!(cache.get(&a).unwrap().checked[0].key, "bNoMouseSmoothing");
-        assert!(cache.get(&b).is_none());
-        assert_eq!(cache.for_tag("v469f-rc7").unwrap().0, a);
+        assert!(cache.get(&a, tag, Some(&p)).is_none() && cache.for_tag(tag).is_none());
+        cache.put(a, tag, Some(p), index("bNoMouseSmoothing"));
+        assert_eq!(
+            cache.get(&a, tag, Some(&p)).unwrap().checked[0].key,
+            "bNoMouseSmoothing"
+        );
+        assert!(cache.get(&b, tag, Some(&p)).is_none());
+        // The same index named for another build or another preset (or
+        // none) is read and checked again.
+        assert!(cache.get(&a, "v469f-rc8", Some(&p)).is_none());
+        assert!(cache.get(&a, tag, Some(&q)).is_none());
+        assert!(cache.get(&a, tag, None).is_none());
+        assert_eq!(cache.for_tag(tag).unwrap().0, a);
         assert!(cache.for_tag("v469e").is_none());
         // A new index replaces the old one.
-        cache.put(b, "v469f-rc7", index("bAlwaysMouseLook"));
-        assert!(cache.get(&a).is_none());
-        assert_eq!(cache.get(&b).unwrap().checked[0].key, "bAlwaysMouseLook");
+        cache.put(b, tag, None, index("bAlwaysMouseLook"));
+        assert!(cache.get(&a, tag, Some(&p)).is_none());
+        assert_eq!(
+            cache.get(&b, tag, None).unwrap().checked[0].key,
+            "bAlwaysMouseLook"
+        );
     }
 
     /// An installed game at `<dir>/root/game` with `user_ini` as its
@@ -678,6 +742,7 @@ mod tests {
             options: None,
             preset: None,
             clean_install: false,
+            settings_from: None,
         };
         record.save(&game_dir(&root)).unwrap();
         let state_file = dir.path().join(STATE_FILE);
@@ -944,6 +1009,7 @@ mod tests {
     /// from the built-in rules, and shown once in the tab.
     #[test]
     fn required_settings_are_kept_offline_and_shown_once() {
+        let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
         let game = GAME.replace("LODBias=0.000000", "LODBias=2.0")
             + "\r\n[VulkanDrv.VulkanRenderDevice]\r\nLODBias=1\r\n";
         let (_dir, _state_file, root) = installed_game(
@@ -951,29 +1017,63 @@ mod tests {
             USER,
             Some("[ClientSettings]\r\nbUseOldMouseInput=True\r\n"),
         );
-        take_notice();
+        let here = game_dir(&root);
+        take_notice(None);
         // With the game running: nothing.
-        enforce_installed(&game_dir(&root), "test", || true).unwrap();
-        let system = game_dir(&root).join("System");
+        enforce_installed(&here, "test", || true).unwrap();
+        let system = here.join("System");
         assert_eq!(
             fs::read_to_string(system.join("UnrealTournament.ini")).unwrap(),
             game
         );
-        enforce_installed(&game_dir(&root), "test", || false).unwrap();
+        enforce_installed(&here, "test", || false).unwrap();
         let ut = fs::read_to_string(system.join("UnrealTournament.ini")).unwrap();
         assert_eq!(ut.matches("LODBias=0.000000").count(), 2);
         assert_eq!(
             fs::read_to_string(system.join("InstaGibPlus.ini")).unwrap(),
             "[ClientSettings]\r\nbUseOldMouseInput=False\r\n"
         );
-        let shown = with_notice(Ok(shown(&root, &index("bNoMouseSmoothing"))))
+        let shown = with_notice(Some(&here), Ok(shown(&root, &index("bNoMouseSmoothing"))))
             .unwrap()
             .enforced
             .unwrap();
         assert_eq!(shown.count, 3);
         assert_eq!(shown.reasons.len(), 2);
-        assert_eq!(take_notice(), None);
+        assert_eq!(take_notice(Some(&here)), None);
     }
+
+    /// What was set in one tree is never shown for the tree that replaced
+    /// it (a Reinstall, an update, going back).
+    #[test]
+    fn a_notice_about_a_replaced_tree_is_dropped() {
+        let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
+        let game = GAME.replace("LODBias=0.000000", "LODBias=2.0");
+        let (_dir, _state_file, root) = installed_game(&game, USER, None);
+        let here = game_dir(&root);
+        take_notice(None);
+        enforce_installed(&here, "test", || false).unwrap();
+        assert!(NOTICE.lock().unwrap().is_some());
+        // Another tree switched in: its own build record (another size, so
+        // it differs on every file system).
+        let record = BuildRecord::load(&here).unwrap();
+        fs::remove_file(here.join(RECORD_FILE)).unwrap();
+        BuildRecord {
+            tag: "v469g-rc10".into(),
+            ..record
+        }
+        .save(&here)
+        .unwrap();
+        assert_eq!(take_notice(Some(&here)), None);
+        // Nothing about it is kept for later either.
+        assert_eq!(NOTICE.lock().unwrap().clone(), None);
+        // No install at all: nothing shown.
+        fs::write(here.join("System/UnrealTournament.ini"), &game).unwrap();
+        enforce_installed(&here, "test", || false).unwrap();
+        assert_eq!(take_notice(None), None);
+    }
+
+    /// Serialises the tests that use the notice.
+    static NOTICES: Mutex<()> = Mutex::new(());
 
     /// A settings file whose text does not decode: a UTF-16 BOM with an
     /// unpaired surrogate after it.
@@ -1071,6 +1171,7 @@ mod tests {
             options: None,
             preset: None,
             clean_install: false,
+            settings_from: None,
         }
         .save(&game_dir(&root))
         .unwrap();

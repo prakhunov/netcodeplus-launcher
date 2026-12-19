@@ -407,6 +407,7 @@ pub fn stage(
         options: Some(patch.options),
         preset: None,
         clean_install: false,
+        settings_from: None,
     };
     record
         .save(dest)

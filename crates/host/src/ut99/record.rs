@@ -53,9 +53,34 @@ pub struct BuildRecord {
     /// for a record written before this was recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clean_install: bool,
+    /// Where the settings in this tree came from, carried from tree to tree
+    /// with the settings themselves: PG's preset written into a first
+    /// install or a reinstall, or, for an update, whatever the tree it
+    /// carried them from had. `None` for a tree recorded before this was
+    /// (see [`Self::settings_origin`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_from: Option<SettingsFrom>,
+}
+
+/// Where the settings of a tree came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsFrom {
+    /// SHA-256 of PG's preset they were first written from; `None` when no
+    /// preset was written (the game's own settings, or the player's).
+    #[serde(default)]
+    pub preset: Option<Sha256Digest>,
 }
 
 impl BuildRecord {
+    /// Where the settings of this tree came from, when that is known: as
+    /// recorded ([`Self::settings_from`]), or, for a tree recorded before,
+    /// the preset written into it when it names one. `None` otherwise.
+    #[must_use]
+    pub fn settings_origin(&self) -> Option<SettingsFrom> {
+        self.settings_from
+            .or_else(|| self.preset.map(|p| SettingsFrom { preset: Some(p) }))
+    }
+
     /// Whether the launcher wrote the file at `relative` (a `/`-separated
     /// path from the tree's root). Compared without regard to ASCII case,
     /// because the game's file names are case-insensitive on Windows and a
@@ -115,7 +140,26 @@ mod tests {
             }),
             preset: Some(Sha256Digest::from_bytes([5; 32])),
             clean_install: false,
+            settings_from: Some(SettingsFrom {
+                preset: Some(Sha256Digest::from_bytes([5; 32])),
+            }),
         }
+    }
+
+    #[test]
+    fn the_settings_origin_is_the_recorded_one_else_the_trees_own_preset() {
+        let mut r = record();
+        r.settings_from = Some(SettingsFrom { preset: None });
+        assert_eq!(r.settings_origin(), Some(SettingsFrom { preset: None }));
+        r.settings_from = None;
+        assert_eq!(
+            r.settings_origin(),
+            Some(SettingsFrom {
+                preset: Some(Sha256Digest::from_bytes([5; 32]))
+            })
+        );
+        r.preset = None;
+        assert_eq!(r.settings_origin(), None);
     }
 
     #[test]
@@ -147,10 +191,12 @@ mod tests {
         let object = old.as_object_mut().unwrap();
         object.remove("options");
         object.remove("preset");
+        object.remove("settings_from");
         std::fs::write(dir.path().join(RECORD_FILE), old.to_string()).unwrap();
         let loaded = BuildRecord::load(dir.path()).unwrap();
         assert_eq!(loaded.options, None);
         assert_eq!(loaded.preset, None);
+        assert_eq!(loaded.settings_from, None);
         assert_eq!(loaded.files, record().files);
     }
 

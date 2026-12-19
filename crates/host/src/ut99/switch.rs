@@ -1995,6 +1995,7 @@ mod tests {
             options: None,
             preset: None,
             clean_install: false,
+            settings_from: None,
         }
         .save(tree)
         .unwrap();
