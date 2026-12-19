@@ -194,7 +194,7 @@ function previewHtml(p: Preview): string {
         ${notes}${body}</section>`;
     })
     .join("");
-  const nothing = p.groups.length === 0 ? `<div class="ok">Your settings there already match this install. Nothing to import.</div>` : "";
+  const nothing = p.groups.length === 0 ? `<div class="ok">The settings in that folder already match this install. Nothing to import.</div>` : "";
   const kept = p.kept.length
     ? `<div class="ut99-row ut99-import-kept"><span>Kept as it is: ${p.kept.length} setting${p.kept.length === 1 ? "" : "s"}</span>
         <button type="button" class="link-btn" data-ut99-import="kept" aria-expanded="${imp.keptOpen}">${imp.keptOpen ? "Hide" : "Show"}</button></div>
@@ -317,7 +317,7 @@ async function apply(): Promise<void> {
       rows: picks,
     });
     imp.preview = null;
-    imp.message = `<span class="ok">✓ Imported ${done.settings} setting${done.settings === 1 ? "" : "s"}. Start the game to try them. You can undo this in the same place.</span>`;
+    imp.message = `<span class="ok">✓ Imported ${done.settings} setting${done.settings === 1 ? "" : "s"}. Start the game to try them. To go back to your settings from before, click <strong>Undo the import</strong> in this card.</span>`;
     imp.last = done.status.last_import;
     imp.busy = false;
     onChanged(done.status);
