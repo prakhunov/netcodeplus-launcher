@@ -763,6 +763,11 @@ pub struct Layout<'a> {
     /// The game and the cache are on the same drive (see [`same_volume`]):
     /// their needs are then one budget against one free-space figure.
     pub shared_drive: bool,
+    /// Whether the game runs now. Asked right before each file or mod set
+    /// is committed to its real names: a game started after placing began
+    /// stops it there, nothing more goes in and the zips stay for later
+    /// (the app passes its process check; the tests a fake).
+    pub game_running: &'a dyn Fn() -> bool,
 }
 
 /// Whether `a` and `b` (or their nearest existing parents) are on the same
@@ -1135,8 +1140,9 @@ pub struct Downloaded {
     pub place_failed: Vec<(String, String)>,
 }
 
-/// Held while files are placed: the app's install slot. Dropped after each
-/// file, so Play and an update never wait on a download.
+/// Held while files are placed: the app's install slot. Taken for each file
+/// or mod set and dropped after it, so Play and an update never wait on a
+/// download.
 pub type PlaceGuard = Box<dyn std::any::Any>;
 
 /// Download the zip of every file the game lacks and that is not here
@@ -1147,7 +1153,8 @@ pub type PlaceGuard = Box<dyn std::any::Any>;
 /// while the game is closed and nothing else changes the game folder, `None`
 /// otherwise, and [`ContentError::TreeChanged`] when the game folder is no
 /// longer the one the round started on: the round then stops without
-/// writing anything more (zips already downloaded stay in the cache). While it opens, what is here is placed first and each
+/// writing anything more (zips already downloaded stay in the cache). While
+/// it opens, what is here is placed first and each
 /// downloaded file is placed (and its zip deleted) right after it is
 /// checked, so the round needs room for one zip and one file at a time.
 /// While it does not, zips pile up in the cache for a later [`place`]; the
@@ -1189,15 +1196,26 @@ pub fn download(
     let in_set: HashSet<usize> = sets.iter().flatten().copied().collect();
 
     // While the game is closed, what is here goes in first: it frees zips.
+    // The gate is taken for each file and each set, and the game is looked
+    // for again right before each commit.
     let mut interleave = false;
     if let Some(guard) = gate()? {
-        interleave = true;
         remove_stale_temps(index, layout.game)?;
-        for set in &sets {
-            place_set(index, set, &mut standings, layout, cancel, &mut done)?;
-        }
-        for (i, (file, standing)) in index.files.iter().zip(standings.iter_mut()).enumerate() {
-            let Standing::Ready(source) = standing.clone() else {
+        drop(guard);
+        interleave = place_sets(
+            index,
+            &sets,
+            &mut standings,
+            layout,
+            cancel,
+            &mut done,
+            gate,
+        )?;
+        for (i, file) in index.files.iter().enumerate() {
+            if !interleave {
+                break;
+            }
+            let Standing::Ready(source) = standings[i].clone() else {
                 continue;
             };
             if in_set.contains(&i) {
@@ -1207,9 +1225,8 @@ pub fn download(
                 return Err(ContentError::Cancelled);
             }
             check_space(layout, layout.game, file.size_bytes)?;
-            *standing = place_ready(file, &source, layout.game, &mut done)?;
+            interleave = place_gated(file, &source, i, &mut standings, layout, &mut done, gate)?;
         }
-        drop(guard);
     }
 
     let totals = Totals::from_survey(index, &standings);
@@ -1288,29 +1305,83 @@ pub fn download(
         done.fetched.push(file.path.clone());
         standings[i] = Standing::Ready(Source::Zip(zip.clone()));
         if interleave && !in_set.contains(&i) {
-            match gate()? {
-                Some(guard) => {
-                    standings[i] = place_ready(file, &Source::Zip(zip), layout.game, &mut done)?;
-                    drop(guard);
-                }
-                // The game was started: the rest piles up for later.
-                None => interleave = false,
-            }
+            // A game started meanwhile: the rest piles up for later.
+            interleave = place_gated(
+                file,
+                &Source::Zip(zip),
+                i,
+                &mut standings,
+                layout,
+                &mut done,
+                gate,
+            )?;
         }
         progress.files_done += 1;
         progress.bytes_done = base + file.download.size_bytes;
         on_progress(&progress);
     }
     // A mod's set goes in once all of it is here.
-    if interleave && !sets.is_empty() {
-        if let Some(guard) = gate()? {
-            for set in &sets {
-                place_set(index, set, &mut standings, layout, cancel, &mut done)?;
-            }
-            drop(guard);
-        }
+    if interleave {
+        place_sets(
+            index,
+            &sets,
+            &mut standings,
+            layout,
+            cancel,
+            &mut done,
+            gate,
+        )?;
     }
     Ok(done)
+}
+
+/// Put each set of `sets` that is all here into the game, each under a
+/// gate of its own. `false` once the gate stays shut or the game was
+/// started: nothing more is placed in this round.
+fn place_sets(
+    index: &ContentIndex,
+    sets: &[UpdateSet],
+    standings: &mut [Standing],
+    layout: Layout<'_>,
+    cancel: &AtomicBool,
+    done: &mut Downloaded,
+    gate: &mut dyn FnMut() -> Result<Option<PlaceGuard>, ContentError>,
+) -> Result<bool, ContentError> {
+    for set in sets {
+        let Some(guard) = gate()? else {
+            return Ok(false);
+        };
+        if !place_set(index, set, standings, layout, cancel, done)? {
+            return Ok(false);
+        }
+        drop(guard);
+    }
+    Ok(true)
+}
+
+/// Place file `i` from `source` under a gate of its own. `false` when the
+/// gate is shut or the game was started: it stays where it was.
+fn place_gated(
+    file: &ContentFile,
+    source: &Source,
+    i: usize,
+    standings: &mut [Standing],
+    layout: Layout<'_>,
+    done: &mut Downloaded,
+    gate: &mut dyn FnMut() -> Result<Option<PlaceGuard>, ContentError>,
+) -> Result<bool, ContentError> {
+    let Some(guard) = gate()? else {
+        return Ok(false);
+    };
+    let placed = place_ready(file, source, layout, done)?;
+    drop(guard);
+    Ok(match placed {
+        Some(standing) => {
+            standings[i] = standing;
+            true
+        }
+        None => false,
+    })
 }
 
 /// The budget while zips pile up: every zip of `pending` still to fetch,
@@ -1348,19 +1419,23 @@ fn check_piled(
     check_budget(layout, fetch_left, game)
 }
 
-/// Place one file that is here, delete its zip either way, and record it.
-/// Returns where it stands afterwards.
+/// Place one file that is here, delete its zip once it is settled, and
+/// record it. Returns where it stands afterwards, or `None` when the game
+/// was found running right before the move: nothing changed and the zip
+/// stays.
 fn place_ready(
     file: &ContentFile,
     source: &Source,
-    game: &Path,
+    layout: Layout<'_>,
     done: &mut Downloaded,
-) -> Result<Standing, ContentError> {
-    let result = place_one(file, source, game)?;
+) -> Result<Option<Standing>, ContentError> {
+    let Some(result) = place_one(file, source, layout)? else {
+        return Ok(None);
+    };
     if let Source::Zip(zip) = source {
         fs::remove_file(zip).map_err(io_error("delete", zip))?;
     }
-    Ok(match result {
+    Ok(Some(match result {
         Ok(()) => {
             done.placed.push(file.path.clone());
             Standing::InGame
@@ -1370,7 +1445,7 @@ fn place_ready(
             done.place_failed.push((file.path.clone(), why));
             Standing::Missing
         }
-    })
+    }))
 }
 
 /// How often one file is tried within a round before it waits for the next.
@@ -1523,11 +1598,19 @@ pub fn place(
     check_space(layout, layout.game, place_left)?;
     let mut out = Placed::default();
     let mut done = Downloaded::default();
+    // A game started meanwhile stops the placing; the rest waits.
+    let mut go_on = true;
     for set in &sets {
-        place_set(index, set, &mut standings, layout, cancel, &mut done)?;
+        go_on = place_set(index, set, &mut standings, layout, cancel, &mut done)?;
+        if !go_on {
+            break;
+        }
     }
     let in_set: HashSet<usize> = sets.iter().flatten().copied().collect();
     for (i, (file, standing)) in index.files.iter().zip(&standings).enumerate() {
+        if !go_on {
+            break;
+        }
         let Standing::Ready(source) = standing else {
             continue;
         };
@@ -1538,7 +1621,7 @@ pub fn place(
             return Err(ContentError::Cancelled);
         }
         check_space(layout, layout.game, file.size_bytes)?;
-        place_ready(file, source, layout.game, &mut done)?;
+        go_on = place_ready(file, source, layout, &mut done)?.is_some();
     }
     out.placed = done.placed;
     out.failed = done.place_failed;
@@ -1777,20 +1860,24 @@ fn stage_one(
 
 /// Place one file from `source` with a move that refuses to replace: a
 /// file there already (under any spelling) stays. The outer error stops the
-/// round; the inner one is this file failing its checks.
+/// round; the inner one is this file failing its checks. `None` when the
+/// game runs right before the move: nothing is moved.
 fn place_one(
     file: &ContentFile,
     source: &Source,
-    game: &Path,
-) -> Result<Result<(), String>, ContentError> {
-    let staged = match stage_one(file, source, game)? {
+    layout: Layout<'_>,
+) -> Result<Option<Result<(), String>>, ContentError> {
+    let staged = match stage_one(file, source, layout.game)? {
         Ok(staged) => staged,
-        Err(why) => return Ok(Err(why)),
+        Err(why) => return Ok(Some(Err(why))),
     };
+    if (layout.game_running)() {
+        return Ok(None);
+    }
     match persist_noclobber(staged.tmp, &staged.target) {
-        Ok(()) => Ok(Ok(())),
+        Ok(()) => Ok(Some(Ok(()))),
         // Something got there first (under this spelling): it stays.
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Ok(())),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Some(Ok(()))),
         Err(e) => Err(io_error("place file", &staged.target)(e)),
     }
 }
@@ -2063,6 +2150,9 @@ fn keep_old_release(
 ///
 /// Only when every file is in are the earlier copies and the zips deleted
 /// and the files recorded as placed.
+///
+/// The game is looked for right before the moves: when it runs, nothing
+/// is moved, the zips stay, and `false` says that placing stops.
 fn place_set(
     index: &ContentIndex,
     set: &[usize],
@@ -2070,7 +2160,7 @@ fn place_set(
     layout: Layout<'_>,
     cancel: &AtomicBool,
     done: &mut Downloaded,
-) -> Result<(), ContentError> {
+) -> Result<bool, ContentError> {
     let sources: Option<Vec<Source>> = set
         .iter()
         .map(|&i| match &standings[i] {
@@ -2079,7 +2169,7 @@ fn place_set(
         })
         .collect();
     let Some(sources) = sources else {
-        return Ok(());
+        return Ok(true);
     };
     check_space(
         layout,
@@ -2101,7 +2191,7 @@ fn place_set(
                 }
                 done.place_failed.push((file.path.clone(), why));
                 standings[i] = Standing::Missing;
-                return Ok(());
+                return Ok(true);
             }
         }
     }
@@ -2110,8 +2200,11 @@ fn place_set(
     for (&i, s) in set.iter().zip(&staged) {
         match slot_of(layout.game, &index.files[i], &s.target)? {
             Some(slot) => slots.push(slot),
-            None => return keep_old_release(index, set, standings, layout.game),
+            None => return keep_old_release(index, set, standings, layout.game).map(|()| true),
         }
+    }
+    if (layout.game_running)() {
+        return Ok(false);
     }
     let mut moved = Vec::with_capacity(set.len());
     for (k, ((s, slot), &i)) in staged.into_iter().zip(slots).zip(set).enumerate() {
@@ -2122,7 +2215,9 @@ fn place_set(
             Err(stopped) => {
                 undo(moved);
                 return match stopped {
-                    Stopped::Changed => keep_old_release(index, set, standings, layout.game),
+                    Stopped::Changed => {
+                        keep_old_release(index, set, standings, layout.game).map(|()| true)
+                    }
                     Stopped::Failed(e) => Err(e),
                 };
             }
@@ -2138,7 +2233,7 @@ fn place_set(
         done.placed.push(index.files[i].path.clone());
         standings[i] = Standing::InGame;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Flush the temporary file to disk and close it (Windows refuses to move an
@@ -2416,6 +2511,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: false,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         // The game is closed: files go in as they arrive.
@@ -2432,6 +2528,10 @@ mod tests {
 
     fn closed_gate() -> Result<Option<PlaceGuard>, ContentError> {
         Ok(None)
+    }
+
+    fn not_running() -> bool {
+        false
     }
 
     /// Bytes of every file under `dir`.
@@ -2576,6 +2676,7 @@ mod tests {
                 cache: &cache,
                 free_space: &plenty,
                 shared_drive: false,
+                game_running: &not_running,
             };
             download(
                 &index,
@@ -2720,6 +2821,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: false,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         // The app runs only `download` while the game runs.
@@ -2783,6 +2885,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: true,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         // Open at the start of the round; the folder is replaced while the
@@ -2838,6 +2941,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: true,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         download(
@@ -2905,6 +3009,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: false,
+            game_running: &not_running,
         };
         let cancel = AtomicBool::new(true);
         assert!(matches!(
@@ -3120,6 +3225,7 @@ mod tests {
             cache: &cache,
             free_space: &tight,
             shared_drive: false,
+            game_running: &not_running,
         };
         let mut host = FakeHost::serving(&[&map]);
         let never = AtomicBool::new(false);
@@ -3189,6 +3295,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: false,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         download(
@@ -3250,6 +3357,7 @@ mod tests {
             cache: &cache,
             free_space: &tight,
             shared_drive: false,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         host.drop_after = None;
@@ -3310,6 +3418,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: true,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         download(
@@ -3364,6 +3473,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: true,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         let mut flaky = Flaky {
@@ -3390,6 +3500,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: true,
+            game_running: &not_running,
         };
         let mut flaky = Flaky {
             host: FakeHost::serving(&[&map]),
@@ -3425,6 +3536,7 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: true,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         let mut seen = Vec::new();
@@ -3476,6 +3588,7 @@ mod tests {
             cache: &cache,
             free_space: &free,
             shared_drive: true,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         let refs: Vec<&Item> = items.iter().collect();
@@ -3504,6 +3617,7 @@ mod tests {
             cache: &cache,
             free_space: &free,
             shared_drive: true,
+            game_running: &not_running,
         };
         let never = AtomicBool::new(false);
         let refs: Vec<&Item> = items.iter().collect();
@@ -3529,6 +3643,7 @@ mod tests {
         let layout = Layout {
             free_space: &apart,
             shared_drive: false,
+            game_running: &not_running,
             ..layout
         };
         download(
@@ -4512,6 +4627,18 @@ mod tests {
         fetch: &mut dyn Fetch,
         cancel: &AtomicBool,
     ) -> Result<Downloaded, ContentError> {
+        round_while(s, index, fetch, cancel, &not_running)
+    }
+
+    /// One download round whose gate opens, with `running` saying whether
+    /// the game runs at each commit.
+    fn round_while(
+        s: &Setup,
+        index: &ContentIndex,
+        fetch: &mut dyn Fetch,
+        cancel: &AtomicBool,
+        running: &dyn Fn() -> bool,
+    ) -> Result<Downloaded, ContentError> {
         let (game, _, cache) = s.layout();
         let plenty = |_: &Path| Some(u64::MAX);
         let layout = Layout {
@@ -4520,8 +4647,121 @@ mod tests {
             cache: &cache,
             free_space: &plenty,
             shared_drive: false,
+            game_running: running,
         };
         download(index, layout, fetch, cancel, &mut |_| {}, &mut open_gate)
+    }
+
+    /// Zips in the cache.
+    fn zips_in(s: &Setup) -> usize {
+        fs::read_dir(s.cache())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".zip")
+            })
+            .count()
+    }
+
+    /// Place what is here with the game closed.
+    fn place_closed(s: &Setup, index: &ContentIndex) -> Placed {
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            game_running: &not_running,
+        };
+        place(index, layout, &AtomicBool::new(false)).unwrap()
+    }
+
+    #[test]
+    fn a_game_started_while_files_go_in_stops_before_the_next_one_and_keeps_its_zip() {
+        let (a, b, c) = (
+            item("Maps/CTF-A.unr", 1),
+            item("Maps/CTF-B.unr", 2),
+            item("Maps/CTF-C.unr", 3),
+        );
+        let refs = [&a, &b, &c];
+        let index = index_of(&refs);
+        let s = Setup::new();
+        // Closed for the first move, running from the second on.
+        let asked = std::cell::Cell::new(0);
+        let running = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let never = AtomicBool::new(false);
+        let d = round_while(&s, &index, &mut FakeHost::serving(&refs), &never, &running).unwrap();
+        assert_eq!(d.fetched.len(), 3);
+        assert_eq!(d.placed, vec!["Maps/CTF-A.unr".to_string()]);
+        // Looked at once more, then the rest piled up without asking again.
+        assert_eq!(asked.get(), 2);
+        assert!(s.game().join("Maps/CTF-A.unr").is_file());
+        assert!(!s.game().join("Maps/CTF-B.unr").exists());
+        assert!(!s.game().join("Maps/CTF-C.unr").exists());
+        assert!(none_of_ours(&s.game()));
+        assert_eq!(zips_in(&s), 2);
+        // Once the game is closed, they go in without a download.
+        let p = place_closed(&s, &index);
+        assert_eq!(p.placed.len(), 2, "{:?}", p.placed);
+        assert_eq!(p.totals.files_in_game, 3);
+        assert_eq!(zips_in(&s), 0);
+    }
+
+    #[test]
+    fn files_already_here_are_checked_against_a_running_game_one_by_one() {
+        let (a, b) = (item("Maps/CTF-A.unr", 1), item("Maps/CTF-B.unr", 2));
+        let refs = [&a, &b];
+        let index = index_of(&refs);
+        let s = Setup::new();
+        fs::create_dir_all(s.cache()).unwrap();
+        for i in refs {
+            fs::write(s.cache().join(i.entry.zip_name()), &i.zip).unwrap();
+        }
+        let running = || true;
+        let host = &mut FakeHost::default();
+        let d = round_while(&s, &index, host, &AtomicBool::new(false), &running).unwrap();
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        assert!(host.requests.borrow().is_empty());
+        assert!(none_of_ours(&s.game()));
+        assert!(!s.game().join("Maps").join("CTF-A.unr").exists());
+        assert_eq!(zips_in(&s), 2);
+    }
+
+    #[test]
+    fn a_game_started_before_a_mods_moves_leaves_the_old_release_and_the_zips() {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let refs: Vec<&Item> = new.iter().collect();
+        let running = || true;
+        let d = round_while(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+            &running,
+        )
+        .unwrap();
+        assert_eq!(d.fetched.len(), new.len());
+        assert!(d.placed.is_empty(), "{:?}", d.placed);
+        assert_release(&s, &old);
+        assert_eq!(zips_in(&s), new.len());
+        assert_eq!(trainer(&index, &s), Trainer::Older("v1.3.0".into()));
+        // Placed whole once the game is closed.
+        let p = place_closed(&s, &index);
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert_release(&s, &new);
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
     }
 
     fn assert_release(s: &Setup, items: &[Item]) {

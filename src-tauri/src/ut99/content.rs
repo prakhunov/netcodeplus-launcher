@@ -22,10 +22,12 @@
 //!
 //! Placing also happens right before Play starts the game. Play never waits
 //! on a download. Never two rounds at once. Closing the launcher stops the
-//! thread and cancels a round; partial downloads are kept and resumed.
+//! thread and cancels a round, and a round stops as soon as its installed
+//! tree is replaced; partial downloads are kept and resumed.
 //!
 //! Placing holds the install slot ([`InstallSlot`]) and is skipped while the
-//! game runs ([`game_running`]), as the settings changes are.
+//! game runs ([`game_running`]), as the settings changes are; the game is
+//! looked for again right before each file or mod set goes in.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -190,11 +192,39 @@ fn current_tree(app: &AppHandle) -> Tree {
 /// against its build), so the next tick is a full round at once. Returns
 /// the new generation; views of older ones are stale.
 pub(super) fn tree_changed() -> u64 {
-    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    ROUND_STOP.store(true, Ordering::SeqCst);
     *LAST.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *VIEW.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = None;
     generation
+}
+
+/// Set when the installed tree changes ([`tree_changed`]) or the launcher
+/// closes ([`cancel`]): the running round stops at once, in the middle of a
+/// download too (the partial download is kept). Cleared when a round
+/// begins ([`begin_round`]).
+static ROUND_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Begin a round on a tree of `generation`: `false` (and the round stops)
+/// when the tree changed since or the launcher closes.
+fn begin_round(generation: u64) -> bool {
+    ROUND_STOP.store(false, Ordering::SeqCst);
+    if CANCEL.load(Ordering::SeqCst) || GENERATION.load(Ordering::SeqCst) != generation {
+        ROUND_STOP.store(true, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// Why a round stopped on [`ROUND_STOP`]: the launcher closes, or its tree
+/// is no longer the installed one.
+fn round_stopped() -> ContentError {
+    if CANCEL.load(Ordering::SeqCst) {
+        ContentError::Cancelled
+    } else {
+        ContentError::TreeChanged
+    }
 }
 
 /// The tab changed the installed tree: [`tree_changed`]. The backend calls
@@ -417,7 +447,8 @@ async fn content_entry(app: &AppHandle) -> Result<Option<Artifact>, String> {
 
 /// Stop the scheduler and a running round: called when the launcher closes.
 pub fn cancel() {
-    CANCEL.store(true, Ordering::Relaxed);
+    CANCEL.store(true, Ordering::SeqCst);
+    ROUND_STOP.store(true, Ordering::SeqCst);
 }
 
 /// Run what a due tick asks for, unless a round already runs.
@@ -652,10 +683,12 @@ fn with_layout<T>(root: &Path, work: impl FnOnce(Layout<'_>) -> T) -> T {
         cache: &cache,
         free_space: &free_space,
         shared_drive: content::same_volume(&game, &cache),
+        game_running: &game_running,
     })
 }
 
 /// Downloads through the app's resumable downloader, from a blocking thread.
+/// Stops on [`ROUND_STOP`].
 struct NetFetch {
     client: ncp_net::Client,
 }
@@ -674,7 +707,7 @@ impl content::Fetch for NetFetch {
             url,
             size,
             part,
-            &CANCEL,
+            &ROUND_STOP,
             |d, _| (on_bytes.borrow_mut())(d),
         ));
         match tauri::async_runtime::block_on(run) {
@@ -682,6 +715,30 @@ impl content::Fetch for NetFetch {
             Err(ncp_net::NetError::Cancelled) => Err(FetchError::Cancelled),
             Err(e) => Err(FetchError::Failed(e.to_string())),
         }
+    }
+}
+
+/// A fetch that starts only while the round's tree is still the installed
+/// one (`current`), whatever the placing gate says; otherwise it stops the
+/// round ([`ROUND_STOP`]).
+struct WhileCurrent<F, C> {
+    inner: F,
+    current: C,
+}
+
+impl<F: content::Fetch, C: FnMut() -> bool> content::Fetch for WhileCurrent<F, C> {
+    fn fetch(
+        &mut self,
+        url: &str,
+        size: u64,
+        part: &Path,
+        on_bytes: &mut dyn FnMut(u64),
+    ) -> Result<(), FetchError> {
+        if ROUND_STOP.load(Ordering::SeqCst) || !(self.current)() {
+            ROUND_STOP.store(true, Ordering::SeqCst);
+            return Err(FetchError::Cancelled);
+        }
+        self.inner.fetch(url, size, part, on_bytes)
     }
 }
 
@@ -933,6 +990,9 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
         outcome: Outcome::NoInstall,
     };
     let key = tree.as_ref().ok_or_else(none)?;
+    if !begin_round(key.generation) {
+        return Err(Stop::from_error(&round_stopped()));
+    }
     let root = key.root.clone();
     owner::installed(&root).map_err(|_| none())?;
     // Checked again under the install slot before anything is placed.
@@ -948,7 +1008,12 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
     let app_p = app.clone();
     let tree_p = tree.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut fetch = NetFetch { client };
+        let app_t = app_p.clone();
+        let tree_t = tree_p.clone();
+        let mut fetch = WhileCurrent {
+            inner: NetFetch { client },
+            current: move || current_tree(&app_t) == tree_t,
+        };
         let mut on_progress = |p: &Progress| {
             if p.files_done < p.files_total {
                 set_view(
@@ -970,7 +1035,7 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
                 &index,
                 layout,
                 &mut fetch,
-                &CANCEL,
+                &ROUND_STOP,
                 &mut on_progress,
                 &mut gate,
             )
@@ -978,7 +1043,11 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
             .and_then(|_| content::totals(&index, layout))
         })
         .map(|t| (outcome_of(digest, &t), settled_view(&t)))
-        .map_err(|e| Stop::from_error(&e))
+        .map_err(|e| match e {
+            // The round's own stop: the launcher closes or the tree changed.
+            ContentError::Cancelled => Stop::from_error(&round_stopped()),
+            other => Stop::from_error(&other),
+        })
     })
     .await
     .map_err(|e| Stop::offline(e.to_string()))?
@@ -1315,6 +1384,70 @@ mod tests {
             Tick::Round
         );
         assert!(!current_view(&now).known);
+    }
+
+    #[test]
+    fn a_tree_change_stops_the_running_round_and_an_old_tree_never_begins_one() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let generation = GENERATION.load(Ordering::SeqCst);
+        assert!(begin_round(generation));
+        assert!(!ROUND_STOP.load(Ordering::SeqCst));
+        let now = tree_changed();
+        // The running round's download and its next file both stop.
+        assert!(ROUND_STOP.load(Ordering::SeqCst));
+        assert!(matches!(round_stopped(), ContentError::TreeChanged));
+        // A round taken for the tree before never starts; one for the new
+        // tree does.
+        assert!(!begin_round(generation));
+        assert!(ROUND_STOP.load(Ordering::SeqCst));
+        assert!(begin_round(now));
+        assert!(!ROUND_STOP.load(Ordering::SeqCst));
+    }
+
+    /// Counts the files it is asked for.
+    struct Counting(usize);
+
+    impl content::Fetch for Counting {
+        fn fetch(
+            &mut self,
+            _url: &str,
+            _size: u64,
+            _part: &Path,
+            _on_bytes: &mut dyn FnMut(u64),
+        ) -> Result<(), FetchError> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn no_file_is_fetched_once_the_rounds_tree_is_not_installed() {
+        use content::Fetch as _;
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(begin_round(GENERATION.load(Ordering::SeqCst)));
+        let installed = std::cell::Cell::new(true);
+        let mut fetch = WhileCurrent {
+            inner: Counting(0),
+            current: || installed.get(),
+        };
+        let part = Path::new("unused.part");
+        assert!(fetch
+            .fetch("https://x.test/a", 1, part, &mut |_| {})
+            .is_ok());
+        // Replaced while the placing gate is not even asked (the game runs).
+        installed.set(false);
+        assert!(matches!(
+            fetch.fetch("https://x.test/b", 1, part, &mut |_| {}),
+            Err(FetchError::Cancelled)
+        ));
+        assert!(ROUND_STOP.load(Ordering::SeqCst));
+        // It stays stopped for the rest of the round.
+        installed.set(true);
+        assert!(matches!(
+            fetch.fetch("https://x.test/c", 1, part, &mut |_| {}),
+            Err(FetchError::Cancelled)
+        ));
+        assert_eq!(fetch.inner.0, 1);
     }
 
     /// Serialises the tests that use the module's statics.
