@@ -938,9 +938,10 @@ mod tests {
         let fx = fixture();
         import_with(&fx, &list(&fx), plain("20261218-130000", &|| false)).unwrap();
         let asked = status(&fx).unwrap();
+        // Still a UT99 folder: its User.ini keeps a Botpack section.
         fs::write(
             fx.old.join("System/User.ini"),
-            "[Engine.HUD]\r\nHudMode=3\r\n",
+            "[Engine.HUD]\r\nHudMode=3\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=10\r\n",
         )
         .unwrap();
         import_with(&fx, &list(&fx), plain("20261218-140000", &|| false)).unwrap();

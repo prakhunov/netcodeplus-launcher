@@ -3016,14 +3016,18 @@ mod tests {
         }
     }
 
-    /// The cancel flags are process-wide: the tests that drive them take
-    /// turns.
+    /// The cancel flags are process-wide: every test that reaches a cancel
+    /// check takes turns through this lock, and starts with no cancel taken,
+    /// whatever an earlier test left behind.
     static FLAGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn flags() -> std::sync::MutexGuard<'static, ()> {
-        FLAGS
+        let guard = FLAGS
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CANCEL.store(false, Ordering::Relaxed);
+        COMMITTED.store(false, Ordering::Release);
+        guard
     }
 
     /// Cancel is taken only before the install's point of no return; once
@@ -3884,6 +3888,7 @@ mod tests {
     /// leave the journal and both trees alone until it is closed.
     #[test]
     fn a_pending_switch_waits_for_the_game_to_close() {
+        let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = interrupted_switch(&dir);
         let trees = snapshot(&root);
@@ -3964,6 +3969,7 @@ mod tests {
     /// tree is built, but it is not switched in.
     #[test]
     fn a_game_started_during_the_build_stops_the_switch() {
+        let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let live = BuildRecord {
@@ -4006,6 +4012,7 @@ mod tests {
     /// and Reinstall stop before anything is cleared, built or switched.
     #[test]
     fn update_and_reinstall_stop_at_a_foreign_previous_build() {
+        let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let live = record(&["System/UnrealTournament.exe"]);

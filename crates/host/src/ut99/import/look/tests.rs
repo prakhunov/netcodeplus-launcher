@@ -1982,13 +1982,15 @@ fn direct3d_9_here_is_fitted_for_the_way_it_draws_its_gamma() {
             );
             let (max, _) = diff(&d3d9_shader(&shader, 0.5), &source);
             assert!(max < folded && max < 12.0, "{mode}: {max}");
-            // The player's gamma choice is only read, never written.
+            // The player's Direct3D 9 gamma choice is only read, never written
+            // (OpenGL's own UseShaderGamma is one of its tone keys).
             for l in [&ramp, &shader] {
                 assert!(l
                     .rows
                     .iter()
                     .flat_map(|r| &r.entries)
-                    .all(|e| e.key != "UseShaderGamma" && e.key != "UseFragmentProgram"));
+                    .all(|e| e.section != D3D9.section()
+                        || (e.key != "UseShaderGamma" && e.key != "UseFragmentProgram")));
             }
         }
 
