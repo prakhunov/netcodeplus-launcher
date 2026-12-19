@@ -32,12 +32,16 @@
 //!    `UCC.exe decompress ..\Maps\<name>.unr.uz -nohomedir`, as the
 //!    installer's per-map loop does (`install.php:345-369`). UCC writes each
 //!    `<name>.unr` into `System`, from where it is moved into `Maps`, and the
-//!    `.uz` is then deleted. A `.uz` whose map the patch already ships
-//!    decompressed is never run per map and is just deleted
-//!    (`install.php:354-358`), and any output UCC wrote for it is removed
-//!    from `System`.
-//! 4. Last, the [`BuildRecord`] listing every file is written, which is what
-//!    marks the tree complete.
+//!    `.uz` is then deleted. Only a run that ends successfully counts: what a
+//!    failed run wrote may be cut short (a full disk), so a failed wildcard
+//!    run's outputs are deleted and every map is run on its own, and a map
+//!    whose own run failed stops the build, whatever it wrote. A `.uz` whose
+//!    map the patch already ships decompressed is never run per map and is
+//!    just deleted (`install.php:354-358`), and any output UCC wrote for it
+//!    is removed from `System`.
+//! 4. Last, the tree must hold the game program ([`GAME_EXE`]); then the
+//!    [`BuildRecord`] listing every file is written, which is what marks
+//!    the tree complete.
 //!
 //! UCC writes files of its own while it runs (`System/UnrealTournament.ini`,
 //! `System/User.ini`, `System/UCC.log`, possibly a `Cache` folder). Before
@@ -68,6 +72,7 @@ use zip::CompressionMethod;
 use super::iso::{IsoError, IsoImage};
 use super::record::{BuildRecord, RECORD_FILE};
 use super::state::BuildOptions;
+use super::verified;
 use crate::fs_util::rename_with_retry;
 use crate::zip_safety::{is_safe_entry, joined_is_within};
 
@@ -75,6 +80,10 @@ use crate::zip_safety::{is_safe_entry, joined_is_within};
 pub const IMAGE_DIRS: [&str; 7] = [
     "Maps", "Music", "Sounds", "Textures", "System", "Help", "Web",
 ];
+
+/// The game program, relative to a built tree. Both architectures put it in
+/// `System` (the 64-bit archive replaces the 32-bit files there).
+pub const GAME_EXE: &str = "System/UnrealTournament.exe";
 
 /// SHA-256 of the one CD image a tree is built from: the UT GOTY CD
 /// (`UT_GOTY_CD1.iso`, 649 633 792 bytes). The image never changes, so its
@@ -112,6 +121,14 @@ pub enum StageError {
     #[error("staging directory {} is not empty", path.display())]
     NotEmpty {
         /// The staging directory.
+        path: PathBuf,
+    },
+
+    /// The image or the patch archive no longer has the digest it was
+    /// downloaded with.
+    #[error("{} no longer matches the signed manifest", path.display())]
+    Changed {
+        /// The file.
         path: PathBuf,
     },
 
@@ -171,6 +188,10 @@ pub enum StageError {
     #[error("the tree has no System/UCC.exe to decompress the maps with")]
     MissingUcc,
 
+    /// The tree lacks a file every game needs: the patch did not bring it.
+    #[error("the built tree has no {0}")]
+    Incomplete(&'static str),
+
     /// Running `UCC.exe decompress` on a map failed.
     #[error("UCC.exe decompress {map}: {source}")]
     Decompress {
@@ -196,7 +217,8 @@ pub enum StagePhase {
 /// The patch archive a tree is built from, and what its record says about it.
 #[derive(Debug, Clone, Copy)]
 pub struct PatchArchive<'a> {
-    /// The downloaded, verified zip.
+    /// The downloaded zip, checked against `sha256` again through the handle
+    /// it is unpacked from.
     pub path: &'a Path,
     /// OldUnreal's release tag of the patch (e.g. `"v469f-rc7"`).
     pub tag: &'a str,
@@ -315,28 +337,37 @@ fn hide_console(command: &mut Command) {
 ///
 /// `dest` must be empty or not exist yet. `runner` runs `UCC.exe` to
 /// decompress the maps: once with a wildcard (469f), then once per map the
-/// wildcard left without output (469e cannot take the wildcard). Unlike the
-/// Windows installer, which keeps the `.uz` of a map that produced no output
-/// (`install.php:365-368`) and carries on, a map still without output after
-/// its own run is an error here: a half-decompressed map set is not a game
-/// worth recording.
+/// wildcard left without output, or for every map when the wildcard run
+/// failed (469e cannot take the wildcard). Unlike the Windows installer,
+/// which keeps the `.uz` of a map that produced no output
+/// (`install.php:365-368`) and carries on, a map without output after its
+/// own run, or whose own run failed, is an error here: a half-decompressed
+/// map set is not a game worth recording.
 ///
 /// `on_progress(phase, done, total)` is called at the start and end of each
 /// phase and, throttled, while it runs.
 ///
+/// The image (`image_sha256`) and the patch archive are each checked
+/// against their digest through the handle that is then read
+/// ([`super::verified`]), so a file put under their name after an earlier
+/// check is never built from.
+///
 /// # Errors
 ///
-/// [`StageError::NotEmpty`] if `dest` holds anything, [`StageError::Image`]
-/// if the image cannot be read, [`StageError::Zip`],
-/// [`StageError::UnsafeEntry`] and [`StageError::UnsupportedCompression`] for
-/// a patch archive that cannot be unpacked (the last two before anything is
-/// unpacked), [`StageError::Clash`] for a patch file where the tree has a
-/// directory or the reverse, [`StageError::MissingUcc`] and
-/// [`StageError::Decompress`] if the maps cannot be decompressed, and
-/// [`StageError::Io`] for any filesystem failure. On error no record is
-/// written.
+/// [`StageError::NotEmpty`] if `dest` holds anything,
+/// [`StageError::Changed`] if the image or the archive does not have its
+/// digest, [`StageError::Image`] if the image cannot be read,
+/// [`StageError::Zip`], [`StageError::UnsafeEntry`] and
+/// [`StageError::UnsupportedCompression`] for a patch archive that cannot be
+/// unpacked (the last two before anything is unpacked),
+/// [`StageError::Clash`] for a patch file where the tree has a directory or
+/// the reverse, [`StageError::MissingUcc`] and [`StageError::Decompress`] if
+/// the maps cannot be decompressed, [`StageError::Incomplete`] when the tree
+/// lacks [`GAME_EXE`], and [`StageError::Io`] for any filesystem failure. On
+/// error no record is written.
 pub fn stage(
     image: &Path,
+    image_sha256: &Sha256Digest,
     patch: &PatchArchive<'_>,
     dest: &Path,
     runner: &mut impl UccRunner,
@@ -344,22 +375,30 @@ pub fn stage(
 ) -> Result<BuildRecord, StageError> {
     ensure_empty(dest)?;
 
-    let mut iso = IsoImage::open(image)?;
+    let image_file = verified::open(image, image_sha256)
+        .map_err(io_error("check CD image", image))?
+        .map_err(|_| StageError::Changed {
+            path: image.to_path_buf(),
+        })?;
+    let mut iso = IsoImage::from_file(image_file, image)?;
     iso.extract(&IMAGE_DIRS, dest, |done, total| {
         on_progress(StagePhase::CopyImage, done, total);
     })?;
     let mut tree = Tree::scan(dest)?;
     tree.remove_skipped()?;
 
-    unpack_patch(&mut tree, patch.path, &mut on_progress)?;
+    unpack_patch(&mut tree, patch, &mut on_progress)?;
     let before = walk(dest)?;
     let decompressed = decompress_maps(&mut tree, runner, &mut on_progress)?;
     remove_byproducts(dest, &before, &decompressed)?;
 
-    let files = list_files(dest)?
+    let files: BTreeSet<String> = list_files(dest)?
         .into_iter()
         .filter(|path| !path.eq_ignore_ascii_case(RECORD_FILE))
         .collect();
+    if !files.iter().any(|path| path.eq_ignore_ascii_case(GAME_EXE)) {
+        return Err(StageError::Incomplete(GAME_EXE));
+    }
     let record = BuildRecord {
         tag: patch.tag.to_owned(),
         arch: patch.arch,
@@ -398,18 +437,24 @@ fn ensure_empty(dest: &Path) -> Result<(), StageError> {
     }
 }
 
-/// Unpack every entry of the patch archive at `archive_path` over `tree`.
-/// Every name and compression method is checked before anything is written.
+/// Unpack every entry of the patch archive `patch` over `tree`, read through
+/// the handle its digest is checked on. Every name and compression method is
+/// checked before anything is written.
 fn unpack_patch(
     tree: &mut Tree,
-    archive_path: &Path,
+    patch: &PatchArchive<'_>,
     on_progress: &mut impl FnMut(StagePhase, u64, u64),
 ) -> Result<(), StageError> {
+    let archive_path = patch.path;
     let zip_error = |source| StageError::Zip {
         path: archive_path.to_path_buf(),
         source,
     };
-    let file = File::open(archive_path).map_err(io_error("open patch archive", archive_path))?;
+    let file = verified::open(archive_path, &patch.sha256)
+        .map_err(io_error("open patch archive", archive_path))?
+        .map_err(|_| StageError::Changed {
+            path: archive_path.to_path_buf(),
+        })?;
     let mut archive = zip::ZipArchive::new(file).map_err(zip_error)?;
 
     let mut total = 0u64;
@@ -508,9 +553,14 @@ fn decompress_maps(
         OsString::from("..\\Maps\\*.uz"),
         OsString::from("-nohomedir"),
     ];
-    // 469e rejects the wildcard, so its error is not fatal: whatever the run
-    // left without output is retried one map at a time below.
-    let _ = runner.run(&ucc, &args, &system);
+    // 469e rejects the wildcard, so its error is not fatal: every map is
+    // then run on its own below. What a failed run left may be cut short,
+    // so none of it is kept.
+    if runner.run(&ucc, &args, &system).is_err() {
+        for (_, output, _, _) in &maps {
+            remove_output(&system.join(output))?;
+        }
+    }
 
     let missing: Vec<usize> = maps
         .iter()
@@ -530,6 +580,10 @@ fn decompress_maps(
             OsString::from("-nohomedir"),
         ];
         failures[index] = runner.run(&ucc, &args, &system).err();
+        // A run that failed counts as having written nothing.
+        if failures[index].is_some() {
+            remove_output(&system.join(&maps[index].1))?;
+        }
         let done = done as u64 + 1;
         on_progress(
             StagePhase::DecompressMaps,
@@ -567,6 +621,16 @@ fn decompress_maps(
     }
     on_progress(StagePhase::DecompressMaps, total, total);
     Ok(decompressed)
+}
+
+/// Delete what UCC wrote at `output`, when anything is there.
+fn remove_output(output: &Path) -> Result<(), StageError> {
+    match fs::remove_file(output) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(io_error("remove the output of a failed UCC run", output)(e))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Delete what UCC left in the tree besides the `decompressed` maps: every
@@ -1083,14 +1147,19 @@ mod tests {
                 path: &self.patch,
                 tag: "v469f-rc7",
                 arch: Arch::WindowsAmd64,
-                sha256: Sha256Digest::from_bytes([7; 32]),
+                sha256: digest_of(&self.patch),
                 options: BuildOptions::default(),
             }
+        }
+
+        fn image_sha256(&self) -> Sha256Digest {
+            digest_of(&self.image)
         }
 
         fn stage(&self, runner: &mut impl UccRunner) -> Result<BuildRecord, StageError> {
             stage(
                 &self.image,
+                &self.image_sha256(),
                 &self.archive(),
                 &self.dest,
                 runner,
@@ -1101,6 +1170,12 @@ mod tests {
         fn read(&self, path: &str) -> Vec<u8> {
             fs::read(self.dest.join(path)).unwrap()
         }
+    }
+
+    /// SHA-256 of the file at `path`, as the signed manifest would name it.
+    fn digest_of(path: &Path) -> Sha256Digest {
+        use sha2::{Digest, Sha256};
+        Sha256Digest::from_bytes(Sha256::digest(fs::read(path).unwrap()).into())
     }
 
     /// Stands in for `UCC.exe decompress ..\Maps\*.uz`: checks it is asked
@@ -1262,7 +1337,7 @@ mod tests {
         assert_eq!(BuildRecord::load(&fx.dest).unwrap(), record);
         assert_eq!(record.tag, "v469f-rc7");
         assert_eq!(record.arch, Arch::WindowsAmd64);
-        assert_eq!(record.sha256, Sha256Digest::from_bytes([7; 32]));
+        assert_eq!(record.sha256, digest_of(&fx.patch));
     }
 
     #[test]
@@ -1370,12 +1445,111 @@ mod tests {
     }
 
     #[test]
+    fn what_a_failed_wildcard_run_wrote_is_dropped_and_every_map_runs_again() {
+        let fx = Fixture::new(&sample_patch());
+        let mut per_map: Vec<Vec<OsString>> = Vec::new();
+        fx.stage(&mut |program: &Path, args: &[OsString], cwd: &Path| {
+            if is_wildcard(args) {
+                // Both outputs written, cut short, then the run fails.
+                fs::write(cwd.join("CTF-Face.unr"), b"cut")?;
+                fs::write(cwd.join("DM-Deck16][.unr"), b"cut")?;
+                Err(io::Error::other("disk full"))
+            } else {
+                per_map.push(args.to_vec());
+                fake_ucc_one_map(program, args, cwd)
+            }
+        })
+        .unwrap();
+
+        assert_eq!(per_map.len(), 2);
+        assert_eq!(fx.read("Maps/CTF-Face.unr"), b"decompressed face");
+        assert_eq!(fx.read("Maps/DM-Deck16][.unr"), b"decompressed deck");
+    }
+
+    #[test]
+    fn a_map_whose_own_run_failed_stops_the_build_whatever_it_wrote() {
+        let fx = Fixture::new(&sample_patch());
+        let err = fx
+            .stage(&mut |_: &Path, args: &[OsString], cwd: &Path| {
+                if is_wildcard(args) {
+                    return Err(io::Error::other("Could not open ..\\Maps\\*.uz"));
+                }
+                let name = args[1].to_str().unwrap();
+                let output = name.strip_prefix("..\\Maps\\").unwrap();
+                fs::write(cwd.join(output.strip_suffix(".uz").unwrap()), b"cut")?;
+                Err(io::Error::other("disk full"))
+            })
+            .unwrap_err();
+
+        let StageError::Decompress { map, source } = &err else {
+            panic!("{err}");
+        };
+        assert_eq!(map, "Maps/CTF-Face.unr.uz");
+        assert_eq!(source.to_string(), "disk full");
+        assert!(!fx.dest.join("Maps/CTF-Face.unr").exists());
+        assert!(!fx.dest.join("System/CTF-Face.unr").exists());
+        assert!(!fx.dest.join(RECORD_FILE).exists());
+    }
+
+    #[test]
+    fn a_tree_without_the_game_program_is_not_recorded() {
+        let entries: Vec<_> = sample_patch()
+            .into_iter()
+            .filter(|(name, _)| *name != GAME_EXE)
+            .collect();
+        let fx = Fixture::new(&entries);
+        let err = fx.stage(&mut fake_ucc).unwrap_err();
+        assert!(matches!(err, StageError::Incomplete(GAME_EXE)), "{err}");
+        assert!(!fx.dest.join(RECORD_FILE).exists());
+    }
+
+    #[test]
+    fn an_image_or_patch_without_its_digest_is_not_built_from() {
+        let fx = Fixture::new(&sample_patch());
+        let other = Sha256Digest::from_bytes([7; 32]);
+        let err = stage(
+            &fx.image,
+            &other,
+            &fx.archive(),
+            &fx.dest,
+            &mut fake_ucc,
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, StageError::Changed { path } if *path == fx.image),
+            "{err}"
+        );
+        assert!(list_files(&fx.dest).unwrap().is_empty());
+
+        let patch = PatchArchive {
+            sha256: other,
+            ..fx.archive()
+        };
+        let err = stage(
+            &fx.image,
+            &fx.image_sha256(),
+            &patch,
+            &fx.dest.with_extension("2"),
+            &mut fake_ucc,
+            |_, _, _| {},
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, StageError::Changed { path } if *path == fx.patch),
+            "{err}"
+        );
+        assert!(!fx.dest.with_extension("2").join("System/UCC.exe").exists());
+    }
+
+    #[test]
     fn failed_wildcard_falls_back_to_one_run_per_map() {
         let fx = Fixture::new(&sample_patch());
         let mut calls: Vec<Vec<OsString>> = Vec::new();
         let mut progress = Vec::new();
         stage(
             &fx.image,
+            &fx.image_sha256(),
             &fx.archive(),
             &fx.dest,
             &mut |program: &Path, args: &[OsString], cwd: &Path| {
@@ -1497,6 +1671,7 @@ mod tests {
         let mut calls = Vec::new();
         stage(
             &fx.image,
+            &fx.image_sha256(),
             &fx.archive(),
             &fx.dest,
             &mut fake_ucc,
@@ -1535,7 +1710,7 @@ mod tests {
             path: &patch_zip,
             tag: "v469f-rc7",
             arch: Arch::WindowsAmd64,
-            sha256: Sha256Digest::from_bytes([0; 32]),
+            sha256: digest_of(&patch_zip),
             options: BuildOptions::default(),
         };
 
@@ -1543,6 +1718,7 @@ mod tests {
         let mut calls = Vec::new();
         let record = stage(
             &image,
+            &digest_of(&image),
             &patch,
             &dest,
             // Records the call and, starting nothing, stands in for UCC's

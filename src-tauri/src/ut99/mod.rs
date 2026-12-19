@@ -97,7 +97,11 @@ pub fn trust_root() -> Result<TrustRoot, String> {
 /// [`apply_manifest`].
 pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, Ut99State), String> {
     let verified = log::scope(fetch_verify_at(&state::path(app)?)).await?;
-    content::note_manifest(verified.0.content.as_ref());
+    content::note_manifest(
+        verified.0.content.as_ref(),
+        verified.0.sequence,
+        verified.0.expires_at,
+    );
     Ok(verified)
 }
 

@@ -42,6 +42,7 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
+use super::links;
 use super::preset::{is_device_name, persist_noclobber};
 use crate::fs_util::rename_with_retry;
 
@@ -298,6 +299,11 @@ pub enum ContentError {
     /// placed by it; a new round starts for the new folder.
     #[error("the game folder was replaced meanwhile")]
     TreeChanged,
+    /// A newer signed manifest names another index or none, or the one that
+    /// named this index expired: nothing more is placed from it; a new round
+    /// takes what the manifest names now.
+    #[error("PG's maps list changed meanwhile")]
+    ListChanged,
     /// An update or going back of the game was interrupted and is not
     /// finished yet: nothing goes into the game and nothing is taken from the
     /// build kept aside until it is.
@@ -441,6 +447,9 @@ fn refuse(what: impl Into<String>, rule: &'static str) -> ContentError {
 ///   most [`MAX_NAME_LEN`] characters (`[`, `]`, `(`, `)` are allowed);
 /// - not the name of a file the game ships (`stock`), and not an anticheat
 ///   package (`ACE*`, `IACE*`, `NPLoader*`);
+/// - a package's name without its extension is not that of a package the
+///   game ships, nor of another package of the index (ASCII case ignored):
+///   the game finds a package by that name alone, whatever its folder;
 /// - `guid` is 32 hex digits for a package and absent for a text file;
 /// - no path twice (ASCII case ignored);
 /// - each file and its zip at most [`MAX_FILE_BYTES`], all files together at
@@ -488,6 +497,12 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
         .iter()
         .map(|p| p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase())
         .collect();
+    let stock_packages: HashSet<String> = stock
+        .iter()
+        .filter(|p| is_package_path(p))
+        .map(|p| base_name(p).to_ascii_lowercase())
+        .collect();
+    let mut packages = HashSet::new();
     let mut seen = HashSet::new();
     let mut total = 0u64;
     let mut texts = Vec::new();
@@ -523,6 +538,15 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
         }
         if !seen.insert(file.path.to_ascii_lowercase()) {
             return Err(refuse(what(), "the path appears twice"));
+        }
+        if package {
+            let stem = base_name(&file.path).to_ascii_lowercase();
+            if stock_packages.contains(&stem) {
+                return Err(refuse(what(), "the game ships a package of this name"));
+            }
+            if !packages.insert(stem) {
+                return Err(refuse(what(), "two packages have this name"));
+            }
         }
         if file.size_bytes > MAX_FILE_BYTES || file.download.size_bytes > MAX_FILE_BYTES {
             return Err(refuse(what(), "the file is larger than allowed"));
@@ -593,6 +617,13 @@ pub fn check_rules(index: &ContentIndex, stock: &BTreeSet<String>) -> Result<(),
 fn base_name(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
+/// Whether `path` names a package by its extension: one of [`FOLDERS`]'
+/// extensions, in any folder.
+fn is_package_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| FOLDERS.iter().any(|&(_, e)| ext.eq_ignore_ascii_case(e)))
 }
 
 /// Whether a package of base name `package` brings the text file of base
@@ -844,7 +875,9 @@ pub fn find_file(game: &Path, path: &str) -> Result<Option<PathBuf>, ContentErro
     Listing::default().file(game, path)
 }
 
-/// The child folder `name` of `tree` under any spelling of it.
+/// The child folder `name` of `tree` under any spelling of it. A link or
+/// junction of that name is refused ([`links`]): nothing is read or written
+/// through one.
 fn find_folder(tree: &Path, name: &str) -> Result<Option<PathBuf>, ContentError> {
     let entries = match fs::read_dir(tree) {
         Ok(entries) => entries,
@@ -853,13 +886,20 @@ fn find_folder(tree: &Path, name: &str) -> Result<Option<PathBuf>, ContentError>
     };
     for entry in entries {
         let entry = entry.map_err(io_error("read folder", tree))?;
-        if entry
+        if !entry
             .file_name()
             .to_string_lossy()
             .eq_ignore_ascii_case(name)
-            && entry.path().is_dir()
         {
-            return Ok(Some(entry.path()));
+            continue;
+        }
+        let path = entry.path();
+        let file_type = entry.file_type().map_err(io_error("read folder", tree))?;
+        if file_type.is_dir() {
+            return Ok(Some(path));
+        }
+        if file_type.is_symlink() {
+            links::plain_folder(&path).map_err(io_error("use folder", &path))?;
         }
     }
     Ok(None)
@@ -1128,6 +1168,9 @@ pub fn download(
     on_progress: &mut dyn FnMut(&Progress),
     gate: &mut dyn FnMut() -> Result<Option<PlaceGuard>, ContentError>,
 ) -> Result<Downloaded, ContentError> {
+    // The cache and its parent are the launcher's own folders: never a link.
+    links::plain_below(layout.cache.parent().unwrap_or(layout.cache), layout.cache)
+        .map_err(io_error("use folder", layout.cache))?;
     fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
     let (mut standings, sets) = survey(index, layout)?;
     prune_cache(index, &standings, layout.cache)?;
@@ -1332,6 +1375,12 @@ fn fetch_checked(
     part: &Path,
     report: &mut dyn FnMut(u64),
 ) -> Result<Result<(), String>, ContentError> {
+    // The downloader appends to the partial file: never through a link.
+    if fs::symlink_metadata(part).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io_error("download into", part)(io::Error::other(
+            "it is a link, which the launcher does not write through",
+        )));
+    }
     let mut why = String::new();
     for attempt in 1..=FETCH_ATTEMPTS {
         match fetch.fetch(&file.download.url, file.download.size_bytes, part, report) {
@@ -2126,14 +2175,18 @@ fn unpack(
     file: &ContentFile,
     to: &mut NamedTempFile,
 ) -> Result<Result<(), String>, ContentError> {
-    if sha256_of(zip_path)? != file.download.sha256 {
+    // Checked and read through one handle ([`super::verified`]).
+    let Ok(reader) = super::verified::open(zip_path, &file.download.sha256)
+        .map_err(io_error("open", zip_path))?
+    else {
         return Ok(Err("the download does not match the signed list".into()));
-    }
-    let reader = File::open(zip_path).map_err(io_error("open", zip_path))?;
+    };
     let Ok(mut archive) = zip::ZipArchive::new(reader) else {
         return Ok(Err("the download is not a zip".into()));
     };
-    if archive.len() != 1 {
+    // The `zip` crate keeps one entry per name: a second entry of the same
+    // name does not count in `len`, so it is asked for separately.
+    if archive.len() != 1 || archive.has_duplicate_names() {
         return Ok(Err("the zip must hold exactly one file".into()));
     }
     let (_, name) = file.folder_and_name();
@@ -2451,6 +2504,43 @@ mod tests {
     }
 
     #[test]
+    fn a_zip_holding_one_name_twice_is_refused() {
+        let s = Setup::new();
+        let mut map = item("Maps/CTF-Twice.unr", 1);
+        // Two entries, then the second respelled to the first's name: the
+        // last one holds the right bytes.
+        let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let opts =
+            zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        w.start_file("CTF-Twice.unr", opts).unwrap();
+        w.write_all(b"decoy").unwrap();
+        w.start_file("CTF-Twicf.unr", opts).unwrap();
+        w.write_all(&map.plain).unwrap();
+        let mut bytes = w.finish().unwrap().into_inner();
+        let (from, to) = (b"CTF-Twicf.unr", b"CTF-Twice.unr");
+        let mut at = 0;
+        while let Some(n) = bytes[at..].windows(from.len()).position(|w| w == from) {
+            bytes[at + n..at + n + to.len()].copy_from_slice(to);
+            at += n + to.len();
+        }
+        let archive = zip::ZipArchive::new(io::Cursor::new(bytes.clone())).unwrap();
+        assert!(archive.len() == 1 && archive.has_duplicate_names());
+        map.entry.download.sha256 = sha(&bytes);
+        map.entry.download.size_bytes = bytes.len() as u64;
+        map.zip = bytes;
+        let index = index_of(&[&map]);
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&[&map]));
+        assert_eq!(
+            p.failed,
+            vec![(
+                "Maps/CTF-Twice.unr".to_string(),
+                "the zip must hold exactly one file".to_string()
+            )]
+        );
+        assert!(tree(&s.game()).is_empty(), "{:?}", tree(&s.game()));
+    }
+
+    #[test]
     fn folders_are_found_under_any_letter_case() {
         let s = Setup::new();
         fs::create_dir(s.game().join("maps")).unwrap();
@@ -2458,6 +2548,59 @@ mod tests {
         let index = index_of(&[&map]);
         sync(&s, &index, &mut FakeHost::serving(&[&map]));
         assert_eq!(tree(&s.game()), vec!["maps/CTF-Iztac-PG2.unr"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_written_through_a_linked_folder_or_partial_download() {
+        let map = item("Maps/CTF-Iztac-PG2.unr", 1);
+        let index = index_of(&[&map]);
+        let plenty = |_: &Path| Some(u64::MAX);
+        let never = AtomicBool::new(false);
+        let round = |s: &Setup| {
+            let (game, _, cache) = s.layout();
+            let layout = Layout {
+                game: &game,
+                previous: None,
+                cache: &cache,
+                free_space: &plenty,
+                shared_drive: false,
+            };
+            download(
+                &index,
+                layout,
+                &mut FakeHost::serving(&[&map]),
+                &never,
+                &mut |_| {},
+                &mut open_gate,
+            )
+        };
+
+        // The game's `Maps` is a link to a folder elsewhere.
+        let s = Setup::new();
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), s.game().join("Maps")).unwrap();
+        let err = round(&s).unwrap_err();
+        assert!(err.to_string().contains("link"), "{err}");
+        assert!(tree(outside.path()).is_empty());
+
+        // The download cache is a link.
+        let s = Setup::new();
+        let outside = TempDir::new().unwrap();
+        fs::create_dir_all(s.root.join("downloads")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), s.cache()).unwrap();
+        assert!(round(&s).is_err());
+        assert!(tree(outside.path()).is_empty());
+
+        // A partial download that is a link to a file elsewhere.
+        let s = Setup::new();
+        let outside = TempDir::new().unwrap();
+        let theirs = outside.path().join("theirs.txt");
+        fs::write(&theirs, b"theirs").unwrap();
+        fs::create_dir_all(s.cache()).unwrap();
+        std::os::unix::fs::symlink(&theirs, part_path(&s.cache(), &map.entry)).unwrap();
+        assert!(round(&s).is_err());
+        assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
     }
 
     #[test]
@@ -3619,11 +3762,27 @@ mod tests {
             with_path("Maps/com1.unr"),
             "the file name is reserved by Windows"
         );
+        for device in [
+            "Maps/COM¹.unr",
+            "Maps/lpt³.unr",
+            "Maps/CONIN$.unr",
+            "Maps/conout$.x.unr",
+            "Maps/NUL .unr",
+        ] {
+            assert_eq!(
+                with_path(device),
+                "the file name is reserved by Windows",
+                "{device}"
+            );
+        }
         let long = format!("Maps/{}.unr", "A".repeat(61));
         assert_eq!(with_path(&long), "the file name is too long");
         for ok in [
             "Maps/DM-Cityzen(fix2).unr",
             "Maps/DOM-Curse][-sDOM-LE14.unr",
+            "Maps/COM10.unr",
+            "Maps/LPT.unr",
+            "Maps/CONSOLE.unr",
             &format!("Maps/{}.unr", "A".repeat(60)),
         ] {
             let mut index = good_index();
@@ -3642,6 +3801,27 @@ mod tests {
             with_path("System/Botpack.u"),
             "the game ships a file of this name"
         );
+    }
+
+    #[test]
+    fn rule_one_package_per_name() {
+        // The game finds a package by its name alone, whatever the folder.
+        assert_eq!(
+            with_path("Textures/botpack.utx"),
+            "the game ships a package of this name"
+        );
+        assert_eq!(
+            with_path("Maps/GenFX.unr"),
+            "the game ships a package of this name"
+        );
+        // The other entry of the index is `System/NewCTF_v19.u`.
+        assert_eq!(
+            with_path("Textures/newctf_v19.utx"),
+            "two packages have this name"
+        );
+        let mut index = good_index();
+        index.files[0].path = "Textures/NewCTF_v20.utx".into();
+        assert!(check_rules(&index, &stock()).is_ok());
     }
 
     #[test]

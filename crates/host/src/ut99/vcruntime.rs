@@ -26,12 +26,11 @@
 //! says when Microsoft's installer has to run before that build.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use ncp_manifest::Sha256Digest;
-use sha2::{Digest, Sha256};
 use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 
@@ -319,8 +318,9 @@ pub enum RuntimeFilesError {
 /// `System` folder `system`, replacing whatever copies are there.
 ///
 /// Refused before the zip is even read when `sha256` is not one of
-/// [`APPROVED_RUNTIME_FILES`]; then the file is hashed again, so what was
-/// verified after the download is what is unpacked. Only the three names of
+/// [`APPROVED_RUNTIME_FILES`]; then the file is hashed again through the
+/// handle it is unpacked from ([`super::verified`]), so what was verified is
+/// what is unpacked. Only the three names of
 /// [`DLLS`] are taken from the zip, as top-level files; any other entry is
 /// never written. All three are unpacked into temporary files in `system`
 /// before any is moved into place, so a zip lacking one leaves nothing
@@ -348,18 +348,16 @@ fn place_files_with(
     if !listed(approved_list, sha256) {
         return Err(RuntimeFilesError::Unapproved);
     }
-    let actual = hash_file(archive)?;
-    if actual != *sha256 {
-        return Err(RuntimeFilesError::Digest {
+    let file = super::verified::open(archive, sha256)
+        .map_err(io_error("open runtime files", archive))?
+        .map_err(|actual| RuntimeFilesError::Digest {
             expected: *sha256,
             actual,
-        });
-    }
+        })?;
     let zip_error = |source| RuntimeFilesError::Zip {
         path: archive.to_path_buf(),
         source,
     };
-    let file = File::open(archive).map_err(io_error("open runtime files", archive))?;
     let mut zip = zip::ZipArchive::new(file).map_err(zip_error)?;
 
     // (entry index, declared size) of each of DLLS.
@@ -443,13 +441,6 @@ fn write_temp(
         .map_err(io_error("sync temporary file", tmp.path()))?;
     // Closed before the move; Windows refuses to move an open file.
     Ok(tmp.into_temp_path())
-}
-
-fn hash_file(path: &Path) -> Result<Sha256Digest, RuntimeFilesError> {
-    let mut file = File::open(path).map_err(io_error("open runtime files", path))?;
-    let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).map_err(io_error("read runtime files", path))?;
-    Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
 }
 
 fn io_error<'a>(
@@ -553,7 +544,17 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::CompressionMethod;
 
+    use std::fs::File;
     use RuntimeState::{Missing, TooOld, WineBuiltin};
+
+    /// SHA-256 of the file at `path`, as the signed manifest names it.
+    fn hash_file(path: &Path) -> Result<Sha256Digest, RuntimeFilesError> {
+        use sha2::{Digest, Sha256};
+        let mut file = File::open(path).map_err(io_error("open runtime files", path))?;
+        let mut hasher = Sha256::new();
+        io::copy(&mut file, &mut hasher).map_err(io_error("read runtime files", path))?;
+        Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
+    }
 
     #[test]
     fn only_listed_installers_are_approved() {

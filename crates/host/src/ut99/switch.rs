@@ -65,6 +65,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::fs_util::{annotate, rename_with_retry};
+use crate::ut99::links;
 use crate::ut99::record::{BuildRecord, RECORD_FILE};
 
 /// Folder names of the three trees under the install root.
@@ -1261,7 +1262,9 @@ struct Done {
 }
 
 /// Carry the planned files from the tree at `from_tree` into `to_tree`, or
-/// keep them in [`kept_dir`] under `root`.
+/// keep them in [`kept_dir`] under `root`. No file is moved out of or into a
+/// folder that is a link or junction ([`links`]): the move that would is an
+/// error, as on a locked file.
 fn carry<F>(
     from_tree: &Path,
     to_tree: &Path,
@@ -1275,21 +1278,20 @@ where
 {
     for planned in moves {
         let (base, to_rel) = planned.target(to_tree, root);
+        let from = from_tree.join(&planned.from);
+        links::plain_below(from_tree, from.parent().unwrap_or(from_tree))
+            .map_err(|e| annotate(e, "carry over your file", &from))?;
+        links::plain_folder(base).map_err(|e| annotate(e, "create folder", base))?;
         if let Some(parent) = to_rel.parent() {
             let mut dir = base.to_path_buf();
             for component in parent.components() {
                 dir.push(component);
-                match fs::symlink_metadata(&dir) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        fs::create_dir(&dir).map_err(|e| annotate(e, "create folder", &dir))?;
-                        done.created.push(dir.clone());
-                    }
-                    Err(e) => return Err(annotate(e, "inspect folder", &dir)),
+                if !links::plain_folder(&dir).map_err(|e| annotate(e, "create folder", &dir))? {
+                    fs::create_dir(&dir).map_err(|e| annotate(e, "create folder", &dir))?;
+                    done.created.push(dir.clone());
                 }
             }
         }
-        let from = from_tree.join(&planned.from);
         let to = base.join(to_rel);
         let step = if planned.kept {
             "keep your file aside"
@@ -1465,11 +1467,16 @@ where
 
     // Where each planned file is, before anything moves: still in the tree
     // that was in use, or already carried (or kept); never both, never
-    // neither.
+    // neither. A folder on either side that is a link or junction now is
+    // never looked or moved through.
     let mut already_carried = Vec::with_capacity(moves.len());
     for planned in &moves {
         let source = previous.join(&planned.from);
         let dest = planned.destination(next, root);
+        let (base, _) = planned.target(next, root);
+        links::plain_below(previous, source.parent().unwrap_or(previous))
+            .and_then(|()| links::plain_below(base, dest.parent().unwrap_or(base)))
+            .map_err(|e| unresolved(e.to_string()))?;
         match (
             exists(&source).map_err(failed)?,
             exists(&dest).map_err(failed)?,
@@ -2833,6 +2840,65 @@ mod tests {
             )
             .unwrap();
         });
+    }
+
+    /// Put the folder `folder` of `tree` (its files, if there) into
+    /// `outside` and a link to it in its place.
+    #[cfg(unix)]
+    fn link_folder_away(tree: &Path, folder: &str, outside: &Path) {
+        let dir = tree.join(folder);
+        let away = outside.join(folder.replace('/', "_"));
+        if dir.exists() {
+            fs::rename(&dir, &away).unwrap();
+        } else {
+            fs::create_dir_all(&away).unwrap();
+        }
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&away, &dir).unwrap();
+    }
+
+    /// The folder of a player's file the interrupted switch has not carried
+    /// yet.
+    #[cfg(unix)]
+    fn pending_folder(root: &Path) -> &'static str {
+        let file = PLAYER
+            .iter()
+            .find(|f| old_dir(root).join(f).exists())
+            .unwrap();
+        file.rsplit_once('/').unwrap().0
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_never_moves_a_file_through_a_linked_folder() {
+        // The folder a file still to carry goes into is a link now (what is
+        // behind it is in the snapshot, which follows links).
+        let outside = tempfile::tempdir().unwrap();
+        assert_recovery_refused(|root| {
+            link_folder_away(&game_dir(root), pending_folder(root), outside.path());
+        });
+        // The folder it comes from is a link now.
+        let outside = tempfile::tempdir().unwrap();
+        assert_recovery_refused(|root| {
+            link_folder_away(&old_dir(root), pending_folder(root), outside.path());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_switch_never_keeps_a_file_through_a_linked_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        installed(root.path());
+        // The player's map has a file of the new tree where its folder
+        // would go, so it is kept aside, in a kept folder that is a link.
+        put(&staging_dir(root.path()), "Maps", "a file");
+        std::os::unix::fs::symlink(outside.path(), kept_dir(root.path())).unwrap();
+        let before = snapshot(root.path());
+        let err = switch(root.path()).unwrap_err();
+        assert!(matches!(err, SwitchError::RolledBack(_)), "{err}");
+        assert_eq!(snapshot(root.path()), before);
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[test]

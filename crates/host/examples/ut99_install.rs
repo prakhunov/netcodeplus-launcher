@@ -3,8 +3,9 @@
 //! `cargo run -p ncp-host --features ut99 --example ut99_install -- \
 //!     <install root> <UT_GOTY_CD1.ISO> <patch.zip> <tag> <amd64|x86>`
 //!
-//! Does what the UT99 tab's install and update do, with nothing downloaded or
-//! verified: the image and the patch archive are taken as given. Run it twice
+//! Does what the UT99 tab's install and update do, with nothing downloaded:
+//! the image and the patch archive are taken as given, their digests worked
+//! out here. Run it twice
 //! on the same root with two different patch archives to watch an update keep
 //! the player's files. Off Windows, set `UT99_RUN_PREFIX` to the program that
 //! runs `UCC.exe` (e.g. `wine`).
@@ -31,6 +32,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = Path::new(root);
     let patch = Path::new(patch);
     let sha256 = Sha256Digest::from_bytes(Sha256::digest(std::fs::read(patch)?).into());
+    let image = Path::new(image);
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(image)?, &mut hasher)?;
+    let image_sha256 = Sha256Digest::from_bytes(hasher.finalize().into());
 
     let mut runner = match std::env::var("UT99_RUN_PREFIX") {
         Ok(prefix) => ProcessRunner::with_prefix(prefix.split_whitespace().map(String::from)),
@@ -46,7 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&staging)?;
     let mut last = None;
     let record = stage(
-        Path::new(image),
+        image,
+        &image_sha256,
         &PatchArchive {
             path: patch,
             tag,

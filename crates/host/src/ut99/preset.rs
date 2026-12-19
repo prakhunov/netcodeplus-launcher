@@ -74,7 +74,7 @@ pub const GAME_INI: &str = "System/UnrealTournament.ini";
 
 /// Windows device names, which can't be used as a file name with any
 /// extension.
-const DEVICE_NAMES: [&str; 4] = ["con", "prn", "aux", "nul"];
+const DEVICE_NAMES: [&str; 6] = ["con", "prn", "aux", "nul", "conin$", "conout$"];
 
 /// Why a preset could not be written. Nothing is written for any error found
 /// while checking the archive ([`Self::Digest`], [`Self::Refused`],
@@ -547,18 +547,17 @@ fn apply_with(
     tree: &Path,
     limits: Limits,
 ) -> Result<Applied, PresetError> {
-    let actual = hash_file(archive)?;
-    if actual != *sha256 {
-        return Err(PresetError::Digest {
+    // Checked and read through one handle ([`super::verified`]).
+    let file = super::verified::open(archive, sha256)
+        .map_err(io_error("open settings preset", archive))?
+        .map_err(|actual| PresetError::Digest {
             expected: *sha256,
             actual,
-        });
-    }
+        })?;
     let zip_error = |source| PresetError::Zip {
         path: archive.to_path_buf(),
         source,
     };
-    let file = File::open(archive).map_err(io_error("open settings preset", archive))?;
     let mut zip = zip::ZipArchive::new(file).map_err(zip_error)?;
     let planned = check(&mut zip, tree, limits).map_err(|e| match e {
         Checked::Zip(source) => zip_error(source),
@@ -696,13 +695,25 @@ fn classify(name: &str) -> Result<(usize, &str), &'static str> {
     Ok((index, file))
 }
 
-/// Whether `stem` is a Windows device name (`CON`, `COM1`, `LPT9`, ...).
+/// Whether `stem` is a Windows device name: `CON`, `PRN`, `AUX`, `NUL`,
+/// `CONIN$`, `CONOUT$`, or `COM`/`LPT` with one digit, the superscript digits
+/// `¹`, `²` and `³` included (Windows reserves those too).
 pub(super) fn is_device_name(stem: &str) -> bool {
     let lower = stem.to_ascii_lowercase();
     if DEVICE_NAMES.contains(&lower.as_str()) {
         return true;
     }
-    matches!(lower.as_bytes(), [b'c', b'o', b'm', d] | [b'l', b'p', b't', d] if d.is_ascii_digit())
+    let Some(number) = lower
+        .strip_prefix("com")
+        .or_else(|| lower.strip_prefix("lpt"))
+    else {
+        return false;
+    };
+    let mut chars = number.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some(c), None) if c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')
+    )
 }
 
 /// One of [`FOLDERS`] in the tree, with the files it already holds.
@@ -739,11 +750,8 @@ impl Folder {
                 (wanted.to_owned(), path)
             }
         };
-        if !path.is_dir() {
-            return Err(io_error("use folder", &path)(io::Error::other(
-                "a file of that name is in the way",
-            )));
-        }
+        // A link or junction (or a file) of that name is not written through.
+        super::links::plain_folder(&path).map_err(io_error("use folder", &path))?;
         let mut files = HashSet::new();
         for entry in fs::read_dir(&path).map_err(io_error("read folder", &path))? {
             let entry = entry.map_err(io_error("read folder", &path))?;
@@ -814,7 +822,8 @@ pub(super) fn persist_replace(mut tmp: TempPath, target: &Path) -> io::Result<()
     }
 }
 
-/// SHA-256 of the file at `path`.
+/// SHA-256 of the file at `path`, as the signed manifest names it.
+#[cfg(test)]
 fn hash_file(path: &Path) -> Result<Sha256Digest, PresetError> {
     let mut file = File::open(path).map_err(io_error("open settings preset", path))?;
     let mut hasher = Sha256::new();
@@ -1399,6 +1408,27 @@ mod tests {
             ]
         );
         assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_placed_through_a_linked_folder() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), game.join("Textures")).unwrap();
+        let err = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &PcSettings::default(),
+            STAMP,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("link"), "{err}");
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert_eq!(mine(&game, "User.ini"), "mine:User.ini");
     }
 
     #[test]
