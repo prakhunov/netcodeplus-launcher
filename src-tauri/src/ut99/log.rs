@@ -251,9 +251,12 @@ fn is_secret_name(name: &str) -> bool {
 
 /// `text` with the value after every `password=`, `token=` or `secret=`
 /// (any letter case, also as the end of a longer key such as
-/// `access_token=`) replaced by `***`. The value runs to the next `?`, `&`,
-/// space, quote, `,`, `;` or line end: how URL options (UT's
+/// `access_token=`) replaced by `***`. A plain value runs to the next `?`,
+/// `&`, space, quote, `,`, `;` or line end: how URL options (UT's
 /// `server?password=x`), query strings and command lines separate values.
+/// A quoted value (`token="a b"`, `token='a'`, or `token=\"a\"` inside a
+/// field value that was quoted itself) runs to its closing quote, which
+/// stays; without one, to the end of the text.
 pub(crate) fn mask_secrets(text: &str) -> Cow<'_, str> {
     let lower = text.to_ascii_lowercase();
     let mut cuts: Vec<(usize, usize)> = Vec::new();
@@ -261,16 +264,12 @@ pub(crate) fn mask_secrets(text: &str) -> Cow<'_, str> {
         let pattern = format!("{key}=");
         let mut from = 0;
         while let Some(at) = lower[from..].find(&pattern) {
-            let start = from + at + pattern.len();
-            let end = text[start..]
-                .find(|c: char| {
-                    matches!(c, '?' | '&' | '"' | '\'' | ',' | ';') || c.is_whitespace()
-                })
-                .map_or(text.len(), |n| start + n);
+            let after = from + at + pattern.len();
+            let (start, end) = secret_value(text, after);
             if end > start && &text[start..end] != MASK {
                 cuts.push((start, end));
             }
-            from = end.max(start);
+            from = end.max(after);
         }
     }
     if cuts.is_empty() {
@@ -289,6 +288,26 @@ pub(crate) fn mask_secrets(text: &str) -> Cow<'_, str> {
     }
     out.push_str(&text[at..]);
     Cow::Owned(out)
+}
+
+/// Where the secret value that starts at `after` (right after `key=`) in
+/// `text` begins and ends, without its quotes: see [`mask_secrets`].
+fn secret_value(text: &str, after: usize) -> (usize, usize) {
+    let rest = &text[after..];
+    let quote = ["\\\"", "\\'", "\"", "'"]
+        .into_iter()
+        .find(|q| rest.starts_with(q));
+    if let Some(quote) = quote {
+        let start = after + quote.len();
+        let end = text[start..]
+            .find(quote)
+            .map_or(text.len(), |n| start + n);
+        return (start, end);
+    }
+    let end = rest
+        .find(|c: char| matches!(c, '?' | '&' | '"' | '\'' | ',' | ';') || c.is_whitespace())
+        .map_or(text.len(), |n| after + n);
+    (after, end)
 }
 
 /// The command line `exe args…` as one string for the log, each part with a
@@ -603,6 +622,33 @@ mod tests {
         push_field(&mut fields, "join_password", "hunter2");
         push_field(&mut fields, "Token", "abc");
         assert_eq!(fields, " join_password=*** Token=***");
+    }
+
+    #[test]
+    fn quoted_secret_values_are_masked_through_the_whole_line() {
+        assert_eq!(
+            mask_secrets(r#"token="two words" next"#),
+            r#"token="***" next"#
+        );
+        assert_eq!(mask_secrets("secret='x y',z"), "secret='***',z");
+        assert_eq!(mask_secrets(r#"password="open to the end"#), r#"password="***"#);
+        assert_eq!(mask_secrets(r#"token="""#), r#"token="""#);
+        // An error text with a quoted secret, written as a field value that
+        // is quoted itself: its quotes are escaped by the time it is masked.
+        let mut fields = String::new();
+        push_field(
+            &mut fields,
+            "error",
+            r#"refused: token="abc def" and password='p w' then"#,
+        );
+        let line = format_line(at(), "WARN", "ut99", r#"login secret="m s""#, &fields);
+        assert_eq!(
+            line,
+            r#"2026-12-18T14:03:07.123Z WARN ut99: login secret="***" error="refused: token=\"***\" and password='***' then""#
+        );
+        for leaked in ["abc", "def", "p w", "m s"] {
+            assert!(!line.contains(leaked), "{leaked} in {line}");
+        }
     }
 
     #[test]
