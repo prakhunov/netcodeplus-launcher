@@ -416,11 +416,21 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
             &root,
             manifest.content.as_ref(),
             &found.pg_differ,
-            move |p| emit(&app_p, "content", p.bytes_done, p.bytes_total),
+            move |p: &ncp_host::ut99::content::Progress| {
+                emit(&app_p, "content", p.bytes_done, p.bytes_total);
+            },
             cancel_requested,
         )
         .await;
-        files_step_text(done)?
+        let (done, repair_note) = match done {
+            Ok((totals, note)) => (Ok(totals), note),
+            Err(e) => (Err(e), None),
+        };
+        let rest = files_step_text(done)?;
+        match (repair_note, rest) {
+            (Some(a), Some(b)) => Some(format!("{a} {b}")),
+            (a, b) => a.or(b),
+        }
     };
     let runtime_note = if found.runtime {
         let downloads = root.join(ncp_host::ut99::owner::DOWNLOADS);
