@@ -56,6 +56,7 @@ export interface Ut99LastImport {
   can_undo: boolean;
   unfinished: boolean;
   changed_since: boolean;
+  undone: boolean;
 }
 
 // The part of the tab's status this card reads. Returned whole by Import
@@ -234,6 +235,12 @@ function idleHtml(): string {
     return `<h3>Settings from another UT99</h3>
       <div class="warn">The last import didn't finish. Undo it to get your settings back as they were.</div>
       <div class="ut99-row ut99-import-actions"><button type="button" class="ut99-secondary ut99-import-undo" data-ut99-import="undo"${dis}>Undo the import</button></div>`;
+  }
+  if (last?.undone) {
+    return `<h3>Settings from another UT99</h3>
+      <div class="src">You undid the import from <code>${escape(last.source)}</code>. Your settings are as they were before it.</div>
+      <div class="src">Bring your key binds, mouse, name, crosshair, HUD and InstaGibPlus settings from another UT99 folder. That folder is only read.</div>
+      <div class="ut99-row ut99-import-actions">${choose}</div>`;
   }
   if (last) {
     const undo = last.can_undo

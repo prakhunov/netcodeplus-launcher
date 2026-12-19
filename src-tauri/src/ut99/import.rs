@@ -63,6 +63,8 @@ pub struct Ut99LastImport {
     /// A file it wrote changed since (the game saves its settings when it
     /// closes).
     pub changed_since: bool,
+    /// It was undone: the settings are as they were before it.
+    pub undone: bool,
 }
 
 /// What Import did.
@@ -94,6 +96,7 @@ pub(super) fn last_import(state: &Ut99State, root: &Path) -> Option<Ut99LastImpo
         can_undo: shown.can_undo,
         unfinished: shown.record.state == ncp_host::ut99::import::State::Writing,
         changed_since: shown.changed_since,
+        undone: shown.record.state == ncp_host::ut99::import::State::Undone,
     })
 }
 
