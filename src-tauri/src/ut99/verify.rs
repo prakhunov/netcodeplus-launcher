@@ -414,6 +414,7 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
         let done = content::repair_files(
             &state_file,
             &root,
+            &slot,
             manifest.content.as_ref(),
             &found.pg_differ,
             move |p: &ncp_host::ut99::content::Progress| {

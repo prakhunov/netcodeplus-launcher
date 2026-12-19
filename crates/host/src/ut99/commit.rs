@@ -126,7 +126,7 @@ pub fn replace_atomic(_inside: &Closed<'_>, tmp: TempPath, target: &Path) -> io:
 
 /// What [`replace_keeping`] did when it did not replace the file.
 #[derive(Debug)]
-pub enum NotReplaced {
+pub(crate) enum NotReplaced {
     /// `keep` refused; nothing moved.
     Kept(String),
     /// The new file did not go in; the old one is back at its name.
@@ -137,24 +137,16 @@ pub enum NotReplaced {
 }
 
 /// Policy "kept": `keep` moves the file at `target` away and says where it
-/// went (the player's file into the kept folder), then the staged `tmp` is
-/// put at `target` with a move that never replaces. When that fails, the
-/// old file is moved back with a move that never replaces.
+/// went (the player's file into the kept folder), then `place` puts the
+/// staged `tmp` in with a move that never replaces ([`persist_new`]; tests
+/// fail it). When that fails, the old file is moved back to `target` with a
+/// move that never replaces.
 ///
 /// # Errors
 ///
 /// [`NotReplaced`]. The temporary file is deleted in every case.
-pub fn replace_keeping(
+pub(crate) fn replace_keeping(
     _inside: &Closed<'_>,
-    tmp: TempPath,
-    target: &Path,
-    keep: impl FnOnce() -> Result<PathBuf, String>,
-) -> Result<(), NotReplaced> {
-    replace_keeping_with(tmp, target, keep, persist_new)
-}
-
-/// [`replace_keeping`] with the placing move given, so tests can fail it.
-pub(crate) fn replace_keeping_with(
     tmp: TempPath,
     target: &Path,
     keep: impl FnOnce() -> Result<PathBuf, String>,
@@ -408,16 +400,19 @@ mod tests {
         let target = dir.path().join("CTF-Face.unr");
         let kept = dir.path().join("kept.unr");
         fs::write(&target, b"player's").unwrap();
-        let got = replace_keeping_with(
-            staged(dir.path(), b"PG's"),
-            &target,
-            || {
-                fs::rename(&target, &kept)
-                    .map(|()| kept.clone())
-                    .map_err(|e| e.to_string())
-            },
-            |_, _| Err(io::ErrorKind::PermissionDenied.into()),
-        );
+        let got = guarded(dir.path(), |g| {
+            replace_keeping(
+                g,
+                staged(dir.path(), b"PG's"),
+                &target,
+                || {
+                    fs::rename(&target, &kept)
+                        .map(|()| kept.clone())
+                        .map_err(|e| e.to_string())
+                },
+                |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+            )
+        });
         assert!(matches!(got, Err(NotReplaced::Back(_))), "{got:?}");
         assert_eq!(fs::read(&target).unwrap(), b"player's");
         assert!(!kept.exists());

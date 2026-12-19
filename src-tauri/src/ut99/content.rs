@@ -32,6 +32,7 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, Utc};
+use ncp_host::ut99::boundary::{self, Closed, GameProbe, Ownership, Refused, SlotHeld};
 use ncp_host::ut99::content::{
     self, ContentError, ContentIndex, FetchError, Layout, Progress, Totals,
 };
@@ -418,16 +419,35 @@ fn with_layout<T>(root: &Path, digest: Sha256Digest, work: impl FnOnce(Layout<'_
     let old = previous_tree(root);
     let cache = cache_dir(root);
     let list_current = move || authorized(&digest);
-    let game_running = || game_running_in(root);
     work(Layout {
         game: &game,
         previous: old.as_deref(),
         cache: &cache,
         free_space: &free_space,
         shared_drive: content::same_volume(&game, &cache),
-        game_running: &game_running,
         list_current: &list_current,
     })
+}
+
+/// One commit of PG's files into the game at `root` ([`content::Enter`]):
+/// inside the boundary (the root the launcher's, the game closed by
+/// `probe`, the install slot `slot` held), `still` is asked (the same tree,
+/// no switch pending), then `work` runs. `Ok(false)` while the game runs.
+fn enter_with(
+    root: &Path,
+    slot: &dyn SlotHeld,
+    probe: &dyn GameProbe,
+    still: &dyn Fn() -> Result<(), ContentError>,
+    work: &mut dyn FnMut(&Closed<'_>) -> Result<(), ContentError>,
+) -> Result<bool, ContentError> {
+    match boundary::with_closed_owned_game(root, slot, probe, Ownership::Installed, |inside| {
+        still()?;
+        work(inside)
+    }) {
+        Ok(done) => done.map(|()| true),
+        Err(Refused::GameRunning) => Ok(false),
+        Err(Refused::NotOurs(_)) => Err(ContentError::NotOurs),
+    }
 }
 
 /// Downloads through the app's resumable downloader, from a blocking thread.
@@ -484,48 +504,22 @@ impl<F: content::Fetch, C: FnMut() -> bool> content::Fetch for WhileCurrent<F, C
     }
 }
 
-/// Whether a step started on `started` may place now, with `current`
-/// installed: refused for good when the tree is another one or not one the
-/// launcher built ([`owner::installed`]), refused while an interrupted
-/// switch of its root is not finished ([`switch_pending`]), not now while the
-/// game runs.
-fn may_place(started: &Tree, current: &Tree, running: bool) -> Result<bool, ContentError> {
+/// What a step started on `started` asks inside the boundary before each
+/// file or mod set goes in, with `current` installed: refused for good when
+/// the tree is another one, and while an interrupted switch of its root is
+/// not finished ([`switch_pending`]). The boundary itself proves the tree
+/// the launcher's and the game closed.
+fn still_placing(started: &Tree, current: &Tree) -> Result<(), ContentError> {
     if started != current {
         return Err(ContentError::TreeChanged);
     }
-    if let Some(tree) = started {
-        if switch_pending(&tree.root) {
-            return Err(ContentError::SwitchPending);
-        }
-        if owner::installed(&tree.root).is_err() {
-            return Err(ContentError::NotOurs);
-        }
+    if started
+        .as_ref()
+        .is_some_and(|tree| switch_pending(&tree.root))
+    {
+        return Err(ContentError::SwitchPending);
     }
-    Ok(!running)
-}
-
-/// The gate of a step started on `started` for the index with `digest`,
-/// whose caller holds the install slot for the whole step (every switch,
-/// Reinstall, going back and recovery also holds it): open while the game is
-/// closed, the same tree is installed, no switch is pending and the newest
-/// manifest still names the index ([`authorized`]). Asked before each file
-/// or mod set goes in.
-fn place_gate(
-    state_file: PathBuf,
-    started: Tree,
-    digest: Sha256Digest,
-) -> impl FnMut() -> Result<Option<content::PlaceGuard>, ContentError> {
-    move || {
-        if !authorized(&digest) {
-            return Err(ContentError::ListChanged);
-        }
-        let running = started.as_ref().is_some_and(|t| game_running_in(&t.root));
-        if may_place(&started, &current_tree(&state_file), running)? {
-            Ok(Some(Box::new(())))
-        } else {
-            Ok(None)
-        }
-    }
+    Ok(())
 }
 
 /// The index cached for `tree` with `digest`, if any.
@@ -809,19 +803,20 @@ where
 /// place a file under a PG name gives way, and it is moved, never deleted.
 ///
 /// Per file, PG's copy is downloaded and checked first
-/// ([`content::replace_differing`]); only once it is ready, and right after
-/// the game is looked for, is the player's file moved into the install's
-/// `kept` folder ([`keep_aside`]) and PG's moved to its name. A failure
-/// before that changes nothing in the game folder; one after it puts the
-/// player's file back. The caller holds the install slot for the whole
-/// step. While the game runs nothing more is moved and
-/// [`REPAIR_WHILE_OPEN`] is returned.
+/// ([`content::replace_differing`]); only once it is ready, and inside the
+/// boundary (the game closed, the root the launcher's, the same tree), is
+/// the player's file moved into the install's `kept` folder ([`keep_aside`])
+/// and PG's moved to its name. A failure before that changes nothing in the
+/// game folder; one after it puts the player's file back. The caller holds
+/// the install slot `slot` for the whole step. While the game runs nothing
+/// more is moved and [`REPAIR_WHILE_OPEN`] is returned.
 ///
 /// Returns where PG's files stand afterwards and one sentence for what
 /// could not be repaired. Errors are the tab's text.
 pub(super) async fn repair_files(
     state_file: &Path,
     root: &Path,
+    slot: &InstallSlot,
     entry: Option<&Artifact>,
     differ: &[String],
     on_progress: impl FnMut(&Progress) + Clone + Send + 'static,
@@ -831,13 +826,13 @@ pub(super) async fn repair_files(
     repair_files_with(
         state_file,
         root,
+        (slot.share(), game_running_in),
         entry,
         differ,
         fetch_index,
         NetFetch { client },
         on_progress,
         cancelled,
-        game_running_in,
     )
     .await
 }
@@ -849,24 +844,27 @@ fn kept_index(_url: String, _limit: u64) -> std::future::Ready<Result<Vec<u8>, n
 }
 
 /// [`repair_files`] with the index downloaded through `fetch_list`, the
-/// files through `fetch_files`, and `game_running` asked whether the game
-/// runs from `root` right before each file of the player's moves.
+/// files through `fetch_files`, and `held`: the install slot and the probe
+/// asked whether the game runs from `root` right before each file of the
+/// player's moves.
 #[allow(clippy::too_many_arguments)]
-async fn repair_files_with<F, Fut, R>(
+async fn repair_files_with<F, Fut, R, S, P>(
     state_file: &Path,
     root: &Path,
+    held: (S, P),
     entry: Option<&Artifact>,
     differ: &[String],
     fetch_list: F,
     fetch_files: R,
     on_progress: impl FnMut(&Progress) + Clone + Send + 'static,
     cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
-    game_running: impl Fn(&Path) -> bool + Send + 'static,
 ) -> Result<(Totals, Option<String>), String>
 where
     F: FnOnce(String, u64) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
     R: content::Fetch + Send + 'static,
+    S: SlotHeld + Send + 'static,
+    P: GameProbe + Send + 'static,
 {
     let Some(tree) = current_tree(state_file).filter(|t| owner::installed(&t.root).is_ok()) else {
         return Err(error_text(&ContentError::NotOurs));
@@ -891,7 +889,8 @@ where
     let state_p = state_file.to_path_buf();
     let differ = differ.to_vec();
     let progress = on_progress.clone();
-    let (replaced, fetch_files) = tauri::async_runtime::spawn_blocking(move || {
+    let (slot, probe) = held;
+    let (replaced, fetch_files, (slot, probe)) = tauri::async_runtime::spawn_blocking(move || {
         let state_t = state_p.clone();
         let tree_t = Some(tree.clone());
         let mut fetch = WhileCurrent {
@@ -899,25 +898,23 @@ where
             current: move || !cancelled() && current_tree(&state_t) == tree_t,
         };
         let mut progress = progress;
+        let started = Some(tree);
+        let still = || still_placing(&started, &current_tree(&state_p));
+        let enter = |work: &mut dyn FnMut(&Closed<'_>) -> Result<(), ContentError>| {
+            enter_with(&root_p, &slot, &probe, &still, work)
+        };
+        let mut keep = |inside: &Closed<'_>, relative: &str| -> Result<PathBuf, String> {
+            keep_aside(inside, &[relative.to_string()])
+                .map(|kept| kept.into_iter().map(|k| k.kept_at).collect::<Vec<_>>())
+                .map_err(|e| e.to_string())?
+                .pop()
+                .ok_or_else(|| "nothing was moved".to_string())
+        };
         let out = with_layout(&root_p, digest, |layout| {
-            let running = || game_running(&root_p);
-            let layout = Layout {
-                game_running: &running,
-                ..layout
-            };
-            let mut keep = |relative: &str| -> Result<PathBuf, String> {
-                if current_tree(&state_p).as_ref() != Some(&tree) {
-                    return Err(ContentError::TreeChanged.to_string());
-                }
-                keep_aside(&root_p, &[relative.to_string()])
-                    .map(|kept| kept.into_iter().map(|k| k.kept_at).collect::<Vec<_>>())
-                    .map_err(|e| e.to_string())?
-                    .pop()
-                    .ok_or_else(|| "nothing was moved".to_string())
-            };
             content::replace_differing(
                 &index,
                 layout,
+                &enter,
                 &differ,
                 &mut fetch,
                 &STEP_STOP,
@@ -925,7 +922,7 @@ where
                 &mut keep,
             )
         });
-        (out, fetch.inner)
+        (out, fetch.inner, (slot, probe))
     })
     .await
     .map_err(|e| format!("the repair of PG's files failed to run: {e}"))?;
@@ -949,6 +946,7 @@ where
     let totals = update_files_with(
         state_file,
         root,
+        (slot, probe),
         Some(entry),
         kept_index,
         fetch_files,
@@ -994,16 +992,18 @@ pub(super) const REPAIR_WHILE_OPEN: &str =
 /// Bring PG's files into the installed game at `root` for the manifest's
 /// content `entry`: the index (kept for the tree, else fetched and verified),
 /// then every file the game lacks, downloaded into the cache and placed
-/// while the game is closed. The caller holds the install slot for the whole
-/// step and reports `on_progress` (download bytes of the whole list) on the
-/// tab's progress bar. `cancelled` is the player's cancel of the Update or
-/// Install, which also calls [`stop_step`].
+/// while the game is closed, each file inside the boundary. The caller holds
+/// the install slot `slot` for the whole step and reports `on_progress`
+/// (download bytes of the whole list) on the tab's progress bar.
+/// `cancelled` is the player's cancel of the Update or Install, which also
+/// calls [`stop_step`].
 ///
 /// Returns where the content stands afterwards ([`after_update`] says what
 /// is still missing). Errors are the tab's text; "cancelled" for a cancel.
 pub(super) async fn update_files(
     state_file: &Path,
     root: &Path,
+    slot: &InstallSlot,
     entry: Option<&Artifact>,
     on_progress: impl FnMut(&Progress) + Send + 'static,
     cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
@@ -1012,6 +1012,7 @@ pub(super) async fn update_files(
     update_files_with(
         state_file,
         root,
+        (slot.share(), game_running_in),
         entry,
         fetch_index,
         NetFetch { client },
@@ -1021,11 +1022,14 @@ pub(super) async fn update_files(
     .await
 }
 
-/// [`update_files`] with the index downloaded through `fetch_list` and the
-/// files through `fetch_files`.
-async fn update_files_with<F, Fut>(
+/// [`update_files`] with the index downloaded through `fetch_list`, the
+/// files through `fetch_files`, and `held`: the install slot and the probe
+/// asked whether the game runs right before each commit.
+#[allow(clippy::too_many_arguments)]
+async fn update_files_with<F, Fut, S, P>(
     state_file: &Path,
     root: &Path,
+    held: (S, P),
     entry: Option<&Artifact>,
     fetch_list: F,
     fetch_files: impl content::Fetch + Send + 'static,
@@ -1035,6 +1039,8 @@ async fn update_files_with<F, Fut>(
 where
     F: FnOnce(String, u64) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+    S: SlotHeld + Send + 'static,
+    P: GameProbe + Send + 'static,
 {
     let key = tree_key(root, GENERATION.load(Ordering::Acquire));
     let tree = Some(key.clone());
@@ -1059,6 +1065,7 @@ where
     let state_p = state_file.to_path_buf();
     let root_p = root.to_path_buf();
     let mut on_progress = on_progress;
+    let (slot, probe) = held;
     tauri::async_runtime::spawn_blocking(move || {
         let state_t = state_p.clone();
         let tree_t = tree.clone();
@@ -1066,7 +1073,10 @@ where
             inner: fetch_files,
             current: move || !cancelled() && current_tree(&state_t) == tree_t,
         };
-        let mut gate = place_gate(state_p, tree, digest);
+        let still = || still_placing(&tree, &current_tree(&state_p));
+        let enter = |work: &mut dyn FnMut(&Closed<'_>) -> Result<(), ContentError>| {
+            enter_with(&root_p, &slot, &probe, &still, work)
+        };
         with_layout(&root_p, digest, |layout| {
             content::download(
                 &index,
@@ -1074,7 +1084,7 @@ where
                 &mut fetch,
                 &STEP_STOP,
                 &mut on_progress,
-                &mut gate,
+                &enter,
             )
             .inspect(super::log::content_downloaded)
             .and_then(|_| content::totals(&index, layout))
@@ -1092,8 +1102,9 @@ where
 
 /// Place what an earlier Update downloaded right before Play starts the
 /// game, with the index already verified: no network. The caller holds the
-/// install slot. Never fails the start: a problem is only logged.
-pub(super) fn place_before_play(root: &Path, slot: &InstallSlot) {
+/// install slot `slot`; each file goes in inside the boundary, the game
+/// looked for by `probe`. Never fails the start: a problem is only logged.
+pub(super) fn place_before_play(root: &Path, slot: &dyn SlotHeld, probe: &dyn GameProbe) {
     let tree = tree_key(root, GENERATION.load(Ordering::Acquire));
     // Only an index checked against the tree installed now (compared under
     // the slot the caller holds).
@@ -1105,12 +1116,18 @@ pub(super) fn place_before_play(root: &Path, slot: &InstallSlot) {
     else {
         return;
     };
-    let _held = slot;
-    if game_running_in(root) || switch_pending(root) {
-        return;
-    }
+    let still = || {
+        if switch_pending(root) {
+            Err(ContentError::SwitchPending)
+        } else {
+            Ok(())
+        }
+    };
+    let enter = |work: &mut dyn FnMut(&Closed<'_>) -> Result<(), ContentError>| {
+        enter_with(root, slot, probe, &still, work)
+    };
     if let Err(e) = with_layout(root, digest, |layout| {
-        content::place(&index, layout, &CANCEL).inspect(super::log::content_placed)
+        content::place(&index, layout, &enter, &CANCEL).inspect(super::log::content_placed)
     }) {
         tracing::warn!(error = %e, "PG content not placed before Play");
     }
@@ -1535,6 +1552,24 @@ mod tests {
         *INDEX.lock().unwrap() = None;
     }
 
+    /// Whether a step started on `started` may place now, with `current`
+    /// installed and the game running or not: one entry of the boundary as
+    /// the steps make it ([`enter_with`]).
+    fn may_place(started: &Tree, current: &Tree, running: bool) -> Result<bool, ContentError> {
+        let root = started
+            .as_ref()
+            .map_or_else(PathBuf::new, |t| t.root.clone());
+        let probe = move |_: &Path| running;
+        let still = || still_placing(started, current);
+        enter_with(
+            &root,
+            &crate::ut99::boundary_tests::Slot,
+            &probe,
+            &still,
+            &mut |_| Ok(()),
+        )
+    }
+
     #[test]
     fn placing_stops_for_good_once_the_tree_is_another_one() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -1578,12 +1613,12 @@ mod tests {
         std::fs::write(journal_path(&root), b"{}").unwrap();
         assert!(switch_pending(&root));
         assert_eq!(previous(&root), None, "game.old is not a source");
-        for running in [false, true] {
-            assert!(matches!(
-                may_place(&started, &started, running),
-                Err(ContentError::SwitchPending)
-            ));
-        }
+        assert!(matches!(
+            may_place(&started, &started, false),
+            Err(ContentError::SwitchPending)
+        ));
+        // While the game runs nothing goes in either way.
+        assert!(!may_place(&started, &started, true).unwrap());
         assert_eq!(
             error_text(&ContentError::SwitchPending),
             "PG maps wait until the interrupted game update is finished. Click Check for updates to try again."
@@ -1833,6 +1868,7 @@ mod tests {
             tauri::async_runtime::block_on(update_files_with(
                 &state_file,
                 &root,
+                (crate::ut99::boundary_tests::Slot, |_: &Path| false),
                 Some(&entry),
                 counting(&listed, &bytes),
                 Offline(std::sync::Arc::clone(&tries)),
@@ -1955,6 +1991,9 @@ mod tests {
             tauri::async_runtime::block_on(repair_files_with(
                 &state_file,
                 &root,
+                (crate::ut99::boundary_tests::Slot, move |_: &Path| {
+                    probe.load(Ordering::SeqCst)
+                }),
                 Some(&entry),
                 differ,
                 |_url: String, _limit: u64| {
@@ -1967,7 +2006,6 @@ mod tests {
                 Serves(online.then(|| zip.clone())),
                 |_| {},
                 || false,
-                move |_: &Path| probe.load(Ordering::SeqCst),
             ))
         };
 

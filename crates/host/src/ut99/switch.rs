@@ -77,6 +77,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::fs_util::annotate;
+use crate::ut99::boundary::Closed;
 use crate::ut99::commit;
 use crate::ut99::links;
 use crate::ut99::no_replace;
@@ -767,7 +768,8 @@ where
 /// installed or a path names the build's own file or leaves the game folder,
 /// before anything moves; [`SwitchError::Keep`] when a move fails (the ones
 /// before it stay made).
-pub fn keep_aside(root: &Path, relatives: &[String]) -> Result<Vec<KeptFile>, SwitchError> {
+pub fn keep_aside(inside: &Closed<'_>, relatives: &[String]) -> Result<Vec<KeptFile>, SwitchError> {
+    let root = inside.root();
     refuse_pending(root)?;
     let game = launcher_game(root)?;
     let record = BuildRecord::load(&game).map_err(|e| SwitchError::Current {
@@ -2321,7 +2323,9 @@ mod tests {
         // A kept folder of an earlier switch is never written into.
         put(&kept_dir(root), "v469f-rc7-1/System/User.ini", "earlier");
 
-        let kept = keep_aside(root, &["Maps/CTF-PG.unr".to_string()]).unwrap();
+        let kept = crate::ut99::boundary::testing::guarded(root, |g| {
+            keep_aside(g, &["Maps/CTF-PG.unr".to_string()]).unwrap()
+        });
         let at = kept_dir(root)
             .join("v469f-rc7-2")
             .join("Maps")
@@ -2351,7 +2355,10 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    keep_aside(root, &[path.to_string()]),
+                    crate::ut99::boundary::testing::guarded(root, |g| keep_aside(
+                        g,
+                        &[path.to_string()]
+                    )),
                     Err(SwitchError::Refused { .. })
                 ),
                 "{path}"
@@ -2363,7 +2370,10 @@ mod tests {
         );
         // A missing file is an error, not a silent pass.
         assert!(matches!(
-            keep_aside(root, &["Maps/Gone.unr".to_string()]),
+            crate::ut99::boundary::testing::guarded(root, |g| keep_aside(
+                g,
+                &["Maps/Gone.unr".to_string()]
+            )),
             Err(SwitchError::Keep(_))
         ));
     }

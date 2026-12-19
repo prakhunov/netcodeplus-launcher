@@ -2190,7 +2190,7 @@ async fn install(
     }
     // PG's maps and files, the last step of the bar. When they can't all be
     // had, the game just installed stands and the tab says what to click.
-    let files_note = files_step(&app, &state_file, &root, manifest.content.as_ref())
+    let files_note = files_step(&app, &state_file, &root, &slot, manifest.content.as_ref())
         .await
         .unwrap_or_else(Some);
     // Released first: the status reports a running install as "busy".
@@ -2212,6 +2212,7 @@ async fn files_step(
     app: &AppHandle,
     state_file: &Path,
     root: &Path,
+    slot: &InstallSlot,
     entry: Option<&Artifact>,
 ) -> Result<Option<String>, String> {
     emit(app, "content", 0, 0);
@@ -2219,6 +2220,7 @@ async fn files_step(
     let done = super::content::update_files(
         state_file,
         root,
+        slot,
         entry,
         move |p: &ncp_host::ut99::content::Progress| {
             emit(&app_p, "content", p.bytes_done, p.bytes_total);
@@ -2303,7 +2305,7 @@ async fn repair(
         place_runtime_files(app, manifest, &downloads, &client, &root, slot).await
     })
     .await?;
-    let files_note = files_step(app, state_file, &root, manifest.content.as_ref()).await?;
+    let files_note = files_step(app, state_file, &root, slot, manifest.content.as_ref()).await?;
     Ok((runtime_note, files_note))
 }
 
@@ -3226,7 +3228,7 @@ fn start_from(
     std::fs::create_dir_all(game.join("Demos")).ok();
     // What an earlier Update downloaded and could not place yet, from the
     // index it verified: no network.
-    super::content::place_before_play(&root, &slot);
+    super::content::place_before_play(&root, &slot, &game_running_in);
     // A damaged settings file stops the start: its forced settings can't be
     // kept.
     super::check::enforce_installed(&game, "before Play", || game_running_in(&root))?;
