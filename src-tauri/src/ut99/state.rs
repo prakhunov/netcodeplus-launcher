@@ -3,9 +3,7 @@
 //!
 //! The file is the tab's own, next to the launcher's `state.json`, which the
 //! UT4 code owns: the UT4 code never reads or writes the tab's file, and the
-//! tab never writes `state.json`. It reads `state.json` only while its own
-//! file does not exist yet, to take over the `ut99` object earlier builds
-//! kept there.
+//! tab never reads or writes `state.json`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -22,19 +20,14 @@ use crate::commands::state_path;
 /// half-updated; the file itself is replaced atomically.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
 
-/// Name of the launcher's own state file ([`state_path`]), read only while
-/// the tab's file does not exist yet.
-const LAUNCHER_STATE_FILE: &str = "state.json";
-
 /// Path of the tab's state file, next to the launcher's.
 pub(crate) fn path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(state_path(app)?.with_file_name(STATE_FILE))
 }
 
-/// Read the state from the tab's file at `path` (see the module docs).
+/// Read the state from the tab's file at `path`; no file is a fresh state.
 fn load(path: &Path) -> Result<Ut99State, String> {
-    ncp_host::ut99::state::read(path, &path.with_file_name(LAUNCHER_STATE_FILE))
-        .map_err(|e| e.to_string())
+    ncp_host::ut99::state::read(path).map_err(|e| e.to_string())
 }
 
 /// The tab's state, read from its file at `path` under [`STATE_LOCK`].

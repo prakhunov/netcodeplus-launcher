@@ -4,14 +4,6 @@
 //! `state.json`, so the UT4 code never reads or writes it and a UT4 save can
 //! never undo a UT99 one. Written whole and atomically, like `state.json`,
 //! and every field defaults, so a file written by an older build loads.
-//!
-//! Builds before this file kept the same object as the `ut99` key of
-//! `state.json`. [`read`] takes that object over while [`STATE_FILE`] does
-//! not exist yet; the first write then creates [`STATE_FILE`] from it, and
-//! the key in `state.json` is never looked at again. The launcher's state
-//! type carries that key through its own reads and writes unchanged
-//! ([`crate::LauncherState::legacy_ut99`]), in builds with and without the
-//! tab, so a UT4 save in between does not lose it.
 
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -26,9 +18,6 @@ use crate::error::{Result, StateError};
 
 /// File name of the UT99 state, next to the launcher's `state.json`.
 pub const STATE_FILE: &str = "ut99-state.json";
-
-/// The key of `state.json` that held this state before [`STATE_FILE`].
-const LEGACY_KEY: &str = "ut99";
 
 /// The OldUnreal patch build an install was last built from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,41 +96,19 @@ impl Ut99State {
     }
 }
 
-/// Read the UT99 state from `path` ([`STATE_FILE`]). While that file does not
-/// exist yet, the `ut99` object of the launcher's state file at `legacy` is
-/// read instead; with neither, or with an object that is not a UT99 state,
-/// the state is the default one.
+/// Read the UT99 state from `path` ([`STATE_FILE`]). No file is a fresh
+/// state.
 ///
 /// # Errors
 ///
-/// [`StateError::Io`] when either file can't be read for another reason than
-/// not being there, [`StateError::Json`] when [`STATE_FILE`] is not a UT99
-/// state. A `state.json` that is not JSON at all gives the default state.
-pub fn read(path: &Path, legacy: &Path) -> Result<Ut99State> {
+/// [`StateError::Io`] when the file can't be read for another reason than
+/// not being there, [`StateError::Json`] when it is not a UT99 state.
+pub fn read(path: &Path) -> Result<Ut99State> {
     match fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == ErrorKind::NotFound => read_legacy(legacy),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Ut99State::default()),
         Err(e) => Err(StateError::Io(e)),
     }
-}
-
-/// The `ut99` object of the launcher's state file at `path`, see [`read`].
-fn read_legacy(path: &Path) -> Result<Ut99State> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Ut99State::default()),
-        Err(e) => return Err(StateError::Io(e)),
-    };
-    let object = serde_json::from_slice::<serde_json::Value>(&bytes)
-        .ok()
-        .and_then(|mut file| file.get_mut(LEGACY_KEY).map(serde_json::Value::take));
-    Ok(match object {
-        Some(object) => serde_json::from_value(object).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "the old UT99 state in state.json can't be read; starting fresh");
-            Ut99State::default()
-        }),
-        None => Ut99State::default(),
-    })
 }
 
 /// Write `state` to `path` ([`STATE_FILE`]) atomically: a temp file in the same
@@ -168,13 +135,11 @@ pub fn write(path: &Path, state: &Ut99State) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LauncherState;
 
-    fn files() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    fn file() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(STATE_FILE);
-        let legacy = dir.path().join("state.json");
-        (dir, path, legacy)
+        (dir, path)
     }
 
     fn sample() -> Ut99State {
@@ -204,86 +169,37 @@ mod tests {
 
     #[test]
     fn written_state_reads_back_equal() {
-        let (_dir, path, legacy) = files();
+        let (_dir, path) = file();
         write(&path, &sample()).unwrap();
-        assert_eq!(read(&path, &legacy).unwrap(), sample());
+        assert_eq!(read(&path).unwrap(), sample());
     }
 
     #[test]
-    fn nothing_anywhere_is_the_default_state() {
-        let (_dir, path, legacy) = files();
-        assert_eq!(read(&path, &legacy).unwrap(), Ut99State::default());
-        fs::write(&legacy, r#"{"channel":"stable"}"#).unwrap();
-        assert_eq!(read(&path, &legacy).unwrap(), Ut99State::default());
-    }
-
-    #[test]
-    fn the_old_object_survives_a_save_without_the_tab_and_is_taken_over() {
-        let (_dir, path, legacy) = files();
-        // A state file of an earlier build, which kept the tab's state in it.
-        let old = serde_json::json!({
-            "channel": "stable",
-            "highest_manifest_sequence": 12,
-            "ut99": serde_json::to_value(sample()).unwrap(),
-        });
-        fs::write(&legacy, serde_json::to_vec(&old).unwrap()).unwrap();
-
-        // A save of the launcher's own state in between: what a build without
-        // the tab (or any UT4 change) does to the file.
-        let mut launcher = crate::state::read(&legacy).unwrap().unwrap();
-        launcher.channel = "beta".to_string();
-        crate::state::write(&legacy, &launcher).unwrap();
-
-        // The tab's state is still all there, and the first write moves it
-        // into its own file.
-        assert_eq!(read(&path, &legacy).unwrap(), sample());
-        let mut state = read(&path, &legacy).unwrap();
-        state.mouse_dpi = Some(800);
-        write(&path, &state).unwrap();
-        assert_eq!(
-            read(&path, &legacy).unwrap(),
-            Ut99State {
-                mouse_dpi: Some(800),
-                ..sample()
-            }
-        );
-        // From then on the old object is not read.
-        fs::remove_file(&legacy).unwrap();
-        assert_eq!(read(&path, &legacy).unwrap().mouse_dpi, Some(800));
-    }
-
-    #[test]
-    fn a_malformed_old_object_starts_fresh_and_breaks_nothing() {
-        let (_dir, path, legacy) = files();
-        fs::write(
-            &legacy,
-            r#"{"channel":"beta","ut99":{"install_path":5,"installed_build":"x"}}"#,
-        )
-        .unwrap();
-        assert_eq!(read(&path, &legacy).unwrap(), Ut99State::default());
-        let launcher: LauncherState = crate::state::read(&legacy).unwrap().unwrap();
-        assert_eq!(launcher.channel, "beta");
+    fn no_file_is_the_default_state() {
+        let (_dir, path) = file();
+        assert_eq!(read(&path).unwrap(), Ut99State::default());
+        assert!(!path.exists(), "reading creates nothing");
     }
 
     #[test]
     fn unknown_fields_from_a_newer_launcher_are_ignored() {
-        let (_dir, path, legacy) = files();
+        let (_dir, path) = file();
         fs::write(
             &path,
             r#"{"install_path":"D:/Games/PG-UT99","added_later":1}"#,
         )
         .unwrap();
         assert_eq!(
-            read(&path, &legacy).unwrap().install_path,
+            read(&path).unwrap().install_path,
             Some("D:/Games/PG-UT99".into())
         );
     }
 
     #[test]
     fn mouse_dpi_is_optional_both_ways() {
-        let (_dir, path, legacy) = files();
+        let (_dir, path) = file();
         fs::write(&path, r#"{"testing_channel":true}"#).unwrap();
-        let state = read(&path, &legacy).unwrap();
+        let state = read(&path).unwrap();
         assert_eq!(state.mouse_dpi, None);
         write(&path, &state).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -291,14 +207,9 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_own_file_is_an_error_not_a_fresh_start() {
-        let (_dir, path, legacy) = files();
-        fs::write(
-            &legacy,
-            serde_json::to_vec(&serde_json::json!({"ut99": sample()})).unwrap(),
-        )
-        .unwrap();
+    fn a_damaged_file_is_an_error_not_a_fresh_start() {
+        let (_dir, path) = file();
         fs::write(&path, b"{").unwrap();
-        assert!(matches!(read(&path, &legacy), Err(StateError::Json(_))));
+        assert!(matches!(read(&path), Err(StateError::Json(_))));
     }
 }

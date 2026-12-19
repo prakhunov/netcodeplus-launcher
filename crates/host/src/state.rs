@@ -271,14 +271,6 @@ pub struct LauncherState {
     /// `Some(false)`/`None` (the default) = off. Read at game-launch time.
     #[serde(default)]
     pub linux_gaming_mode: Option<bool>,
-
-    /// The `ut99` object that builds of the UT99 tab before its own state file
-    /// kept here. Never read by this code: it is only carried through every
-    /// read and write unchanged, in builds with and without the tab, so the
-    /// tab can still take it over into its own file. Any JSON is accepted,
-    /// so it can never stop this file from loading.
-    #[serde(default, rename = "ut99", skip_serializing_if = "Option::is_none")]
-    pub legacy_ut99: Option<serde_json::Value>,
 }
 
 /// Onboarding / feature-discovery persisted state. See [`LauncherState::onboarding`].
@@ -422,7 +414,6 @@ impl Default for LauncherState {
             linux_launch: None,
             linux_gpu_accel: None,
             linux_gaming_mode: None,
-            legacy_ut99: None,
         }
     }
 }
