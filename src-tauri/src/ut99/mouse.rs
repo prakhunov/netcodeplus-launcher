@@ -17,9 +17,14 @@
 //! The row's boxes the player has not typed in show what the file held when
 //! it was read ([`Ut99MouseStatus::basis`]). A change built on them sends
 //! that basis back, and is refused without a write when the file holds
-//! something else now (the player changed it in the game meanwhile): the
-//! row then reads the file again instead of writing a value the player
-//! never chose. A field of view is sent only when the player typed one.
+//! something else now (changed in the game, by a settings import or by a
+//! restore of PG's `User.ini` meanwhile): the row then reads the file again
+//! instead of writing a value the player never chose. A field of view is
+//! sent only when the player typed one.
+//!
+//! When a setting the cm/360 formula does not model is on (mouse smoothing,
+//! acceleration, the desktop's pointer: [`inexact`]), every cm/360 the row
+//! gives is called approximate, with the reasons.
 //!
 //! UT4 keeps its sensitivity and field of view in a binary profile
 //! (`user_profile_*.local`, synced with the player's account) that the
@@ -30,7 +35,9 @@ use std::path::Path;
 
 use ncp_host::sens;
 use ncp_host::ut99::ini::IniDoc;
-use ncp_host::ut99::mouse::{fov_edits, fov_text, sensitivity_edit, turn_speed, Ut99Mouse};
+use ncp_host::ut99::mouse::{
+    fov_edits, fov_text, inexact, sensitivity_edit, turn_speed, Inexact, Ut99Mouse,
+};
 use ncp_host::ut99::owner;
 use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::switch::game_dir;
@@ -77,9 +84,10 @@ fn check_fov(fov: Option<f64>) -> Result<(), String> {
 }
 
 /// The refusal when the file changed since the boxes the player did not
-/// type in were filled from it.
+/// type in were filled from it. It names no cause: the game, an import and
+/// a restore all change the file.
 const CHANGED: &str =
-    "Your mouse settings in the game changed. Check the values and click Apply sensitivity again.";
+    "Your mouse settings changed since they were shown. Check the values and click Apply sensitivity again.";
 
 /// What the row's boxes the player did not type in were filled from: the
 /// mouse values of `User.ini` as read then, and the DPI the turn shown was
@@ -157,6 +165,9 @@ pub struct Ut99MouseNow {
     /// `MouseY`'s speed and their cm/360 at `dpi` (`None` without a DPI or a
     /// sensitivity). The row sets left and right; the ratio stays.
     pub look: Option<Ut99MouseLook>,
+    /// Why `cm360` (and every cm/360 the row gives) is only approximate,
+    /// one sentence each for the player; empty when it is exact.
+    pub inexact: Vec<String>,
 }
 
 /// Up and down, when `MouseY`'s speed differs from `MouseX`'s.
@@ -288,6 +299,10 @@ fn mouse_status(state_file: &Path, dpi: Option<u32>) -> Result<Ut99MouseStatus, 
                 dpi,
                 speed: m.turn_speed,
                 look: Ut99MouseLook::of(&m, dpi),
+                inexact: inexact(&system, &doc)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
             });
             status.basis = Some(Ut99MouseBasis::of(&m, dpi));
         }
@@ -297,7 +312,7 @@ fn mouse_status(state_file: &Path, dpi: Option<u32>) -> Result<Ut99MouseStatus, 
 
 /// What setting the sensitivity from a [`Target`] would do, worked out from
 /// `User.ini` as it is now.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Plan {
     /// The target it was worked out for.
     target: Target,
@@ -308,15 +323,18 @@ struct Plan {
     at: Ut99Mouse,
     /// The sensitivity to write.
     new: f64,
+    /// What makes its turn only approximate.
+    inexact: Vec<Inexact>,
 }
 
 impl Plan {
-    /// Read `User.ini` in `system` and work out the sensitivity for `target`
-    /// at field of view `fov` (else the file's), both already checked.
+    /// Read `User.ini` (and, for [`inexact`], `UnrealTournament.ini`) in
+    /// `system` and work out the sensitivity for `target` at field of view
+    /// `fov` (else the file's), both already checked.
     fn make(system: &Path, target: Target, fov: Option<f64>) -> Result<Self, String> {
-        let now = Ut99Mouse::load(system)
-            .map_err(|e| format!("Couldn't read your User.ini ({e})."))?
-            .map_err(|e| e.to_string())?;
+        let doc = IniDoc::load(&system.join(SettingsFile::User.name()))
+            .map_err(|e| format!("Couldn't read your User.ini ({e})."))?;
+        let now = Ut99Mouse::read(&doc).map_err(|e| e.to_string())?;
         let at = Ut99Mouse {
             fov: fov.unwrap_or(now.fov),
             ..now
@@ -333,6 +351,7 @@ impl Plan {
             now,
             at,
             new,
+            inexact: inexact(system, &doc),
         })
     }
 
@@ -380,16 +399,23 @@ impl Plan {
     }
 
     /// "1.248845: 44.38 cm/360 at 1600 DPI, mouse speed 1, field of view
-    /// 110", with "the same turn as in UT4" for a UT4 target.
+    /// 110", with "the same turn as in UT4" for a UT4 target and "about"
+    /// before an approximate turn.
     fn summary(&self) -> String {
         let speed = self.at.turn_speed;
         let fov = self.at.fov;
+        let about = if self.inexact.is_empty() {
+            ""
+        } else {
+            "about "
+        };
         let turn = match (self.cm360(), self.target.dpi()) {
-            (Some(cm), Some(dpi)) => format!("{cm:.2} cm/360 at {dpi} DPI, "),
+            (Some(cm), Some(dpi)) => format!("{about}{cm:.2} cm/360 at {dpi} DPI, "),
             _ => String::new(),
         };
         let same_as_ut4 = match self.target {
-            Target::Ut4 { .. } => " the same turn as in UT4,",
+            Target::Ut4 { .. } if self.inexact.is_empty() => " the same turn as in UT4,",
+            Target::Ut4 { .. } => " about the same turn as in UT4,",
             Target::Cm360 { .. } => "",
         };
         format!(
@@ -478,6 +504,9 @@ pub struct Ut99MouseAfter {
     pub look: Option<Ut99MouseLook>,
     /// `User.ini` already holds this value: the change would write nothing.
     pub unchanged: bool,
+    /// The turn is only approximate (the reasons are the row's
+    /// [`Ut99MouseNow::inexact`]).
+    pub approximate: bool,
 }
 
 /// What [`set_mouse`] would write for `target` at `fov`, `User.ini` read
@@ -513,6 +542,7 @@ fn preview(
                 speed: plan.at.turn_speed,
                 look: Ut99MouseLook::of(&plan.written(), target.dpi()),
                 unchanged: plan.unchanged(),
+                approximate: !plan.inexact.is_empty(),
             }),
             refused: None,
         }),
@@ -635,6 +665,10 @@ mod tests {
     /// The mouse lines of a launcher-made `User.ini` at FOV 110, speed 1.
     const USER_INI: &str = "[Engine.Input]\r\nMouseX=Axis aMouseX Speed=1.0\r\nMouseY=Axis aMouseY Speed=1.0\r\n\r\n[Engine.PlayerPawn]\r\nDesiredFOV=110.000000\r\nDefaultFOV=110.000000\r\nMouseSensitivity=6.000000\r\nFOVFix=0\r\nDesiredNarrowFOV=110.000000\r\n";
 
+    /// The input lines of a launcher-made `UnrealTournament.ini`: raw input
+    /// without acceleration, so the turn is exact.
+    const GAME_INI: &str = "[Engine.Engine]\r\nViewportManager=WinDrv.WindowsClient\r\n\r\n[WinDrv.WindowsClient]\r\nUseRawHIDInput=True\r\nUseDirectInput=False\r\nRawEnhancedPointerPrecision=False\r\nDirectEnhancedPointerPrecision=False\r\n";
+
     /// An installed game with `user_ini` as its `User.ini`. Returns (dir,
     /// state file, the ini's path).
     fn installed_with(user_ini: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -658,6 +692,7 @@ mod tests {
         .unwrap();
         let ini = system.join("User.ini");
         fs::write(&ini, user_ini).unwrap();
+        fs::write(system.join("UnrealTournament.ini"), GAME_INI).unwrap();
         let state_file = dir.path().join(STATE_FILE);
         state::update(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
         recover_and_sync(&state_file, &root).unwrap();
@@ -1193,5 +1228,121 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mouse_status(&state_file, None).unwrap().dpi, Some(1600));
+    }
+
+    /// The row was read from the player's own `User.ini` (field of view
+    /// 110, sensitivity 2.5); then, with the editor left open, the file was
+    /// replaced: by "Restore PG settings, User.ini" (PG's field of view 106
+    /// and sensitivity 6) or by a settings import (another install's
+    /// sensitivity and mouse speed 2). Apply resting on the boxes as shown
+    /// writes nothing, by either way; the row's next read shows the new
+    /// file and Apply then works from it. Everything typed rests on nothing
+    /// shown: it is written, worked out at the new file's mouse speed.
+    #[test]
+    fn apply_after_a_restore_or_an_import_reads_the_file_first() {
+        let own = user_ini_at("110.000000", "2.500000");
+        let restored = user_ini_at("106.000000", "6.000000");
+        let imported = user_ini_at("110.000000", "3.200000")
+            .replace("aMouseX Speed=1.0", "aMouseX Speed=2.0")
+            .replace("aMouseY Speed=1.0", "aMouseY Speed=2.0");
+        for (what, replaced) in [("restore", &restored), ("import", &imported)] {
+            for target in [cm(1600, 44.38), ut4_match(Some(1600))] {
+                let (_dir, state_file, ini) = installed_with(&own);
+                let shown = mouse_status(&state_file, Some(1600)).unwrap();
+                fs::write(&ini, replaced).unwrap();
+                let state_before = fs::read(&state_file).unwrap();
+
+                let err = set_mouse(&state_file, target, None, shown.basis.as_ref(), || false)
+                    .unwrap_err();
+                assert_eq!(err, CHANGED, "{what} {target:?}");
+                assert_eq!(&fs::read_to_string(&ini).unwrap(), replaced, "{what}");
+                assert_eq!(fs::read(&state_file).unwrap(), state_before, "{what}");
+
+                let fresh = mouse_status(&state_file, Some(1600)).unwrap();
+                let after = preview(&state_file, target, None).unwrap().after.unwrap();
+                set_mouse(&state_file, target, None, fresh.basis.as_ref(), || false).unwrap();
+                let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
+                assert_eq!(
+                    now.sensitivity.map(sens::ut99_sensitivity_text),
+                    Some(after.sensitivity.clone()),
+                    "{what} {target:?}"
+                );
+                assert!((now.cm360.unwrap() - 44.38).abs() < 0.01, "{what}");
+            }
+
+            // Everything typed: written at the new file's mouse speed.
+            let (_dir, state_file, ini) = installed_with(&own);
+            fs::write(&ini, replaced).unwrap();
+            set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || false).unwrap();
+            let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
+            assert_eq!(now.fov, 100.0);
+            assert!((now.cm360.unwrap() - 44.38).abs() < 0.01, "{what}");
+        }
+    }
+
+    /// Without `DefaultFOV` the game spawns at a field of view the file
+    /// does not show: the row says why, and nothing is written.
+    #[test]
+    fn a_missing_default_fov_shows_why_and_is_not_written() {
+        let old = USER_INI.replace("DefaultFOV=110.000000\r\n", "");
+        let (_dir, state_file, ini) = installed_with(&old);
+        let s = mouse_status(&state_file, Some(1600)).unwrap();
+        let why = "Your User.ini has no DefaultFOV. Start the game once, close it, then try again.";
+        assert_eq!(s.problem.as_deref(), Some(why));
+        assert!(s.now.is_none() && s.basis.is_none());
+        assert_eq!(
+            preview(&state_file, cm(1600, 44.38), None)
+                .unwrap()
+                .refused
+                .as_deref(),
+            Some(why)
+        );
+        let err = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || false).unwrap_err();
+        assert_eq!(err, why);
+        assert_eq!(fs::read_to_string(&ini).unwrap(), old);
+    }
+
+    /// Mouse smoothing on in `User.ini`, or acceleration on in
+    /// `UnrealTournament.ini`: the turn is still worked out and set, but
+    /// every cm/360 the row gives says "about", with the reason.
+    #[test]
+    fn a_turn_changing_setting_makes_every_turn_approximate() {
+        let smoothing = USER_INI.replace("FOVFix=0\r\n", "FOVFix=0\r\nbNoMouseSmoothing=False\r\n");
+        let accel = GAME_INI.replace(
+            "RawEnhancedPointerPrecision=False",
+            "RawEnhancedPointerPrecision=True",
+        );
+        let cases = [
+            (smoothing.as_str(), GAME_INI, "Mouse smoothing is not turned off in your User.ini (bNoMouseSmoothing=False), so your real turn can be a little different."),
+            (USER_INI, accel.as_str(), "Mouse acceleration is not turned off in your UnrealTournament.ini (RawEnhancedPointerPrecision=True), so your real turn can change with how fast you move the mouse."),
+        ];
+        for (user, game, why) in cases {
+            let (_dir, state_file, ini) = installed_with(user);
+            fs::write(ini.with_file_name("UnrealTournament.ini"), game).unwrap();
+            let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
+            assert_eq!(now.inexact, [why]);
+            assert!(now.cm360.is_some());
+            let after = preview(&state_file, cm(1600, 44.38), None)
+                .unwrap()
+                .after
+                .unwrap();
+            assert!(after.approximate);
+            let msg = set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
+            assert_eq!(
+                msg,
+                "Sensitivity set to 1.248845: about 44.38 cm/360 at 1600 DPI, mouse speed 1, field of view 110."
+            );
+            let msg = set_mouse(&state_file, ut4_match(None), Some(90.0), None, || false).unwrap();
+            assert!(msg.contains("about the same turn as in UT4"), "{msg}");
+        }
+        // The launcher's own files: exact.
+        let (_dir, state_file, _ini) = installed_with(USER_INI);
+        let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
+        assert!(now.inexact.is_empty());
+        let after = preview(&state_file, cm(1600, 44.38), None)
+            .unwrap()
+            .after
+            .unwrap();
+        assert!(!after.approximate);
     }
 }
