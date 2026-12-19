@@ -639,6 +639,27 @@ pub fn revert(root: &Path) -> Result<SwitchSummary, SwitchError> {
     replace(root, Operation::Revert, move_entry)
 }
 
+/// Whether an update or a reinstall ([`switch`]) may replace the tree at
+/// [`old_dir`]: `Ok` when there is none, or when it is a previous build of
+/// the launcher's (a folder with a valid [`BuildRecord`]), the proof
+/// [`switch`] requires before it touches that tree. It only reads, so it can
+/// be asked before anything is downloaded or built; [`switch`] checks again.
+///
+/// # Errors
+///
+/// [`SwitchError::Refused`], naming `game.old`, when it is a link or a file
+/// or has no valid record, with the words [`switch`] uses for it;
+/// [`SwitchError::NotStarted`] or [`SwitchError::Discard`] when it can't be
+/// looked at. Nothing is changed either way.
+pub fn check_previous_build(root: &Path) -> Result<(), SwitchError> {
+    let old = old_dir(root);
+    if !exists(&old).map_err(SwitchError::NotStarted)? {
+        return Ok(());
+    }
+    plain_dir(&old)?;
+    previous_build(&old)
+}
+
 /// Delete the tree at [`old_dir`] once the new build has run. A missing
 /// `game.old` is not an error.
 ///
@@ -2363,6 +2384,76 @@ mod tests {
                 assert_eq!(snapshot(root), before, "{context}");
             }
         }
+    }
+
+    #[test]
+    fn checking_the_previous_build_only_reads_and_answers_as_an_update_would() {
+        // No game.old, then a previous build of the launcher's.
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        begin_staging(root).unwrap();
+        installed(root);
+        let before = snapshot(root);
+        check_previous_build(root).unwrap();
+        assert_eq!(snapshot(root), before);
+        build(&old_dir(root), "v469d", OLD_OWNED, &[]);
+        put_files(&old_dir(root), &demo_and_screenshot("v469d", 9));
+        let before = snapshot(root);
+        check_previous_build(root).unwrap();
+        assert_eq!(snapshot(root), before);
+
+        // Without a valid record: refused with the update's own words, and
+        // not a byte changed in game, game.new or game.old.
+        for record in [None, Some("not a record"), Some(r#"{"tag":1}"#)] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            begin_staging(root).unwrap();
+            installed(root);
+            unproven_previous_build(root, record);
+            let before = snapshot(root);
+            let err = check_previous_build(root).unwrap_err();
+            assert!(
+                matches!(&err, SwitchError::Refused { path, .. } if *path == old_dir(root)),
+                "{record:?}: {err}"
+            );
+            assert_eq!(snapshot(root), before, "{record:?}");
+            let by_update = switch(root).unwrap_err();
+            assert_eq!(err.to_string(), by_update.to_string(), "{record:?}");
+            assert_eq!(snapshot(root), before, "{record:?}");
+        }
+
+        // A file where the folder would be.
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        installed(root);
+        put(root, OLD, "a file");
+        let before = snapshot(root);
+        let err = check_previous_build(root).unwrap_err();
+        assert!(
+            matches!(&err, SwitchError::Refused { path, .. } if *path == old_dir(root)),
+            "{err}"
+        );
+        assert_eq!(snapshot(root), before);
+    }
+
+    // Making a link on Windows needs rights a test can't count on.
+    #[cfg(unix)]
+    #[test]
+    fn checking_the_previous_build_refuses_a_link_and_changes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        installed(root);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let target = elsewhere.path().join("tree");
+        build(&target, "v469d", OLD_OWNED, &[]);
+        std::os::unix::fs::symlink(&target, old_dir(root)).unwrap();
+        let before = (snapshot(root), snapshot(&target));
+        let err = check_previous_build(root).unwrap_err();
+        assert!(
+            matches!(&err, SwitchError::Refused { path, .. } if *path == old_dir(root)),
+            "{err}"
+        );
+        assert_eq!((snapshot(root), snapshot(&target)), before);
     }
 
     #[test]
