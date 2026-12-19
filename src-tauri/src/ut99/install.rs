@@ -80,9 +80,9 @@ use ncp_host::ut99::stage::{
     image_approved, stage, PatchArchive, ProcessRunner, StagePhase, UccRunner, GAME_EXE,
 };
 use ncp_host::ut99::switch::{
-    begin_staging, discard_old, discard_staged, game_dir, journal_path, kept_dir, old_dir, recover,
-    retired_dir, retiring_mark, revert, staging_dir, staging_mark, switch, Operation, Recovery,
-    SwitchError,
+    begin_staging, check_previous_build, discard_old, discard_staged, game_dir, journal_path,
+    kept_dir, old_dir, recover, retired_dir, retiring_mark, revert, staging_dir, staging_mark,
+    switch, Operation, Recovery, SwitchError,
 };
 use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
 use ncp_host::ut99::vcruntime::{self, Remedy, RuntimeState};
@@ -1487,6 +1487,7 @@ fn settle_root(
             if game_running() {
                 return Err("Close Unreal Tournament first — updating replaces its files.".into());
             }
+            previous_build_ours(&root, reinstall)?;
             Ok(Settled::Work {
                 root,
                 first_install: false,
@@ -1525,20 +1526,50 @@ fn settle_root(
 /// built, so the new build was not switched in.
 const STARTED_DURING_INSTALL: &str = "Unreal Tournament was started before the new build could be put in place, so your game wasn't changed. Close the game and try again. What was already downloaded is kept.";
 
+/// What an Update says when `game.old` is not a previous build the launcher
+/// made.
+const FOREIGN_OLD_UPDATE: &str = "The folder game.old in your install folder was not made by the launcher, so it was left as it is. Move it out or rename it, then click Update again.";
+
+/// What a Reinstall says when `game.old` is not a previous build the
+/// launcher made.
+const FOREIGN_OLD_REINSTALL: &str = "The folder game.old in your install folder was not made by the launcher, so it was left as it is. Move it out or rename it, then click Reinstall UT99 again.";
+
+/// Refuse an update or reinstall in `root` whose `game.old` is not a previous
+/// build the launcher made ([`check_previous_build`], which only reads). The
+/// switch replaces `game.old`, and a folder of someone else's there must not
+/// be found only at the switch, after `game.new` was cleared (which moves its
+/// demos and screenshots into the game in use) and a new tree was built. A
+/// root without `game.old` passes, so a first install is never stopped here.
+fn previous_build_ours(root: &Path, reinstall: bool) -> Result<(), String> {
+    check_previous_build(root).map_err(|e| {
+        tracing::warn!(root = %root.display(), error = %e, "UT99 previous build refused");
+        match e {
+            SwitchError::Refused { .. } if reinstall => FOREIGN_OLD_REINSTALL.to_string(),
+            SwitchError::Refused { .. } => FOREIGN_OLD_UPDATE.to_string(),
+            other => format!("couldn't check the previous build: {other}. Nothing was changed."),
+        }
+    })
+}
+
 /// The build step of an install in `root`, on a thread of its own: put a
-/// pending switch in order ([`recover_owned`]), clear the way for the new
-/// tree ([`clear_for_staging`]), `build` it into the folder it is given,
-/// then pass the point of no return ([`commit`]) and switch it in, calling
-/// `switching` with 0 before and 1 after.
+/// pending switch in order ([`recover_owned`]), check that a previous build
+/// there is the launcher's ([`previous_build_ours`]; `reinstall` picks the
+/// wording), clear the way for the new tree ([`clear_for_staging`]), `build`
+/// it into the folder it is given, then pass the point of no return
+/// ([`commit`]) and switch it in, calling `switching` with 0 before and 1
+/// after.
 ///
 /// The game can be started by hand at any time, a long download or build
 /// included, so `game_running` is asked again right before the trees move:
 /// before clearing (which moves an earlier build's demos and screenshots into
 /// the game in use) and right before the commit. While it runs nothing is
 /// switched; a built tree waits in `game.new`, and the next attempt clears
-/// it. A start between the last look and the switch can't be seen.
+/// it. A start between the last look and the switch can't be seen. The
+/// previous build is checked again here too: the folder can change during
+/// the download.
 fn build_and_switch(
     root: &Path,
+    reinstall: bool,
     game_running: impl Fn() -> bool,
     build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
     switching: impl Fn(u64),
@@ -1547,6 +1578,7 @@ fn build_and_switch(
     if game_running() {
         return Err(STARTED_DURING_INSTALL.into());
     }
+    previous_build_ours(root, reinstall)?;
     clear_for_staging(root)?;
     let record = build(&staging_dir(root))?;
     if game_running() {
@@ -1736,6 +1768,7 @@ async fn install(
         let open = || !first_install && game_running();
         build_and_switch(
             &root,
+            reinstall,
             open,
             |staging| {
                 check_space(
@@ -3874,6 +3907,7 @@ mod tests {
         );
         let built_anyway = build_and_switch(
             &root,
+            false,
             || true,
             |_| panic!("built under the game"),
             |_| panic!("switched under the game"),
@@ -3946,6 +3980,7 @@ mod tests {
 
         let err = build_and_switch(
             &root,
+            false,
             || running.get(),
             |staging| {
                 built(staging, &incoming);
@@ -3964,6 +3999,59 @@ mod tests {
         assert_eq!(BuildRecord::load(&staging_dir(&root)).unwrap(), incoming);
         assert!(!journal_path(&root).exists());
         assert!(!old_dir(&root).exists());
+    }
+
+    /// Someone else's folder at `game.old` (ordinary files, a demo, a
+    /// screenshot) next to a build the launcher left in `game.new`: Update
+    /// and Reinstall stop before anything is cleared, built or switched.
+    #[test]
+    fn update_and_reinstall_stop_at_a_foreign_previous_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let live = record(&["System/UnrealTournament.exe"]);
+        built(&game_dir(&root), &live);
+        for (rel, bytes) in [
+            ("notes.txt", &b"mine"[..]),
+            ("Demos/final.dem", &b"demo"[..]),
+            ("Screenshots/shot.png", &b"png"[..]),
+        ] {
+            let file = old_dir(&root).join(rel);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        let left = BuildRecord {
+            sha256: digest(3),
+            ..record(&["System/UnrealTournament.exe"])
+        };
+        built(&staging_dir(&root), &left);
+        let demo = staging_dir(&root).join("Demos").join("left.dem");
+        fs::create_dir_all(demo.parent().unwrap()).unwrap();
+        fs::write(&demo, b"left").unwrap();
+        let state_file = abs(&dir, STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(installed_from(&live));
+        })
+        .unwrap();
+        let state = state::read(&state_file).unwrap();
+        let trees = snapshot(&root);
+
+        for (reinstall, refusal) in [(false, FOREIGN_OLD_UPDATE), (true, FOREIGN_OLD_REINSTALL)] {
+            let err =
+                settle_root(&state_file, state.clone(), None, reinstall, || false).unwrap_err();
+            assert_eq!(err, refusal);
+            let err = build_and_switch(
+                &root,
+                reinstall,
+                || false,
+                |_| panic!("built next to a foreign game.old"),
+                |_| panic!("switched next to a foreign game.old"),
+            )
+            .unwrap_err();
+            assert_eq!(err, refusal);
+            assert_eq!(snapshot(&root), trees, "nothing moved");
+            assert_eq!(state::read(&state_file).unwrap(), state);
+        }
     }
 
     /// The player clicks Cancel while the install still fetches the signed
