@@ -24,18 +24,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ncp_host::ut99::check::{self, Client, Flag, Index, IndexError, PlayerFiles};
 use ncp_host::ut99::force::{self, Fix};
+use ncp_host::ut99::owner;
 use ncp_host::ut99::practice;
 use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::record::RECORD_FILE;
 use ncp_host::ut99::switch::game_dir;
-use ncp_host::ut99::tune::{Edit, When};
+use ncp_host::ut99::tune::{Edit, TuneError, When};
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::AppHandle;
 
 use super::fetch_verify;
-use super::install::{game_running, read_state, recover_and_sync, write_installed, InstallSlot};
-use crate::commands::state_path;
+use super::install::{game_running, installed_root, write_installed, InstallSlot, NOT_INSTALLED};
+use super::state;
 
 /// What the tab's "Settings check" shows.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -149,19 +150,30 @@ fn with_notice(result: Result<Ut99SettingsCheck, String>) -> Result<Ut99Settings
     })
 }
 
+/// What the tab says about a damaged settings file `file` (one whose text
+/// does not decode): what it stops, and the Restore button that replaces it.
+fn damaged_text(file: &str, stops: &str) -> String {
+    format!(
+        "Your {file} is damaged, so {stops}. Replace it with PG's: Advanced options, Restore PG settings, {file}. Your file is kept as a dated copy."
+    )
+}
+
 /// Keep the settings PG's servers require in the installed game in `game`
 /// ([`force::enforce`]). The caller holds the install slot, so no install,
-/// update, reset or other write runs meanwhile. Never fails: with the game running nothing is
-/// written, and an error is only logged, so Play always goes on. `when` names
-/// the moment for the log.
+/// update, reset or other write runs meanwhile. With the game running
+/// nothing is written. A damaged file the rules cover is the one error: it
+/// would read as having nothing to change, so the call fails with a message
+/// naming the file, and Play stops on it; the file keeps its bytes. Any
+/// other error is only logged, so Play goes on. `when` names the moment for
+/// the log.
 pub(super) fn enforce_installed(
     game: &Path,
     when: &'static str,
     game_running: impl FnOnce() -> bool,
-) {
+) -> Result<(), String> {
     if game_running() {
         tracing::info!(when, "required settings not checked: the game is running");
-        return;
+        return Ok(());
     }
     match force::enforce(&game.join("System")) {
         Ok(fixes) if fixes.is_empty() => {
@@ -181,8 +193,20 @@ pub(super) fn enforce_installed(
             }
             note(&fixes);
         }
+        Err(TuneError::Damaged { file }) => {
+            tracing::warn!(
+                when,
+                file,
+                "required settings not kept: the file is damaged"
+            );
+            return Err(damaged_text(
+                file,
+                "the launcher can't keep the settings PG's servers require and the game won't start",
+            ));
+        }
         Err(e) => tracing::warn!(when, error = %e, "couldn't set the required settings"),
     }
+    Ok(())
 }
 
 /// Right before a normal Play (never before the aim trainer's own start):
@@ -208,12 +232,13 @@ pub(super) fn reset_practice_session(game: &Path, game_running: impl FnOnce() ->
     }
 }
 
-/// The installed game's root and build tag, when a build is installed.
+/// The installed game's root and build tag, when a build is installed in a
+/// game the launcher built ([`owner::installed`]). Reads nothing else.
 fn installed(state_file: &Path) -> Result<Option<(PathBuf, String)>, String> {
-    let ut99 = read_state(state_file)?.ut99;
+    let ut99 = state::read(state_file)?;
     Ok(ut99
         .install_path
-        .filter(|root| root.is_dir())
+        .filter(|root| owner::installed(root).is_ok())
         .zip(ut99.installed_build.map(|b| b.tag)))
 }
 
@@ -244,6 +269,16 @@ fn file_id(_meta: &std::fs::Metadata) -> u64 {
 /// The check of the game in `root` against `index`, files read now; `basis`
 /// is what it is about.
 fn check_now(root: &Path, index: &Index, basis: String) -> Result<Ut99SettingsCheck, String> {
+    let files = PlayerFiles::load(&game_dir(root).join("System"))
+        .map_err(|e| format!("couldn't read your settings files ({e})"))?;
+    // A damaged file reads as empty: it would look like it matches.
+    if let Some(file) = files.damaged().first() {
+        tracing::warn!(file = file.name(), "settings check: the file is damaged");
+        return Ok(Ut99SettingsCheck::unavailable(damaged_text(
+            file.name(),
+            "your settings weren't checked",
+        )));
+    }
     // An index published before settings were marked for checking names
     // none: saying "your settings match" would be wrong.
     if index.checked.is_empty() {
@@ -251,8 +286,6 @@ fn check_now(root: &Path, index: &Index, basis: String) -> Result<Ut99SettingsCh
             "PG's settings list doesn't name any settings to check yet, so your settings weren't checked.",
         ));
     }
-    let files = PlayerFiles::load(&game_dir(root).join("System"))
-        .map_err(|e| format!("couldn't read your settings files ({e})"))?;
     let flags = check::check(&index.checked, &files, Client::this_system());
     tracing::info!(
         checked = index.checked.len(),
@@ -280,16 +313,25 @@ pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, St
     with_notice(settings_check(&app).await)
 }
 
+/// Keep the required settings in the installed game for the settings check,
+/// once it is put in order and proved the launcher's ([`installed_root`]);
+/// a game the launcher did not build is not written. The caller holds the
+/// install slot. Never fails: what stops it is only logged, and a damaged
+/// file is then reported by the check itself ([`check_now`]).
+fn enforce_held(state_file: &Path, game_running: impl FnOnce() -> bool) {
+    let kept = installed_root(state_file)
+        .and_then(|(root, _)| enforce_installed(&game_dir(&root), "settings check", game_running));
+    if let Err(e) = kept {
+        tracing::info!(error = %e, "required settings not checked");
+    }
+}
+
 async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
-    let state_file = state_path(app)?;
-    // The install is read under the slot, so the tree written to is the one
-    // installed while the slot is held.
+    let state_file = state::path(app)?;
+    // Under the slot, so the tree written to is the one installed while the
+    // slot is held.
     match InstallSlot::claim() {
-        Ok(_slot) => {
-            if let Some((root, _)) = installed(&state_file)? {
-                enforce_installed(&game_dir(&root), "settings check", game_running);
-            }
-        }
+        Ok(_slot) => enforce_held(&state_file, game_running),
         Err(_) => {
             tracing::info!("required settings not checked: an install, update or Play is running")
         }
@@ -402,13 +444,18 @@ fn use_pg_held(
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     game_running: impl FnOnce() -> bool,
 ) -> Result<Ut99SettingsCheck, String> {
-    if let Some(root) = read_state(state_file)?.ut99.install_path {
-        recover_and_sync(state_file, &root)?;
-    }
-    let (root, tag) = installed(state_file)?.ok_or("UT99 isn't installed")?;
+    let (root, _) = installed_root(state_file)?;
+    let tag = state::read(state_file)?
+        .installed_build
+        .ok_or(NOT_INSTALLED)?
+        .tag;
     let (digest, index) = index_for(&tag).ok_or("Check your settings again first.")?;
     let now = basis(&root, &tag, &digest);
     let check = check_now(&root, &index, now.clone())?;
+    // A damaged file: nothing is written, the check says why.
+    if check.unavailable.is_some() {
+        return Ok(check);
+    }
     if now != asked {
         tracing::info!("settings check: install changed since the flags; nothing written");
         return Ok(Ut99SettingsCheck {
@@ -490,7 +537,7 @@ pub fn ut99_settings_use_pg(
     section: String,
     key: String,
 ) -> Result<Ut99SettingsCheck, String> {
-    let state_file = state_path(&app)?;
+    let state_file = state::path(&app)?;
     let _slot = InstallSlot::claim()?;
     let pick = Pick::One {
         file: &file,
@@ -514,7 +561,7 @@ pub fn ut99_settings_use_pg_all(
     app: AppHandle,
     basis: String,
 ) -> Result<Ut99SettingsCheck, String> {
-    let state_file = state_path(&app)?;
+    let state_file = state::path(&app)?;
     let _slot = InstallSlot::claim()?;
     with_notice(use_pg_held(
         &state_file,
@@ -531,6 +578,7 @@ mod tests {
 
     use ncp_host::ut99::check::Checked;
     use ncp_host::ut99::record::BuildRecord;
+    use ncp_host::ut99::state::STATE_FILE;
     use ncp_manifest::ut99::Arch;
 
     use super::*;
@@ -569,8 +617,8 @@ mod tests {
     }
 
     /// An installed game at `<dir>/root/game` with `user_ini` as its
-    /// `User.ini`, recorded in `<dir>/state.json`. Returns (dir, state
-    /// file, root).
+    /// `User.ini`, recorded in the tab's state file in `<dir>`. Returns
+    /// (dir, state file, root).
     fn installed_game(
         game_ini: &str,
         user_ini: &str,
@@ -597,15 +645,16 @@ mod tests {
             clean_install: false,
         };
         record.save(&game_dir(&root)).unwrap();
-        let state_file = dir.path().join("state.json");
-        let mut state = ncp_host::LauncherState::default();
-        state.ut99.install_path = Some(root.clone());
-        state.ut99.installed_build = Some(ncp_host::InstalledBuild {
-            tag: "v469f-rc7".to_string(),
-            arch: Arch::WindowsAmd64,
-            sha256: Sha256Digest::from_bytes([1; 32]),
-        });
-        ncp_host::state::write(&state_file, &state).unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(ncp_host::InstalledBuild {
+                tag: "v469f-rc7".to_string(),
+                arch: Arch::WindowsAmd64,
+                sha256: Sha256Digest::from_bytes([1; 32]),
+            });
+        })
+        .unwrap();
         (dir, state_file, root)
     }
 
@@ -667,6 +716,27 @@ mod tests {
             user_ini(&root),
             USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True")
         );
+    }
+
+    /// A game the launcher did not build gets neither the required settings
+    /// nor PG's values, and is not checked.
+    #[test]
+    fn a_game_the_launcher_did_not_build_gets_no_write() {
+        let game_ini = GAME.replace("LODBias=0.000000", "LODBias=2.000000");
+        let (_dir, state_file, root) = installed_game(&game_ini, USER, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        fs::remove_file(game_dir(&root).join(RECORD_FILE)).unwrap();
+        let ini =
+            |name: &str| fs::read_to_string(game_dir(&root).join("System").join(name)).unwrap();
+
+        enforce_held(&state_file, || false);
+        assert_eq!(ini("UnrealTournament.ini"), game_ini);
+        let err =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap_err();
+        assert!(err.contains("wasn't made by this launcher"), "{err}");
+        assert_eq!(ini("User.ini"), USER);
+        assert_eq!(installed(&state_file).unwrap(), None);
     }
 
     /// A switch (or Reinstall, or going back) that finished between the
@@ -789,13 +859,13 @@ mod tests {
         );
         take_notice();
         // With the game running: nothing.
-        enforce_installed(&game_dir(&root), "test", || true);
+        enforce_installed(&game_dir(&root), "test", || true).unwrap();
         let system = game_dir(&root).join("System");
         assert_eq!(
             fs::read_to_string(system.join("UnrealTournament.ini")).unwrap(),
             game
         );
-        enforce_installed(&game_dir(&root), "test", || false);
+        enforce_installed(&game_dir(&root), "test", || false).unwrap();
         let ut = fs::read_to_string(system.join("UnrealTournament.ini")).unwrap();
         assert_eq!(ut.matches("LODBias=0.000000").count(), 2);
         assert_eq!(
@@ -809,6 +879,58 @@ mod tests {
         assert_eq!(shown.count, 3);
         assert_eq!(shown.reasons.len(), 2);
         assert_eq!(take_notice(), None);
+    }
+
+    /// A settings file whose text does not decode: a UTF-16 BOM with an
+    /// unpaired surrogate after it.
+    const DAMAGED: &[u8] = b"\xFF\xFE[\x00A\x00]\x00\r\x00\n\x00X\x00=\x00\x00\xD8\r\x00\n\x00";
+
+    /// A damaged file the required settings cover is never "nothing to
+    /// change": Play stops with a message naming the file and its Restore
+    /// button, and the file keeps its bytes.
+    #[test]
+    fn a_damaged_file_stops_play_and_keeps_its_bytes() {
+        for name in ["InstaGibPlus.ini", "UnrealTournament.ini"] {
+            let (_dir, _state_file, root) = installed_game(GAME, USER, None);
+            let path = game_dir(&root).join("System").join(name);
+            fs::write(&path, DAMAGED).unwrap();
+            let err = enforce_installed(&game_dir(&root), "test", || false).unwrap_err();
+            assert!(err.contains(name), "{err}");
+            assert!(err.contains("Restore PG settings"), "{err}");
+            assert!(err.contains("won't start"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), DAMAGED);
+        }
+    }
+
+    /// A damaged file is never reported as matching, and "Use PG's value"
+    /// writes nothing into it.
+    #[test]
+    fn a_damaged_file_is_never_reported_as_matching() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let path = game_dir(&root).join("System/User.ini");
+        fs::write(&path, DAMAGED).unwrap();
+        let index = two_flags();
+        let check = shown(&root, &index);
+        assert!(check.flags.is_empty() && check.basis.is_none());
+        let why = check.unavailable.unwrap();
+        assert!(
+            why.contains("User.ini") && why.contains("weren't checked"),
+            "{why}"
+        );
+        assert!(why.contains("Restore PG settings"), "{why}");
+
+        let asked = basis(&root, TAG, &Sha256Digest::from_bytes(DIGEST));
+        let one = Pick::One {
+            file: "User.ini",
+            section: "Engine.PlayerPawn",
+            key: "bNoMouseSmoothing",
+        };
+        for pick in [Pick::All, one] {
+            let answer =
+                use_pg_held(&state_file, &asked, &pick, session(&index), || false).unwrap();
+            assert!(answer.unavailable.is_some());
+        }
+        assert_eq!(fs::read(&path).unwrap(), DAMAGED);
     }
 
     #[test]
@@ -827,24 +949,39 @@ mod tests {
     }
 
     #[test]
-    fn only_an_installed_build_in_an_existing_folder_is_checked() {
+    fn only_an_installed_build_in_a_game_the_launcher_built_is_checked() {
         let dir = tempfile::tempdir().unwrap();
-        let state_file = dir.path().join("state.json");
+        let state_file = dir.path().join(STATE_FILE);
         let write = |path: Option<PathBuf>, tag: Option<&str>| {
-            let mut state = ncp_host::LauncherState::default();
-            state.ut99.install_path = path;
-            state.ut99.installed_build = tag.map(|tag| ncp_host::InstalledBuild {
-                tag: tag.to_string(),
-                arch: Arch::WindowsAmd64,
-                sha256: Sha256Digest::from_bytes([3; 32]),
-            });
-            ncp_host::state::write(&state_file, &state).unwrap();
+            let state = ncp_host::Ut99State {
+                install_path: path,
+                installed_build: tag.map(|tag| ncp_host::InstalledBuild {
+                    tag: tag.to_string(),
+                    arch: Arch::WindowsAmd64,
+                    sha256: Sha256Digest::from_bytes([3; 32]),
+                }),
+                ..ncp_host::Ut99State::default()
+            };
+            ncp_host::ut99::state::write(&state_file, &state).unwrap();
         };
-        let root = dir.path().to_path_buf();
+        let root = dir.path().join("root");
+        write(Some(root.clone()), Some("v469f-rc7"));
+        assert_eq!(installed(&state_file).unwrap(), None, "no folder");
+        fs::create_dir_all(game_dir(&root)).unwrap();
+        assert_eq!(installed(&state_file).unwrap(), None, "no record");
+        BuildRecord {
+            tag: "v469f-rc7".to_string(),
+            arch: Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([3; 32]),
+            files: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: false,
+        }
+        .save(&game_dir(&root))
+        .unwrap();
         write(Some(root.clone()), None);
-        assert_eq!(installed(&state_file).unwrap(), None);
-        write(Some(root.join("gone")), Some("v469f-rc7"));
-        assert_eq!(installed(&state_file).unwrap(), None);
+        assert_eq!(installed(&state_file).unwrap(), None, "no build");
         write(Some(root.clone()), Some("v469f-rc7"));
         assert_eq!(
             installed(&state_file).unwrap(),

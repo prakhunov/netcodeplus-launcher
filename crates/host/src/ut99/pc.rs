@@ -72,23 +72,23 @@ pub fn choose_display(current: DisplayMode, modes: &[DisplayMode]) -> Option<Dis
 /// offers at that resolution. `None` off Windows and when Windows can't say.
 #[must_use]
 pub fn display() -> Option<Display> {
-    #[cfg(all(windows, feature = "ut99"))]
+    #[cfg(windows)]
     {
         let (current, modes) = primary_display_modes()?;
         choose_display(current, &modes)
     }
-    #[cfg(not(all(windows, feature = "ut99")))]
+    #[cfg(not(windows))]
     {
         None
     }
 }
 
 /// Most modes read from one display; a real one lists a few hundred.
-#[cfg(all(windows, feature = "ut99"))]
+#[cfg(windows)]
 const MAX_MODES: u32 = 4096;
 
 /// Most display devices looked through for the primary one.
-#[cfg(all(windows, feature = "ut99"))]
+#[cfg(windows)]
 const MAX_DEVICES: u32 = 64;
 
 /// The primary display's current mode and every mode it offers in the
@@ -105,7 +105,7 @@ const MAX_DEVICES: u32 = 64;
 /// write only within that size. The device name handed back in is the
 /// `DeviceName` array the first call filled, with its last element forced to
 /// NUL, so it is always a terminated wide string inside its own buffer.
-#[cfg(all(windows, feature = "ut99"))]
+#[cfg(windows)]
 #[allow(unsafe_code)]
 fn primary_display_modes() -> Option<(DisplayMode, Vec<DisplayMode>)> {
     use windows_sys::Win32::Graphics::Gdi::{

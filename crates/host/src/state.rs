@@ -24,7 +24,6 @@ use tracing::debug;
 use crate::editor::EditorInstall;
 use crate::error::{Result, StateError};
 use crate::launch::{LinuxLaunchSettings, Priority};
-use crate::ut99::Ut99State;
 
 /// Default channel name selected on first run.
 pub const DEFAULT_CHANNEL: &str = "stable";
@@ -273,10 +272,13 @@ pub struct LauncherState {
     #[serde(default)]
     pub linux_gaming_mode: Option<bool>,
 
-    /// Everything the UT99 tab remembers. Absent from the file until the
-    /// player first uses that tab, so a UT4-only player's state is unchanged.
-    #[serde(default, skip_serializing_if = "Ut99State::is_default")]
-    pub ut99: Ut99State,
+    /// The `ut99` object that builds of the UT99 tab before its own state file
+    /// kept here. Never read by this code: it is only carried through every
+    /// read and write unchanged, in builds with and without the tab, so the
+    /// tab can still take it over into its own file. Any JSON is accepted,
+    /// so it can never stop this file from loading.
+    #[serde(default, rename = "ut99", skip_serializing_if = "Option::is_none")]
+    pub legacy_ut99: Option<serde_json::Value>,
 }
 
 /// Onboarding / feature-discovery persisted state. See [`LauncherState::onboarding`].
@@ -420,7 +422,7 @@ impl Default for LauncherState {
             linux_launch: None,
             linux_gpu_accel: None,
             linux_gaming_mode: None,
-            ut99: Ut99State::default(),
+            legacy_ut99: None,
         }
     }
 }

@@ -24,21 +24,25 @@
 //! only the small [`Ut99ManifestStatus`] summary. Fetching and verifying is
 //! independent of the UT4 manifest — its own URLs, keys and replay floor — so a
 //! failure of one never affects the other.
+//!
+//! # State
+//!
+//! What the tab remembers (install path, boxes, this replay floor) is in a
+//! state file of its own next to `state.json`, behind its own lock
+//! ([`state`]). The UT4 code never reads or writes it, so a UT4 save can't
+//! undo a UT99 one.
 
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, Utc};
 use minisign_verify::PublicKey;
 use ncp_host::ut99::vcruntime::RuntimeState;
-use ncp_host::{LauncherState, Ut99State};
+use ncp_host::Ut99State;
 use ncp_manifest::ut99::{Arch, Ut99Manifest};
 use ncp_manifest::{ManifestSignatures, SlhDsaPublicKey, TrustRoot};
 use semver::Version;
 use serde::Serialize;
 use tauri::AppHandle;
-
-use crate::commands::state_path;
 
 pub mod aimtrainer;
 pub mod check;
@@ -47,6 +51,7 @@ pub mod help;
 pub mod install;
 pub mod log;
 pub mod mouse;
+pub mod state;
 
 /// The UT99 manifest's minisign (Ed25519) public key, base64: the second line
 /// of the `.pub` file.
@@ -82,53 +87,21 @@ pub fn trust_root() -> Result<TrustRoot, String> {
     })
 }
 
-/// Serialises the UT99 module's read-modify-write of the launcher state file,
-/// so two overlapping UT99 manifest checks apply one after the other.
-///
-/// # Review note: this lock covers only UT99 code
-///
-/// The state file has no lock shared by the whole app. Every command reads
-/// `state.json`, changes its copy and writes the whole copy back, and several
-/// of them do so across a network wait:
-///
-/// - `updates::fetch_verify` reads the state, awaits the manifest and
-///   signature fetches, then writes that earlier copy back when the UT4 replay
-///   floor moved. Two overlapping checks finishing out of order can lower
-///   `highest_manifest_sequence` again.
-/// - `updates::pak_status`, `set_pak_opt_out`, `install_plugin` and
-///   `verify_plugin`, and one path in `editor_commands`, save the copy
-///   `fetch_verify` returned, taken before the fetch (and, for
-///   `install_plugin`, before a download).
-///
-/// Any of those can therefore undo a change another command saved in the
-/// meantime. That includes everything under `ut99` in the same file: a UT99
-/// setting such as the testing box, the install path, or the UT99 replay
-/// floor. This lock cannot prevent it, because those writers do not take it.
-/// What the UT99 side does on its own is keep its window as small as it can:
-/// [`apply_manifest`] re-reads the file after the fetch and writes it back
-/// straight away, with no await in between, changing only the UT99 floor.
-///
-/// The UT4 code is left as it is here on purpose; it is not ours to
-/// restructure in this change. A proper fix would be one lock (or one
-/// `update_state(|state| ...)` helper that re-reads, applies and writes) used
-/// by every writer on both sides, with this static replaced by it.
-static STATE_LOCK: Mutex<()> = Mutex::new(());
-
 /// Fetch the UT99 manifest and both its signatures, verify against the UT99
 /// keys, and advance the persisted UT99 replay floor.
 ///
-/// Returns the verified [`Ut99Manifest`] together with the persisted
-/// [`LauncherState`] (already reflecting the advanced floor). The state file is
-/// written only when the floor actually moved. No state is held across the
-/// fetches; see [`apply_manifest`].
-pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, LauncherState), String> {
-    let verified = log::scope(fetch_verify_at(&state_path(app)?)).await?;
+/// Returns the verified [`Ut99Manifest`] together with the tab's state
+/// (already reflecting the advanced floor). The state file is written only
+/// when the floor actually moved. No state is held across the fetches; see
+/// [`apply_manifest`].
+pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, Ut99State), String> {
+    let verified = log::scope(fetch_verify_at(&state::path(app)?)).await?;
     content::note_manifest(verified.0.content.as_ref());
     Ok(verified)
 }
 
-/// [`fetch_verify`] against the state file at `path`.
-async fn fetch_verify_at(path: &Path) -> Result<(Ut99Manifest, LauncherState), String> {
+/// [`fetch_verify`] against the tab's state file at `path`.
+async fn fetch_verify_at(path: &Path) -> Result<(Ut99Manifest, Ut99State), String> {
     // Without valid keys nothing could verify: fail before any network work.
     let keys = trust_root()?;
 
@@ -169,15 +142,15 @@ async fn fetch_verify_at(path: &Path) -> Result<(Ut99Manifest, LauncherState), S
     )
 }
 
-/// Verify fetched UT99 manifest bytes against the replay floor in the state
-/// file at `path`, and advance that floor.
+/// Verify fetched UT99 manifest bytes against the replay floor in the tab's
+/// state file at `path`, and advance that floor.
 ///
 /// The state is read here, after the fetch, not before it. A copy read before
 /// the fetch would be written back over anything another command saved while
 /// the fetch ran, and a slow check finishing after a faster, newer one would
 /// lower the floor again. Reading the file, verifying against the floor just
-/// read and writing it back happen under [`STATE_LOCK`] with no await in
-/// between, and only the UT99 floor changes.
+/// read and writing it back happen under the state lock with no await in
+/// between ([`state::try_update`]), and only the floor changes.
 ///
 /// A manifest older than the floor is rejected with the manifest crate's
 /// `SequenceTooOld` error and nothing is written. One equal to the floor is
@@ -189,36 +162,25 @@ fn apply_manifest(
     trust_root: &TrustRoot,
     now: DateTime<Utc>,
     launcher_version: &Version,
-) -> Result<(Ut99Manifest, LauncherState), String> {
-    // The lock guards no data, so a panic while it was held left nothing
-    // half-updated; the state file itself is replaced atomically.
-    let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-
-    // A missing state file is a legitimate first run (floor 0).
-    let mut state = ncp_host::state::read(path)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-
-    // Verify both signatures first, then all invariants, against the UT99
-    // keys. The floor just read arms the replay/downgrade defense.
-    let manifest = Ut99Manifest::load_and_verify(
-        json,
-        signatures,
-        trust_root,
-        now,
-        launcher_version,
-        state.ut99.highest_manifest_sequence,
-    )
-    .map_err(|e| e.to_string())?;
-
-    // Verified and passed every invariant. Advance the UT99 replay floor and
-    // persist, so a later run rejects any lower-sequence replay. Persist only
-    // when the floor actually moved — an idempotent re-fetch needs no write.
-    if state.ut99.record_manifest_sequence(manifest.sequence) {
-        ncp_host::state::write(path, &state).map_err(|e| e.to_string())?;
-    }
-
-    Ok((manifest, state))
+) -> Result<(Ut99Manifest, Ut99State), String> {
+    state::try_update(path, |state| {
+        // Verify both signatures first, then all invariants, against the
+        // UT99 keys. The floor just read arms the replay/downgrade defense.
+        let manifest = Ut99Manifest::load_and_verify(
+            json,
+            signatures,
+            trust_root,
+            now,
+            launcher_version,
+            state.highest_manifest_sequence,
+        )
+        .map_err(|e| e.to_string())?;
+        // Verified and passed every invariant. Advance the replay floor, so a
+        // later run rejects any lower-sequence replay; the file is written
+        // only when it moved.
+        state.record_manifest_sequence(manifest.sequence);
+        Ok(manifest)
+    })
 }
 
 /// The build the manifest selects for this player, summarised for the UI.
@@ -376,18 +338,16 @@ pub(crate) fn machine_64bit() -> bool {
 pub async fn ut99_manifest_status(app: AppHandle) -> Result<Ut99ManifestStatus, String> {
     let (manifest, state) = fetch_verify(&app).await?;
     let machine_64bit = machine_64bit();
-    let selected = manifest.select_build(
-        state.ut99.testing_channel,
-        machine_64bit && !state.ut99.prefer_32bit,
-    );
-    let may_fetch = selected.is_some() && state.ut99.installed_build.is_none();
+    let selected =
+        manifest.select_build(state.testing_channel, machine_64bit && !state.prefer_32bit);
+    let may_fetch = selected.is_some() && state.installed_build.is_none();
     let content = content::fresh_install_bytes(manifest.content.as_ref(), may_fetch).await;
     let system_runtime = selected
         .filter(|sel| sel.arch == Arch::WindowsAmd64)
         .and_then(|_| install::system_runtime());
     Ok(status(
         &manifest,
-        &state.ut99,
+        &state,
         machine_64bit,
         system_runtime,
         content,
@@ -747,7 +707,7 @@ mod tests {
         path: &Path,
         keys: &TestKeys,
         (json, signatures): &(Vec<u8>, ManifestSignatures),
-    ) -> Result<(Ut99Manifest, LauncherState), String> {
+    ) -> Result<(Ut99Manifest, Ut99State), String> {
         // Inside the test manifest's validity window.
         let now: DateTime<Utc> = "2026-12-20T00:00:00Z".parse().unwrap();
         apply_manifest(
@@ -760,10 +720,16 @@ mod tests {
         )
     }
 
-    fn on_disk(path: &Path) -> LauncherState {
-        ncp_host::state::read(path)
-            .unwrap()
-            .expect("state file exists")
+    /// The tab's state file in `dir`, and the launcher's beside it.
+    fn files(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        (
+            dir.join(ncp_host::ut99::state::STATE_FILE),
+            dir.join("state.json"),
+        )
+    }
+
+    fn on_disk(path: &Path) -> Ut99State {
+        state::read(path).unwrap()
     }
 
     /// Two checks overlap and the newer one finishes first: the older one is
@@ -771,60 +737,81 @@ mod tests {
     #[test]
     fn an_older_check_finishing_last_does_not_lower_the_floor() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
+        let (path, _) = files(dir.path());
         let keys = fresh_keys();
         // Both fetched before either is applied.
         let (five, six) = (fetched(&keys, 5), fetched(&keys, 6));
 
         let (_, state) = apply(&path, &keys, &six).unwrap();
-        assert_eq!(state.ut99.highest_manifest_sequence, 6);
+        assert_eq!(state.highest_manifest_sequence, 6);
         let err = apply(&path, &keys, &five).unwrap_err();
         let too_old = ncp_manifest::Error::SequenceTooOld { got: 5, minimum: 6 };
         assert_eq!(err, too_old.to_string());
-        assert_eq!(on_disk(&path).ut99.highest_manifest_sequence, 6);
+        assert_eq!(on_disk(&path).highest_manifest_sequence, 6);
     }
 
-    /// What other commands save while the fetch runs survives the apply; only
-    /// the UT99 floor changes.
+    /// What the tab saves while the fetch runs survives the apply; only the
+    /// floor changes. The launcher's own state file is never written.
     #[test]
     fn a_change_saved_during_the_fetch_survives() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
+        let (path, launcher) = files(dir.path());
         let keys = fresh_keys();
-        let mut before = LauncherState::default();
-        before.ut99.highest_manifest_sequence = 3;
-        ncp_host::state::write(&path, &before).unwrap();
+        state::update(&path, |s| s.highest_manifest_sequence = 3).unwrap();
+        std::fs::write(&launcher, br#"{"highest_manifest_sequence":40}"#).unwrap();
 
-        // The fetch starts; meanwhile the player turns on the testing box and a
-        // UT4 check advances the UT4 floor.
+        // The fetch starts; meanwhile the player turns on the testing box.
         let seven = fetched(&keys, 7);
-        let mut during = on_disk(&path);
-        during.ut99.testing_channel = true;
-        during.highest_manifest_sequence = 40;
-        ncp_host::state::write(&path, &during).unwrap();
+        state::update(&path, |s| s.testing_channel = true).unwrap();
 
         // Then the fetch completes.
         let (_, returned) = apply(&path, &keys, &seven).unwrap();
-        let mut expected = during;
-        expected.ut99.highest_manifest_sequence = 7;
+        let expected = Ut99State {
+            testing_channel: true,
+            highest_manifest_sequence: 7,
+            ..Ut99State::default()
+        };
         assert_eq!(on_disk(&path), expected);
         assert_eq!(returned, expected);
+        assert_eq!(
+            std::fs::read(&launcher).unwrap(),
+            br#"{"highest_manifest_sequence":40}"#
+        );
+    }
+
+    /// A UT4 save that read the launcher's state file before the tab's check
+    /// and writes it back after it can't undo the tab's floor: the two are
+    /// separate files.
+    #[test]
+    fn a_ut4_save_finishing_last_keeps_the_ut99_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, launcher) = files(dir.path());
+        let keys = fresh_keys();
+        ncp_host::state::write(&launcher, &ncp_host::LauncherState::default()).unwrap();
+        // UT4 reads its state and starts a slow fetch.
+        let mut ut4 = ncp_host::state::read(&launcher).unwrap().unwrap();
+        // The tab's check completes meanwhile.
+        apply(&path, &keys, &fetched(&keys, 8)).unwrap();
+        // UT4 writes the copy it read before.
+        ut4.highest_manifest_sequence = 41;
+        ncp_host::state::write(&launcher, &ut4).unwrap();
+        assert_eq!(on_disk(&path).highest_manifest_sequence, 8);
     }
 
     /// Re-fetching the manifest already accepted is fine and writes nothing.
     #[test]
     fn an_equal_sequence_is_accepted_without_a_write() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
+        let (path, _) = files(dir.path());
         let keys = fresh_keys();
         // Compact JSON, unlike the launcher's pretty-printed writes, so any
         // rewrite would change the bytes.
-        let before = br#"{"ut99":{"highest_manifest_sequence":7}}"#;
+        let before = br#"{"highest_manifest_sequence":7}"#;
         std::fs::write(&path, before).unwrap();
 
         let (m, state) = apply(&path, &keys, &fetched(&keys, 7)).unwrap();
         assert_eq!(m.sequence, 7);
-        assert_eq!(state.ut99.highest_manifest_sequence, 7);
+        assert_eq!(state.highest_manifest_sequence, 7);
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
@@ -833,14 +820,36 @@ mod tests {
     #[test]
     fn a_first_run_creates_the_state_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("app-data").join("state.json");
+        let (path, _) = files(&dir.path().join("app-data"));
         let keys = fresh_keys();
 
         let (_, returned) = apply(&path, &keys, &fetched(&keys, 3)).unwrap();
-        let mut expected = LauncherState::default();
-        expected.ut99.highest_manifest_sequence = 3;
+        let expected = Ut99State {
+            highest_manifest_sequence: 3,
+            ..Ut99State::default()
+        };
         assert_eq!(on_disk(&path), expected);
         assert_eq!(returned, expected);
+    }
+
+    /// The floor an earlier build kept in the launcher's state file still
+    /// counts, and the first floor that moves goes into the tab's own file.
+    #[test]
+    fn the_floor_kept_in_the_old_place_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, launcher) = files(dir.path());
+        std::fs::write(&launcher, br#"{"ut99":{"highest_manifest_sequence":6}}"#).unwrap();
+        let keys = fresh_keys();
+        let err = apply(&path, &keys, &fetched(&keys, 5)).unwrap_err();
+        let too_old = ncp_manifest::Error::SequenceTooOld { got: 5, minimum: 6 };
+        assert_eq!(err, too_old.to_string());
+        assert!(!path.exists());
+        apply(&path, &keys, &fetched(&keys, 9)).unwrap();
+        assert_eq!(on_disk(&path).highest_manifest_sequence, 9);
+        assert_eq!(
+            std::fs::read(&launcher).unwrap(),
+            br#"{"ut99":{"highest_manifest_sequence":6}}"#
+        );
     }
 
     /// A manifest with either signature made by another key is refused and
@@ -848,8 +857,8 @@ mod tests {
     #[test]
     fn a_manifest_failing_either_signature_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-        let before = br#"{"ut99":{"highest_manifest_sequence":3}}"#;
+        let (path, _) = files(dir.path());
+        let before = br#"{"highest_manifest_sequence":3}"#;
         std::fs::write(&path, before).unwrap();
         let keys = fresh_keys();
         let (json, good) = fetched(&keys, 9);
@@ -891,12 +900,12 @@ mod live_manifest {
     #[ignore = "needs the network and the published UT99 manifest"]
     fn the_published_ut99_manifest_verifies() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
+        let path = dir.path().join(ncp_host::ut99::state::STATE_FILE);
         let (manifest, state) = tauri::async_runtime::block_on(fetch_verify_at(&path)).unwrap();
         println!(
             "live UT99 manifest seq {} verified; expires {}",
             manifest.sequence, manifest.expires_at
         );
-        assert_eq!(state.ut99.highest_manifest_sequence, manifest.sequence);
+        assert_eq!(state.highest_manifest_sequence, manifest.sequence);
     }
 }

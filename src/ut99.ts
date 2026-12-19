@@ -40,6 +40,11 @@ interface Ut99Status {
   recovered: string | null;
   settings: Ut99Settings | null;
   display: Ut99Display | null;
+  // Why the recorded install folder is not used (not made by the launcher,
+  // or its game is gone); the setup view then offers another folder.
+  refused: string | null;
+  // The install call took over a folder an earlier install made.
+  adopted: boolean;
 }
 
 // Mirrors src-tauri ut99::install::Ut99Settings: read from the installed
@@ -92,6 +97,9 @@ interface Ut99Progress {
   phase: string;
   done: number;
   total: number;
+  // A cancel can still stop the install: it is before its point of no
+  // return (the switch).
+  cancellable: boolean;
 }
 
 // OldUnreal's own installers show this notice and this link before they
@@ -181,11 +189,25 @@ function phaseLabel(phase: string): string {
   }
 }
 
-function progressSteps(phase: string): string {
-  const step = ["switch", "runtime", "runtime_files"].includes(phase) ? 2
-    : ["copy_image", "unpack_patch", "decompress_maps", "preset"].includes(phase) ? 1 : 0;
+// The runtime runs before the build (on a Windows without it) and after the
+// switch (its files next to the game): before the point of no return it is
+// part of setting up the game, after it part of finishing.
+function progressSteps(p: Ut99Progress | null): string {
+  const phase = p?.phase ?? "";
+  const runtime = ["runtime", "runtime_files"].includes(phase);
+  const step = phase === "switch" || (runtime && p?.cancellable === false) ? 2
+    : runtime || ["copy_image", "unpack_patch", "decompress_maps", "preset"].includes(phase) ? 1 : 0;
   return ["Download &amp; verify", "Set up game", "Finish"].map((label, i) =>
     `<span${step === i ? ' aria-current="step"' : ""}>${i + 1}. ${label}</span>`).join("");
+}
+
+// Cancel is offered only for an install started from this window, and only
+// until its point of no return.
+function cancelHtml(): string {
+  if (!ut99.installing || ut99.progress?.cancellable === false) return "";
+  return `<button type="button" class="link-btn" data-ut99="cancel"${ut99.cancelRequested ? " disabled" : ""}>${
+    ut99.cancelRequested ? "Cancelling…" : "Cancel"
+  }</button>`;
 }
 
 function progressText(p: Ut99Progress | null): string {
@@ -226,14 +248,21 @@ export async function initUt99(): Promise<void> {
   await listen<Ut99Progress>("ut99-progress", (e) => {
     ut99.progress = e.payload;
     const steps = document.getElementById("ut99-steps");
-    if (steps && steps.dataset.phase !== e.payload.phase) {
-      steps.dataset.phase = e.payload.phase;
-      steps.innerHTML = progressSteps(e.payload.phase);
+    const key = `${e.payload.phase}:${e.payload.cancellable}`;
+    if (steps && steps.dataset.phase !== key) {
+      steps.dataset.phase = key;
+      steps.innerHTML = progressSteps(e.payload);
     }
     const bar = document.getElementById("ut99-progress-bar");
     if (bar) bar.style.width = `${progressPct(e.payload)}%`;
     const label = document.getElementById("ut99-progress-label");
     if (label) label.textContent = progressText(e.payload);
+    const cancel = document.getElementById("ut99-cancel");
+    const html = cancelHtml();
+    if (cancel && cancel.dataset.html !== html) {
+      cancel.dataset.html = html;
+      cancel.innerHTML = html;
+    }
   });
   document.getElementById("view-ut99")?.addEventListener("click", (ev) => {
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ut99]");
@@ -454,12 +483,12 @@ function drawUt99(): void {
     panel.innerHTML = `
       <div class="ut99-card">
         <h3>${ut99.reinstalling ? "Reinstalling UT99" : s.installed ? "Updating UT99" : "Installing UT99"}</h3>
-        <div id="ut99-steps">${progressSteps(ut99.progress?.phase ?? "")}</div>
+        <div id="ut99-steps">${progressSteps(ut99.progress)}</div>
         <div class="game-progress"><div id="ut99-progress-bar" class="game-progress-bar" style="width:${progressPct(
           ut99.progress,
         )}%"></div></div>
         <div class="ut99-row"><span id="ut99-progress-label">${escape(progressText(ut99.progress))}</span>
-          <button type="button" class="link-btn" data-ut99="cancel"${ut99.cancelRequested ? " disabled" : ""}>${ut99.cancelRequested ? "Cancelling…" : "Cancel"}</button></div>
+          <span id="ut99-cancel">${cancelHtml()}</span></div>
         <div class="src">PG maps and add-ons download automatically after setup.</div>
       </div>
       ${msg}
@@ -473,9 +502,11 @@ function drawUt99(): void {
     const folder = ut99.pickedPath ?? s.install_path ?? s.default_install_path;
     const change = ` <button type="button" class="link-btn" data-ut99="pick">Change</button>`;
     const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
+    const refused = s.refused ? `<div class="warn">${escape(s.refused)}</div>` : "";
     panel.innerHTML = `
       ${oldIniNoteHtml()}
       <div class="ut99-card ut99-setup">
+        ${refused}
         <div class="ut99-setup-grid">
           <div>
             <h3>Get ready to play</h3>
@@ -614,7 +645,7 @@ async function pickUt99Folder(): Promise<void> {
       directory: true,
       multiple: false,
       defaultPath: ut99.pickedPath ?? ut99.status?.default_install_path,
-      title: "Choose an empty folder for UT99",
+      title: "Choose a folder for UT99 (empty, or one this launcher installed UT99 in)",
     });
   } catch (err) {
     console.error("ut99 folder dialog failed:", err);
@@ -651,10 +682,14 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
       : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
     keepRecovered(s);
     treeChanged();
-    ut99.message = `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
+    ut99.message = s.adopted
+      ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
+      : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
     if (s.runtime_note) ut99.message += ` <span class="warn">${escape(s.runtime_note)}</span>`;
   } catch (err) {
-    ut99.message = ut99.cancelRequested
+    // Only the backend's own "cancelled" is a cancel; any other error is
+    // shown as it is, also after a Cancel click.
+    ut99.message = String(err) === "cancelled"
       ? `<span class="warn">${what} cancelled. Nothing was changed.</span>`
       : `<span class="warn">${escape(String(err))}</span>`;
   } finally {
@@ -670,7 +705,7 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
 // use becomes the previous build.
 async function reinstallUt99(): Promise<void> {
   const ok = await confirm(
-    "Reinstall UT99 from scratch with PG's settings?\n\nYour settings, downloaded maps, demos and screenshots are not carried over to the new install.\n\nYour current install is kept as the previous build, so you can go back to it, until you delete it or the next change replaces it.",
+    "Reinstall UT99 from scratch with PG's settings?\n\nYour settings and downloaded maps are not carried over to the new install. Your demos and screenshots are.\n\nYour current install is kept as the previous build, so you can go back to it, until you delete it or the next change replaces it.",
     { title: "Reinstall UT99", kind: "warning", okLabel: "Reinstall", cancelLabel: "Cancel" },
   );
   if (!ok) return;
@@ -709,10 +744,18 @@ async function resetUt99Settings(file: string): Promise<void> {
 async function cancelUt99(): Promise<void> {
   ut99.cancelRequested = true;
   drawUt99();
+  let taken = false;
   try {
-    await invoke("ut99_cancel");
+    taken = await invoke<boolean>("ut99_cancel");
   } catch (err) {
     setMessage(`<span class="warn">${escape(String(err))}</span>`);
+  }
+  if (!taken) {
+    // Past the point of no return (or nothing to cancel): the install
+    // finishes.
+    ut99.cancelRequested = false;
+    if (ut99.installing) setMessage(`<span class="warn">Too late to cancel: the new build is being put in place.</span>`);
+    drawUt99();
   }
 }
 

@@ -546,6 +546,22 @@ pub fn recover(root: &Path) -> Result<Recovery, SwitchError> {
     recover_with(root, rename_with_retry)
 }
 
+/// The trees a pending journal at `root` names: [`game_dir`] and the two
+/// folders its operation moves trees between. `Ok(None)` when there is no
+/// journal.
+///
+/// # Errors
+///
+/// When the journal can't be read or is not a valid plan (see [`recover`]).
+pub(crate) fn journal_trees(root: &Path) -> io::Result<Option<[PathBuf; 3]>> {
+    let Some(journal) = Journal::load(&journal_path(root))? else {
+        return Ok(None);
+    };
+    journal.checked_moves()?;
+    let trees = Trees::new(root, journal.operation);
+    Ok(Some([trees.game, trees.incoming, trees.outgoing]))
+}
+
 /// Whether the file at `relative` (a `/`-separated path from the tree's root)
 /// belongs to the anti-cheat, which the server sends again for every build.
 ///

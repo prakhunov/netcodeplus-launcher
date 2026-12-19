@@ -23,6 +23,7 @@
 mod error;
 mod schema;
 pub mod slh_dsa;
+#[cfg(feature = "ut99")]
 pub mod ut99;
 
 use chrono::{DateTime, Utc};

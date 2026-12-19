@@ -500,10 +500,8 @@ pub fn init(app: &AppHandle) {
         return;
     }
     let _ = tracing::subscriber::set_global_default(Ut99Subscriber::new(sink));
-    let ut99 = state_path(app)
-        .ok()
-        .and_then(|p| ncp_host::state::read(&p).ok().flatten())
-        .map(|s| s.ut99)
+    let ut99 = super::state::path(app)
+        .and_then(|p| super::state::read(&p))
         .unwrap_or_default();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
