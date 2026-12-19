@@ -333,18 +333,6 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 /// What the tab says to do after a step that did not get everything.
 const TRY_AGAIN: &str = "Click Check for updates to try again.";
 
-/// The note about files left alone.
-fn other_note(t: &Totals) -> String {
-    match t.other.len() {
-        0 => String::new(),
-        1 => "1 file was already in your game with other contents. Your file was left as it is."
-            .into(),
-        n => format!(
-            "{n} files were already in your game with other contents. Your files were left as they are."
-        ),
-    }
-}
-
 /// What an Update or Install says when PG's files are not all in the game
 /// after it, or `None` when they are.
 pub(super) fn after_update(t: &Totals) -> Option<String> {
@@ -709,6 +697,9 @@ async fn fetch_index_quick(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::
 
 // ---- the check -----------------------------------------------------------------
 
+/// The most paths of differing files the check lists; past it, a count.
+const DIFFER_LISTED: usize = 20;
+
 /// What the check found about PG's files in the installed game.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Ut99Files {
@@ -716,9 +707,14 @@ pub struct Ut99Files {
     pub files: usize,
     /// Bytes Update still downloads for them.
     pub bytes: u64,
-    /// The note about files the game already had with other contents;
-    /// empty for none.
-    pub note: String,
+    /// Files the game holds under a PG name with other bytes (changed by
+    /// the player, or damaged), which placing leaves as they are; a mod
+    /// whose file is one of them is held back whole. Their paths in the
+    /// game folder as Windows spells them (`Maps\CTF-Foo.unr`), at most
+    /// [`DIFFER_LISTED`].
+    pub differ: Vec<String>,
+    /// How many more differ than [`Self::differ`] lists.
+    pub differ_more: usize,
 }
 
 /// [`Ut99Files`] from where the content stands.
@@ -726,7 +722,13 @@ fn files_of(t: &Totals) -> Ut99Files {
     Ut99Files {
         files: t.files_missing.saturating_add(t.files_ready),
         bytes: t.bytes_total.saturating_sub(t.bytes_done),
-        note: other_note(t),
+        differ: t
+            .other
+            .iter()
+            .take(DIFFER_LISTED)
+            .map(|path| path.replace('/', "\\"))
+            .collect(),
+        differ_more: t.other.len().saturating_sub(DIFFER_LISTED),
     }
 }
 
@@ -1415,20 +1417,20 @@ mod tests {
         let files = files_of(&t);
         assert_eq!(files.files, 43);
         assert_eq!(files.bytes, 120 * 1024 * 1024);
-        assert!(files.note.starts_with("1 file was"));
+        assert_eq!(files.differ, vec![r"Maps\CTF-Mine.unr".to_string()]);
+        assert_eq!(files.differ_more, 0);
     }
 
     #[test]
-    fn other_contents_note_counts_files() {
+    fn differing_files_are_listed_up_to_the_cap_and_counted_past_it() {
         let mut t = totals();
-        assert_eq!(other_note(&t), "");
-        t.other = vec!["a".into(), "b".into(), "c".into()];
-        assert_eq!(
-            other_note(&t),
-            "3 files were already in your game with other contents. Your files were left as they are."
-        );
-        t.other.truncate(1);
-        assert!(other_note(&t).starts_with("1 file was"));
+        t.other = (0..DIFFER_LISTED + 3)
+            .map(|i| format!("Maps/CTF-{i}.unr"))
+            .collect();
+        let files = files_of(&t);
+        assert_eq!(files.differ.len(), DIFFER_LISTED);
+        assert_eq!(files.differ[0], r"Maps\CTF-0.unr");
+        assert_eq!(files.differ_more, 3);
     }
 
     #[test]
@@ -1567,6 +1569,13 @@ mod tests {
         assert_eq!((missing.files, missing.bytes), (1, 3_000_000));
         assert_eq!(placed, Ok(Some(Ut99Files::default())));
         assert_eq!(fetched.load(Ordering::SeqCst), 1);
+        // The player's own bytes under the map's name: nothing to bring, but
+        // not the clean answer either: the file is named.
+        std::fs::write(&map, "the player's map").unwrap();
+        let differs = steady(check).unwrap().unwrap();
+        assert_eq!(differs.files, 0);
+        assert_eq!(differs.differ, vec![r"Maps\CTF-Test.unr".to_string()]);
+        assert_ne!(differs, Ut99Files::default());
         // No content in the manifest: nothing to bring. No install: no answer.
         assert_eq!(
             tauri::async_runtime::block_on(check_files_with(&state_file, None, never)),

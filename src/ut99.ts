@@ -117,8 +117,10 @@ interface Ut99ManifestStatus {
   up_to_date: boolean;
   newer: boolean;
   // What Update brings of PG's files for the installed game; null with none
-  // installed or when they could not be checked (files_error).
-  files: { files: number; bytes: number; note: string } | null;
+  // installed or when they could not be checked (files_error). `differ`:
+  // files under a PG name with other bytes, left as they are, as the game
+  // folder spells them (at most 20; `differ_more` counts the rest).
+  files: { files: number; bytes: number; differ: string[]; differ_more: number } | null;
   files_error: string | null;
 }
 
@@ -170,6 +172,8 @@ const ut99 = {
   message: "",
   // Play or Aim trainer was clicked and the game has not appeared yet.
   launching: false,
+  // The list of files that differ from PG's is shown.
+  differOpen: false,
 };
 
 let ut99Wired = false;
@@ -333,6 +337,10 @@ export async function initUt99(): Promise<void> {
     if (action === "install") return void installUt99(false);
     if (action === "update") return void installUt99(true);
     if (action === "check") return void refreshUt99();
+    if (action === "differ") {
+      ut99.differOpen = !ut99.differOpen;
+      return drawUt99();
+    }
     if (action === "cancel") return void cancelUt99();
     if (action === "pick") return void pickUt99Folder();
     if (action === "play") return void launchUt99();
@@ -498,7 +506,8 @@ function isSwitch(): boolean {
 
 // The one answer of the check: the game build, PG's files and the runtime
 // files. "Up to date" only when all three are; otherwise what Update brings,
-// in plain words, with the Update button. Check for updates asks again.
+// in plain words, with the Update button. Files that differ from PG's are
+// never hidden behind a plain "Up to date". Check for updates asks again.
 function updateHtml(s: Ut99Status): string {
   const m = ut99.manifest;
   const check = `<button type="button" class="link-btn" data-ut99="check">Check for updates</button>`;
@@ -519,16 +528,40 @@ function updateHtml(s: Ut99Status): string {
   }
   if (m?.files_error) problems.push(m.files_error);
   if (s.runtime_files_missing) parts.push("the Visual C++ runtime files");
+  const differ = m?.files?.differ ?? [];
+  const more = m?.files?.differ_more ?? 0;
+  const n = differ.length + more;
+  const one = n === 1;
+  const files = `${n} file${one ? "" : "s"}`;
+  const leaves = `The launcher leaves ${one ? "it as it is" : "them as they are"}.`;
+  const toggle = `<button type="button" class="link-btn" data-ut99="differ" aria-expanded="${ut99.differOpen}">${
+    ut99.differOpen ? "Hide" : "Show"
+  }</button>`;
+  const clean = parts.length === 0 && problems.length === 0 && !!m?.up_to_date;
   const answer =
     parts.length > 0
       ? `<div class="warn">Update available: ${escape(parts.join("; "))}.
       <button type="button" data-ut99="update"${gameOpen() ? " disabled" : ""}>Update</button></div>`
-      : problems.length === 0 && m?.up_to_date
-      ? `<div class="ok">✓ Up to date</div>`
-      : "";
+      : !clean
+      ? ""
+      : n > 0
+      ? `<div class="ok">✓ Up to date, except ${files} in your game folder that ${one ? "differs" : "differ"} from PG's. ${leaves} ${toggle}</div>`
+      : `<div class="ok">✓ Up to date</div>`;
   const lines = problems.map((p) => `<div class="warn">${escape(p)}</div>`).join("");
-  const note = m?.files?.note ? `<div class="src">${escape(m.files.note)}</div>` : "";
-  return `<div class="ut99-update">${answer}${lines}${note}${check}</div>`;
+  // After an update line or a problem, the files that differ follow as a
+  // sentence of their own.
+  const differLine =
+    n > 0 && !clean
+      ? `<div class="src">${files} in your game folder ${one ? "differs" : "differ"} from PG's. ${leaves} ${toggle}</div>`
+      : "";
+  const list =
+    n > 0 && ut99.differOpen
+      ? `<ul class="ut99-differ">${differ.map((p) => `<li><code>${escape(p)}</code></li>`).join("")}${
+          more > 0 ? `<li>and ${more} more</li>` : ""
+        }</ul>
+      <div class="src">To get PG's copy of one, move or delete that file while the game is closed, then click Check for updates.</div>`
+      : "";
+  return `<div class="ut99-update">${answer}${lines}${differLine}${list}${check}</div>`;
 }
 
 // Almost nobody needs these: there is one approved build. They stay folded
