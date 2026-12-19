@@ -195,9 +195,13 @@ pub fn run() {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 let _ = app.deep_link().register_all();
             }
-            // The UT99 tab's log file, next to state.json.
+            // The UT99 tab's log file, next to state.json. The tab only exists
+            // on Windows (`ut99_enabled`), so other targets set up no log. A
+            // runtime check keeps the module compiled and used on every target.
             #[cfg(feature = "ut99")]
-            ut99::log::init(app.handle());
+            if ut99_enabled() {
+                ut99::log::init(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

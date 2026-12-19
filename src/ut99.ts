@@ -2,8 +2,10 @@
 //
 // Only shown when the launcher was built with the `ut99` feature
 // (`ut99_enabled`). The backend does every file operation; this file only
-// renders its state. The base game image and the OldUnreal patch both come
-// from OldUnreal's servers and are checked against PG's signed UT99 manifest.
+// renders its state. The base game image comes from OldUnreal's servers or
+// archive.org, the OldUnreal patch from OldUnreal's servers or GitHub; the
+// image is checked against a built-in digest, the patch against PG's signed
+// UT99 manifest.
 
 import { initUt99Log, invoke, logHtml } from "./ut99-log";
 import { listen } from "@tauri-apps/api/event";
@@ -740,7 +742,7 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   if (ut99.installing) return;
   if (!isUpdate && !reinstall) {
     const ok = await confirm(
-      `The game and OldUnreal's patch are downloaded from OldUnreal's servers.\n\nThe Epic Games Terms of Service apply to the use and distribution of the game:\n${EPIC_TOS_URL}`,
+      `The game and OldUnreal's patch are downloaded from OldUnreal's servers, archive.org or GitHub.\n\nThe Epic Games Terms of Service apply to the use and distribution of the game:\n${EPIC_TOS_URL}`,
       { title: "Install UT99", kind: "info", okLabel: "Accept and install", cancelLabel: "Cancel" },
     );
     if (!ok) return;
