@@ -247,6 +247,9 @@ pub struct Look {
     pub renderer: Renderer,
     /// The formulas of that build.
     pub profile: Profile,
+    /// The client section the game read `Brightness` (and
+    /// `StartupFullscreen`) from.
+    pub client: String,
     /// Brightness and colours.
     pub tone: Unit<Tone>,
     /// Lighting style.

@@ -110,10 +110,11 @@ pub fn read(file: &OldFile, renderer: Renderer, profile: Profile, platform: Plat
         file,
         name: renderer.section(),
     };
+    let client = client_section(file, platform);
     Look {
         renderer,
         profile,
-        tone: unit(tone(file, &s, renderer, profile, platform)),
+        tone: unit(tone(file, &s, &client, renderer, profile)),
         light: unit(light(&s, renderer)),
         aa: unit(aa(&s, renderer, profile)),
         filter: unit(filter(&s, renderer, profile)),
@@ -121,24 +122,16 @@ pub fn read(file: &OldFile, renderer: Renderer, profile: Profile, platform: Plat
             Renderer::D3d11 | Renderer::Vulkan => unit(bloom(&s)),
             _ => Unit::Absent,
         },
+        client,
     }
 }
 
-/// The client `Brightness` as written in the old file (the section of
-/// `[Engine.Engine] ViewportManager`, else the Windows client).
-pub fn brightness_raw(file: &OldFile) -> Option<String> {
-    let manager = file
-        .get("Engine.Engine", "ViewportManager")
-        .unwrap_or_else(|| "WinDrv.WindowsClient".into());
-    file.get(manager.trim(), "Brightness")
-}
-
-/// The client `Brightness`: in the section `[Engine.Engine]
-/// ViewportManager` names (the native client of the binary's system when
-/// it names none).
-fn brightness(file: &OldFile, platform: Platform) -> Result<f64, Bad> {
-    let manager = file
-        .get("Engine.Engine", "ViewportManager")
+/// The client section the game reads `Brightness` and `StartupFullscreen`
+/// from: the one `[Engine.Engine] ViewportManager` names, else the native
+/// client of the system the renderer binary is built for. The list shows
+/// the value of this same section, so what it shows is what is converted.
+fn client_section(file: &OldFile, platform: Platform) -> String {
+    file.get("Engine.Engine", "ViewportManager")
         .map(|m| m.trim().to_string())
         .unwrap_or_else(|| {
             match platform {
@@ -146,12 +139,7 @@ fn brightness(file: &OldFile, platform: Platform) -> Result<f64, Bad> {
                 Platform::Linux => "SDLDrv.SDLClient",
             }
             .to_string()
-        });
-    let client = Section {
-        file,
-        name: &manager,
-    };
-    needed(client.number("Brightness"))
+        })
 }
 
 /// An exponent the import can carry.
@@ -189,14 +177,16 @@ fn offsets(s: &Section<'_>) -> Result<(f64, [f64; 3]), Bad> {
     ))
 }
 
+/// `client` is the client section (see [`client_section`]).
 fn tone(
     file: &OldFile,
     s: &Section<'_>,
+    client: &str,
     renderer: Renderer,
     profile: Profile,
-    platform: Platform,
 ) -> Result<Tone, Bad> {
-    let b = brightness(file, platform)?;
+    let client = Section { file, name: client };
+    let b = needed(client.number("Brightness"))?;
     let w = w_of(b);
     let (o, oi) = offsets(s)?;
     let plain = |curve| Tone {
@@ -295,16 +285,7 @@ fn tone(
             let shader = fragment
                 && match mode {
                     2 => true,
-                    1 => {
-                        let manager = file
-                            .get("Engine.Engine", "ViewportManager")
-                            .unwrap_or_else(|| "WinDrv.WindowsClient".into());
-                        let client = Section {
-                            file,
-                            name: manager.trim(),
-                        };
-                        !needed(client.flag("StartupFullscreen"))?
-                    }
+                    1 => !needed(client.flag("StartupFullscreen"))?,
                     _ => false,
                 };
             let brightness = or(s.int32("Brightness"), 0)?.clamp(-50, 50);

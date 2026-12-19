@@ -9,7 +9,7 @@ use super::builds::{Build, BUILDS};
 use super::model::{
     Aa, Arch, Bloom, Curve, Filter, Light, Platform, Profile, Renderer, Unit, World,
 };
-use super::tone::{self, diff, Written};
+use super::tone::{self, diff, D3d9Gamma, Written};
 use super::write::{self, never, Out};
 use super::{prepare, units, Skip};
 use crate::ut99::import::read::{read_folder, OldFile};
@@ -491,7 +491,7 @@ fn the_tone_matrix_at_brightness_0_7() {
     for (name, source, lines, cells) in matrix() {
         let t = tone_of(source, b, lines);
         let src = tone::source(&t);
-        let written = tone::write(&t, tone::written_b(t.b));
+        let written = tone::write(&t, tone::written_b(t.b), D3d9Gamma::Ramp);
         // Vulkan gets exactly Direct3D 11's keys.
         assert_eq!(written[0].keys, written[1].keys, "{name}");
         for cell in cells {
@@ -534,7 +534,7 @@ fn colour_controls_before_the_curve() {
         0.7,
         "GammaMode=XOpenGL\r\nGammaOffset=0.2\r\nLinearBrightness=140\r\nContrast=160\r\n",
     );
-    let written = tone::write(&t, 0.7);
+    let written = tone::write(&t, 0.7, D3d9Gamma::Ramp);
     let by = |r| written.iter().find(|w| w.renderer == r).unwrap();
     assert!(by(D3D11).exact() && by(VULKAN).exact());
     assert_eq!(key(by(D3D11), "LinearBrightness"), Some("140"));
@@ -564,7 +564,7 @@ fn linear_brightness_into_direct3d_9() {
             1.0,
             &format!("GammaMode=D3D9\r\nGammaOffset=0\r\nLinearBrightness={lb}\r\n"),
         );
-        let w = tone::write(&t, 1.0)
+        let w = tone::write(&t, 1.0, D3d9Gamma::Ramp)
             .into_iter()
             .find(|w| w.renderer == D3D9)
             .unwrap();
@@ -587,7 +587,7 @@ fn asymmetric_channels_cross_opengl_s_green_blue_swap_both_ways() {
         0.5,
         "GammaMode=D3D9\r\nGammaOffsetRed=0.1\r\nGammaOffsetGreen=0.2\r\nGammaOffsetBlue=0.3\r\n",
     );
-    let written = tone::write(&t, 0.5);
+    let written = tone::write(&t, 0.5, D3d9Gamma::Ramp);
     let ogl = written.iter().find(|w| w.renderer == OPENGL).unwrap();
     assert!(ogl.exact());
     assert_eq!(key(ogl, "GammaOffset"), Some("0.100000"));
@@ -606,7 +606,7 @@ fn asymmetric_channels_cross_opengl_s_green_blue_swap_both_ways() {
     );
     let k = t.curve.k();
     assert!((k[0] - 1.1).abs() + (k[1] - 1.2).abs() + (k[2] - 1.3).abs() < 1e-12);
-    let d3d11 = tone::write(&t, 0.5)
+    let d3d11 = tone::write(&t, 0.5, D3d9Gamma::Ramp)
         .into_iter()
         .find(|w| w.renderer == D3D11)
         .unwrap();
@@ -615,7 +615,7 @@ fn asymmetric_channels_cross_opengl_s_green_blue_swap_both_ways() {
     assert_eq!(key(&d3d11, "GammaOffsetGreen"), Some("0.100000"));
     assert_eq!(key(&d3d11, "GammaOffsetBlue"), Some("0.200000"));
     // ICBIND has no swap: R, G, B in order.
-    let icb = tone::write(&t, 0.5)
+    let icb = tone::write(&t, 0.5, D3d9Gamma::Ramp)
         .into_iter()
         .find(|w| w.renderer == ICBIND)
         .unwrap();
@@ -634,7 +634,7 @@ fn saturation_and_grey_formula_go_raw_between_direct3d_11_and_vulkan_only() {
             "Saturation=0\r\nGrayFormula=0\r\nContrast=128\r\n",
         ] {
             let t = tone_of(source, 0.5, lines);
-            let out = write::tone(&t);
+            let out = write::tone(&t, D3d9Gamma::Ramp);
             let raw = t.raw11.unwrap();
             assert_eq!(
                 value(&out, target, "Saturation"),
@@ -788,14 +788,14 @@ fn brightness_is_written_unrounded_inside_the_menu_range() {
         (1.2, "1.000000"),
     ] {
         let t = tone_of(XOPENGL, b, "GammaMultiplier=1.75\r\n");
-        let out = write::tone(&t);
+        let out = write::tone(&t, D3d9Gamma::Ramp);
         for client in write::CLIENTS {
             let got = out.sets.iter().find(|s| s.section == client).unwrap();
             assert_eq!(got.value, written, "{b}");
         }
         // Inside the range XOpenGL is exact; outside, every renderer is
         // fitted at the written value and the result is measured.
-        let xo = tone::write(&t, tone::written_b(b))
+        let xo = tone::write(&t, tone::written_b(b), D3d9Gamma::Ramp)
             .into_iter()
             .find(|w| w.renderer == XOPENGL)
             .unwrap();
@@ -808,7 +808,7 @@ fn brightness_is_written_unrounded_inside_the_menu_range() {
 #[test]
 fn identical_channels_fit_as_one() {
     let t = tone_of(D3D9, 0.7, "Brightness=10\r\n");
-    for w in tone::write(&t, 0.7) {
+    for w in tone::write(&t, 0.7, D3d9Gamma::Ramp) {
         if let (Some(r), Some(g), Some(b)) = (
             key(&w, "GammaOffsetRed"),
             key(&w, "GammaOffsetGreen"),
@@ -1135,9 +1135,11 @@ fn every_out() -> Vec<Out> {
     for r in Renderer::ALL {
         for b in [0.3, 0.5, 0.9] {
             for lines in tones {
-                for (_, _, u) in units(&look(r, b, lines)) {
-                    if let Unit::Read(out) = u {
-                        outs.push(out);
+                for d3d9 in [D3d9Gamma::Ramp, D3d9Gamma::Shader] {
+                    for (_, _, u) in units(&look(r, b, lines), d3d9) {
+                        if let Unit::Read(out) = u {
+                            outs.push(out);
+                        }
                     }
                 }
             }
@@ -1538,7 +1540,7 @@ fn real_installs_in_counts() {
                     look.renderer.name(),
                     p.found.unwrap().ident
                 );
-                for (id, _, u) in units(&look) {
+                for (id, _, u) in units(&look, D3d9Gamma::Ramp) {
                     match u {
                         Unit::Read(out) => println!(
                             "   {id}: {} values, {} close lines",
@@ -1550,7 +1552,7 @@ fn real_installs_in_counts() {
                     }
                 }
                 if let Unit::Read(t) = look.tone {
-                    for w in tone::write(&t, tone::written_b(t.b)) {
+                    for w in tone::write(&t, tone::written_b(t.b), D3d9Gamma::Ramp) {
                         if !w.exact() {
                             println!(
                                 "   tone into {}: nearest {:.5} / {:.5}",
@@ -1741,5 +1743,325 @@ fn a_picture_entry_shows_the_old_value_only_for_the_old_renderer_s_own_setting()
             super::own_value(&folder, l, "SDLDrv.SDLClient", "Brightness").as_deref(),
             Some("0.5")
         );
+    });
+}
+
+// ---- which renderer file decides, and what the list shows -------------------
+
+/// This install's `UnrealTournament.ini` holding `text`, in memory.
+fn target_with(text: &str) -> crate::ut99::import::plan::Target {
+    crate::ut99::import::plan::Target {
+        game: std::path::PathBuf::new(),
+        files: vec![crate::ut99::import::plan::TargetFile {
+            file: SettingsFile::UnrealTournament,
+            path: None,
+            bytes: None,
+            doc: IniDoc::parse(text.as_bytes()),
+        }],
+    }
+}
+
+/// The look's rows for the old folder `old` against this install's
+/// `UnrealTournament.ini` `target`.
+fn listed(old: &Path, install: &Path, target: &str) -> super::Listed {
+    let folder = read_folder(old, install).unwrap();
+    let p = super::prepare_known(&folder);
+    super::list(
+        &p,
+        &folder,
+        &target_with(target),
+        &crate::ut99::check::Index::default(),
+    )
+}
+
+fn entry<'a>(
+    listed: &'a super::Listed,
+    section: &str,
+    key: &str,
+) -> Option<&'a crate::ut99::import::plan::Entry> {
+    listed
+        .rows
+        .iter()
+        .flat_map(|r| &r.entries)
+        .find(|e| e.section == section && e.key == key)
+}
+
+/// A made-up Linux build of Direct3D 11 for [`BIN64`].
+fn linux_so() -> Build {
+    Build {
+        file: "D3D11DRV.SO",
+        platform: Platform::Linux,
+        ..fake(BIN64, "UT v469f - RC7 Linux amd64", Profile::Rc7)
+    }
+}
+
+#[test]
+fn an_unknown_file_beside_the_settings_is_not_passed_over_for_a_known_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    with_table(vec![linux_so()], || {
+        // Beside the settings: a Windows file the table doesn't know and a
+        // known Linux file. The settings may be the unknown build's.
+        let old = old_with(dir.path(), "System", Some(b"an unknown D3D11Drv.dll"), None);
+        fs::write(old.join("System/D3D11Drv.so"), BIN64).unwrap();
+        assert_eq!(found_ident(&old, &install), Err(Skip::Ambiguous));
+        // The same two files in a folder other than the settings' one: the
+        // unknown one is passed over there.
+        fs::rename(
+            old.join("System/D3D11Drv.dll"),
+            old.join("System64/D3D11Drv.dll"),
+        )
+        .unwrap();
+        fs::rename(
+            old.join("System/D3D11Drv.so"),
+            old.join("System64/D3D11Drv.so"),
+        )
+        .unwrap();
+        assert_eq!(
+            found_ident(&old, &install),
+            Ok("UT v469f - RC7 Linux amd64")
+        );
+    });
+}
+
+#[test]
+fn an_unknown_file_beside_the_settings_skips_only_the_picture_settings() {
+    use crate::ut99::import::plan::{build, Context, Target};
+    use crate::ut99::import::policy::Group;
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    let game = install.join("game");
+    fs::create_dir_all(game.join("System")).unwrap();
+    fs::write(
+        game.join("System/UnrealTournament.ini"),
+        "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n",
+    )
+    .unwrap();
+    let user = |sens: &str, fov: &str| {
+        format!(
+            "[Engine.PlayerPawn]\r\nMouseSensitivity={sens}\r\nDesiredFOV={fov}\r\nDefaultFOV={fov}\r\n"
+        )
+    };
+    fs::write(game.join("System/User.ini"), user("1.000000", "90.000000")).unwrap();
+    // PG's index knows every setting this install has.
+    let mut index = crate::ut99::check::Index::default();
+    for file in SettingsFile::ALL {
+        let Ok(bytes) = fs::read(game.join("System").join(file.name())) else {
+            continue;
+        };
+        let doc = IniDoc::parse(&bytes);
+        let sections: Vec<String> = doc.section_names().map(str::to_string).collect();
+        for section in sections {
+            for (key, value) in doc.entries(&section) {
+                index.known.push(crate::ut99::check::Known {
+                    file,
+                    section: section.clone(),
+                    key: key.to_string(),
+                    value: value.to_string(),
+                });
+            }
+        }
+    }
+    with_table(vec![linux_so()], || {
+        let old = old_with(dir.path(), "System", Some(b"an unknown D3D11Drv.dll"), None);
+        fs::write(old.join("System/D3D11Drv.so"), BIN64).unwrap();
+        fs::write(old.join("System/User.ini"), user("3.200000", "100.000000")).unwrap();
+        let folder = read_folder(&old, &install).unwrap();
+        let target = Target::load(&game).unwrap();
+        let plan = build(
+            &folder,
+            &target,
+            &Context {
+                index: &index,
+                reserved: None,
+            },
+        );
+        assert!(!plan
+            .preview
+            .groups
+            .iter()
+            .any(|g| g.group == Group::Picture));
+        assert!(plan
+            .preview
+            .kept
+            .iter()
+            .any(|k| k == Skip::Ambiguous.sentence()));
+        assert!(
+            plan.preview.rows().any(|r| r.group != Group::Picture),
+            "the other rows stay"
+        );
+    });
+}
+
+/// A made-up Direct3D 9 build for [`BIN32`].
+fn d3d9_dll() -> Build {
+    Build {
+        renderer: D3D9,
+        file: "D3D9DRV.DLL",
+        ..fake(BIN32, "UT v469f - RC7", Profile::Rc7)
+    }
+}
+
+/// An old folder `<dir>/Old` whose settings use Direct3D 9 at client
+/// brightness 0.5 with `lines` in its section, [`BIN32`] beside them.
+fn old_d3d9(dir: &Path, lines: &str) -> std::path::PathBuf {
+    let old = dir.join("Old");
+    fs::create_dir_all(old.join("System")).unwrap();
+    fs::write(
+        old.join("System/UnrealTournament.ini"),
+        ini(D3D9, 0.5, lines),
+    )
+    .unwrap();
+    fs::write(old.join("System/D3D9Drv.dll"), BIN32).unwrap();
+    old
+}
+
+/// Direct3D 9's shader gamma (D3D9.cpp): `|x + a|^(1/k)`, the sum not
+/// clamped at 0 (the pixel shader's `pow` takes the absolute value).
+fn d3d9_shader(listed: &super::Listed, b: f64) -> [tone::Ramp; 3] {
+    let f = |key: &str| -> f64 {
+        entry(listed, D3D9.section(), key).map_or(0.0, |e| e.yours.parse().unwrap())
+    };
+    let a = f("Brightness") / 255.0;
+    let o = f("GammaOffset");
+    let chan = [
+        f("GammaOffsetRed"),
+        f("GammaOffsetGreen"),
+        f("GammaOffsetBlue"),
+    ];
+    std::array::from_fn(|i| {
+        let k = 2.5 * (b + o + chan[i]);
+        std::array::from_fn(|n| (n as f64 / 255.0 + a).abs().powf(1.0 / k).clamp(0.0, 1.0))
+    })
+}
+
+#[test]
+fn direct3d_9_here_is_fitted_for_the_way_it_draws_its_gamma() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    with_table(vec![d3d9_dll()], || {
+        // The old Direct3D 9 drew on the ramp with Brightness=-10: shades
+        // below 10/255 are black.
+        let old = old_d3d9(dir.path(), "Brightness=-10\r\n");
+        let source: [tone::Ramp; 3] = std::array::from_fn(|_| {
+            std::array::from_fn(|n| (n as f64 / 255.0 - 10.0 / 255.0).max(0.0).powf(1.0 / 1.25))
+        });
+        let line = |l: &super::Listed| {
+            l.rows
+                .iter()
+                .find(|r| r.id == super::TONE)
+                .and_then(|r| r.lines.first().cloned())
+                .unwrap_or_default()
+        };
+        let brightness =
+            |l: &super::Listed| entry(l, D3D9.section(), "Brightness").map(|e| e.yours.clone());
+
+        // On the ramp here: the lift goes over as it is, exactly.
+        let ramp = listed(&old, &install, "");
+        assert_eq!(brightness(&ramp).as_deref(), Some("-10"));
+        assert!(!line(&ramp).contains("Direct3D 9"), "{}", line(&ramp));
+        // The same keys drawn by the shader would fold the dark shades up.
+        let (folded, _) = diff(&d3d9_shader(&ramp, 0.5), &source);
+        assert!(folded > 15.0, "{folded}");
+
+        // Shader gamma possible here (Always, or Non-fullscreen, which
+        // follows the window state while the game runs): no negative lift,
+        // the closest curve, and the line says why.
+        for mode in ["Always", "Non-fullscreen", "2"] {
+            let here = format!(
+                "[D3D9Drv.D3D9RenderDevice]\r\nUseFragmentProgram=True\r\nUseShaderGamma={mode}\r\n"
+            );
+            let shader = listed(&old, &install, &here);
+            assert_eq!(brightness(&shader).as_deref(), Some("0"), "{mode}");
+            assert!(
+                line(&shader).contains(
+                    "Direct3D 9 in this install can draw brightness with a shader, which can't make the darkest shades darker, so the closest it has is used."
+                ),
+                "{}",
+                line(&shader)
+            );
+            let (max, _) = diff(&d3d9_shader(&shader, 0.5), &source);
+            assert!(max < folded && max < 12.0, "{mode}: {max}");
+            // The player's gamma choice is only read, never written.
+            for l in [&ramp, &shader] {
+                assert!(l
+                    .rows
+                    .iter()
+                    .flat_map(|r| &r.entries)
+                    .all(|e| e.key != "UseShaderGamma" && e.key != "UseFragmentProgram"));
+            }
+        }
+
+        // Fragment programs off, or shader gamma Never: the ramp.
+        for here in [
+            "[D3D9Drv.D3D9RenderDevice]\r\nUseFragmentProgram=False\r\nUseShaderGamma=Always\r\n",
+            "[D3D9Drv.D3D9RenderDevice]\r\nUseFragmentProgram=True\r\nUseShaderGamma=Never\r\n",
+        ] {
+            let l = listed(&old, &install, here);
+            assert_eq!(brightness(&l).as_deref(), Some("-10"), "{here}");
+        }
+
+        // A lift of 0 or more draws the same on both: the same rows.
+        let old = old_d3d9(dir.path(), "Brightness=10\r\n");
+        let shader =
+            "[D3D9Drv.D3D9RenderDevice]\r\nUseFragmentProgram=True\r\nUseShaderGamma=Always\r\n";
+        let a = listed(&old, &install, "");
+        let b = listed(&old, &install, shader);
+        let rows = |l: &super::Listed| {
+            l.rows
+                .iter()
+                .map(|r| (r.entries.clone(), r.lines.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&a), rows(&b));
+    });
+}
+
+#[test]
+fn a_colour_saturation_the_other_renderers_lack_is_named_once() {
+    for source in [D3D11, VULKAN] {
+        // A neutral grey curve: every renderer draws the grey exactly.
+        let t = tone_of(source, 0.5, "Saturation=128\r\n");
+        let out = write::tone(&t, D3d9Gamma::Ramp);
+        assert_eq!(
+            out.line().as_deref(),
+            Some("ICBIND, OpenGL, XOpenGL and Direct3D 9 have no colour saturation setting, so colours are drawn at full strength there.")
+        );
+        // Full colour is what every renderer draws: no line.
+        for lines in [
+            "Saturation=255\r\n",
+            "",
+            "Saturation=255\r\nGrayFormula=2\r\n",
+        ] {
+            let t = tone_of(source, 0.5, lines);
+            assert_eq!(write::tone(&t, D3d9Gamma::Ramp).line(), None, "{lines}");
+        }
+    }
+}
+
+#[test]
+fn the_brightness_shown_is_the_one_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    // A Linux renderer and no ViewportManager: the game reads the SDL
+    // client, 0.4, not the Windows client's 0.5.
+    let old = dir.path().join("Old");
+    fs::create_dir_all(old.join("System")).unwrap();
+    fs::write(
+        old.join("System/UnrealTournament.ini"),
+        "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\r\n\
+         [WinDrv.WindowsClient]\r\nBrightness=0.5\r\n\r\n\
+         [SDLDrv.SDLClient]\r\nBrightness=0.4\r\n\r\n\
+         [D3D11Drv.D3D11RenderDevice]\r\nGammaOffset=0.1\r\n",
+    )
+    .unwrap();
+    fs::write(old.join("System/D3D11Drv.so"), BIN64).unwrap();
+    with_table(vec![linux_so()], || {
+        let l = listed(&old, &install, "");
+        for client in write::CLIENTS {
+            let e = entry(&l, client, "Brightness").unwrap();
+            assert_eq!(e.old.as_deref(), Some("0.4"), "{client}");
+            assert_eq!(e.yours, "0.400000", "{client}");
+        }
     });
 }

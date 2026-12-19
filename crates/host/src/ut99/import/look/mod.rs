@@ -30,6 +30,7 @@ use sha2::{Digest as _, Sha256};
 
 use self::builds::Build;
 use self::model::{Look, Platform, Profile, Renderer, Unit};
+use self::tone::D3d9Gamma;
 use self::write::Out;
 use super::plan::{Entry, Row, Target};
 use super::policy::{Group, Key};
@@ -171,8 +172,10 @@ fn candidates(
 
 /// The one build of `found` to read with: [`Skip::Unknown`] when any file
 /// is unusable or none is known, [`Skip::Ambiguous`] when the known ones
-/// use different formulas.
-fn one_profile(found: &[Candidate]) -> Result<Build, Skip> {
+/// use different formulas. With `strict`, a file the table doesn't know
+/// beside a known one is [`Skip::Ambiguous`] too: the settings may belong
+/// to the unknown build, whose formulas can't be told.
+fn one_profile(found: &[Candidate], strict: bool) -> Result<Build, Skip> {
     if found.contains(&Candidate::Unusable) {
         return Err(Skip::Unknown);
     }
@@ -184,6 +187,9 @@ fn one_profile(found: &[Candidate]) -> Result<Build, Skip> {
         })
         .collect();
     let first = *known.first().ok_or(Skip::Unknown)?;
+    if strict && found.contains(&Candidate::Unknown) {
+        return Err(Skip::Ambiguous);
+    }
     if known.iter().all(|b| b.profile == first.profile) {
         Ok(first)
     } else {
@@ -193,10 +199,11 @@ fn one_profile(found: &[Candidate]) -> Result<Build, Skip> {
 
 /// Identify the build of `renderer` for the settings of `old`.
 ///
-/// - A file next to the settings files decides; one that is there but
+/// - The files next to the settings files decide; one that is there but
 ///   can't be read or isn't known refuses the look.
 /// - Only when there is none there, the `System` and `System64` folders of
-///   the UT99 folder: all their known files must use the same formulas.
+///   the UT99 folder: all their known files must use the same formulas
+///   (files there the table doesn't know are passed over).
 ///
 /// Nothing outside the folder the player picked is read: a link that leads
 /// out of it counts as a file that can't be read.
@@ -208,7 +215,7 @@ fn identify(
 ) -> Result<Build, Skip> {
     let beside = candidates(&old.system, renderer, &old.boundary, table, token);
     if !beside.is_empty() {
-        return one_profile(&beside);
+        return one_profile(&beside, true);
     }
     let system = resolved(&old.system);
     let mut others = Vec::new();
@@ -225,7 +232,7 @@ fn identify(
     if others.is_empty() {
         return Err(Skip::NoBinary);
     }
-    one_profile(&others)
+    one_profile(&others, false)
 }
 
 /// Read the look of `old` (see the module docs), with the builds of
@@ -312,9 +319,9 @@ pub const FILTER: &str = "look:filter";
 pub const BLOOM: &str = "look:bloom";
 
 /// The look's units with their ids and labels; `Absent` units are left
-/// out.
+/// out. `d3d9` is how Direct3D 9 draws its gamma in this install.
 #[must_use]
-pub fn units(look: &Look) -> Vec<(&'static str, &'static str, Unit<Out>)> {
+pub fn units(look: &Look, d3d9: D3d9Gamma) -> Vec<(&'static str, &'static str, Unit<Out>)> {
     fn map<T: Copy>(u: &Unit<T>, f: impl Fn(T) -> Out) -> Unit<Out> {
         match u {
             Unit::Read(v) => Unit::Read(f(*v)),
@@ -326,7 +333,7 @@ pub fn units(look: &Look) -> Vec<(&'static str, &'static str, Unit<Out>)> {
         (
             TONE,
             "Brightness and colours",
-            map(&look.tone, |t| write::tone(&t)),
+            map(&look.tone, |t| write::tone(&t, d3d9)),
         ),
         (LIGHT, "Lighting style", map(&look.light, write::light)),
         (AA, "Anti-aliasing", map(&look.aa, write::aa)),
@@ -337,6 +344,33 @@ pub fn units(look: &Look) -> Vec<(&'static str, &'static str, Unit<Out>)> {
         ),
         (BLOOM, "Bloom", map(&look.bloom, write::bloom)),
     ]
+}
+
+/// How Direct3D 9 draws its gamma in this install, from its section as it
+/// is now. The shader counts whenever it can be used: `UseFragmentProgram`
+/// on and `UseShaderGamma` not `Never`. `Non-fullscreen` counts too,
+/// because the game switches between fullscreen and a window while it
+/// runs. A value the game would not take counts as the shader, so the
+/// darkest shades are never folded. The player's own choice is only read,
+/// never changed.
+fn d3d9_gamma(target: &Target) -> D3d9Gamma {
+    let get = |key: &str| {
+        target
+            .get(&Key {
+                file: SettingsFile::UnrealTournament,
+                section: Renderer::D3d9.section(),
+                key: key.to_string(),
+            })
+            .map(|v| v.trim().to_ascii_lowercase())
+    };
+    let fragment = get("UseFragmentProgram")
+        .is_some_and(|v| !matches!(v.as_str(), "false" | "no" | "off" | "0"));
+    let never = get("UseShaderGamma").is_none_or(|v| matches!(v.as_str(), "never" | "0"));
+    if fragment && !never {
+        D3d9Gamma::Shader
+    } else {
+        D3d9Gamma::Ramp
+    }
 }
 
 /// The look's part of the list.
@@ -375,7 +409,7 @@ pub fn list(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index
             || crate::ut99::force::governs(SettingsFile::UnrealTournament, section, key)
             || !write::allowed(section, key)
     };
-    for (id, label, unit) in units(look) {
+    for (id, label, unit) in units(look, d3d9_gamma(target)) {
         let out = match unit {
             Unit::Absent => continue,
             Unit::Unreadable => {
@@ -437,14 +471,14 @@ pub fn list(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index
 }
 
 /// The old folder's own value for a picture setting: only the old active
-/// renderer's section, and the client `Brightness` it read.
+/// renderer's section, and the client `Brightness` the look was read from.
 fn own_value(old: &OldFolder, look: &Look, section: &str, key: &str) -> Option<String> {
     let file = old.file(SettingsFile::UnrealTournament)?;
     if write::CLIENTS
         .iter()
         .any(|c| c.eq_ignore_ascii_case(section))
     {
-        return source::brightness_raw(file);
+        return file.get(&look.client, "Brightness");
     }
     if look.renderer.section().eq_ignore_ascii_case(section) {
         return file.get(section, key);

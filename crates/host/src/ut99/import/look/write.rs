@@ -3,7 +3,7 @@
 //! that can't draw it exactly.
 
 use super::model::{Aa, Bloom, Filter, Light, Renderer, Tone, World};
-use super::tone::{self, fmt6, written_b};
+use super::tone::{self, fmt6, written_b, D3d9Gamma};
 
 /// The client sections the game reads `Brightness` from.
 pub const CLIENTS: [&str; 2] = ["WinDrv.WindowsClient", "SDLDrv.SDLClient"];
@@ -210,6 +210,10 @@ pub struct Set {
 pub enum Why {
     /// The brightness curve is the nearest it has.
     Curve,
+    /// Direct3D 9's shader can't darken the darkest shades.
+    ShaderLift,
+    /// No colour saturation setting.
+    Saturation,
     /// No setting for brighter players.
     NoBrightPlayers,
     /// No half-bright map lighting.
@@ -248,6 +252,13 @@ impl Why {
             Self::Curve => format!(
                 "{list} can't match this brightness exactly, so the closest {} is used.",
                 if many { "they have" } else { "it has" }
+            ),
+            Self::ShaderLift => format!(
+                "{list} in this install can draw brightness with a shader, which can't make the darkest shades darker, so the closest {} is used.",
+                if many { "they have" } else { "it has" }
+            ),
+            Self::Saturation => format!(
+                "{list} {has} no colour saturation setting, so colours are drawn at full strength there."
             ),
             Self::NoBrightPlayers => format!(
                 "{list} {has} no setting for brighter players, so players are lit like everything else there."
@@ -356,9 +367,10 @@ fn flag(on: bool) -> &'static str {
     }
 }
 
-/// Brightness and colours.
+/// Brightness and colours, Direct3D 9 drawing by `d3d9` (this install's
+/// own choice, which is not written).
 #[must_use]
-pub fn tone(t: &Tone) -> Out {
+pub fn tone(t: &Tone, d3d9: D3d9Gamma) -> Out {
     let b = written_b(t.b);
     let mut out = Out::default();
     for client in CLIENTS {
@@ -368,12 +380,30 @@ pub fn tone(t: &Tone) -> Out {
             value: fmt6(b),
         });
     }
-    for w in tone::write(t, b) {
+    let lift_held = tone::d3d9_lift_held(t, d3d9);
+    for w in tone::write(t, b, d3d9) {
         for (key, value) in &w.keys {
             out.set(w.renderer, key, value.clone());
         }
         if !w.exact() {
-            out.close(w.renderer, Why::Curve);
+            let why = if w.renderer == Renderer::D3d9 && lift_held {
+                Why::ShaderLift
+            } else {
+                Why::Curve
+            };
+            out.close(w.renderer, why);
+        }
+    }
+    // Saturation is a colour-only step of Direct3D 11 and Vulkan (255 is
+    // full colour, the same as no step); the grey curve above can't show it.
+    if t.raw11.is_some_and(|raw| raw.saturation != 255) {
+        for r in [
+            Renderer::Icbind,
+            Renderer::OpenGl,
+            Renderer::XOpenGl,
+            Renderer::D3d9,
+        ] {
+            out.close(r, Why::Saturation);
         }
     }
     out
