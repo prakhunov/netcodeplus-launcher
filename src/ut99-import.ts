@@ -323,7 +323,7 @@ async function apply(): Promise<void> {
       rows: picks,
     });
     imp.preview = null;
-    imp.message = `<span class="ok">✓ Imported ${done.settings} setting${done.settings === 1 ? "" : "s"}. Start the game to try them. To go back to your settings from before, click <strong>Undo the import</strong> in this card.</span>`;
+    imp.message = `<span class="ok">✓ Imported ${done.settings} setting${done.settings === 1 ? "" : "s"}. Start the game to try them. To go back to your settings from before, click <strong>Undo the import</strong>.</span>`;
     imp.last = done.status.last_import;
     imp.busy = false;
     onChanged(done.status);
