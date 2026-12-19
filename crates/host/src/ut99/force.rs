@@ -224,16 +224,28 @@ pub fn fixes(files: &PlayerFiles) -> Vec<Fix> {
 /// a rule needs, each file written once and only when something changed.
 /// The caller makes sure the game is closed. Returns what it set.
 ///
+/// A file a rule covers that is damaged ([`PlayerFiles::damaged`]) reads as
+/// empty, which would look like nothing to change: it is refused instead,
+/// before anything is written, and its bytes stay as they are.
+///
 /// # Errors
 ///
-/// [`TuneError::Io`] when a file can't be read or written, or another
-/// [`tune::apply`] error; nothing is then written to the file it was about.
+/// [`TuneError::Damaged`] for such a file, [`TuneError::Io`] when a file
+/// can't be read or written, or another [`tune::apply`] error; nothing is
+/// then written to the file it was about.
 pub fn enforce(system: &Path) -> Result<Vec<Fix>, TuneError> {
     let files = PlayerFiles::load(system).map_err(|source| TuneError::Io {
         action: "read",
         path: system.to_path_buf(),
         source,
     })?;
+    if let Some(file) = files
+        .damaged()
+        .into_iter()
+        .find(|file| RULES.iter().any(|rule| rule.file == *file))
+    {
+        return Err(TuneError::Damaged { file: file.name() });
+    }
     let fixes = fixes(&files);
     if !fixes.is_empty() {
         let edits: Vec<Edit<'_>> = fixes.iter().map(Fix::edit).collect();
@@ -282,6 +294,42 @@ mod tests {
         [XOpenGLDrv.XOpenGLRenderDevice]\r\nLODBias=0.000000\r\n";
 
     const IGPLUS_KEPT: &str = "[ClientSettings]\r\nbUseOldMouseInput=False\r\n";
+
+    /// A damaged file a rule covers is refused before anything is written,
+    /// whichever one it is, and keeps its bytes; a damaged file no rule
+    /// covers does not stop the rules.
+    #[test]
+    fn a_damaged_file_is_refused_and_kept_byte_for_byte() {
+        // A UTF-16 BOM with an unpaired surrogate after it.
+        let damaged: &[u8] = b"\xFF\xFE[\x00A\x00]\x00\r\x00\n\x00X\x00=\x00\x00\xD8\r\x00\n\x00";
+        let breaks = KEPT.replacen("LODBias=0.000000", "LODBias=2", 1);
+        for name in ["UnrealTournament.ini", "InstaGibPlus.ini"] {
+            let dir = system(
+                &breaks,
+                Some("[ClientSettings]\r\nbUseOldMouseInput=True\r\n"),
+            );
+            fs::write(dir.path().join(name), damaged).unwrap();
+            let before: Vec<Vec<u8>> = ["UnrealTournament.ini", "InstaGibPlus.ini"]
+                .iter()
+                .map(|f| fs::read(dir.path().join(f)).unwrap())
+                .collect();
+            let err = enforce(dir.path()).unwrap_err();
+            assert!(
+                matches!(err, TuneError::Damaged { file } if file == name),
+                "{err}"
+            );
+            let after: Vec<Vec<u8>> = ["UnrealTournament.ini", "InstaGibPlus.ini"]
+                .iter()
+                .map(|f| fs::read(dir.path().join(f)).unwrap())
+                .collect();
+            assert_eq!(after, before, "{name}");
+        }
+        let dir = system(&breaks, None);
+        fs::write(dir.path().join("User.ini"), damaged).unwrap();
+        assert_eq!(enforce(dir.path()).unwrap().len(), 1);
+        assert_eq!(read(&dir, "UnrealTournament.ini"), KEPT);
+        assert_eq!(fs::read(dir.path().join("User.ini")).unwrap(), damaged);
+    }
 
     #[test]
     fn values_that_keep_the_rules_change_no_byte() {

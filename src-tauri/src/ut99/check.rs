@@ -29,7 +29,7 @@ use ncp_host::ut99::practice;
 use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::record::RECORD_FILE;
 use ncp_host::ut99::switch::game_dir;
-use ncp_host::ut99::tune::{Edit, When};
+use ncp_host::ut99::tune::{Edit, TuneError, When};
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::AppHandle;
@@ -150,19 +150,30 @@ fn with_notice(result: Result<Ut99SettingsCheck, String>) -> Result<Ut99Settings
     })
 }
 
+/// What the tab says about a damaged settings file `file` (one whose text
+/// does not decode): what it stops, and the Restore button that replaces it.
+fn damaged_text(file: &str, stops: &str) -> String {
+    format!(
+        "Your {file} is damaged, so {stops}. Replace it with PG's: Advanced options, Restore PG settings, {file}. Your file is kept as a dated copy."
+    )
+}
+
 /// Keep the settings PG's servers require in the installed game in `game`
 /// ([`force::enforce`]). The caller holds the install slot, so no install,
-/// update, reset or other write runs meanwhile. Never fails: with the game running nothing is
-/// written, and an error is only logged, so Play always goes on. `when` names
-/// the moment for the log.
+/// update, reset or other write runs meanwhile. With the game running
+/// nothing is written. A damaged file the rules cover is the one error: it
+/// would read as having nothing to change, so the call fails with a message
+/// naming the file, and Play stops on it; the file keeps its bytes. Any
+/// other error is only logged, so Play goes on. `when` names the moment for
+/// the log.
 pub(super) fn enforce_installed(
     game: &Path,
     when: &'static str,
     game_running: impl FnOnce() -> bool,
-) {
+) -> Result<(), String> {
     if game_running() {
         tracing::info!(when, "required settings not checked: the game is running");
-        return;
+        return Ok(());
     }
     match force::enforce(&game.join("System")) {
         Ok(fixes) if fixes.is_empty() => {
@@ -182,8 +193,20 @@ pub(super) fn enforce_installed(
             }
             note(&fixes);
         }
+        Err(TuneError::Damaged { file }) => {
+            tracing::warn!(
+                when,
+                file,
+                "required settings not kept: the file is damaged"
+            );
+            return Err(damaged_text(
+                file,
+                "the launcher can't keep the settings PG's servers require and the game won't start",
+            ));
+        }
         Err(e) => tracing::warn!(when, error = %e, "couldn't set the required settings"),
     }
+    Ok(())
 }
 
 /// Right before a normal Play (never before the aim trainer's own start):
@@ -246,6 +269,16 @@ fn file_id(_meta: &std::fs::Metadata) -> u64 {
 /// The check of the game in `root` against `index`, files read now; `basis`
 /// is what it is about.
 fn check_now(root: &Path, index: &Index, basis: String) -> Result<Ut99SettingsCheck, String> {
+    let files = PlayerFiles::load(&game_dir(root).join("System"))
+        .map_err(|e| format!("couldn't read your settings files ({e})"))?;
+    // A damaged file reads as empty: it would look like it matches.
+    if let Some(file) = files.damaged().first() {
+        tracing::warn!(file = file.name(), "settings check: the file is damaged");
+        return Ok(Ut99SettingsCheck::unavailable(damaged_text(
+            file.name(),
+            "your settings weren't checked",
+        )));
+    }
     // An index published before settings were marked for checking names
     // none: saying "your settings match" would be wrong.
     if index.checked.is_empty() {
@@ -253,8 +286,6 @@ fn check_now(root: &Path, index: &Index, basis: String) -> Result<Ut99SettingsCh
             "PG's settings list doesn't name any settings to check yet, so your settings weren't checked.",
         ));
     }
-    let files = PlayerFiles::load(&game_dir(root).join("System"))
-        .map_err(|e| format!("couldn't read your settings files ({e})"))?;
     let flags = check::check(&index.checked, &files, Client::this_system());
     tracing::info!(
         checked = index.checked.len(),
@@ -285,11 +316,13 @@ pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, St
 /// Keep the required settings in the installed game for the settings check,
 /// once it is put in order and proved the launcher's ([`installed_root`]);
 /// a game the launcher did not build is not written. The caller holds the
-/// install slot. Never fails: what stops it is only logged.
+/// install slot. Never fails: what stops it is only logged, and a damaged
+/// file is then reported by the check itself ([`check_now`]).
 fn enforce_held(state_file: &Path, game_running: impl FnOnce() -> bool) {
-    match installed_root(state_file) {
-        Ok((root, _)) => enforce_installed(&game_dir(&root), "settings check", game_running),
-        Err(e) => tracing::info!(error = %e, "required settings not checked"),
+    let kept = installed_root(state_file)
+        .and_then(|(root, _)| enforce_installed(&game_dir(&root), "settings check", game_running));
+    if let Err(e) = kept {
+        tracing::info!(error = %e, "required settings not checked");
     }
 }
 
@@ -419,6 +452,10 @@ fn use_pg_held(
     let (digest, index) = index_for(&tag).ok_or("Check your settings again first.")?;
     let now = basis(&root, &tag, &digest);
     let check = check_now(&root, &index, now.clone())?;
+    // A damaged file: nothing is written, the check says why.
+    if check.unavailable.is_some() {
+        return Ok(check);
+    }
     if now != asked {
         tracing::info!("settings check: install changed since the flags; nothing written");
         return Ok(Ut99SettingsCheck {
@@ -822,13 +859,13 @@ mod tests {
         );
         take_notice();
         // With the game running: nothing.
-        enforce_installed(&game_dir(&root), "test", || true);
+        enforce_installed(&game_dir(&root), "test", || true).unwrap();
         let system = game_dir(&root).join("System");
         assert_eq!(
             fs::read_to_string(system.join("UnrealTournament.ini")).unwrap(),
             game
         );
-        enforce_installed(&game_dir(&root), "test", || false);
+        enforce_installed(&game_dir(&root), "test", || false).unwrap();
         let ut = fs::read_to_string(system.join("UnrealTournament.ini")).unwrap();
         assert_eq!(ut.matches("LODBias=0.000000").count(), 2);
         assert_eq!(
@@ -842,6 +879,58 @@ mod tests {
         assert_eq!(shown.count, 3);
         assert_eq!(shown.reasons.len(), 2);
         assert_eq!(take_notice(), None);
+    }
+
+    /// A settings file whose text does not decode: a UTF-16 BOM with an
+    /// unpaired surrogate after it.
+    const DAMAGED: &[u8] = b"\xFF\xFE[\x00A\x00]\x00\r\x00\n\x00X\x00=\x00\x00\xD8\r\x00\n\x00";
+
+    /// A damaged file the required settings cover is never "nothing to
+    /// change": Play stops with a message naming the file and its Restore
+    /// button, and the file keeps its bytes.
+    #[test]
+    fn a_damaged_file_stops_play_and_keeps_its_bytes() {
+        for name in ["InstaGibPlus.ini", "UnrealTournament.ini"] {
+            let (_dir, _state_file, root) = installed_game(GAME, USER, None);
+            let path = game_dir(&root).join("System").join(name);
+            fs::write(&path, DAMAGED).unwrap();
+            let err = enforce_installed(&game_dir(&root), "test", || false).unwrap_err();
+            assert!(err.contains(name), "{err}");
+            assert!(err.contains("Restore PG settings"), "{err}");
+            assert!(err.contains("won't start"), "{err}");
+            assert_eq!(fs::read(&path).unwrap(), DAMAGED);
+        }
+    }
+
+    /// A damaged file is never reported as matching, and "Use PG's value"
+    /// writes nothing into it.
+    #[test]
+    fn a_damaged_file_is_never_reported_as_matching() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let path = game_dir(&root).join("System/User.ini");
+        fs::write(&path, DAMAGED).unwrap();
+        let index = two_flags();
+        let check = shown(&root, &index);
+        assert!(check.flags.is_empty() && check.basis.is_none());
+        let why = check.unavailable.unwrap();
+        assert!(
+            why.contains("User.ini") && why.contains("weren't checked"),
+            "{why}"
+        );
+        assert!(why.contains("Restore PG settings"), "{why}");
+
+        let asked = basis(&root, TAG, &Sha256Digest::from_bytes(DIGEST));
+        let one = Pick::One {
+            file: "User.ini",
+            section: "Engine.PlayerPawn",
+            key: "bNoMouseSmoothing",
+        };
+        for pick in [Pick::All, one] {
+            let answer =
+                use_pg_held(&state_file, &asked, &pick, session(&index), || false).unwrap();
+            assert!(answer.unavailable.is_some());
+        }
+        assert_eq!(fs::read(&path).unwrap(), DAMAGED);
     }
 
     #[test]

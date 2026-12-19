@@ -153,6 +153,14 @@ pub enum TuneError {
         #[source]
         source: io::Error,
     },
+
+    /// The file's text does not decode ([`IniDoc::is_undecodable`]), so
+    /// nothing in it can be read or kept. Its bytes are left as they are.
+    #[error("{file} is damaged and can't be read")]
+    Damaged {
+        /// The file's name.
+        file: &'static str,
+    },
 }
 
 /// Apply `edits` to the game's ini files in the folder `system`, each file

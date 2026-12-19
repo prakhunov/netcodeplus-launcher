@@ -51,9 +51,10 @@
 //! Two actions put PG's settings back on request. [`ut99_reset_settings`]
 //! replaces one settings file in the installed game with the preset's, after
 //! keeping a dated copy of it. [`ut99_reinstall`] builds a new tree with the
-//! preset as a first install does and switches it in clean: nothing of the
-//! player's is carried in, the tree in use is kept whole as the previous
-//! build, and going back to it carries nothing out of the clean tree.
+//! preset as a first install does and switches it in clean: of the player's
+//! files only the demos and screenshots are carried in, the tree in use is
+//! kept with everything else as the previous build, and going back to it
+//! carries only the demos and screenshots out of the clean tree.
 //!
 //! After every install, update or switch, and before every start, the 64-bit
 //! build's Visual C++ runtime is checked by reading the files
@@ -112,7 +113,7 @@ impl InstallSlot {
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
-            return Err("a UT99 install or update is already running".into());
+            return Err(SLOT_TAKEN.into());
         }
         Ok(Self)
     }
@@ -122,6 +123,65 @@ impl Drop for InstallSlot {
     fn drop(&mut self) {
         ACTIVE.store(false, Ordering::Release);
     }
+}
+
+/// What a command says while another one holds the install slot. The slot
+/// is held by installs and updates, and briefly by placing maps, Play and
+/// every settings change.
+const SLOT_TAKEN: &str =
+    "The launcher is busy with UT99 right now (an update, placing maps, or a setting). Try again in a moment.";
+
+/// An install, update or Reinstall is running: what the tab's status calls
+/// `busy`. The install slot alone says less: placing maps, Play and the
+/// settings changes hold it too, and none of them is an install.
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+/// The running install is past its point of no return: the switch has
+/// started, and [`ut99_cancel`] no longer stops anything.
+static COMMITTED: AtomicBool = AtomicBool::new(false);
+
+/// Orders a cancel against the commit, so one of them wins cleanly.
+static CANCEL_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII mark of a running install ([`INSTALLING`]); a new one can be
+/// cancelled until it commits.
+struct Installing;
+
+impl Installing {
+    fn start() -> Self {
+        let _gate = CANCEL_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        CANCEL.store(false, Ordering::Relaxed);
+        COMMITTED.store(false, Ordering::Release);
+        INSTALLING.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for Installing {
+    fn drop(&mut self) {
+        INSTALLING.store(false, Ordering::Release);
+    }
+}
+
+/// Pass the install's point of no return, right before the switch: refused
+/// with "cancelled" when a cancel came first, after which [`ut99_cancel`]
+/// is refused.
+fn commit() -> Result<(), String> {
+    let _gate = CANCEL_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if CANCEL.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    COMMITTED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Whether a cancel can still stop the running install.
+fn cancellable() -> bool {
+    INSTALLING.load(Ordering::Acquire) && !COMMITTED.load(Ordering::Acquire)
 }
 
 /// Folder name a fresh install goes into by default, in the player's own
@@ -164,7 +224,9 @@ pub struct Ut99Status {
     pub testing_channel: bool,
     /// The 32-bit box.
     pub prefer_32bit: bool,
-    /// An install or update is running.
+    /// An install, update or Reinstall is running. Not set by the shorter
+    /// work that also holds the install slot (placing maps, Play, a settings
+    /// change).
     pub busy: bool,
     /// The previous build is still kept, so [`ut99_revert`] can go back to it.
     pub can_revert: bool,
@@ -237,10 +299,22 @@ struct Progress {
     phase: &'static str,
     done: u64,
     total: u64,
+    /// A cancel can still stop the running install: it has not reached its
+    /// point of no return.
+    cancellable: bool,
 }
 
 fn emit(app: &AppHandle, phase: &'static str, done: u64, total: u64) {
-    let _ = app.emit("ut99-progress", Progress { phase, done, total });
+    let cancellable = cancellable();
+    let _ = app.emit(
+        "ut99-progress",
+        Progress {
+            phase,
+            done,
+            total,
+            cancellable,
+        },
+    );
 }
 
 fn stage_phase_name(phase: StagePhase) -> &'static str {
@@ -620,11 +694,17 @@ fn check_space(free: Option<u64>, needed: u64, doing: &str) -> Result<(), String
 }
 
 /// One plain sentence for what [`recover`] did, or `None` when it did nothing.
-fn recovery_sentence(recovery: Recovery) -> Option<String> {
+/// `clean` is whether the tree in use now is a Reinstall's clean tree
+/// ([`BuildRecord::clean_install`]), into which a finished switch carried
+/// only the player's demos and screenshots.
+fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
     let text = match recovery {
         Recovery::Nothing => return None,
+        Recovery::Finished(Operation::Switch) if clean => {
+            "A Reinstall that was interrupted has been finished. Your demos and screenshots are in the new install. Your settings, maps and other files are still in the previous build, until you delete it."
+        }
         Recovery::Finished(Operation::Switch) => {
-            "An update that was interrupted has been finished; your files are all in the new build."
+            "An update that was interrupted has been finished. Your files were carried over to the new build; any that clashed with it are in the kept folder."
         }
         Recovery::Finished(Operation::Revert) => {
             "Going back to the previous build was interrupted and has now been finished."
@@ -759,16 +839,18 @@ fn recover_owned(root: &Path) -> Result<Recovery, String> {
 /// the tree in use. Returns the sentence for the tab.
 pub(super) fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
     let recovery = recover_owned(root)?;
-    if let Ok(live) = owner::installed(root) {
+    let live = owner::installed(root).ok();
+    if let Some(live) = &live {
         // After a revert the tree that was left sits where a staged one would.
         let aside = BuildRecord::load(&staging_dir(root)).ok();
         state::update(state_file, |s| {
             if s.install_path.as_deref() == Some(root) {
-                sync_to(s, &recovery, &live, aside.as_ref());
+                sync_to(s, &recovery, live, aside.as_ref());
             }
         })?;
     }
-    Ok(recovery_sentence(recovery))
+    let clean = live.is_some_and(|live| live.clean_install);
+    Ok(recovery_sentence(recovery, clean))
 }
 
 /// What the commands that use the installed game say without one.
@@ -871,7 +953,7 @@ fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99St
     let mut status = build_status(
         &state,
         &default,
-        ACTIVE.load(Ordering::Acquire),
+        INSTALLING.load(Ordering::Acquire),
         can_revert,
         kept,
         recovered,
@@ -1070,10 +1152,19 @@ pub fn ut99_set_options(
 }
 
 /// Cancel a running install or update. Partial downloads are kept so the next
-/// attempt resumes them; the game in use is not changed.
+/// attempt resumes them; the game in use is not changed. Returns whether the
+/// cancel was taken: `false` when no install runs or it is past its point of
+/// no return (the switch), after which it finishes.
 #[tauri::command]
-pub fn ut99_cancel() {
+pub fn ut99_cancel() -> bool {
+    let _gate = CANCEL_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !cancellable() {
+        return false;
+    }
     CANCEL.store(true, Ordering::Relaxed);
+    true
 }
 
 /// Install UT99, or update the recorded install to the build the manifest
@@ -1111,11 +1202,11 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
 
 /// Reinstall the build the manifest selects for this player: a complete new
 /// tree with PG's settings preset, built exactly as a first install builds
-/// one, switched in with nothing carried over from the tree in use (no
-/// settings, cache, maps, demos or screenshots). That tree is kept as the
-/// previous build, as after an update, so [`ut99_revert`] goes back to it as
-/// it was and [`ut99_discard_previous`] deletes it. Emits `ut99-progress`
-/// events.
+/// one, switched in with only the player's demos and screenshots carried over
+/// from the tree in use (not their settings, cache or downloaded maps). That
+/// tree is kept as the previous build, as after an update, so
+/// [`ut99_revert`] goes back to it as it was and [`ut99_discard_previous`]
+/// deletes it. Emits `ut99-progress` events.
 #[tauri::command]
 pub async fn ut99_reinstall(app: AppHandle) -> Result<Ut99Status, String> {
     install(app, None, true).await
@@ -1128,7 +1219,7 @@ async fn install(
     reinstall: bool,
 ) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
-    CANCEL.store(false, Ordering::Relaxed);
+    let installing = Installing::start();
     let state_file = state::path(&app)?;
     let (manifest, mut state) = fetch_verify(&app).await?;
     // The image never changes: one with another digest is not even
@@ -1178,7 +1269,8 @@ async fn install(
                 );
             }
             adopt(&state_file, &root)?;
-            // Released first: the status reports a held slot as "busy".
+            // Released first: the status reports a running install as "busy".
+            drop(installing);
             drop(slot);
             let mut status = current_status(&state_file, None)?;
             status.adopted = true;
@@ -1376,6 +1468,9 @@ async fn install(
                 format!("couldn't prepare the new install ({e}). Nothing was changed. Try again.")
             })?;
         }
+        // The point of no return: a cancel that came first stops here, and
+        // none is taken after it.
+        commit()?;
         emit(&app_bg, "switch", 0, 1);
         switch(&root).map_err(|e| e.to_string())?;
         super::content::tree_changed();
@@ -1425,7 +1520,8 @@ async fn install(
             }
         }
     }
-    // Released first: the status reports a held slot as "busy".
+    // Released first: the status reports a running install as "busy".
+    drop(installing);
     drop(slot);
     let mut status = current_status(&state_file, None)?;
     status.runtime_note = runtime_note;
@@ -1937,7 +2033,9 @@ pub(super) async fn start_game(
     // the game.
     std::fs::create_dir_all(game.join("Demos")).ok();
     super::content::place_before_play(app, &root, &slot);
-    super::check::enforce_installed(&game, "before Play", game_running);
+    // A damaged settings file stops the start: its forced settings can't be
+    // kept.
+    super::check::enforce_installed(&game, "before Play", game_running)?;
     ready(&game)?;
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
     spawn_game(&exe, &work, args)?;
@@ -2397,7 +2495,7 @@ mod tests {
             testing_channel: true,
             ..Ut99State::default()
         };
-        let recovered = recovery_sentence(Recovery::Finished(Operation::Switch));
+        let recovered = recovery_sentence(Recovery::Finished(Operation::Switch), false);
         let s = build_status(
             &state,
             Path::new("/d"),
@@ -2420,7 +2518,47 @@ mod tests {
         assert!(s.recovered.as_deref().unwrap().contains("finished"));
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["installed"]["arch"], "windows-amd64");
-        assert!(recovery_sentence(Recovery::Nothing).is_none());
+        assert!(recovery_sentence(Recovery::Nothing, false).is_none());
+    }
+
+    /// After a recovered Reinstall the tab says where the player's files
+    /// are: only demos and screenshots moved, everything else is in the
+    /// previous build. After an update it does not promise every file is in
+    /// the new build.
+    #[test]
+    fn a_recovered_switch_says_where_the_files_are() {
+        let finished = Recovery::Finished(Operation::Switch);
+        let reinstall = recovery_sentence(finished, true).unwrap();
+        assert!(reinstall.contains("Reinstall"), "{reinstall}");
+        assert!(
+            reinstall.contains("still in the previous build"),
+            "{reinstall}"
+        );
+        let update = recovery_sentence(finished, false).unwrap();
+        assert!(update.contains("kept folder"), "{update}");
+        for text in [&reinstall, &update] {
+            assert!(!text.contains("all in the new build"), "{text}");
+        }
+    }
+
+    /// Cancel is taken only before the install's point of no return; once
+    /// the switch has begun it is refused, and a cancel that came first stops
+    /// the commit.
+    #[test]
+    fn cancel_is_taken_only_before_the_switch() {
+        assert!(!ut99_cancel(), "no install runs");
+        let installing = Installing::start();
+        assert!(cancellable());
+        commit().unwrap();
+        assert!(!cancellable());
+        assert!(!ut99_cancel(), "past the point of no return");
+        drop(installing);
+
+        let installing = Installing::start();
+        assert!(ut99_cancel());
+        assert_eq!(commit().unwrap_err(), "cancelled");
+        drop(installing);
+        assert!(!INSTALLING.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2461,7 +2599,7 @@ mod tests {
     fn reset_is_refused_while_the_install_slot_is_taken_or_the_game_runs() {
         let held = InstallSlot::claim().unwrap();
         let err = claim_for_reset(|| false).err().unwrap();
-        assert!(err.contains("already running"), "{err}");
+        assert!(err.contains("busy with UT99"), "{err}");
         // The game is not even looked for while the slot is taken.
         assert!(claim_for_reset(|| panic!("looked for the game")).is_err());
         drop(held);

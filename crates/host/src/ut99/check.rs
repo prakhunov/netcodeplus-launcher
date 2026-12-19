@@ -12,11 +12,11 @@
 //!
 //! # How values are compared ([`same`])
 //!
-//! As the game reads them: spaces around the value do not count, and a value
-//! in double quotes is the text inside them (the game's `FConfigFile::Read`
-//! strips trailing spaces and the quotes). `True` and `False` match in any
-//! case. Two numbers match by value (`1.0` and `1.000000`). Anything else
-//! must match exactly.
+//! As the game reads them: spaces around the value do not count (a value in
+//! double quotes is already the text inside them, as [`IniDoc::get_all`]
+//! reads it, like the game's `FConfigFile::Read`). `True` and `False` match
+//! in any case. Two numbers match by value (`1.0` and `1.000000`). Anything
+//! else must match exactly.
 //!
 //! # Which settings apply ([`check`])
 //!
@@ -366,6 +366,18 @@ impl PlayerFiles {
             SettingsFile::InstaGibPlus => self.instagibplus.as_ref(),
         }
     }
+
+    /// The files the game has whose text does not decode
+    /// ([`IniDoc::is_undecodable`]), in [`SettingsFile::ALL`] order. Such a
+    /// file reads as empty, so nothing in it can be checked or kept: it is
+    /// never reported as matching, and never written.
+    #[must_use]
+    pub fn damaged(&self) -> Vec<SettingsFile> {
+        SettingsFile::ALL
+            .into_iter()
+            .filter(|&file| self.doc(file).is_some_and(IniDoc::is_undecodable))
+            .collect()
+    }
 }
 
 /// One thing the settings check found.
@@ -501,14 +513,11 @@ pub fn same(a: &str, b: &str) -> bool {
     a == b
 }
 
-/// The value without the spaces around it, and without the double quotes
-/// around it when it has them.
+/// The value without the spaces around it. The quotes around a value the
+/// game reads without them are already off: [`IniDoc::get`] and
+/// [`IniDoc::get_all`] take them off.
 pub(super) fn as_read(value: &str) -> &str {
-    let value = value.trim_ascii();
-    value
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .unwrap_or(value)
+    value.trim_ascii()
 }
 
 fn as_bool(value: &str) -> Option<bool> {
@@ -687,7 +696,6 @@ mod tests {
             ("-1", "-1.0"),
             (".85", "0.85"),
             ("  True  ", "True"),
-            ("\"Off\"", "Off"),
             ("SDL3_INPUT_RawInput", "SDL3_INPUT_RawInput"),
         ] {
             assert!(same(a, b), "{a:?} = {b:?}");
@@ -927,7 +935,7 @@ mod tests {
         );
         let files = PlayerFiles {
             instagibplus: Some(IniDoc::parse(
-                b"[clientsettings]\r\nBNOSMOOTHING = TRUE\r\n",
+                b"[clientsettings]\r\nBNOSMOOTHING= TRUE \r\n",
             )),
             ..files
         };
