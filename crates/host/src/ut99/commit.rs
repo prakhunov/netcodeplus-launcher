@@ -103,9 +103,38 @@ pub(crate) fn persist_over(tmp: TempPath, target: &Path) -> io::Result<()> {
     })
 }
 
-/// Policy "new": put the staged `tmp` at `dest`, which must be free. A file
-/// there (under any spelling the drive treats as the same) stays, and the
-/// error is of kind [`io::ErrorKind::AlreadyExists`].
+/// Refuse `target` unless nothing is there or a regular file: a folder, a
+/// link or junction (even one to a file) or anything else at a name the
+/// launcher replaces is never moved, renamed over or deleted.
+///
+/// # Errors
+///
+/// Of kind [`io::ErrorKind::InvalidInput`] for anything but a regular file;
+/// the look's own error when it can't be made.
+fn file_or_free(target: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
+        Ok(_) => Err(not_a_file(target)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The error for a name held by something that is not a regular file.
+fn not_a_file(target: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{} is a folder, a link or something else than a file, which the launcher does not replace",
+            target.display()
+        ),
+    )
+}
+
+/// Policy "new": put the staged `tmp` at `dest`, which must be free.
+/// Anything there (a file under any spelling the drive treats as the same,
+/// a folder, a link) stays, and the error is of kind
+/// [`io::ErrorKind::AlreadyExists`].
 ///
 /// A bare path is not a place:
 ///
@@ -132,12 +161,15 @@ pub fn place_new<'a>(_inside: &Closed<'a>, tmp: TempPath, dest: &Dest<'a>) -> io
 /// Policy "atomic": put the staged `tmp` at `dest` in one rename over the
 /// file there, so the file is never absent. For files the game can't do
 /// without for an instant (its settings), whose backups the caller makes.
+/// Only a regular file is replaced ([`file_or_free`]).
 ///
 /// # Errors
 ///
-/// The move's error; the file at `dest` is as it was and the temporary
-/// file is deleted.
+/// A folder, link or anything else than a file at `dest`, or the move's
+/// error; the thing at `dest` is as it was and the temporary file is
+/// deleted.
 pub fn replace_atomic<'a>(_inside: &Closed<'a>, tmp: TempPath, dest: &Dest<'a>) -> io::Result<()> {
+    file_or_free(dest.path())?;
     persist_over(tmp, dest.path())
 }
 
@@ -158,6 +190,8 @@ pub(crate) enum NotReplaced {
 /// `tmp` at `new` (the same file, perhaps spelled otherwise) with a move
 /// that never replaces ([`persist_new`]; tests fail it). When that fails,
 /// the old file is moved back to `old` with a move that never replaces.
+/// Only a regular file at `old` is moved ([`file_or_free`]); anything else
+/// refuses before `keep` runs.
 ///
 /// # Errors
 ///
@@ -170,6 +204,7 @@ pub(crate) fn replace_keeping<'a>(
     keep: impl FnOnce() -> Result<PathBuf, String>,
     place: impl FnOnce(TempPath, &Path) -> io::Result<()>,
 ) -> Result<(), NotReplaced> {
+    file_or_free(old.path()).map_err(|e| NotReplaced::Kept(e.to_string()))?;
     let kept_at = keep().map_err(NotReplaced::Kept)?;
     match place(tmp, new.path()) {
         Ok(()) => Ok(()),
@@ -205,6 +240,10 @@ pub struct SetNotPlaced {
 
 /// Policy "aside until the set is in": put every file of `set` in, or none.
 ///
+/// Before any move, every name is looked at: each must be free or a regular
+/// file ([`file_or_free`]); a folder, a link or anything else at one refuses
+/// the whole set with nothing moved.
+///
 /// For each file, in order: an old file at its name is moved aside beside it
 /// as `<name>.ncp-old-<random>` (a move that never replaces), then the new
 /// file is placed with a move that never replaces. When a move fails, every
@@ -232,10 +271,24 @@ pub(crate) fn replace_set_with(
     set: Vec<(TempPath, PathBuf)>,
     step: &mut SetMove<'_>,
 ) -> Result<(), SetNotPlaced> {
+    if let Some(error) = set
+        .iter()
+        .find_map(|(_, target)| file_or_free(target).err())
+    {
+        return Err(SetNotPlaced {
+            error,
+            left: Vec::new(),
+        });
+    }
     let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(set.len());
     let mut k = 0;
     for (tmp, target) in set {
         let aside = match fs::symlink_metadata(&target) {
+            // Something else got there since the look above: the moves
+            // made are undone.
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(undo_set(done, not_a_file(&target), step, &mut k));
+            }
             Ok(_) => match move_aside(&target, &mut k, step) {
                 Ok(aside) => Some(aside),
                 Err(error) => return Err(undo_set(done, error, step, &mut k)),
@@ -535,5 +588,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The three runtime DLLs of a set into `system`, the second name held
+    /// by `occupy`; the set is refused with nothing moved: the first and
+    /// third old files keep their bytes, whatever holds the second name is
+    /// as it was, and no aside or temporary file is left.
+    fn second_name_taken(occupy: impl FnOnce(&Path), check: impl FnOnce(&Path)) {
+        let dir = tempfile::tempdir().unwrap();
+        let system = system(&dir);
+        fs::write(system.join("a.dll"), b"old a").unwrap();
+        fs::write(system.join("c.dll"), b"old c").unwrap();
+        occupy(&system.join("b.dll"));
+        let err = guarded(dir.path(), |g| {
+            let set = runtime(&system)
+                .into_iter()
+                .map(|(tmp, target)| SetFile {
+                    tmp,
+                    dest: g.file_at(&target).unwrap(),
+                })
+                .collect();
+            replace_set(g, set)
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.error.kind(),
+            io::ErrorKind::InvalidInput,
+            "{}",
+            err.error
+        );
+        assert!(err.left.is_empty());
+        assert_eq!(names(&system), ["a.dll", "b.dll", "c.dll"]);
+        assert_eq!(fs::read(system.join("a.dll")).unwrap(), b"old a");
+        assert_eq!(fs::read(system.join("c.dll")).unwrap(), b"old c");
+        check(&system.join("b.dll"));
+    }
+
+    #[test]
+    fn a_folder_at_a_name_of_the_set_refuses_the_whole_set() {
+        second_name_taken(
+            |b| {
+                fs::create_dir(b).unwrap();
+                fs::write(b.join("inside.txt"), b"theirs").unwrap();
+            },
+            |b| {
+                assert!(fs::symlink_metadata(b).unwrap().is_dir());
+                assert_eq!(fs::read(b.join("inside.txt")).unwrap(), b"theirs");
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_a_name_of_the_set_refuses_the_whole_set() {
+        let outside = tempfile::tempdir().unwrap();
+        let theirs = outside.path().join("theirs.dll");
+        fs::write(&theirs, b"theirs").unwrap();
+        second_name_taken(
+            |b| std::os::unix::fs::symlink(&theirs, b).unwrap(),
+            |b| {
+                assert_eq!(fs::read_link(b).unwrap(), theirs);
+                assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+            },
+        );
+    }
+
+    /// The atomic and the kept policies replace a regular file only.
+    #[test]
+    fn a_folder_or_link_is_never_replaced_or_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = system(&dir);
+        fs::create_dir(system.join("User.ini")).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("theirs.ini");
+            fs::write(&outside, b"theirs").unwrap();
+            std::os::unix::fs::symlink(&outside, system.join("Link.ini")).unwrap();
+        }
+        guarded(dir.path(), |g| {
+            let mut names = vec!["User.ini"];
+            if cfg!(unix) {
+                names.push("Link.ini");
+            }
+            for name in names {
+                let dest = g.file(&format!("System/{name}")).unwrap();
+                let err = replace_atomic(g, staged(&system, b"new"), &dest).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{name}: {err}");
+                let kept = replace_keeping(
+                    g,
+                    staged(&system, b"new"),
+                    &dest,
+                    &dest,
+                    || panic!("kept {name} aside"),
+                    |_, _| panic!("placed over {name}"),
+                );
+                assert!(
+                    matches!(kept, Err(NotReplaced::Kept(_))),
+                    "{name}: {kept:?}"
+                );
+            }
+        });
+        assert!(fs::symlink_metadata(system.join("User.ini"))
+            .unwrap()
+            .is_dir());
+        #[cfg(unix)]
+        assert_eq!(fs::read(dir.path().join("theirs.ini")).unwrap(), b"theirs");
+        let mut left = names(&system);
+        left.retain(|n| n != "User.ini" && n != "Link.ini");
+        assert!(left.is_empty(), "{left:?}");
     }
 }
