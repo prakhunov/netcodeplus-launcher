@@ -1991,15 +1991,18 @@ where
 /// a folder (on Windows also not a junction), which deleting or emptying
 /// would reach through.
 fn plain_dir(path: &Path) -> Result<(), SwitchError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| SwitchError::Discard(annotate(e, "inspect", path)))?;
-    if meta.file_type().is_dir() {
-        Ok(())
-    } else {
-        Err(SwitchError::Refused {
+    match links::kind(path) {
+        Ok(links::Kind::Folder) => Ok(()),
+        Ok(links::Kind::Link | links::Kind::File) => Err(SwitchError::Refused {
             path: path.to_path_buf(),
             reason: "it is a link or a file, not a folder".to_string(),
-        })
+        }),
+        Ok(links::Kind::Missing) => Err(SwitchError::Discard(annotate(
+            io::ErrorKind::NotFound.into(),
+            "inspect",
+            path,
+        ))),
+        Err(e) => Err(SwitchError::Discard(annotate(e, "inspect", path))),
     }
 }
 
@@ -2159,10 +2162,10 @@ impl Journal {
             .map_err(|e| annotate(e, "create temp switch journal", root))?;
         tmp.write_all(&json)
             .map_err(|e| annotate(e, "write switch journal", tmp.path()))?;
-        tmp.as_file()
-            .sync_all()
-            .map_err(|e| annotate(e, "sync switch journal", tmp.path()))?;
-        tmp.persist(&path)
+        let at = tmp.path().to_path_buf();
+        super::commit::finish(tmp)
+            .map_err(|e| annotate(e, "sync switch journal", &at))?
+            .persist(&path)
             .map_err(|e| annotate(e.error, "put switch journal in place", &path))?;
         sync_dir(root)
     }

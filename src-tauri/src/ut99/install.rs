@@ -1782,14 +1782,12 @@ fn previous_build_ours(root: &Path, reinstall: bool) -> Result<(), String> {
 /// ([`commit`]) and switch it in, calling `switching` with 0 before and 1
 /// after.
 ///
-/// The game can be started by hand at any time, a long download or build
-/// included, so `game_running` is asked again right before the trees move:
-/// before clearing (which moves an earlier build's demos and screenshots into
-/// the game in use) and right before the commit. While it runs nothing is
-/// switched; a built tree waits in `game.new`, and the next attempt clears
-/// it. A start between the last look and the switch can't be seen. The
-/// previous build is checked again here too: the folder can change during
-/// the download.
+/// `game_running` is asked again right before the trees move, after the
+/// long download and build: before clearing (which moves an earlier build's
+/// demos and screenshots into the game in use) and at the switch's boundary
+/// entry. While it runs nothing is switched; a built tree waits in
+/// `game.new`, and the next attempt clears it. The previous build is checked
+/// again here too: the folder can change during the download.
 fn build_and_switch(
     root: &Path,
     reinstall: bool,
@@ -3133,7 +3131,7 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
 /// ([`prepare_reset`]), then, inside the boundary of `root` (the game closed
 /// by `probe`, the root the launcher's), keep the dated copy and replace the
 /// file ([`commit_reset`]). The game is looked for after the unpacking, not
-/// before: it can be started by hand at any time.
+/// before.
 pub(super) fn reset_installed(
     root: &Path,
     slot: &dyn SlotHeld,
