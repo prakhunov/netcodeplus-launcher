@@ -1591,15 +1591,14 @@ mod tests {
             (first, (l.list_current)())
         });
         assert_eq!(answers, (true, false));
-        // Expired between two commits.
-        note_manifest(
-            Some(&entry),
-            10,
-            Utc::now() + chrono::Duration::milliseconds(500),
-        );
+        // Expired between two commits: the clock passes the manifest's
+        // expiry, stood for by moving the expiry behind the clock.
+        note_manifest(Some(&entry), 10, future);
         let answers = with_layout(&tree.root, entry.sha256, |l| {
             let first = (l.list_current)();
-            std::thread::sleep(Duration::from_millis(700));
+            if let Some(kept) = MANIFEST.lock().unwrap().as_mut() {
+                kept.expires_at = Utc::now() - chrono::Duration::seconds(1);
+            }
             (first, (l.list_current)())
         });
         assert_eq!(answers, (true, false));

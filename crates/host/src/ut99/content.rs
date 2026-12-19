@@ -5836,14 +5836,17 @@ mod tests {
         assert!(none_of_ours(&s.game()));
     }
 
+    /// The undo can't read the file it took out.
+    fn busy(_: &Path) -> io::Result<()> {
+        Err(io::Error::other("the file is busy"))
+    }
+
     #[test]
-    fn a_file_that_cant_be_read_while_an_update_is_undone_goes_back_and_the_earlier_copy_stays() {
-        use crate::ut99::aimtrainer::Trainer;
+    fn a_players_file_that_cant_be_read_while_an_update_is_undone_goes_back_and_the_earlier_copy_stays(
+    ) {
         let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
         let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
         let refs: Vec<&Item> = new.iter().collect();
-        let busy = |_: &Path| -> io::Result<()> { Err(io::Error::other("the file is busy")) };
-
         // The player saved over the new file before the undo, and the undo
         // can't read it: it goes back under its name and PG's earlier copy
         // stays aside.
@@ -5870,9 +5873,17 @@ mod tests {
         assert!(d.placed.is_empty(), "{:?}", d.placed);
         assert_eq!(fs::read(&package).unwrap(), b"my build");
         assert!(none_of_ours(&s.game()));
+    }
 
-        // The same with our own new bytes under the name: they go back too,
-        // and the next round finishes the update.
+    #[test]
+    fn our_file_that_cant_be_read_while_an_update_is_undone_goes_back_and_the_next_round_finishes()
+    {
+        use crate::ut99::aimtrainer::Trainer;
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let refs: Vec<&Item> = new.iter().collect();
+        // Our own new bytes are under the name, but the undo can't read
+        // them: they go back, and PG's earlier copy stays aside.
         let s = Setup::new();
         install(&s, &old);
         let system = s.game().join("System");
