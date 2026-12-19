@@ -325,7 +325,7 @@ mod tests {
     use crate::ut99::tune;
 
     /// Cut from a launcher-made install's `User.ini` (CRLF, sections in the
-    /// game's order), with Banko's values from his `ut-sens` script.
+    /// game's order), with the values a `ut-sens` helper script wrote.
     const USER_INI: &str = "[DefaultPlayer]\r\nName=Player\r\nClass=BotPack.TMale1\r\nteam=255\r\n\r\n[Engine.Input]\r\nAlt=\r\nLeftMouse=Fire\r\nRightMouse=Jump\r\nMiddleMouse=\r\nRightBracket=InventoryNext\r\nMouseX=Axis aMouseX Speed=1\r\nMouseY=Axis aMouseY Speed=1\r\nMouseW=\r\nMouseWheelDown=NextWeapon\r\nMouseWheelUp=PrevWeapon\r\n\r\n[Engine.PlayerPawn]\r\nWeaponPriority[0]=None\r\nbMaxMouseSmoothing=False\r\nbNoMouseSmoothing=True\r\nDodgeClickTime=0.230000\r\nBob=0.000000\r\nDesiredFOV=101.000000\r\nDefaultFOV=101.000000\r\nMyAutoAim=1.000000\r\nbAlwaysMouseLook=True\r\nMouseSensitivity=1.360128\r\nWeaponPriority[20]=None\r\nFOVFix=0\r\nWeaponFOVScale=0.670000\r\nDesiredNarrowFOV=101.000000\r\n\r\n[Engine.HUD]\r\nHudMode=0\r\n";
 
     fn read(ini: &str) -> Result<Ut99Mouse, MouseError> {
@@ -336,7 +336,7 @@ mod tests {
         ((a - b) / b).abs() <= rel
     }
 
-    // Parity with Banko's ut-sens script: its own target written back.
+    // Parity with the ut-sens script: its own target written back.
     #[test]
     fn reads_the_turn_banko_s_script_wrote() {
         let m = read(USER_INI).unwrap();

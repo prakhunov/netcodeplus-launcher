@@ -86,7 +86,7 @@ pub const TEXT_FILES: [(&str, &str); 3] = [("System", "int"), ("System", "ini"),
 
 /// The game's own settings files, never placed whatever an index says: the
 /// `System` `.ini` names of a stock 469f RC7 install after a game start,
-/// PG's preset and its anticheat (launcher-made install, 2026-12-18).
+/// PG's preset and its anticheat (as a launcher-made install has them).
 const SETTINGS_FILES: [&str; 15] = [
     "unrealtournament.ini",
     "user.ini",
@@ -3440,8 +3440,8 @@ mod tests {
     fn two_names_with_the_same_bytes_are_both_placed() {
         // DOM-CampgroundsLE14 and DOM-Campgrounds-sDOM-LE14 are one file under
         // two names (same plain digest, same GUID, zips differ by the entry
-        // name). Keyed by the plain digest, the second zip replaced the first
-        // in the cache and one map stayed "still to download" (2026-12-18).
+        // name). Keyed by the plain digest, the second zip would replace the
+        // first in the cache and one map would stay "still to download".
         let a = item("Maps/DOM-CampgroundsLE14.unr", 7);
         let mut b = item("Maps/DOM-Campgrounds-sDOM-LE14.unr", 7);
         b.entry.download.url.push_str("?b");

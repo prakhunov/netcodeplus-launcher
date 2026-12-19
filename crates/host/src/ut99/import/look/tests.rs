@@ -154,9 +154,8 @@ fn decode(r: Renderer, w: &Written, b: f64) -> [tone::Ramp; 3] {
 
 /// One cell: the keys that must be written (channel offsets not named must
 /// be zero), the largest and mean difference in grey levels, and the
-/// largest difference of the earlier design (`ut99-launcher-import-renderers.md`
-/// 10.2, confirmed by the second audit), which the one fit rule never
-/// exceeds.
+/// largest difference of the previous per-renderer design, which the one
+/// fit rule never exceeds.
 struct Cell {
     target: Renderer,
     keys: &'static [(&'static str, &'static str)],
@@ -1158,7 +1157,7 @@ fn nothing_the_look_writes_is_on_the_never_list() {
             keys.insert((s.section, s.key));
         }
     }
-    // The never list itself holds what owner decision 7 names.
+    // The never list itself holds the keys the import must never write.
     for (section, key) in [
         ("D3D9Drv.D3D9RenderDevice", "UseShaderGamma"),
         ("XOpenGLDrv.XOpenGLRenderDevice", "ReduceMouseLag"),
@@ -1480,7 +1479,7 @@ fn only_the_active_renderer_counts() {
 
 // ---- real installs ---------------------------------------------------------
 
-/// The three old installs on the owner's PC and the launcher's test
+/// Three old installs on a developer's PC and the launcher's test
 /// install: which build each renderer file is, and what the look reads.
 /// Counts and build names only, never values.
 #[cfg(unix)]
@@ -1573,7 +1572,7 @@ fn real_installs_in_counts() {
     }
 }
 
-// ---- review fixes ------------------------------------------------------------
+// ---- build-specific edge cases -------------------------------------------------
 
 #[test]
 fn direct3d_9_before_469e_always_uses_the_ramp() {

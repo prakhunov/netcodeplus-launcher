@@ -839,7 +839,7 @@ mod tests {
     }
 
     /// The real zip as `just launcher-runtime-publish` writes it. Run with
-    /// `UT99_RUNTIME_ZIP=~/.cache/ncp-wine-test/dl/vc-runtime-14.44.35211-amd64.zip
+    /// `UT99_RUNTIME_ZIP=<dir>/vc-runtime-14.44.35211-amd64.zip
     /// cargo test -p ncp-host real_runtime -- --ignored`.
     #[test]
     #[ignore = "needs the zip built by FragMath's just launcher-runtime-publish"]

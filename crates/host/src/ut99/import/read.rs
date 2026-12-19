@@ -2,7 +2,7 @@
 //! them. The folder is only ever read.
 //!
 //! - The player picks the UT99 folder `F` itself, the one with `System`
-//!   inside (Banko 2026-12-18: only that folder). The three files are looked
+//!   inside, and only that folder. The three files are looked
 //!   up in `F/System`, then in `F/System64`, matching names without regard
 //!   to ASCII case. A folder counts as UT99's when it has
 //!   `UnrealTournament.ini`, or a `User.ini` with a `[Botpack.` section.
