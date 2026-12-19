@@ -1157,7 +1157,7 @@ pub(super) fn current_status(
                     None => super::weak_frame_limiter(&b.tag).then_some(FrameCapNote::Driver),
                 });
         status.display = pc::display();
-        status.last_import = super::import::last_import(&state, root);
+        status.last_import = super::import::last_import(root);
     }
     Ok(status)
 }
@@ -1526,9 +1526,9 @@ fn settle_root(
 /// built, so the new build was not switched in.
 const STARTED_DURING_INSTALL: &str = "Unreal Tournament was started before the new build could be put in place, so your game wasn't changed. Close the game and try again. What was already downloaded is kept.";
 
-/// What an Update says when `game.old` is not a previous build the launcher
-/// made.
-const FOREIGN_OLD_UPDATE: &str = "The folder game.old in your install folder was not made by the launcher, so it was left as it is. Move it out or rename it, then click Update again.";
+/// What an Update or a Switch says when `game.old` is not a previous build
+/// the launcher made. Both buttons run the same command, so it names neither.
+const FOREIGN_OLD_UPDATE: &str = "The folder game.old in your install folder was not made by the launcher, so it was left as it is. Move it out or rename it, then try again.";
 
 /// What a Reinstall says when `game.old` is not a previous build the
 /// launcher made.

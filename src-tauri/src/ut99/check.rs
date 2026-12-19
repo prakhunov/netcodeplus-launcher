@@ -95,7 +95,8 @@ const SETTINGS_CHANGED: &str = "Your settings changed since the check. Check aga
 
 /// The refusal when a newer manifest withdrew or replaced the settings list
 /// while it was downloading.
-const OVERTAKEN: &str = "PG's settings list changed while it was downloading. Try again.";
+pub(super) const OVERTAKEN: &str =
+    "PG's settings list changed while it was downloading. Try again.";
 
 /// A settings list a manifest names: the index digest, the build tag and
 /// the digest of the preset it belongs to.

@@ -771,7 +771,7 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
     // Only the backend's own "cancelled" is a cancel; any other error is
     // shown as it is, also after a Cancel click.
     ut99.message = String(err) === "cancelled"
-      ? `<span class="warn">${what} cancelled. Nothing was changed.</span>`
+      ? `<span class="warn">${what} cancelled. The game you have wasn't changed. What was already downloaded stays in the install folder, so the next try picks up from there.</span>`
       : `<span class="warn">${escape(String(err))}</span>`;
   } finally {
     ut99.installing = false;

@@ -81,21 +81,6 @@ pub struct Ut99State {
     /// until they set one; a state file from before the row loads as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mouse_dpi: Option<u32>,
-
-    /// The latest settings import into the install at its `root`: the
-    /// snapshot folder its Undo restores from. `None` before one; a state
-    /// file from before the import loads as `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_import: Option<LastImport>,
-}
-
-/// Where the latest settings import keeps what its Undo needs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LastImport {
-    /// The install root it was written into.
-    pub root: PathBuf,
-    /// Its snapshot folder's name in `game/LauncherImport`.
-    pub folder: String,
 }
 
 impl Ut99State {
@@ -170,10 +155,6 @@ mod tests {
             preset_applied: Some(Sha256Digest::from_bytes([8; 32])),
             highest_manifest_sequence: 41,
             mouse_dpi: Some(1600),
-            last_import: Some(LastImport {
-                root: "D:/Games/PG-UT99".into(),
-                folder: "20261218-140200".into(),
-            }),
         }
     }
 

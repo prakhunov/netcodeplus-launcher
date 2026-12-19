@@ -1759,33 +1759,12 @@ fn before_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
 }
 
 /// Move `from` to `to` with a move that can't replace anything: `Ok(false)`,
-/// and nothing moved, when `to` is taken. It is `tempfile`'s no-clobber
-/// persist, the one placing uses, applied to `from` without ever deleting
-/// it: on Windows one `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`
-/// (any drive, FAT32 and exFAT included; it resets the moved file's
-/// attributes to normal); on Linux and macOS a rename with `NOREPLACE`, else
-/// a hard link and unlink. Where none of these works (a drive without
-/// `NOREPLACE` and without hard links) it fails and both files stay where
-/// they are: there is no look-then-move.
+/// and nothing moved, when `to` is taken ([`super::no_replace`], shared with
+/// the switch code). It never deletes `from`, and where no such move works
+/// it fails with both files where they are: there is no look-then-move.
 fn move_to_free_name(from: &Path, to: &Path) -> io::Result<bool> {
     before_no_replace(from, to)?;
-    let mut path = TempPath::try_from_path(from)?;
-    // `from` is not ours to delete when the move fails.
-    path.disable_cleanup(true);
-    match path.persist_noclobber(to) {
-        Ok(()) => Ok(true),
-        Err(e) => {
-            // A failed move on Windows leaves `from` marked temporary; this
-            // sets it back to normal (nothing on other systems). The path's
-            // cleanup stays off either way.
-            let _ = e.path.keep();
-            if e.error.kind() == io::ErrorKind::AlreadyExists {
-                Ok(false)
-            } else {
-                Err(e.error)
-            }
-        }
-    }
+    super::no_replace::move_to_free_name(from, to)
 }
 
 /// Settle an earlier copy a crashed mod update left moved aside at `aside`:

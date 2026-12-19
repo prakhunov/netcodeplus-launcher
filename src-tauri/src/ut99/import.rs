@@ -30,7 +30,6 @@ use ncp_host::ut99::import::undo::{self, Undone};
 use ncp_host::ut99::import::{latest, read, ImportError, State, SNAPSHOTS};
 use ncp_host::ut99::owner;
 use ncp_host::ut99::switch::game_dir;
-use ncp_host::Ut99State;
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::AppHandle;
@@ -98,8 +97,7 @@ pub struct Ut99ImportUndone {
 }
 
 /// The latest import into the install at `root`, read from its game folder.
-/// The launcher's state is not read: it names no import.
-pub(super) fn last_import(_state: &Ut99State, root: &Path) -> Option<Ut99LastImport> {
+pub(super) fn last_import(root: &Path) -> Option<Ut99LastImport> {
     let shown = undo::latest(root)?;
     Some(Ut99LastImport {
         source: shown.record.source.clone(),
@@ -138,6 +136,8 @@ fn index_or_refusal(
     match found {
         Ok(Some((_, index))) => Ok(index),
         Ok(None) => Err(NOT_PUBLISHED.into()),
+        // The list changed under the download: say so, the connection is fine.
+        Err(e) if e == super::check::OVERTAKEN => Err(e),
         Err(e) => {
             tracing::warn!(error = %e, "settings import: no settings index");
             Err(OFFLINE.into())
@@ -608,9 +608,9 @@ mod tests {
         import_with(fx, preview, plain(STAMP, game_running))
     }
 
-    /// The import the status shows, from the state file as it is.
+    /// The import the status shows, read from the game folder.
     fn status(fx: &Fx) -> Option<Ut99LastImport> {
-        last_import(&state::read(&fx.state).unwrap(), &fx.root)
+        last_import(&fx.root)
     }
 
     /// Undo what `shown` shows, as the tab sends it.
@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(shown.settings, 2);
         assert_eq!(shown.source, fx.old.display().to_string());
         // Another root: not this install's import.
-        assert_eq!(last_import(&state::read(&fx.state).unwrap(), &fx.old), None);
+        assert_eq!(last_import(&fx.old), None);
         // After an update the files belong to another build.
         let game = game_dir(&fx.root);
         let mut record = BuildRecord::load(&game).unwrap();
