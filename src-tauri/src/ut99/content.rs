@@ -37,6 +37,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ncp_host::ut99::content::{
     self, ContentError, ContentIndex, FetchError, Layout, Progress, Totals,
 };
+use ncp_host::ut99::owner;
 use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
 use ncp_host::ut99::switch::{game_dir, journal_path, old_dir};
 use ncp_manifest::ut99::Artifact;
@@ -315,6 +316,7 @@ fn soon_after(e: &ContentError) -> bool {
         | ContentError::IndexDigestMismatch
         | ContentError::IndexUnreadable(_)
         | ContentError::Refused { .. }
+        | ContentError::NotOurs
         | ContentError::Cancelled => false,
     }
 }
@@ -635,15 +637,21 @@ impl content::Fetch for NetFetch {
 }
 
 /// Whether a round started on `started` may place now, with `current`
-/// installed: refused for good when the tree is another one, refused while
-/// an interrupted switch of its root is not finished ([`switch_pending`]),
-/// not now while the game runs.
+/// installed: refused for good when the tree is another one or not one the
+/// launcher built ([`owner::installed`]), refused while an interrupted
+/// switch of its root is not finished ([`switch_pending`]), not now while the
+/// game runs.
 fn may_place(started: &Tree, current: &Tree, running: bool) -> Result<bool, ContentError> {
     if started != current {
         return Err(ContentError::TreeChanged);
     }
-    if started.as_ref().is_some_and(|t| switch_pending(&t.root)) {
-        return Err(ContentError::SwitchPending);
+    if let Some(tree) = started {
+        if switch_pending(&tree.root) {
+            return Err(ContentError::SwitchPending);
+        }
+        if owner::installed(&tree.root).is_err() {
+            return Err(ContentError::NotOurs);
+        }
     }
     Ok(!running)
 }
@@ -866,7 +874,7 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
     };
     let key = tree.as_ref().ok_or_else(none)?;
     let root = key.root.clone();
-    BuildRecord::load(&game_dir(&root)).map_err(|_| none())?;
+    owner::installed(&root).map_err(|_| none())?;
     // Checked again under the install slot before anything is placed.
     if switch_pending(&root) {
         return Err(Stop::from_error(&ContentError::SwitchPending));
@@ -1129,7 +1137,17 @@ mod tests {
     fn tree_at(dir: &Path) -> PathBuf {
         let root = dir.to_path_buf();
         std::fs::create_dir_all(game_dir(&root)).unwrap();
-        std::fs::write(game_dir(&root).join(RECORD_FILE), b"{}").unwrap();
+        BuildRecord {
+            tag: "v469f-rc7".to_string(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: digest(1),
+            files: BTreeSet::new(),
+            options: None,
+            preset: None,
+            clean_install: false,
+        }
+        .save(&game_dir(&root))
+        .unwrap();
         root
     }
 
@@ -1392,6 +1410,33 @@ mod tests {
         std::fs::remove_file(journal_path(&root)).unwrap();
         assert!(may_place(&started, &started, false).unwrap());
         assert_eq!(previous(&root), Some(old_dir(&root)));
+    }
+
+    #[test]
+    fn nothing_is_placed_into_a_game_the_launcher_did_not_build() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(dir.path());
+        let started = Some(tree_key(&root, 0));
+        assert!(may_place(&started, &started, false).unwrap());
+        // Someone else's tree in its place: no record of the launcher's.
+        std::fs::write(game_dir(&root).join(RECORD_FILE), b"{}").unwrap();
+        let started = Some(tree_key(&root, 0));
+        for running in [false, true] {
+            assert!(matches!(
+                may_place(&started, &started, running),
+                Err(ContentError::NotOurs)
+            ));
+        }
+        std::fs::remove_file(game_dir(&root).join(RECORD_FILE)).unwrap();
+        let started = Some(tree_key(&root, 0));
+        assert!(matches!(
+            may_place(&started, &started, false),
+            Err(ContentError::NotOurs)
+        ));
+        assert_eq!(
+            Stop::from_error(&ContentError::NotOurs).outcome,
+            Outcome::Failed { soon: false }
+        );
     }
 
     // ---- texts ----

@@ -16,6 +16,8 @@
 //! - [`record`]: the record a built tree carries about itself.
 //! - [`switch`]: moving a newly built tree into place, going back, and
 //!   finishing a switch that was interrupted.
+//! - [`owner`]: proving an install root is one the launcher made, before
+//!   anything under it is used, recovered or written.
 //! - [`preset`]: writing PG's settings preset into the tree of a first
 //!   install.
 //! - [`vcruntime`]: whether the Visual C++ runtime the 64-bit build needs is
@@ -51,6 +53,7 @@ pub mod help;
 pub mod ini;
 pub mod iso;
 pub mod mouse;
+pub mod owner;
 pub mod pc;
 pub mod practice;
 pub mod preset;

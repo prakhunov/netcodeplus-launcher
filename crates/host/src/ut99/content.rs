@@ -303,6 +303,10 @@ pub enum ContentError {
     /// build kept aside until it is.
     #[error("PG maps wait until the interrupted game update is finished.")]
     SwitchPending,
+    /// The game folder is not one the launcher made (no valid build record,
+    /// or a link): nothing is placed into it.
+    #[error("the game folder isn't one the launcher made")]
+    NotOurs,
     /// A file operation failed.
     #[error("couldn't {action} {}: {source}", path.display())]
     Io {

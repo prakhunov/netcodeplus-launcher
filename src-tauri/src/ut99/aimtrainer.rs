@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use ncp_host::ut99::aimtrainer::{self, DigestCache, Trainer, START};
+use ncp_host::ut99::owner;
 use ncp_host::ut99::switch::game_dir;
 use serde::Serialize;
 use tauri::AppHandle;
@@ -123,7 +124,9 @@ fn ready_to_start(
 #[tauri::command]
 pub async fn ut99_aimtrainer_status(app: AppHandle) -> Result<Ut99AimTrainer, String> {
     let path = state::path(&app)?;
-    let Some(root) = state::read(&path)?.install_path else {
+    let root = state::read(&path)?.install_path;
+    // Only a game the launcher built is looked at.
+    let Some(root) = root.filter(|root| owner::installed(root).is_ok()) else {
         return Ok(view_of(&Trainer::Absent, None));
     };
     tauri::async_runtime::spawn_blocking(move || {

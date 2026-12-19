@@ -40,6 +40,11 @@ interface Ut99Status {
   recovered: string | null;
   settings: Ut99Settings | null;
   display: Ut99Display | null;
+  // Why the recorded install folder is not used (not made by the launcher,
+  // or its game is gone); the setup view then offers another folder.
+  refused: string | null;
+  // The install call took over a folder an earlier install made.
+  adopted: boolean;
 }
 
 // Mirrors src-tauri ut99::install::Ut99Settings: read from the installed
@@ -473,9 +478,11 @@ function drawUt99(): void {
     const folder = ut99.pickedPath ?? s.install_path ?? s.default_install_path;
     const change = ` <button type="button" class="link-btn" data-ut99="pick">Change</button>`;
     const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
+    const refused = s.refused ? `<div class="warn">${escape(s.refused)}</div>` : "";
     panel.innerHTML = `
       ${oldIniNoteHtml()}
       <div class="ut99-card ut99-setup">
+        ${refused}
         <div class="ut99-setup-grid">
           <div>
             <h3>Get ready to play</h3>
@@ -614,7 +621,7 @@ async function pickUt99Folder(): Promise<void> {
       directory: true,
       multiple: false,
       defaultPath: ut99.pickedPath ?? ut99.status?.default_install_path,
-      title: "Choose an empty folder for UT99",
+      title: "Choose a folder for UT99 (empty, or one this launcher installed UT99 in)",
     });
   } catch (err) {
     console.error("ut99 folder dialog failed:", err);
@@ -651,7 +658,9 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
       : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
     keepRecovered(s);
     treeChanged();
-    ut99.message = `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
+    ut99.message = s.adopted
+      ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
+      : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
     if (s.runtime_note) ut99.message += ` <span class="warn">${escape(s.runtime_note)}</span>`;
   } catch (err) {
     ut99.message = ut99.cancelRequested

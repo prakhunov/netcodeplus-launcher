@@ -22,13 +22,16 @@ use std::path::Path;
 use ncp_host::sens;
 use ncp_host::ut99::ini::IniDoc;
 use ncp_host::ut99::mouse::{sensitivity_edit, turn_speed, Ut99Mouse};
+use ncp_host::ut99::owner;
 use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::switch::game_dir;
 use ncp_host::ut99::tune;
 use serde::Serialize;
 use tauri::AppHandle;
 
-use super::install::{game_running, recover_and_sync, InstallSlot, GAME_RUNNING_CHANGE};
+use super::install::{
+    game_running, installed_root, InstallSlot, GAME_RUNNING_CHANGE, NOT_INSTALLED,
+};
 use super::state;
 
 /// The DPI the row takes.
@@ -165,12 +168,13 @@ impl Target {
     }
 }
 
-/// The `System` folder of the installed game, when one is installed.
+/// The `System` folder of the installed game, when one is installed in a
+/// game the launcher built ([`owner::installed`]).
 fn installed_system(state_file: &Path) -> Result<Option<std::path::PathBuf>, String> {
     let ut99 = state::read(state_file)?;
     Ok(ut99
         .install_path
-        .filter(|root| ut99.installed_build.is_some() && root.is_dir())
+        .filter(|root| ut99.installed_build.is_some() && owner::installed(root).is_ok())
         .map(|root| game_dir(&root).join("System")))
 }
 
@@ -299,12 +303,8 @@ fn set_mouse(
     game_running: impl FnOnce() -> bool,
 ) -> Result<String, String> {
     let target = target.check()?;
-    let root = state::read(state_file)?
-        .install_path
-        .filter(|root| root.is_dir())
-        .ok_or(NOT_INSTALLED)?;
-    recover_and_sync(state_file, &root)?;
-    let system = installed_system(state_file)?.ok_or(NOT_INSTALLED)?;
+    let (root, _) = installed_root(state_file)?;
+    let system = game_dir(&root).join("System");
     if let Some(dpi) = target.dpi() {
         state::update(state_file, |s| s.mouse_dpi = Some(dpi))?;
     }
@@ -322,9 +322,6 @@ fn set_mouse(
         .map_err(|e| format!("couldn't change the setting: {e}"))?;
     Ok(format!("Sensitivity set to {}.", plan.summary()))
 }
-
-/// The refusal when no game is installed.
-const NOT_INSTALLED: &str = "UT99 isn't installed";
 
 /// What a change would write, for the row's "After" line.
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -477,6 +474,7 @@ mod tests {
     use ncp_manifest::Sha256Digest;
 
     use super::*;
+    use crate::ut99::install::recover_and_sync;
 
     /// The mouse lines of a launcher-made `User.ini` at FOV 110, speed 1.
     const USER_INI: &str = "[Engine.Input]\r\nMouseX=Axis aMouseX Speed=1.0\r\nMouseY=Axis aMouseY Speed=1.0\r\n\r\n[Engine.PlayerPawn]\r\nDesiredFOV=110.000000\r\nDefaultFOV=110.000000\r\nMouseSensitivity=6.000000\r\nFOVFix=0\r\nDesiredNarrowFOV=110.000000\r\n";
@@ -559,6 +557,17 @@ mod tests {
         let msg = set_mouse(&state_file, cm(800, 30.0), || panic!("looked for the game")).unwrap();
         assert!(msg.ends_with("Nothing changed."), "{msg}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), before);
+    }
+
+    #[test]
+    fn a_game_the_launcher_did_not_build_is_neither_read_nor_written() {
+        let (_dir, state_file, ini) = installed_with(USER_INI);
+        let game = ini.parent().unwrap().parent().unwrap().to_path_buf();
+        fs::remove_file(game.join(ncp_host::ut99::record::RECORD_FILE)).unwrap();
+        let err = set_mouse(&state_file, cm(1600, 44.38), || false).unwrap_err();
+        assert!(err.contains("wasn't made by this launcher"), "{err}");
+        assert_eq!(fs::read_to_string(&ini).unwrap(), USER_INI);
+        assert!(mouse_status(&state_file, None).unwrap().now.is_none());
     }
 
     #[test]

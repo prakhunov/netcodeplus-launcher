@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use ncp_host::ut99::check::{self, Client, Flag, Index, IndexError, PlayerFiles};
 use ncp_host::ut99::force::{self, Fix};
+use ncp_host::ut99::owner;
 use ncp_host::ut99::practice;
 use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::record::RECORD_FILE;
@@ -34,7 +35,7 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use super::fetch_verify;
-use super::install::{game_running, recover_and_sync, write_installed, InstallSlot};
+use super::install::{game_running, installed_root, write_installed, InstallSlot, NOT_INSTALLED};
 use super::state;
 
 /// What the tab's "Settings check" shows.
@@ -208,12 +209,13 @@ pub(super) fn reset_practice_session(game: &Path, game_running: impl FnOnce() ->
     }
 }
 
-/// The installed game's root and build tag, when a build is installed.
+/// The installed game's root and build tag, when a build is installed in a
+/// game the launcher built ([`owner::installed`]). Reads nothing else.
 fn installed(state_file: &Path) -> Result<Option<(PathBuf, String)>, String> {
     let ut99 = state::read(state_file)?;
     Ok(ut99
         .install_path
-        .filter(|root| root.is_dir())
+        .filter(|root| owner::installed(root).is_ok())
         .zip(ut99.installed_build.map(|b| b.tag)))
 }
 
@@ -280,16 +282,23 @@ pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, St
     with_notice(settings_check(&app).await)
 }
 
+/// Keep the required settings in the installed game for the settings check,
+/// once it is put in order and proved the launcher's ([`installed_root`]);
+/// a game the launcher did not build is not written. The caller holds the
+/// install slot. Never fails: what stops it is only logged.
+fn enforce_held(state_file: &Path, game_running: impl FnOnce() -> bool) {
+    match installed_root(state_file) {
+        Ok((root, _)) => enforce_installed(&game_dir(&root), "settings check", game_running),
+        Err(e) => tracing::info!(error = %e, "required settings not checked"),
+    }
+}
+
 async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
     let state_file = state::path(app)?;
-    // The install is read under the slot, so the tree written to is the one
-    // installed while the slot is held.
+    // Under the slot, so the tree written to is the one installed while the
+    // slot is held.
     match InstallSlot::claim() {
-        Ok(_slot) => {
-            if let Some((root, _)) = installed(&state_file)? {
-                enforce_installed(&game_dir(&root), "settings check", game_running);
-            }
-        }
+        Ok(_slot) => enforce_held(&state_file, game_running),
         Err(_) => {
             tracing::info!("required settings not checked: an install, update or Play is running")
         }
@@ -402,10 +411,11 @@ fn use_pg_held(
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     game_running: impl FnOnce() -> bool,
 ) -> Result<Ut99SettingsCheck, String> {
-    if let Some(root) = state::read(state_file)?.install_path {
-        recover_and_sync(state_file, &root)?;
-    }
-    let (root, tag) = installed(state_file)?.ok_or("UT99 isn't installed")?;
+    let (root, _) = installed_root(state_file)?;
+    let tag = state::read(state_file)?
+        .installed_build
+        .ok_or(NOT_INSTALLED)?
+        .tag;
     let (digest, index) = index_for(&tag).ok_or("Check your settings again first.")?;
     let now = basis(&root, &tag, &digest);
     let check = check_now(&root, &index, now.clone())?;
@@ -671,6 +681,27 @@ mod tests {
         );
     }
 
+    /// A game the launcher did not build gets neither the required settings
+    /// nor PG's values, and is not checked.
+    #[test]
+    fn a_game_the_launcher_did_not_build_gets_no_write() {
+        let game_ini = GAME.replace("LODBias=0.000000", "LODBias=2.000000");
+        let (_dir, state_file, root) = installed_game(&game_ini, USER, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        fs::remove_file(game_dir(&root).join(RECORD_FILE)).unwrap();
+        let ini =
+            |name: &str| fs::read_to_string(game_dir(&root).join("System").join(name)).unwrap();
+
+        enforce_held(&state_file, || false);
+        assert_eq!(ini("UnrealTournament.ini"), game_ini);
+        let err =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap_err();
+        assert!(err.contains("wasn't made by this launcher"), "{err}");
+        assert_eq!(ini("User.ini"), USER);
+        assert_eq!(installed(&state_file).unwrap(), None);
+    }
+
     /// A switch (or Reinstall, or going back) that finished between the
     /// flags and the click: the new tree gets no write, the tab a fresh
     /// check and a note.
@@ -829,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_installed_build_in_an_existing_folder_is_checked() {
+    fn only_an_installed_build_in_a_game_the_launcher_built_is_checked() {
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
         let write = |path: Option<PathBuf>, tag: Option<&str>| {
@@ -844,11 +875,24 @@ mod tests {
             };
             ncp_host::ut99::state::write(&state_file, &state).unwrap();
         };
-        let root = dir.path().to_path_buf();
+        let root = dir.path().join("root");
+        write(Some(root.clone()), Some("v469f-rc7"));
+        assert_eq!(installed(&state_file).unwrap(), None, "no folder");
+        fs::create_dir_all(game_dir(&root)).unwrap();
+        assert_eq!(installed(&state_file).unwrap(), None, "no record");
+        BuildRecord {
+            tag: "v469f-rc7".to_string(),
+            arch: Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([3; 32]),
+            files: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: false,
+        }
+        .save(&game_dir(&root))
+        .unwrap();
         write(Some(root.clone()), None);
-        assert_eq!(installed(&state_file).unwrap(), None);
-        write(Some(root.join("gone")), Some("v469f-rc7"));
-        assert_eq!(installed(&state_file).unwrap(), None);
+        assert_eq!(installed(&state_file).unwrap(), None, "no build");
         write(Some(root.clone()), Some("v469f-rc7"));
         assert_eq!(
             installed(&state_file).unwrap(),
