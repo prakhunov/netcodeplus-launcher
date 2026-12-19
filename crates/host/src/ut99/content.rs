@@ -820,6 +820,10 @@ enum Standing {
     Ready(Source),
     /// Must be downloaded.
     Missing,
+    /// A mod's own file not in the game, held back with the rest of the mod
+    /// because another of its files is the player's: never fetched nor
+    /// placed while that is so.
+    Held,
 }
 
 /// A folder of a tree, read once: its path as spelled on disk and the files
@@ -924,17 +928,18 @@ fn is_earlier_copy(path: &Path, file: &ContentFile) -> Result<bool, ContentError
     Ok(!file.replaces.is_empty() && file.is_earlier(&sha256_of(path)?))
 }
 
-/// The files of one mod's update: its own files the game does not hold
-/// with the new bytes, when at least one of them is an earlier PG copy.
-/// They go in together ([`place_set`]), never one by one.
+/// The files of one mod that go in together ([`place_set`]), never one by
+/// one: its own files the game does not hold with the new bytes, on the
+/// first install as on an update, so a file the mod must ship with (its
+/// licence) is never missing beside the others.
 type UpdateSet = Vec<usize>;
 
-/// Where every file of `index` stands, in index order, and the mods'
-/// update sets.
+/// Where every file of `index` stands, in index order, and the mods' sets.
 ///
-/// A mod is updated all or nothing: when one of its own files is in the
-/// game with bytes PG never published there (the player changed it), none
-/// of its earlier copies is replaced, so the old release stays as it was.
+/// A mod goes in all or nothing: when one of its own files is in the game
+/// with bytes PG never published there (the player changed it), none of
+/// its earlier copies is replaced and none of its missing files is placed,
+/// so what the game holds of the mod stays as it was.
 fn survey(
     index: &ContentIndex,
     layout: Layout<'_>,
@@ -965,14 +970,18 @@ fn survey(
             for &i in &own {
                 if earlier[i] {
                     out[i] = Standing::Other;
+                } else if out[i] != Standing::InGame && out[i] != Standing::Other {
+                    out[i] = Standing::Held;
                 }
             }
-        } else if own.iter().any(|&i| earlier[i]) {
-            sets.push(
-                own.into_iter()
-                    .filter(|&i| out[i] != Standing::InGame)
-                    .collect(),
-            );
+        } else {
+            let set: UpdateSet = own
+                .into_iter()
+                .filter(|&i| out[i] != Standing::InGame)
+                .collect();
+            if !set.is_empty() {
+                sets.push(set);
+            }
         }
     }
     Ok((out, sets))
@@ -1054,6 +1063,8 @@ impl Totals {
                     t.files_missing += 1;
                     t.maps_missing += usize::from(file.is_map());
                 }
+                // Counted as settled: nothing is fetched for it.
+                Standing::Held => t.bytes_done += file.download.size_bytes,
             }
         }
         t
@@ -1146,11 +1157,11 @@ pub type PlaceGuard = Box<dyn std::any::Any>;
 /// stops with [`ContentError::NoSpace`] before fetching anything it can't
 /// keep, and finished files and partial downloads stay.
 ///
-/// A mod's update ([`UpdateSet`]) is never placed file by file: its zips
-/// stay in the cache until the whole set is here, and then it goes in with
-/// [`place_set`] (first thing in a round, so a set an earlier round left
-/// half done is finished before anything else). Its zips and files all
-/// count in the space check up front.
+/// A mod's own files ([`UpdateSet`], on the first install as on an update)
+/// are never placed file by file: their zips stay in the cache until the
+/// whole set is here, and then it goes in with [`place_set`] (first thing
+/// in a round, so a set an earlier round left half done is finished before
+/// anything else). Its zips and files all count in the space check up front.
 ///
 /// Also removes from the cache what the index no longer needs: zips and
 /// partial downloads of files not in it, and zips of files the game has.
@@ -1290,7 +1301,7 @@ pub fn download(
         progress.bytes_done = base + file.download.size_bytes;
         on_progress(&progress);
     }
-    // A mod's update goes in once all of it is here.
+    // A mod's set goes in once all of it is here.
     if interleave && !sets.is_empty() {
         if let Some(guard) = gate()? {
             for set in &sets {
@@ -1326,7 +1337,7 @@ fn check_piled(
                 }
             }
             Standing::Missing if pending.contains(&i) => plain += file.size_bytes,
-            Standing::Missing | Standing::InGame | Standing::Other => {}
+            Standing::Missing | Standing::InGame | Standing::Other | Standing::Held => {}
         }
     }
     let game = if layout.shared_drive {
@@ -2023,7 +2034,7 @@ fn keep_old_release(
     Ok(())
 }
 
-/// Put a mod's update ([`UpdateSet`]) into the game, all files or none.
+/// Put a mod's set ([`UpdateSet`]) into the game, all files or none.
 ///
 /// Only when every file of the set is here (its zip checked, or the same
 /// file in the previous build) are they all written under temporary names
@@ -4057,7 +4068,8 @@ mod tests {
         // The player's copy (the trainer saved into it): never overwritten.
         let s = Setup::new();
         fs::write(s.game().join("System/AimTrainerMoves.ini"), b"theirs").unwrap();
-        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        let host = &mut FakeHost::serving(&refs);
+        let (_, p) = sync(&s, &index, host);
         assert_eq!(
             p.totals.other,
             vec!["System/AimTrainerMoves.ini".to_string()]
@@ -4066,6 +4078,59 @@ mod tests {
             fs::read(s.game().join("System/AimTrainerMoves.ini")).unwrap(),
             b"theirs"
         );
+        // The rest of the mod is held back with it: nothing fetched, nothing
+        // placed, nothing waiting.
+        assert!(p.placed.is_empty(), "{:?}", p.placed);
+        assert!(host.requests.borrow().is_empty());
+        assert_eq!((p.totals.files_missing, p.totals.files_ready), (0, 0));
+        for i in items
+            .iter()
+            .filter(|i| i.entry.path != "System/AimTrainerMoves.ini")
+        {
+            assert!(
+                find_file(&s.game(), &i.entry.path).unwrap().is_none(),
+                "{}",
+                i.entry.path
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_install_of_a_mod_waits_for_its_licence() {
+        use crate::ut99::aimtrainer::Trainer;
+        let items = trainer_items();
+        let index = trainer_index(&items);
+        let refs: Vec<&Item> = items.iter().collect();
+        let licence = "Help/AimTrainer-LICENSE.txt";
+        let s = Setup::new();
+        let mut host = FakeHost::serving(&refs);
+        let url = items[3].entry.download.url.clone();
+        assert_eq!(items[3].entry.path, licence);
+        host.files.remove(&url);
+        let (d, p) = sync(&s, &index, &mut host);
+        assert_eq!(d.failed.len(), 1, "{:?}", d.failed);
+        assert_eq!(d.failed[0].0, licence);
+        // Every other file of the mod is downloaded but none is in the game.
+        assert!(p.placed.is_empty(), "{:?}", p.placed);
+        for i in &items {
+            assert!(
+                find_file(&s.game(), &i.entry.path).unwrap().is_none(),
+                "{}",
+                i.entry.path
+            );
+        }
+        assert_eq!(p.totals.files_ready, items.len() - 1);
+        assert_eq!(trainer(&index, &s), Trainer::Absent);
+        assert!(none_of_ours(&s.game()));
+        // Once the licence can be had, the whole mod goes in together and
+        // only the licence is fetched again.
+        host.files.insert(url.clone(), items[3].zip.clone());
+        host.requests.borrow_mut().clear();
+        let (_, p) = sync(&s, &index, &mut host);
+        assert_eq!(*host.requests.borrow(), vec![url]);
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert_release(&s, &items);
+        assert_eq!(trainer(&index, &s), Trainer::Ready);
     }
 
     #[test]
