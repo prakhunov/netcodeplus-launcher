@@ -80,18 +80,20 @@ const RETIRED: &str = "game.retired";
 /// File name of the journal in the install root.
 const JOURNAL_FILE: &str = "switch-journal.json";
 
-/// File the launcher writes into the install root before it starts building
-/// a tree at `game.new` ([`begin_staging`]), and removes once that tree has
-/// a record or is gone.
+/// The note the launcher writes into the install root when it starts building
+/// a tree at `game.new` ([`begin_staging`]): a random nonce, the same as in
+/// the tree's [`sentinel`]. Removed once that tree is in use or deleted.
 const STAGING_MARK: &str = "game.new.made-by-the-launcher";
 
-/// File the launcher writes into the install root before it moves a tree to
-/// `game.retired`, and removes once that tree is deleted or moved back.
+/// The note the launcher writes into the install root before it moves a tree
+/// to `game.retired`: a random nonce, the same as in the tree's [`sentinel`].
+/// Removed once that tree is deleted or moved back.
 const RETIRING_MARK: &str = "game.retired.made-by-the-launcher";
 
-/// What the marks say to a player who opens one.
-const MARK_TEXT: &[u8] =
-    b"The launcher made the folder this file is named after, and deletes it when it is done with it.\r\n";
+/// File name of the sentinel at the top of a tree the launcher marks: the
+/// nonce of the note that vouches for the tree. Never one of the player's
+/// files: it is not carried, and staging allows it in an empty folder.
+pub(crate) const SENTINEL: &str = ".made-by-the-launcher";
 
 /// The tree the game runs from: `<root>/game`.
 #[must_use]
@@ -153,28 +155,86 @@ pub fn retiring_mark(root: &Path) -> PathBuf {
     root.join(RETIRING_MARK)
 }
 
-/// Note that the launcher is about to build a tree at [`staging_dir`]
-/// ([`staging_mark`]): call it right before the build creates the folder.
-/// The note is on disk before this returns.
+/// The sentinel file at the top of the tree at `tree` ([`SENTINEL`]).
+#[must_use]
+pub fn sentinel(tree: &Path) -> PathBuf {
+    tree.join(SENTINEL)
+}
+
+/// Start a build at [`staging_dir`]: write the note ([`staging_mark`]), then
+/// create the folder with its [`sentinel`] holding the same nonce, each on
+/// disk before the next step. A build that stops part-way is then still
+/// known as the launcher's, and a folder someone else puts at `game.new`
+/// after a crash is not.
 ///
 /// # Errors
 ///
-/// Any I/O error writing it, annotated with its path.
+/// Any I/O error, annotated with its path; `game.new` must not exist yet.
 pub fn begin_staging(root: &Path) -> io::Result<()> {
-    write_mark(&staging_mark(root))
+    let staging = staging_dir(root);
+    let nonce = nonce();
+    write_nonce(&staging_mark(root), &nonce)?;
+    fs::create_dir(&staging).map_err(|e| annotate(e, "create the new build's folder", &staging))?;
+    write_nonce(&sentinel(&staging), &nonce)
 }
 
-/// Write the mark file at `path`, flushed with its folder.
-fn write_mark(path: &Path) -> io::Result<()> {
+/// A fresh random nonce: 128 bits from std's `RandomState`, whose hash keys
+/// come from the system's random source, mixed with the time.
+fn nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let half = |salt: u8| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u128(now);
+        hasher.write_u8(salt);
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", half(0), half(1))
+}
+
+/// Write `nonce` into the file at `path`, flushed with its folder.
+fn write_nonce(path: &Path, nonce: &str) -> io::Result<()> {
     let mut file = fs::File::create(path).map_err(|e| annotate(e, "write mark", path))?;
-    file.write_all(MARK_TEXT)
+    file.write_all(nonce.as_bytes())
         .and_then(|()| file.sync_all())
         .map_err(|e| annotate(e, "write mark", path))?;
     path.parent().map_or(Ok(()), sync_dir)
 }
 
+/// The nonce in the file at `path` (a file, not a link), if any.
+fn read_nonce(path: &Path) -> Option<String> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_file())?;
+    let text = fs::read_to_string(path).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Mark the launcher's own tree at `tree` for `note`: the sentinel inside
+/// first, then the note, with one new nonce.
+fn mark_tree(tree: &Path, note: &Path) -> io::Result<()> {
+    let nonce = nonce();
+    write_nonce(&sentinel(tree), &nonce)?;
+    write_nonce(note, &nonce)
+}
+
+/// Whether the note at `note` vouches for the tree at `tree`: its sentinel
+/// holds the note's nonce, or the folder is empty (a deletion that stopped
+/// after the sentinel, which removing an empty folder loses nothing of).
+fn vouched(tree: &Path, note: &Path) -> bool {
+    let Some(want) = read_nonce(note) else {
+        return false;
+    };
+    read_nonce(&sentinel(tree)).is_some_and(|got| got == want)
+        || fs::read_dir(tree).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 /// Remove the mark file at `path`; a missing one is fine. A failure leaves a
-/// mark without its folder, which the next operation removes, so it is
+/// note without its folder, which the next operation removes, so it is
 /// logged.
 fn remove_mark(path: &Path) {
     match fs::remove_file(path) {
@@ -185,16 +245,11 @@ fn remove_mark(path: &Path) {
     }
 }
 
-/// Whether the mark file at `path` is there (a file, not a link).
-fn has_mark(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
-}
-
 /// Refuse to delete the tree at `tree` (`game.new` under `root`) unless the
-/// launcher built it: a valid [`BuildRecord`], or [`staging_mark`] for a
-/// build that has none yet.
+/// launcher built it: a valid [`BuildRecord`], or a [`sentinel`] matching
+/// [`staging_mark`] for a build that has none yet.
 fn staged_by_launcher(root: &Path, tree: &Path) -> Result<(), SwitchError> {
-    if BuildRecord::load(tree).is_ok() || has_mark(&staging_mark(root)) {
+    if BuildRecord::load(tree).is_ok() || vouched(tree, &staging_mark(root)) {
         Ok(())
     } else {
         Err(SwitchError::Refused {
@@ -203,6 +258,33 @@ fn staged_by_launcher(root: &Path, tree: &Path) -> Result<(), SwitchError> {
                 .to_string(),
         })
     }
+}
+
+/// Delete the tree at `tree`, which a note vouches for: everything but the
+/// sentinel first, then the sentinel, then the empty folder (not
+/// recursively). A stop at any point leaves a matching sentinel or an empty
+/// folder, so the next run finishes it.
+fn delete_marked(tree: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(tree).map_err(|e| annotate(e, "list", tree))? {
+        let entry = entry.map_err(|e| annotate(e, "list", tree))?;
+        if entry.file_name() == SENTINEL {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.map_err(|e| annotate(e, "delete old game folder", &path))?;
+    }
+    match fs::remove_file(sentinel(tree)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(annotate(e, "delete old game folder", tree))
+        }
+        _ => {}
+    }
+    fs::remove_dir(tree).map_err(|e| annotate(e, "delete old game folder", tree))
 }
 
 /// Where a [`switch`] or [`revert`] keeps its plan while it runs:
@@ -872,7 +954,10 @@ where
         Err(error) => {
             let error = roll_back(error, &trees, done, &mut rename);
             if !trees.retired.exists() {
+                // A tree marked to be deleted is back where it was: it is
+                // not waiting to be deleted any more.
                 remove_mark(&retiring_mark(root));
+                remove_mark(&sentinel(&trees.outgoing));
             }
             // Undone, the journal has nothing left to say; not undone, it lets
             // `recover` finish the job.
@@ -903,7 +988,7 @@ where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
     if leftover {
-        write_mark(&retiring_mark(root))?;
+        mark_tree(&trees.outgoing, &retiring_mark(root))?;
         rename(&trees.outgoing, &trees.retired)
             .map_err(|e| annotate(e, "move the previous build away", &trees.outgoing))?;
         done.retired = true;
@@ -1016,6 +1101,7 @@ fn plan(
     let mut plan = Plan::default();
     for file in walk(current)?.files {
         if file.key.eq_ignore_ascii_case(RECORD_FILE)
+            || file.key == SENTINEL
             || record.is_some_and(|record| record.owns(&file.key))
         {
             continue;
@@ -1455,6 +1541,7 @@ where
     // A tree undone back into place is no longer waiting to be deleted.
     if !trees.retired.exists() {
         remove_mark(&retiring_mark(root));
+        remove_mark(&sentinel(&trees.outgoing));
     }
     Ok(if forward {
         Recovery::Finished(operation)
@@ -1510,16 +1597,6 @@ fn walk(tree: &Path) -> io::Result<Listing> {
     Ok(listing)
 }
 
-/// Delete the tree at `path`; a missing one is fine.
-fn remove_tree(path: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            Err(annotate(e, "delete old game folder", path))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// Move the player's demos and screenshots out of the tree at `tree`, which
 /// is about to be deleted: into the game in use at `live`, spelled like its
 /// folders, or into [`kept_dir`] when the game has a file at that path (or a
@@ -1569,7 +1646,7 @@ where
 {
     clear_retired(root, live, rename)?;
     salvage(root, tree, live, rename)?;
-    write_mark(&retiring_mark(root)).map_err(SwitchError::Discard)?;
+    mark_tree(tree, &retiring_mark(root)).map_err(SwitchError::Discard)?;
     rename(tree, &retired_dir(root)).map_err(|e| {
         remove_mark(&retiring_mark(root));
         SwitchError::Discard(annotate(e, "move it away to delete it", tree))
@@ -1578,9 +1655,10 @@ where
 }
 
 /// Delete the tree at [`retired_dir`], if one is there, once its demos and
-/// screenshots are out of it (see [`salvage`]). Only a tree [`retiring_mark`]
-/// says the launcher moved there is touched; any other is refused, left as
-/// it is. With no tree there, a mark left behind is removed.
+/// screenshots are out of it (see [`salvage`]). Only a tree whose sentinel
+/// matches [`retiring_mark`] (or an empty folder with the note) is touched;
+/// any other is refused, left as it is. With no tree there, a note left
+/// behind is removed.
 fn clear_retired<F>(root: &Path, live: Option<&Path>, rename: &mut F) -> Result<(), SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
@@ -1592,7 +1670,7 @@ where
         return Ok(());
     }
     plain_dir(&retired)?;
-    if !has_mark(&mark) {
+    if !vouched(&retired, &mark) {
         return Err(SwitchError::Refused {
             path: retired,
             reason: "the launcher didn't put it there, so it was left as it is; move or rename it, then try again"
@@ -1600,7 +1678,7 @@ where
         });
     }
     salvage(root, &retired, live, rename)?;
-    remove_tree(&retired).map_err(SwitchError::Discard)?;
+    delete_marked(&retired).map_err(SwitchError::Discard)?;
     remove_mark(&mark);
     Ok(())
 }
@@ -3666,10 +3744,10 @@ mod tests {
         // As a deletion stopped part-way leaves it: a record, some of the
         // build's files and a demo and a screenshot of the player's, and the
         // launcher's note that it moved the tree there.
-        write_mark(&retiring_mark(root)).unwrap();
         build(&retired_dir(root), "v469d", &["System/Core.dll"], &[]);
         let left = demo_and_screenshot("v469d", 4);
         put_files(&retired_dir(root), &left);
+        mark_tree(&retired_dir(root), &retiring_mark(root)).unwrap();
 
         // Going back takes `game.old`, never the tree being deleted, and
         // finishes deleting that once its files are out.
@@ -3679,8 +3757,8 @@ mod tests {
         assert_in_game_once(root, &left, "went back");
 
         // Deleting the previous build finishes one too.
-        write_mark(&retiring_mark(root)).unwrap();
         build(&retired_dir(root), "v469c", &["System/Core.dll"], &[]);
+        mark_tree(&retired_dir(root), &retiring_mark(root)).unwrap();
         let more = demo_and_screenshot("v469c", 5);
         put_files(&retired_dir(root), &more);
         discard_old(root).unwrap();
@@ -3773,18 +3851,48 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         switched(root);
-        // Killed after writing the notes, before either folder was made.
-        begin_staging(root).unwrap();
-        write_mark(&retiring_mark(root)).unwrap();
-        discard_staged(root).unwrap();
-        assert!(!staging_mark(root).exists());
-        assert!(!retiring_mark(root).exists());
-        // A folder of someone else's put there afterwards is not ours.
+        // Killed after writing the notes, before either folder was made; a
+        // folder of someone else's is put at both names before the next run.
+        write_nonce(&staging_mark(root), &nonce()).unwrap();
+        write_nonce(&retiring_mark(root), &nonce()).unwrap();
         foreign(&staging_dir(root));
         foreign(&retired_dir(root));
         let before = snapshot(root);
         assert!(discard_staged(root).is_err());
+        assert!(discard_old(root).is_err());
+        assert!(revert(root).is_err());
         assert_eq!(snapshot(root), before);
+        // Even a sentinel with another nonce is no proof.
+        fs::write(sentinel(&retired_dir(root)), "another").unwrap();
+        fs::write(sentinel(&staging_dir(root)), "another").unwrap();
+        let before = snapshot(root);
+        assert!(discard_staged(root).is_err());
+        assert_eq!(snapshot(root), before);
+    }
+
+    /// A deletion killed part-way: some files gone, or only the empty folder
+    /// left. The next run finishes it, demos and screenshots first.
+    #[test]
+    fn a_deletion_killed_part_way_is_finished_by_the_next_run() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        switched(root);
+        build(&retired_dir(root), "v469d", &["System/Core.dll"], &[]);
+        let left = demo_and_screenshot("v469d", 7);
+        put_files(&retired_dir(root), &left);
+        mark_tree(&retired_dir(root), &retiring_mark(root)).unwrap();
+        fs::remove_file(retired_dir(root).join("System/Core.dll")).unwrap();
+        discard_staged(root).unwrap();
+        assert!(!retired_dir(root).exists());
+        assert!(!retiring_mark(root).exists());
+        assert_in_game_once(root, &left, "finished a deletion");
+
+        // Killed after the sentinel went, before the folder did.
+        fs::create_dir(retired_dir(root)).unwrap();
+        write_nonce(&retiring_mark(root), &nonce()).unwrap();
+        discard_staged(root).unwrap();
+        assert!(!retired_dir(root).exists());
+        assert!(!retiring_mark(root).exists());
     }
 
     #[test]

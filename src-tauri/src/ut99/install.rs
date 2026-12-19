@@ -2136,6 +2136,7 @@ mod tests {
     use std::fs;
 
     use ncp_host::ut99::state::STATE_FILE;
+    use ncp_host::ut99::switch::sentinel;
 
     use super::*;
 
@@ -3201,12 +3202,14 @@ mod tests {
         // Killed while building, and killed while deleting an older tree.
         begin_staging(&root).unwrap();
         demo(&staging_dir(&root), "staged.dem");
-        fs::write(retiring_mark(&root), b"note").unwrap();
         demo(&retired_dir(&root), "retired.dem");
+        fs::write(sentinel(&retired_dir(&root)), "nonce").unwrap();
+        fs::write(retiring_mark(&root), "nonce").unwrap();
         clear_for_staging(&root).unwrap();
-        assert!(!staging_dir(&root).exists());
         assert!(!retired_dir(&root).exists());
         assert!(!retiring_mark(&root).exists());
+        // Only the new build's folder is left, holding its sentinel alone.
+        assert_eq!(fs::read_dir(staging_dir(&root)).unwrap().count(), 1);
         assert!(staging_mark(&root).is_file(), "noted for the new build");
         let game = game_dir(&root);
         assert_eq!(
@@ -3218,12 +3221,13 @@ mod tests {
             b"retired.dem"
         );
 
-        // A complete build an earlier launcher staged, without a note.
+        // A complete build an earlier launcher staged: its record, no note.
         fs::remove_file(staging_mark(&root)).unwrap();
+        fs::remove_file(sentinel(&staging_dir(&root))).unwrap();
         demo(&staging_dir(&root), "kept.dem");
         record(&[]).save(&staging_dir(&root)).unwrap();
         clear_for_staging(&root).unwrap();
-        assert!(!staging_dir(&root).exists());
+        assert!(!staging_dir(&root).join("Demos").exists());
         assert!(game.join("Demos/kept.dem").is_file());
     }
 
