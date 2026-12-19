@@ -223,10 +223,15 @@ async function useAll(): Promise<void> {
 
 // The note about old ini files, with a link into the Help view. It stands at
 // the top of the tab, before and after the install, where nobody misses it.
-export function oldIniNoteHtml(): string {
+// In the installed view "Import settings" opens the folder picker of the
+// "Settings from another UT99" card.
+export function oldIniNoteHtml(installed: boolean): string {
+  const importSettings = installed
+    ? `<button type="button" class="link-btn" data-ut99-import="pick">Import settings</button>`
+    : "Import settings";
   return `<div class="ut99-old-ini" role="note">
     <strong>Don't copy your old INI files into this install.</strong>
-    <span>Set your key binds in the game's controls menu instead.</span>
+    <span>Set your key binds in the game's controls menu, or bring your settings over with ${importSettings}.</span>
     <button type="button" class="link-btn" data-ut99-open-help>Read why</button></div>`;
 }
 

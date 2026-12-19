@@ -52,7 +52,7 @@
   margin-bottom: 18px;
 }
 .ut99-old-ini span { grid-column: 1; font-size: 13px; }
-.ut99-old-ini button { grid-column: 2; grid-row: 1 / 3; }
+.ut99-old-ini > button { grid-column: 2; grid-row: 1 / 3; }
 .ut99-card {
   min-width: 0;
   padding: 20px;
