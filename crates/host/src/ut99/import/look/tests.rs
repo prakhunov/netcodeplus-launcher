@@ -9,9 +9,11 @@ use super::builds::{Build, BUILDS};
 use super::model::{
     Aa, Arch, Bloom, Curve, Filter, Light, Platform, Profile, Renderer, Unit, World,
 };
+#[cfg(unix)]
+use super::prepare;
 use super::tone::{self, diff, D3d9Gamma, Written};
 use super::write::{self, never, Out};
-use super::{prepare, units, Skip};
+use super::{units, Skip};
 use crate::ut99::import::read::{read_folder, OldFile};
 use crate::ut99::ini::IniDoc;
 use crate::ut99::preset::SettingsFile;

@@ -15,8 +15,12 @@ use super::apply::{apply_with, Applied, Pick, Request, Steps};
 use super::package::tests::sound_pack;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::read::read_folder;
-use super::undo::{latest, undo_latest, undo_with};
-use super::{ImportError, Record, State, SNAPSHOTS};
+#[cfg(unix)]
+use super::undo::undo_with;
+use super::undo::{latest, undo_latest};
+use super::{ImportError, State};
+#[cfg(unix)]
+use super::{Record, SNAPSHOTS};
 use crate::ut99::check::{Checked, Index, Known};
 use crate::ut99::ini::IniDoc;
 use crate::ut99::preset::SettingsFile;
@@ -41,6 +45,8 @@ const TARGET_IGP: &str = "[ClientSettings]\r\nHitSoundSource=HSSRC_Server\r\nbSh
 const THEIRS: &[u8] = b"[ALAudio.ALAudioSubsystem]\r\nSoundVolume=50\r\n";
 
 struct Fx {
+    // Keeps the folder alive; only the link tests (Unix symlinks) read it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     dir: tempfile::TempDir,
     root: PathBuf,
     old: PathBuf,
@@ -66,6 +72,7 @@ impl Fx {
     }
 
     /// A folder outside the install.
+    #[cfg(unix)]
     fn elsewhere(&self, name: &str) -> PathBuf {
         let dir = self.dir.path().join("elsewhere").join(name);
         fs::create_dir_all(&dir).unwrap();
@@ -263,6 +270,7 @@ fn link(target: &Path, at: &Path) {
     std::os::unix::fs::symlink(target, at).unwrap();
 }
 
+#[cfg(unix)]
 fn is_link_refusal(err: &ImportError) -> bool {
     matches!(err, ImportError::Io(m) | ImportError::Target(m) if m.contains("link"))
 }
