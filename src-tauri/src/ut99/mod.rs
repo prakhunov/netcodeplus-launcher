@@ -55,6 +55,7 @@ pub mod log;
 pub mod mouse;
 pub mod process;
 pub mod state;
+pub mod verify;
 
 /// The UT99 manifest's minisign (Ed25519) public key, base64: the second line
 /// of the `.pub` file.

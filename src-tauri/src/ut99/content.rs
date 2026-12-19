@@ -37,7 +37,7 @@ use ncp_host::ut99::content::{
 };
 use ncp_host::ut99::owner;
 use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
-use ncp_host::ut99::switch::{game_dir, journal_path, old_dir};
+use ncp_host::ut99::switch::{game_dir, journal_path, keep_aside, old_dir};
 use ncp_manifest::ut99::Artifact;
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
@@ -753,11 +753,36 @@ where
     F: FnOnce(String, u64) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
 {
+    Ok(survey_with(state_file, entry, fetch)
+        .await?
+        .map(|t| files_of(&t)))
+}
+
+/// Where PG's files stand in the installed tree, every path included, for
+/// Verify: as [`check_files`], read only. `Ok(None)` when no game the
+/// launcher built is installed.
+pub(super) async fn survey_files(
+    state_file: &Path,
+    entry: Option<&Artifact>,
+) -> Result<Option<Totals>, String> {
+    survey_with(state_file, entry, fetch_index).await
+}
+
+/// [`survey_files`] with the index downloaded through `fetch`.
+async fn survey_with<F, Fut>(
+    state_file: &Path,
+    entry: Option<&Artifact>,
+    fetch: F,
+) -> Result<Option<Totals>, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
     let Some(tree) = current_tree(state_file).filter(|t| owner::installed(&t.root).is_ok()) else {
         return Ok(None);
     };
     let Some(entry) = entry else {
-        return Ok(Some(Ut99Files::default()));
+        return Ok(Some(Totals::default()));
     };
     let index = in_step(
         load_index(&tree, entry, fetch, || current_tree(state_file)),
@@ -772,9 +797,111 @@ where
     })
     .await
     .map_err(|e| format!("the check of PG's files failed to run: {e}"))?
-    .map(|t| Some(files_of(&t)))
+    .map(Some)
     .map_err(|e| error_text(&e))
 }
+
+// ---- Repair --------------------------------------------------------------------
+
+/// Put PG's copy in place of each file of `differ` (paths of the index, as
+/// Verify found them under a PG name with other bytes) that still differs,
+/// then bring every file the game lacks, as Update does. Each such file of
+/// the player's is moved into the install's `kept` folder first
+/// ([`keep_aside`]), never deleted: this is the one place a file under a PG
+/// name gives way. The caller holds the install slot for the whole step and
+/// has checked that the game is closed. Errors are the tab's text.
+pub(super) async fn repair_files(
+    state_file: &Path,
+    root: &Path,
+    entry: Option<&Artifact>,
+    differ: &[String],
+    on_progress: impl FnMut(&Progress) + Send + 'static,
+    cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
+) -> Result<Totals, String> {
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(offline_text)?;
+    repair_files_with(
+        state_file,
+        root,
+        entry,
+        differ,
+        fetch_index,
+        NetFetch { client },
+        on_progress,
+        cancelled,
+    )
+    .await
+}
+
+/// The index is already kept for the tree when [`repair_files_with`] calls
+/// the Update step: it is never fetched a second time.
+fn kept_index(_url: String, _limit: u64) -> std::future::Ready<Result<Vec<u8>, ncp_net::NetError>> {
+    std::future::ready(Err(ncp_net::NetError::Cancelled))
+}
+
+/// [`repair_files`] with the index downloaded through `fetch_list` and the
+/// files through `fetch_files`.
+#[allow(clippy::too_many_arguments)]
+async fn repair_files_with<F, Fut>(
+    state_file: &Path,
+    root: &Path,
+    entry: Option<&Artifact>,
+    differ: &[String],
+    fetch_list: F,
+    fetch_files: impl content::Fetch + Send + 'static,
+    on_progress: impl FnMut(&Progress) + Send + 'static,
+    cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
+) -> Result<Totals, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    let Some(totals) = survey_with(state_file, entry, fetch_list).await? else {
+        return Err(error_text(&ContentError::NotOurs));
+    };
+    if switch_pending(root) {
+        return Err(error_text(&ContentError::SwitchPending));
+    }
+    // Only what Verify named and still differs now.
+    let game = game_dir(root);
+    let mut aside = Vec::new();
+    for path in totals
+        .other
+        .iter()
+        .filter(|p| differ.iter().any(|d| d.eq_ignore_ascii_case(p)))
+    {
+        let found = content::find_file(&game, path).map_err(|e| error_text(&e))?;
+        let Some(relative) = found
+            .as_deref()
+            .and_then(|f| f.strip_prefix(&game).ok())
+            .and_then(Path::to_str)
+        else {
+            continue;
+        };
+        aside.push(relative.replace('\\', "/"));
+    }
+    if !aside.is_empty() {
+        let kept = keep_aside(root, &aside).map_err(|e| {
+            format!("Couldn't move your copy of a PG file aside ({e}). {TRY_AGAIN_REPAIR}")
+        })?;
+        tracing::info!(
+            files = kept.len(),
+            "UT99 repair: files under PG names moved to the kept folder"
+        );
+    }
+    update_files_with(
+        state_file,
+        root,
+        entry,
+        kept_index,
+        fetch_files,
+        on_progress,
+        cancelled,
+    )
+    .await
+}
+
+/// What a Repair that could not finish says to do.
+const TRY_AGAIN_REPAIR: &str = "Click Verify to check again.";
 
 // ---- Update --------------------------------------------------------------------
 
@@ -948,6 +1075,7 @@ mod tests {
             arch: ncp_manifest::ut99::Arch::WindowsAmd64,
             sha256: digest(1),
             files: BTreeSet::new(),
+            hashes: Default::default(),
             options: None,
             preset: None,
             clean_install: false,
@@ -1089,6 +1217,7 @@ mod tests {
             arch: ncp_manifest::ut99::Arch::WindowsAmd64,
             sha256: digest(9),
             files: ["System/Botpack.u".to_string()].into_iter().collect(),
+            hashes: Default::default(),
             options: None,
             preset: None,
             clean_install: false,
@@ -1645,6 +1774,128 @@ mod tests {
         assert_eq!(tries.load(Ordering::SeqCst), 0);
         *MANIFEST.lock().unwrap() = None;
         *INDEX.lock().unwrap() = None;
+    }
+
+    /// Hands out the same zip for every file asked for.
+    struct Serves(Vec<u8>);
+
+    impl content::Fetch for Serves {
+        fn fetch(
+            &mut self,
+            _url: &str,
+            _size: u64,
+            part: &Path,
+            on_bytes: &mut dyn FnMut(u64),
+        ) -> Result<(), FetchError> {
+            std::fs::write(part, &self.0).map_err(|e| FetchError::Failed(e.to_string()))?;
+            on_bytes(self.0.len() as u64);
+            Ok(())
+        }
+    }
+
+    /// A map package of 64 bytes with the GUID 1-2-3-4, and that GUID.
+    fn map_package() -> (Vec<u8>, String) {
+        let mut map = vec![0x5A_u8; 64];
+        map[..4].copy_from_slice(&0x9E2A_83C1_u32.to_le_bytes());
+        map[4..6].copy_from_slice(&69u16.to_le_bytes());
+        map[6..36].fill(0);
+        for (i, w) in [1u32, 2, 3, 4].iter().enumerate() {
+            map[36 + i * 4..40 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        (map, "00000001000000020000000300000004".into())
+    }
+
+    /// Repair moves the player's file under a PG name into the kept folder
+    /// and places PG's bytes there; a differing file Verify did not name is
+    /// left as it is.
+    #[test]
+    fn repair_moves_the_players_copy_to_kept_and_places_pg_s() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = tree_at(&dir.path().join("root"));
+        let state_file = dir
+            .path()
+            .join("state")
+            .join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
+        let (map, guid) = map_package();
+        let zip = {
+            use std::io::Write as _;
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            w.start_file("CTF-Test.unr", opts).unwrap();
+            w.write_all(&map).unwrap();
+            w.finish().unwrap().into_inner()
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-18T09:00:00Z",
+            "groups": [{ "id": "ctf", "label": "CTF" }],
+            "files": [{
+                "path": "Maps/CTF-Test.unr",
+                "guid": guid,
+                "sha256": digest_of(dir.path(), &map).to_string(),
+                "size_bytes": map.len(),
+                "download": {
+                    "url": "https://launcher.test/ut99/content/1.zip",
+                    "sha256": digest_of(dir.path(), &zip).to_string(),
+                    "size_bytes": zip.len()
+                },
+                "groups": ["ctf"]
+            }]
+        }))
+        .unwrap();
+        let entry = Artifact {
+            url: "https://launcher.test/ut99/content/index/3.json".into(),
+            sha256: digest_of(dir.path(), &bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        *MANIFEST.lock().unwrap() = None;
+        note_manifest(Some(&entry), 5, Utc::now() + chrono::Duration::days(30));
+        let maps = game_dir(&root).join("Maps");
+        std::fs::create_dir_all(&maps).unwrap();
+        let in_game = maps.join("CTF-Test.unr");
+        let listed = std::sync::atomic::AtomicUsize::new(0);
+        let repair = |differ: &[String]| {
+            tauri::async_runtime::block_on(repair_files_with(
+                &state_file,
+                &root,
+                Some(&entry),
+                differ,
+                counting(&listed, &bytes),
+                Serves(zip.clone()),
+                |_| {},
+                || false,
+            ))
+        };
+
+        // Verify did not name it: left alone.
+        *INDEX.lock().unwrap() = None;
+        std::fs::write(&in_game, b"my own map").unwrap();
+        let left = steady(|| repair(&[])).unwrap();
+        assert_eq!(left.other, ["Maps/CTF-Test.unr"]);
+        assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
+        assert!(!kept_dir_of(&root).exists());
+
+        let differ = ["Maps/CTF-Test.unr".to_string()];
+        let after = steady(|| repair(&differ)).unwrap();
+        assert!(
+            after.other.is_empty() && after.absent.is_empty(),
+            "{after:?}"
+        );
+        assert_eq!(std::fs::read(&in_game).unwrap(), map);
+        let kept = kept_dir_of(&root)
+            .join("v469f-rc7-1")
+            .join("Maps")
+            .join("CTF-Test.unr");
+        assert_eq!(std::fs::read(kept).unwrap(), b"my own map");
+        *MANIFEST.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+    }
+
+    fn kept_dir_of(root: &Path) -> PathBuf {
+        ncp_host::ut99::switch::kept_dir(root)
     }
 
     // ---- sizing a fresh install ----

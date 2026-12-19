@@ -108,6 +108,8 @@ fn sample_manifest(now: DateTime<Utc>) -> Ut99Manifest {
             windows_x86: Some(artifact("469e-x86.zip", 1)),
             preset: None,
             preset_settings: None,
+            windows_amd64_tree: None,
+            windows_x86_tree: None,
         },
         testing: Some(Build {
             tag: "v469f-rc7".to_string(),
@@ -115,6 +117,8 @@ fn sample_manifest(now: DateTime<Utc>) -> Ut99Manifest {
             windows_x86: Some(artifact("469f-x86.zip", 3)),
             preset: None,
             preset_settings: None,
+            windows_amd64_tree: None,
+            windows_x86_tree: None,
         }),
         vc_redist_amd64: None,
         vc_runtime_files_amd64: None,
@@ -563,6 +567,75 @@ fn content_over_plain_http_is_rejected() {
     assert!(
         matches!(&err, Error::InsecureUrl { what, .. } if what == "content"),
         "got {err:?}"
+    );
+}
+
+#[test]
+fn tree_lists_parse_per_build_and_architecture_and_their_absence_too() {
+    let now = Utc::now();
+    let json = serde_json::to_value(sample_manifest(now)).unwrap();
+    assert!(json["testing"].get("windows_amd64_tree").is_none());
+    let loaded = verify(&sample_manifest(now), now).unwrap();
+    assert_eq!(loaded.testing.unwrap().tree(Arch::WindowsAmd64), None);
+
+    let mut manifest = sample_manifest(now);
+    let tree = Artifact {
+        url: "https://launcher.ut.banko.gg/ut99/tree/v469f-rc7/windows_amd64/0808080808080808.json"
+            .to_string(),
+        ..artifact("tree", 8)
+    };
+    manifest.testing.as_mut().unwrap().windows_amd64_tree = Some(tree.clone());
+    let loaded = verify(&manifest, now).expect("should verify");
+    let testing = loaded.build_by_tag("v469f-rc7").unwrap();
+    assert_eq!(testing.tree(Arch::WindowsAmd64), Some(&tree));
+    assert_eq!(testing.tree(Arch::WindowsX86), None);
+    assert_eq!(loaded.stable.tree(Arch::WindowsX86), None);
+    let json = serde_json::to_value(&manifest).unwrap();
+    assert_eq!(
+        json["testing"]["windows_amd64_tree"]["url"],
+        tree.url.as_str()
+    );
+}
+
+#[test]
+fn tree_list_over_plain_http_is_rejected() {
+    let now = Utc::now();
+    let mut manifest = sample_manifest(now);
+    manifest.stable.windows_x86_tree = Some(Artifact {
+        url: "http://launcher.ut.banko.gg/ut99/tree/v469e/windows_x86/x.json".to_string(),
+        ..artifact("x", 8)
+    });
+    let err = verify(&manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::InsecureUrl { what, .. } if what == "stable.windows_x86_tree"),
+        "got {err:?}"
+    );
+}
+
+#[test]
+fn the_patch_offered_is_found_only_by_its_tag_architecture_and_digest() {
+    let manifest = sample_manifest(Utc::now());
+    let rc7 = artifact("469f-amd64.zip", 2);
+    assert_eq!(
+        manifest.patch_offered("v469f-rc7", Arch::WindowsAmd64, &rc7.sha256),
+        Some(&rc7)
+    );
+    // Another architecture, another tag or another digest is not it.
+    assert_eq!(
+        manifest.patch_offered("v469f-rc7", Arch::WindowsX86, &rc7.sha256),
+        None
+    );
+    assert_eq!(
+        manifest.patch_offered("v469e", Arch::WindowsAmd64, &rc7.sha256),
+        None
+    );
+    assert_eq!(
+        manifest.patch_offered(
+            "v469f-rc7",
+            Arch::WindowsAmd64,
+            &Sha256Digest::from_bytes([7; 32])
+        ),
+        None
     );
 }
 

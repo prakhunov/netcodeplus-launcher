@@ -1089,6 +1089,10 @@ pub struct Totals {
     pub maps_missing: usize,
     /// Paths where the game has another file of the same name, left alone.
     pub other: Vec<String>,
+    /// Paths of the files the game does not have with PG's bytes and does
+    /// not have under another's either: still to download, here and waiting
+    /// to be placed, or held back with the rest of their mod.
+    pub absent: Vec<String>,
     /// Download bytes of the whole index.
     pub bytes_total: u64,
     /// Download bytes of the files the game has or that are here.
@@ -1119,13 +1123,18 @@ impl Totals {
                 Standing::Ready(_) => {
                     t.files_ready += 1;
                     t.bytes_done += file.download.size_bytes;
+                    t.absent.push(file.path.clone());
                 }
                 Standing::Missing => {
                     t.files_missing += 1;
                     t.maps_missing += usize::from(file.is_map());
+                    t.absent.push(file.path.clone());
                 }
                 // Counted as settled: nothing is fetched for it.
-                Standing::Held => t.bytes_done += file.download.size_bytes,
+                Standing::Held => {
+                    t.bytes_done += file.download.size_bytes;
+                    t.absent.push(file.path.clone());
+                }
             }
         }
         t

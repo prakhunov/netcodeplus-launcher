@@ -26,6 +26,7 @@ import {
 import { importHtml, initUt99Import, resetUt99Import, type Ut99LastImport } from "./ut99-import";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse, resetUt99Mouse } from "./ut99-sens";
 import { initUt99Scale } from "./ut99-scale";
+import { initUt99Verify, resetUt99Verify, verifyHtml } from "./ut99-verify";
 import "./ut99.css";
 
 // Mirrors ncp_manifest::ut99::Arch (kebab-case).
@@ -50,6 +51,9 @@ interface Ut99Status {
   runtime_note: string | null;
   // Set only by the Install or Update that could not bring all of PG's files.
   files_note: string | null;
+  // Set only by the install or Repair that built a tree without PG's file
+  // list to check it against (an operator's reference build).
+  build_note: string | null;
   recovered: string | null;
   settings: Ut99Settings | null;
   // The frame rate note at the top for the installed game: cap it in the
@@ -153,6 +157,8 @@ const ut99 = {
   // That install is an Update whose build is current: it only puts back
   // what is missing (PG's files, the runtime files), with no steps to show.
   repairing: false,
+  // A Repair started from this window is running.
+  fixing: false,
   // A settings reset started from this window is running.
   resetting: false,
   // The Visual C++ runtime install started from this window is running.
@@ -232,6 +238,8 @@ function phaseLabel(phase: string): string {
       return "Unpacking the maps";
     case "preset":
       return "Writing settings";
+    case "hash_files":
+      return "Checking the new game files";
     case "switch":
       return "Finishing up";
     case "runtime":
@@ -254,7 +262,7 @@ function progressSteps(p: Ut99Progress | null): string {
   const runtime = ["runtime", "runtime_files"].includes(phase);
   const step = phase === "content" ? 3
     : phase === "switch" || (runtime && p?.cancellable === false) ? 2
-    : runtime || ["copy_image", "unpack_patch", "decompress_maps", "preset"].includes(phase) ? 1 : 0;
+    : runtime || ["copy_image", "unpack_patch", "decompress_maps", "hash_files", "preset"].includes(phase) ? 1 : 0;
   return ["Download &amp; verify", "Set up game", "Finish", "PG maps &amp; files"].map((label, i) =>
     `<span${step === i ? ' aria-current="step"' : ""}>${i + 1}. ${label}</span>`).join("");
 }
@@ -305,6 +313,7 @@ export async function initUt99(): Promise<void> {
     void refreshUt99Mouse();
     drawUt99();
   });
+  initUt99Verify({ redraw: drawUt99, repair: repairUt99 });
   initUt99Log();
   const nav = document.getElementById("nav-ut99");
   if (nav) nav.style.display = "";
@@ -408,6 +417,7 @@ function treeChanged(): void {
   resetUt99Import();
   resetUt99Mouse();
   ut99.fpsLimitText = null;
+  resetUt99Verify();
 }
 
 // The frame rate note at the top of the tab. Installed: the backend's pick.
@@ -593,7 +603,8 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
         <div class="ut99-advanced-row"><code>${escape(s.install_path ?? s.default_install_path)}</code>
           <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${
             ut99.resetting || gameOpen() ? " disabled" : ""
-          }>Reinstall UT99</button></div>`
+          }>Reinstall UT99</button></div>
+        ${verifyHtml(!(ut99.resetting || gameOpen()))}`
       : "";
   return `
     <div class="ut99-advanced">
@@ -647,7 +658,7 @@ function drawUt99(): void {
   if (ut99.installing || s.busy) {
     panel.innerHTML = `
       <div class="ut99-card">
-        <h3>${ut99.reinstalling ? "Reinstalling UT99" : s.installed ? "Updating UT99" : "Installing UT99"}</h3>
+        <h3>${ut99.fixing ? "Repairing UT99" : ut99.reinstalling ? "Reinstalling UT99" : s.installed ? "Updating UT99" : "Installing UT99"}</h3>
         ${ut99.repairing ? "" : `<div id="ut99-steps">${progressSteps(ut99.progress)}</div>`}
         <div class="game-progress"><div id="ut99-progress-bar" class="game-progress-bar" style="width:${progressPct(
           ut99.progress,
@@ -859,7 +870,7 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
       : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
     keepRecovered(s);
     if (!repairing) treeChanged();
-    const notes = [s.runtime_note, s.files_note].filter((n): n is string => !!n);
+    const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
     ut99.message = s.adopted
       ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
       : repairing
@@ -896,6 +907,37 @@ async function reinstallUt99(): Promise<void> {
   );
   if (!ok) return;
   await installUt99(true, true);
+}
+
+// Repairs what the last Verify found: the game's files (the same build made
+// again), PG's files and the runtime files. Shown like an install, with its
+// progress and Cancel until the new files are put in place.
+async function repairUt99(): Promise<void> {
+  if (ut99.installing) return;
+  ut99.installing = true;
+  ut99.fixing = true;
+  ut99.cancelRequested = false;
+  ut99.progress = null;
+  ut99.message = "";
+  drawUt99();
+  try {
+    const s = await invoke<Ut99Status>("ut99_repair");
+    keepRecovered(s);
+    treeChanged();
+    const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
+    ut99.message = `<span class="ok">✓ Repaired. Click Verify to check again.</span>`;
+    for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
+  } catch (err) {
+    ut99.message = String(err) !== "cancelled"
+      ? `<span class="warn">${escape(String(err))}</span>`
+      : `<span class="warn">Repair cancelled. The game you have wasn't changed.</span>`;
+  } finally {
+    ut99.installing = false;
+    ut99.fixing = false;
+    ut99.cancelRequested = false;
+    ut99.progress = null;
+  }
+  await refreshUt99();
 }
 
 // Puts one settings file back to PG's, keeping a dated copy of the old one.

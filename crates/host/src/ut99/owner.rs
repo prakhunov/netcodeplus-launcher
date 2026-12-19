@@ -192,6 +192,7 @@ mod tests {
             arch: Arch::WindowsAmd64,
             sha256: Sha256Digest::from_bytes([3; 32]),
             files: BTreeSet::from(["System/Core.dll".to_string()]),
+            hashes: Default::default(),
             options: None,
             preset: None,
             clean_install: false,

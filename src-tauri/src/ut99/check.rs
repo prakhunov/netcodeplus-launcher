@@ -917,6 +917,8 @@ mod tests {
             windows_x86: None,
             preset: preset.map(|p| artifact("preset.zip", p)),
             preset_settings: settings.cloned(),
+            windows_amd64_tree: None,
+            windows_x86_tree: None,
         };
         serde_json::from_value(serde_json::json!({
             "schema_version": 1,
@@ -1230,6 +1232,7 @@ mod tests {
             files: ["System/UnrealTournament.exe".to_string()]
                 .into_iter()
                 .collect(),
+            hashes: Default::default(),
             options: None,
             preset: None,
             clean_install: false,
@@ -1698,6 +1701,7 @@ mod tests {
             arch: Arch::WindowsAmd64,
             sha256: Sha256Digest::from_bytes([3; 32]),
             files: Default::default(),
+            hashes: Default::default(),
             options: None,
             preset: None,
             clean_install: false,

@@ -33,6 +33,16 @@
 //! switch replaces it or the player deletes it ([`ut99_discard_previous`]), so
 //! [`ut99_revert`] can go back to it.
 //!
+//! Every tree built (install, update, switch, Reinstall, and a Repair of the
+//! game's files, [`repair_game`]) is compared file by file with PG's
+//! published file list of its build and architecture before it is switched
+//! in ([`check_against_list`]); one that differs is not used. A build for
+//! which the signed manifest names no list (or one made from another patch
+//! archive) is refused before anything is downloaded ([`tree_list_for`]).
+//! The one exception is an operator's reference build, with
+//! [`REFERENCE_BUILD_VAR`] set for the launcher process: it is built
+//! without a list, logged, and the tab says so.
+//!
 //! A first install also writes PG's settings preset (named by the build in
 //! the signed manifest, see [`ncp_host::ut99::preset`]) into `game.new` after
 //! it is built and before it is switched in, and then this PC's values
@@ -85,6 +95,7 @@ use ncp_host::ut99::switch::{
     kept_dir, old_dir, recover, retired_dir, retiring_mark, revert, staging_dir, staging_mark,
     switch, Operation, Recovery, SwitchError,
 };
+use ncp_host::ut99::tree::{self, ListedBuild, TreeList, TreeListError};
 use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
 use ncp_host::ut99::vcruntime::{self, Remedy, RuntimeState};
 use ncp_host::ut99::verified;
@@ -150,10 +161,10 @@ static CANCEL_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// RAII mark of a running install ([`INSTALLING`]); a new one can be
 /// cancelled until it commits.
-struct Installing;
+pub(super) struct Installing;
 
 impl Installing {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let _gate = CANCEL_GATE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -200,6 +211,11 @@ fn unless_cancelled<T>(step: impl FnOnce() -> Result<T, String>) -> Result<T, St
 /// Whether a cancel can still stop the running install.
 fn cancellable() -> bool {
     INSTALLING.load(Ordering::Acquire) && !COMMITTED.load(Ordering::Acquire)
+}
+
+/// Whether [`ut99_cancel`] stopped the running install, update or repair.
+pub(super) fn cancel_requested() -> bool {
+    CANCEL.load(Ordering::Relaxed)
 }
 
 /// Folder name a fresh install goes into by default, in the player's own
@@ -264,6 +280,10 @@ pub struct Ut99Status {
     /// One sentence when the install or Update just done could not bring
     /// all of PG's maps and files (only ever set by the call that tried).
     pub files_note: Option<String>,
+    /// One sentence when the install or repair just done built a tree
+    /// without PG's file list to check it against (only with
+    /// [`REFERENCE_BUILD_VAR`] set; only ever set by the call that built it).
+    pub build_note: Option<String>,
     /// One sentence when this call finished or undid a switch that was
     /// interrupted.
     pub recovered: Option<String>,
@@ -368,7 +388,7 @@ struct Progress {
     cancellable: bool,
 }
 
-fn emit(app: &AppHandle, phase: &'static str, done: u64, total: u64) {
+pub(super) fn emit(app: &AppHandle, phase: &'static str, done: u64, total: u64) {
     let cancellable = cancellable();
     let _ = app.emit(
         "ut99-progress",
@@ -386,6 +406,7 @@ fn stage_phase_name(phase: StagePhase) -> &'static str {
         StagePhase::CopyImage => "copy_image",
         StagePhase::UnpackPatch => "unpack_patch",
         StagePhase::DecompressMaps => "decompress_maps",
+        StagePhase::HashFiles => "hash_files",
     }
 }
 
@@ -832,7 +853,7 @@ pub(super) fn system_runtime() -> Option<RuntimeState> {
 /// What the tree at `game`, a build of `arch`, needs before it can start, with
 /// `system` from [`system_runtime`] (passed in so tests do not depend on the
 /// machine they run on). Only the 64-bit build needs the runtime.
-fn runtime_remedy(game: &Path, arch: Arch, system: Option<RuntimeState>) -> Remedy {
+pub(super) fn runtime_remedy(game: &Path, arch: Arch, system: Option<RuntimeState>) -> Remedy {
     if arch != Arch::WindowsAmd64 {
         return Remedy::Nothing;
     }
@@ -895,6 +916,7 @@ fn build_status(
         runtime_files_missing: state.installed_build.is_some() && vc_runtime == Remedy::GameFiles,
         runtime_note: None,
         files_note: None,
+        build_note: None,
         recovered,
         settings: None,
         frame_cap_note: None,
@@ -1689,6 +1711,214 @@ fn build_and_switch(
     Ok(record)
 }
 
+/// The environment variable that lets an operator build a tree for which
+/// PG has not published a file list yet: set to `1` for the launcher
+/// process. Such a build is logged at warn level and the tab says it was
+/// not checked. Nothing in the tab offers it, and with a list published it
+/// changes nothing: the list is always checked.
+pub(super) const REFERENCE_BUILD_VAR: &str = "NCP_UT99_REFERENCE_BUILD";
+
+/// Whether [`REFERENCE_BUILD_VAR`] is `1` for this process.
+pub(super) fn reference_build() -> bool {
+    std::env::var_os(REFERENCE_BUILD_VAR).is_some_and(|v| v == "1")
+}
+
+/// What an install, update, switch or repair says when PG has published no
+/// file list for the build it would make, or one made for another patch
+/// archive.
+pub(super) const NO_TREE_LIST: &str =
+    "PG hasn't published the file list for this game build yet, so it can't be checked. Try again later.";
+
+/// What the tab adds after a build made without a published file list
+/// ([`REFERENCE_BUILD_VAR`]).
+pub(super) const REFERENCE_NOTE: &str =
+    "This build was made without a published file list to check it against.";
+
+/// PG's file list for the build `tag` / `arch` from the patch archive
+/// `patch_sha256`, as the signed manifest names it: downloaded through
+/// `fetch` (url, most bytes) and checked ([`tree::verify_list`]). Asked for
+/// before anything else of the build is downloaded.
+///
+/// When the manifest names none, the build is refused ([`NO_TREE_LIST`])
+/// without a fetch, unless `reference` ([`reference_build`]), which gives
+/// `Ok(None)`. A list made for another build or patch archive is refused
+/// the same way, `reference` or not. Errors are the tab's text.
+pub(super) async fn tree_list_for<F, Fut>(
+    manifest: &Ut99Manifest,
+    tag: &str,
+    arch: Arch,
+    patch_sha256: Sha256Digest,
+    reference: bool,
+    fetch: F,
+) -> Result<Option<TreeList>, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    let Some(entry) = manifest.build_by_tag(tag).and_then(|b| b.tree(arch)) else {
+        if reference {
+            tracing::warn!(tag, arch = ?arch, "reference build: no published file list to check against");
+            return Ok(None);
+        }
+        tracing::warn!(tag, arch = ?arch, "UT99 build refused: no published file list");
+        return Err(NO_TREE_LIST.into());
+    };
+    let limit = tree::download_limit(entry)
+        .map_err(|e| format!("{e}. Nothing was changed. Try again later."))?;
+    let bytes = fetch(entry.url.clone(), limit).await.map_err(|e| {
+        format!(
+            "Couldn't get PG's file list of the game: {}. Nothing was changed.",
+            super::metadata_error(e)
+        )
+    })?;
+    let build = ListedBuild {
+        tag,
+        arch,
+        patch_sha256,
+    };
+    tree::verify_list(entry, &bytes, &build)
+        .map(Some)
+        .map_err(|e| {
+            tracing::warn!(tag, arch = ?arch, error = %e, "UT99 file list refused");
+            match e {
+                TreeListError::OtherBuild(_) => NO_TREE_LIST.to_string(),
+                other => format!("{other}. Nothing was changed. Try again later."),
+            }
+        })
+}
+
+/// Fetch a file list over the network, the request ending after
+/// [`super::METADATA_TIMEOUT`].
+pub(super) async fn fetch_tree_list(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::NetError> {
+    let client = super::metadata_client(super::METADATA_TIMEOUT)?;
+    super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await
+}
+
+/// Refuse the tree just built at `staging`, whose record is `record`, when
+/// it differs from PG's `list` (a file missing, one too many, or one with
+/// other bytes), naming up to a few files. The tree's record is removed
+/// with the refusal, so the tree is never switched in and the next attempt
+/// builds anew. No list (a reference build) passes.
+fn check_against_list(
+    staging: &Path,
+    record: &BuildRecord,
+    list: Option<&TreeList>,
+) -> Result<(), String> {
+    let Some(list) = list else {
+        return Ok(());
+    };
+    let found = tree::compare(&record.hashes, list);
+    if found.is_empty() {
+        return Ok(());
+    }
+    tracing::warn!(count = found.len(), first = ?found.first(), "UT99 built tree differs from PG's file list");
+    let _ = std::fs::remove_file(staging.join(RECORD_FILE));
+    Err(format!(
+        "The new game build doesn't match PG's file list ({}), so it wasn't put in place. Nothing was changed. Try again.",
+        tree::describe(&found)
+    ))
+}
+
+/// What [`build_tree`] builds a tree from.
+pub(super) struct BuildInputs {
+    /// The checked CD image and its digest.
+    pub image: PathBuf,
+    pub image_sha256: Sha256Digest,
+    /// The checked patch archive, its release tag, architecture and digest.
+    pub patch: PathBuf,
+    pub tag: String,
+    pub arch: Arch,
+    pub patch_sha256: Sha256Digest,
+    /// The boxes that selected the build.
+    pub options: BuildOptions,
+    /// Space the tree takes ([`tree_estimate`]).
+    pub tree_bytes: u64,
+    /// PG's file list the tree must match; `None` only for a reference
+    /// build ([`reference_build`]).
+    pub list: Option<TreeList>,
+    /// PG's settings preset to write into it, and its digest.
+    pub preset: Option<(PathBuf, Sha256Digest)>,
+    /// A first install or a reinstall: nothing of the player's is carried
+    /// into it.
+    pub fresh: bool,
+    /// A reinstall's clean tree ([`BuildRecord::clean_install`]).
+    pub clean: bool,
+    /// Where the settings in use came from, as the state knows it.
+    pub state_preset: Option<Sha256Digest>,
+}
+
+/// Build a tree at `staging` in `root` from `inputs`, for
+/// [`build_and_switch`]: stage it, check it against PG's file list, write
+/// the preset when one is given, and record where its settings come from.
+/// Errors are the tab's text; a cancel is "cancelled".
+pub(super) fn build_tree(
+    app: &AppHandle,
+    root: &Path,
+    staging: &Path,
+    inputs: &BuildInputs,
+) -> Result<BuildRecord, String> {
+    check_space(
+        ncp_host::disk::available_space(root),
+        inputs.tree_bytes.saturating_add(HEADROOM),
+        "building UT99",
+    )?;
+    let mut runner = CancellableRunner(ProcessRunner::new());
+    let staged = stage(
+        &inputs.image,
+        &inputs.image_sha256,
+        &PatchArchive {
+            path: &inputs.patch,
+            tag: &inputs.tag,
+            arch: inputs.arch,
+            sha256: inputs.patch_sha256,
+            options: inputs.options,
+        },
+        staging,
+        &mut runner,
+        |phase, done, total| emit(app, stage_phase_name(phase), done, total),
+    );
+    // A cancelled build is left in `game.new`; the next attempt clears it.
+    if CANCEL.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    let mut record = staged.map_err(|e| {
+        format!("couldn't build the game: {e}. Nothing was changed and your downloads are kept. Try again.")
+    })?;
+    check_against_list(staging, &record, inputs.list.as_ref())?;
+    // Before the switch, so a preset that can't be written never leaves a
+    // game in place without it: the tree's record is removed with the error,
+    // the tree stays unpublished and the next attempt builds anew.
+    if let Some((preset_path, preset_sha)) = &inputs.preset {
+        emit(app, "preset", 0, 0);
+        // Right after the preset lands, before the game ever starts. What
+        // can't be read keeps the preset's value; never an error.
+        let pc = PcSettings::detect();
+        record = apply_to_staged(staging, preset_path, preset_sha, &pc)
+            .map_err(|e| {
+                format!("couldn't write PG's settings into the new install ({e}). Nothing was installed. Try again.")
+            })?
+            .0;
+    }
+    // Where the tree's settings come from, recorded with it.
+    let live = BuildRecord::load(&game_dir(root)).ok();
+    record.settings_from = Some(new_tree_settings(
+        inputs.fresh,
+        record.preset,
+        live.as_ref(),
+        inputs.state_preset,
+    ));
+    // A reinstall's tree is clean: the switch carries nothing into it, and
+    // going back from it carries nothing out (see `ncp_host::ut99::switch`).
+    // Recorded in the tree, so it holds across a crash at any point of the
+    // switch.
+    record.clean_install = inputs.clean;
+    record.save(staging).map_err(|e| {
+        let _ = std::fs::remove_file(staging.join(RECORD_FILE));
+        format!("couldn't prepare the new install ({e}). Nothing was changed. Try again.")
+    })?;
+    Ok(record)
+}
+
 /// [`ut99_install`], or with `reinstall` [`ut99_reinstall`].
 async fn install(
     app: AppHandle,
@@ -1777,6 +2007,18 @@ async fn install(
         } else {
             None
         };
+    // PG's file list of the build, before anything is downloaded: without one
+    // the tree could not be checked, so it is not built.
+    let list = tree_list_for(
+        &manifest,
+        &tag,
+        arch,
+        artifact.sha256,
+        reference_build(),
+        fetch_tree_list,
+    )
+    .await?;
+    let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
 
     std::fs::create_dir_all(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
@@ -1851,10 +2093,21 @@ async fn install(
         runtime_before_build(&app, redist, &downloads, &client).await?;
     }
 
-    let image_path = image.path.clone();
-    let image_sha256 = image.sha256;
-    let patch_path = patch.path.clone();
-    let preset_bg = preset.as_ref().map(|p| (p.path.clone(), p.sha256));
+    let inputs = BuildInputs {
+        image: image.path.clone(),
+        image_sha256: image.sha256,
+        patch: patch.path.clone(),
+        tag,
+        arch,
+        patch_sha256: artifact.sha256,
+        options,
+        tree_bytes: tree,
+        list,
+        preset: preset.as_ref().map(|p| (p.path.clone(), p.sha256)),
+        fresh: first_install || reinstall,
+        clean: reinstall,
+        state_preset,
+    };
     let app_bg = app.clone();
     let root_bg = root.clone();
     let handle = tauri::async_runtime::spawn_blocking(move || -> Result<BuildRecord, String> {
@@ -1866,72 +2119,7 @@ async fn install(
             &root,
             reinstall,
             open,
-            |staging| {
-                check_space(
-                    ncp_host::disk::available_space(&root),
-                    tree.saturating_add(HEADROOM),
-                    "building UT99",
-                )?;
-                let mut runner = CancellableRunner(ProcessRunner::new());
-                let staged = stage(
-                    &image_path,
-                    &image_sha256,
-                    &PatchArchive {
-                        path: &patch_path,
-                        tag: &tag,
-                        arch,
-                        sha256: artifact.sha256,
-                        options,
-                    },
-                    staging,
-                    &mut runner,
-                    |phase, done, total| emit(&app_bg, stage_phase_name(phase), done, total),
-                );
-                // A cancelled build is left in `game.new`; the next attempt
-                // clears it.
-                if CANCEL.load(Ordering::Relaxed) {
-                    return Err("cancelled".into());
-                }
-                let mut record = staged.map_err(|e| {
-                    format!("couldn't build the game: {e}. Nothing was changed and your downloads are kept. Try again.")
-                })?;
-                // Before the switch, so a preset that can't be written never
-                // leaves a game in place without it: the tree's record is
-                // removed with the error, the tree stays unpublished and the
-                // next attempt builds anew.
-                if let Some((preset_path, preset_sha)) = &preset_bg {
-                    emit(&app_bg, "preset", 0, 0);
-                    // Right after the preset lands, before the game ever
-                    // starts. What can't be read keeps the preset's value;
-                    // never an error.
-                    let pc = PcSettings::detect();
-                    record = apply_to_staged(staging, preset_path, preset_sha, &pc)
-                        .map_err(|e| {
-                            format!("couldn't write PG's settings into the new install ({e}). Nothing was installed. Try again.")
-                        })?
-                        .0;
-                }
-                // Where the tree's settings come from, recorded with it.
-                let live = BuildRecord::load(&game_dir(&root)).ok();
-                record.settings_from = Some(new_tree_settings(
-                    first_install || reinstall,
-                    record.preset,
-                    live.as_ref(),
-                    state_preset,
-                ));
-                // A reinstall's tree is clean: the switch carries nothing
-                // into it, and going back from it carries nothing out (see
-                // `ncp_host::ut99::switch`). Recorded in the tree, so it
-                // holds across a crash at any point of the switch.
-                record.clean_install = reinstall;
-                record.save(staging).map_err(|e| {
-                    let _ = std::fs::remove_file(staging.join(RECORD_FILE));
-                    format!(
-                        "couldn't prepare the new install ({e}). Nothing was changed. Try again."
-                    )
-                })?;
-                Ok(record)
-            },
+            |staging| build_tree(&app_bg, &root, staging, &inputs),
             |done| emit(&app_bg, "switch", done, 1),
         )
     });
@@ -1987,6 +2175,7 @@ async fn install(
     let mut status = current_status(&state_file, None)?;
     status.runtime_note = runtime_note;
     status.files_note = files_note;
+    status.build_note = build_note;
     Ok(status)
 }
 
@@ -2013,6 +2202,15 @@ async fn files_step(
         || CANCEL.load(Ordering::Relaxed),
     )
     .await;
+    files_step_text(done)
+}
+
+/// The tab's sentence for how a step that brings PG's files ended: `Ok`
+/// with what is still missing (`None` when nothing), `Err` only for the
+/// player's cancel.
+pub(super) fn files_step_text(
+    done: Result<ncp_host::ut99::content::Totals, String>,
+) -> Result<Option<String>, String> {
     match done {
         Ok(totals) => Ok(super::content::after_update(&totals)),
         Err(e) if e == "cancelled" => Err(e),
@@ -2091,7 +2289,7 @@ async fn repair(
 /// went in, `Ok(Some(why))` when they could not be put there, `Err` for the
 /// player's cancel. The system-wide installer has a button of its own:
 /// Windows asks for permission.
-async fn repair_runtime<Fut>(
+pub(super) async fn repair_runtime<Fut>(
     game: &Path,
     arch: Arch,
     system: Option<RuntimeState>,
@@ -2111,6 +2309,160 @@ where
         },
         Remedy::Nothing | Remedy::Installer => Ok(None),
     }
+}
+
+/// What Repair says when the patch archive the installed build was made
+/// from is neither kept in the downloads folder nor offered by the signed
+/// manifest: the same build can't be made again, and Repair never moves to
+/// another build.
+pub(super) const PATCH_GONE: &str = "The game's files can't be repaired: the OldUnreal patch this install was built from is no longer here or on offer, and Repair doesn't switch to another build. Nothing was changed. To get the build on offer, click Check for updates.";
+
+/// Where the patch archive of a same-build repair comes from: the one kept
+/// in the downloads folder (`cached`, its digest checked: `Ok(None)`), else
+/// the exact archive the manifest still offers (`offered`). Neither is
+/// [`PATCH_GONE`].
+fn repair_patch(cached: bool, offered: Option<&Artifact>) -> Result<Option<&Artifact>, String> {
+    if cached {
+        return Ok(None);
+    }
+    offered.map(Some).ok_or_else(|| PATCH_GONE.to_string())
+}
+
+/// Rebuild the installed build exactly as it was made (same release tag,
+/// architecture and patch archive digest, from its record) and switch it in
+/// as an update is switched in: the player's settings and own files are
+/// carried over, and the tree in use with the damaged files is kept as the
+/// previous build. The caller holds the install slot and an [`Installing`]
+/// mark, so a cancel stops it until the switch.
+///
+/// The patch is the one kept in the downloads folder, else downloaded from
+/// the manifest when it still offers that exact archive; else nothing is
+/// changed ([`PATCH_GONE`]). PG's file list of the build is required as for
+/// an install ([`tree_list_for`]). Returns the tab's sentence for a
+/// reference build. Errors are the tab's text; "cancelled" for a cancel.
+pub(super) async fn repair_game(
+    app: &AppHandle,
+    state_file: &Path,
+    manifest: &Ut99Manifest,
+) -> Result<Option<String>, String> {
+    let (root, record) = installed_root(state_file)?;
+    let state = state::read(state_file)?;
+    if !image_approved(&manifest.base_game.sha256) {
+        return Err(UNKNOWN_IMAGE.into());
+    }
+    let downloads = root.join(DOWNLOADS);
+    let patch_name = patch_file_name(&record.tag, record.arch, &record.sha256);
+    let offered = manifest.patch_offered(&record.tag, record.arch, &record.sha256);
+    let kept_size = std::fs::metadata(downloads.join(&patch_name))
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| m.len());
+    let Some(patch_size) = offered.map(|a| a.size_bytes).or(kept_size) else {
+        return Err(PATCH_GONE.into());
+    };
+    let list = tree_list_for(
+        manifest,
+        &record.tag,
+        record.arch,
+        record.sha256,
+        reference_build(),
+        fetch_tree_list,
+    )
+    .await?;
+    let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
+    tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 repair: the installed build is made again");
+    let runtime_first =
+        if record.arch == Arch::WindowsAmd64 && vcruntime::needed_before_build(system_runtime()) {
+            Some(installer_before_build(manifest)?)
+        } else {
+            None
+        };
+    std::fs::create_dir_all(&downloads)
+        .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+    let patch = Download {
+        sha256: record.sha256,
+        size: patch_size,
+        path: downloads.join(&patch_name),
+        download_phase: "download_patch",
+        verify_phase: "verify_patch",
+    };
+    let patch_ok = patch.kept_is_good(app).await?;
+    let fetch_patch = repair_patch(patch_ok, offered)?;
+    let base = &manifest.base_game;
+    let image = Download {
+        sha256: base.sha256,
+        size: base.size_bytes,
+        path: downloads.join(image_file_name(&base.sha256)),
+        download_phase: "download_image",
+        verify_phase: "verify_image",
+    };
+    let image_ok = image.kept_is_good(app).await?;
+    let tree = tree_estimate(image.size, patch.size);
+    check_space_before_download(
+        ncp_host::disk::available_space(&downloads),
+        reclaimable(&root),
+        (if image_ok { 0 } else { image.left() })
+            .saturating_add(if patch_ok { 0 } else { patch.left() })
+            .saturating_add(runtime_first.map_or(0, |redist| redist.size_bytes)),
+        tree,
+    )?;
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
+    if !image_ok {
+        let app = app.clone();
+        image
+            .fetch_from_mirrors(&base.urls, &client, move |phase, d, t| {
+                emit(&app, phase, d, t);
+            })
+            .await?;
+    }
+    if let Some(artifact) = fetch_patch {
+        patch.fetch(&artifact.url, app, &client).await?;
+    }
+    if CANCEL.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    if let Some(redist) = runtime_first {
+        runtime_before_build(app, redist, &downloads, &client).await?;
+    }
+    let inputs = BuildInputs {
+        image: image.path.clone(),
+        image_sha256: image.sha256,
+        patch: patch.path.clone(),
+        tag: record.tag.clone(),
+        arch: record.arch,
+        patch_sha256: record.sha256,
+        options: record.options.unwrap_or(BuildOptions {
+            testing_channel: state.testing_channel,
+            prefer_32bit: state.prefer_32bit,
+        }),
+        tree_bytes: tree,
+        list,
+        preset: None,
+        fresh: false,
+        clean: false,
+        state_preset: state.preset_applied,
+    };
+    let app_bg = app.clone();
+    let root_bg = root.clone();
+    let rebuilt = tauri::async_runtime::spawn_blocking(move || {
+        let root = root_bg;
+        build_and_switch(
+            &root,
+            false,
+            || game_running_in(&root),
+            |staging| build_tree(&app_bg, &root, staging, &inputs),
+            |done| emit(&app_bg, "switch", done, 1),
+        )
+    })
+    .await
+    .map_err(|e| format!("the repair step failed to run: {e}"))??;
+    state::update(state_file, |s| {
+        s.installed_build = Some(installed_from(&rebuilt));
+        take_settings_origin(s, &rebuilt);
+    })?;
+    tracing::info!(tag = %rebuilt.tag, arch = ?rebuilt.arch, "UT99 repair: the game's files were made again");
+    prune_downloads(&root, &downloads, patch_name);
+    Ok(build_note)
 }
 
 /// Clear the way for a new build at `game.new` in `root` and note that the
@@ -2268,7 +2620,7 @@ fn runtime_files_name(sha256: &Sha256Digest) -> String {
 /// the `System` folder of the tree at `game`, and delete the zip again.
 /// Refused, before anything is downloaded, when the manifest names none or
 /// one whose digest this launcher was not built to trust.
-async fn place_runtime_files(
+pub(super) async fn place_runtime_files(
     app: &AppHandle,
     manifest: &Ut99Manifest,
     downloads: &Path,
@@ -2858,6 +3210,7 @@ mod tests {
                 .iter()
                 .map(|f| (*f).to_string())
                 .collect::<BTreeSet<_>>(),
+            hashes: Default::default(),
             options: None,
             preset: None,
             clean_install: false,
@@ -3142,6 +3495,8 @@ mod tests {
             windows_x86: None,
             preset: None,
             preset_settings: None,
+            windows_amd64_tree: None,
+            windows_x86_tree: None,
         };
         serde_json::from_value(serde_json::json!({
             "schema_version": 1,
@@ -3544,6 +3899,8 @@ mod tests {
             windows_x86: None,
             preset,
             preset_settings: None,
+            windows_amd64_tree: None,
+            windows_x86_tree: None,
         };
         let manifest: Ut99Manifest = serde_json::from_value(serde_json::json!({
             "schema_version": 1,
@@ -4395,6 +4752,254 @@ mod tests {
             fs::read(game_dir(&root).join("Demos").join("match.dem")).unwrap(),
             b"demo"
         );
+    }
+
+    // ---- PG's file list and the same-build repair ----
+
+    /// A manifest offering the 64-bit patch `digest(1)` of v469f-rc7, with
+    /// `tree` as its file list.
+    fn manifest_with_tree(tree: Option<&Artifact>) -> Ut99Manifest {
+        let mut m = manifest_with_installer(None);
+        m.stable.windows_amd64_tree = tree.cloned();
+        m
+    }
+
+    /// The size and digest of `bytes`, through the hasher the launcher uses.
+    fn hash_of(dir: &Path, bytes: &[u8]) -> ncp_host::ut99::record::FileHash {
+        let name = "hashed.bin".to_string();
+        fs::write(dir.join(&name), bytes).unwrap();
+        tree::hash_files(dir, &BTreeSet::from([name.clone()]), |_, _| {}).unwrap()[&name]
+    }
+
+    /// A published list of `files` (path, bytes) for v469f-rc7 64-bit from
+    /// the patch `patch`, and its manifest entry.
+    fn published(dir: &Path, patch: Sha256Digest, files: &[(&str, &[u8])]) -> (Artifact, Vec<u8>) {
+        let listed: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(path, bytes)| {
+                let h = hash_of(dir, bytes);
+                serde_json::json!({ "path": path, "size_bytes": h.size_bytes, "sha256": h.sha256.to_string() })
+            })
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "schema": 1,
+            "tag": "v469f-rc7",
+            "arch": "windows_amd64",
+            "patch_sha256": patch.to_string(),
+            "image_sha256": ncp_host::ut99::stage::APPROVED_IMAGE,
+            "files": listed,
+        }))
+        .unwrap();
+        let h = hash_of(dir, &body);
+        let entry = Artifact {
+            url: "https://example.test/ut99/tree/v469f-rc7/windows_amd64/x.json".into(),
+            sha256: h.sha256,
+            size_bytes: h.size_bytes,
+        };
+        (entry, body)
+    }
+
+    const GAME_FILES: [(&str, &[u8]); 2] = [
+        ("System/Core.dll", b"core"),
+        ("System/UnrealTournament.exe", b"MZ"),
+    ];
+
+    /// No list for the build: refused before anything is fetched, unless
+    /// the operator's variable is set; a list made for another patch is
+    /// refused either way; the right one is read.
+    #[test]
+    fn every_build_needs_pg_s_file_list_before_anything_is_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let fetched = std::cell::Cell::new(0);
+        let list_for = |m: &Ut99Manifest, reference: bool, body: Vec<u8>| {
+            tauri::async_runtime::block_on(tree_list_for(
+                m,
+                "v469f-rc7",
+                Arch::WindowsAmd64,
+                digest(1),
+                reference,
+                |_, _| {
+                    fetched.set(fetched.get() + 1);
+                    std::future::ready(Ok(body))
+                },
+            ))
+        };
+        let none = manifest_with_tree(None);
+        assert_eq!(
+            list_for(&none, false, Vec::new()),
+            Err(NO_TREE_LIST.to_string())
+        );
+        assert_eq!(fetched.get(), 0, "nothing is downloaded without a list");
+        assert_eq!(list_for(&none, true, Vec::new()), Ok(None));
+        assert_eq!(fetched.get(), 0);
+
+        let (other, body) = published(dir.path(), digest(4), &GAME_FILES);
+        for reference in [false, true] {
+            assert_eq!(
+                list_for(&manifest_with_tree(Some(&other)), reference, body.clone()),
+                Err(NO_TREE_LIST.to_string()),
+                "a list for another patch, reference {reference}"
+            );
+        }
+        let (entry, body) = published(dir.path(), digest(1), &GAME_FILES);
+        let list = list_for(&manifest_with_tree(Some(&entry)), false, body)
+            .unwrap()
+            .unwrap();
+        assert_eq!(list.files.len(), 2);
+    }
+
+    /// A tree built at `staging` from `files`, with its record hashing them.
+    fn staged(staging: &Path, files: &[(&str, &[u8])]) -> BuildRecord {
+        for (path, bytes) in files {
+            let p = staging.join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, bytes).unwrap();
+        }
+        let names: BTreeSet<String> = files.iter().map(|(p, _)| (*p).to_string()).collect();
+        let record = BuildRecord {
+            sha256: digest(2),
+            hashes: tree::hash_files(staging, &names, |_, _| {}).unwrap(),
+            ..record(&files.iter().map(|(p, _)| *p).collect::<Vec<_>>())
+        };
+        record.save(staging).unwrap();
+        record
+    }
+
+    /// A tree that came out other than PG's list says (a file missing, one
+    /// too many, one with other bytes) is never switched in, and its
+    /// record is gone; one that matches is.
+    #[test]
+    fn a_built_tree_that_differs_from_pg_s_list_is_refused_before_the_switch() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let (entry, body) = published(dir.path(), digest(2), &GAME_FILES);
+        let list = tree::verify_list(
+            &entry,
+            &body,
+            &ListedBuild {
+                tag: "v469f-rc7",
+                arch: Arch::WindowsAmd64,
+                patch_sha256: digest(2),
+            },
+        )
+        .unwrap();
+        let wrong: [&[(&str, &[u8])]; 3] = [
+            &[("System/UnrealTournament.exe", b"MZ")],
+            &[
+                ("System/Core.dll", b"core"),
+                ("System/Extra.u", b"x"),
+                ("System/UnrealTournament.exe", b"MZ"),
+            ],
+            &[
+                ("System/Core.dll", b"CORE"),
+                ("System/UnrealTournament.exe", b"MZ"),
+            ],
+        ];
+        for (files, named) in wrong.into_iter().zip([
+            "System\\Core.dll is missing",
+            "System\\Extra.u should not be there",
+            "System\\Core.dll has other bytes",
+        ]) {
+            let root = abs(&dir, &format!("UT99-{}", named.len()));
+            let live = record(&["System/UnrealTournament.exe"]);
+            built(&game_dir(&root), &live);
+            let err = build_and_switch(
+                &root,
+                false,
+                || false,
+                |staging| {
+                    let r = staged(staging, files);
+                    check_against_list(staging, &r, Some(&list))?;
+                    Ok(r)
+                },
+                |_| panic!("switched a tree that differs from the list"),
+            )
+            .unwrap_err();
+            assert!(err.contains(named), "{err}");
+            assert!(err.contains("wasn't put in place"), "{err}");
+            assert_eq!(BuildRecord::load(&game_dir(&root)).unwrap(), live);
+            assert!(BuildRecord::load(&staging_dir(&root)).is_err());
+            assert!(!old_dir(&root).exists());
+        }
+        let root = abs(&dir, "UT99-ok");
+        built(&game_dir(&root), &record(&["System/UnrealTournament.exe"]));
+        COMMITTED.store(false, Ordering::Release);
+        let switched = build_and_switch(
+            &root,
+            false,
+            || false,
+            |staging| {
+                let r = staged(staging, &GAME_FILES);
+                check_against_list(staging, &r, Some(&list))?;
+                Ok(r)
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(BuildRecord::load(&game_dir(&root)).unwrap(), switched);
+    }
+
+    /// Repair of the game's files makes the same build again and switches it
+    /// in like an update: the player's settings and own files are carried,
+    /// the damaged tree stays as the previous build.
+    #[test]
+    fn a_same_build_repair_keeps_settings_and_own_files_and_the_previous_tree() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let game = game_dir(&root);
+        let live = staged(&game, &GAME_FILES);
+        // Damaged since, and the player's own files beside it.
+        fs::write(game.join("System/Core.dll"), b"broken").unwrap();
+        fs::write(game.join("System/User.ini"), b"[binds]").unwrap();
+        fs::create_dir_all(game.join("Maps")).unwrap();
+        fs::write(game.join("Maps/DM-Mine.unr"), b"my map").unwrap();
+
+        let rebuilt = build_and_switch(
+            &root,
+            false,
+            || false,
+            |staging| Ok(staged(staging, &GAME_FILES)),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            (&rebuilt.tag, rebuilt.arch, rebuilt.sha256),
+            (&live.tag, live.arch, live.sha256)
+        );
+        assert_eq!(fs::read(game.join("System/Core.dll")).unwrap(), b"core");
+        assert_eq!(fs::read(game.join("System/User.ini")).unwrap(), b"[binds]");
+        assert_eq!(fs::read(game.join("Maps/DM-Mine.unr")).unwrap(), b"my map");
+        let check = tree::check_installed(&game, &rebuilt, None, |_, _| {}).unwrap();
+        assert!(check.intact());
+        // The tree that was in use is the previous build, damage and all.
+        assert_eq!(BuildRecord::load(&old_dir(&root)).unwrap(), live);
+        assert_eq!(
+            fs::read(old_dir(&root).join("System/Core.dll")).unwrap(),
+            b"broken"
+        );
+    }
+
+    /// The patch of the installed build is neither kept nor offered: Repair
+    /// says so and switches to nothing else.
+    #[test]
+    fn a_repair_without_the_installed_build_s_patch_is_refused() {
+        let offered = Artifact {
+            url: "https://example.test/patch".into(),
+            sha256: digest(1),
+            size_bytes: 1,
+        };
+        assert_eq!(repair_patch(true, None), Ok(None));
+        assert_eq!(repair_patch(true, Some(&offered)), Ok(None));
+        assert_eq!(repair_patch(false, Some(&offered)), Ok(Some(&offered)));
+        assert_eq!(repair_patch(false, None), Err(PATCH_GONE.to_string()));
+        // The manifest offers only another build of the release: not it.
+        let m = manifest_with_tree(None);
+        assert_eq!(
+            m.patch_offered("v469f-rc7", Arch::WindowsAmd64, &digest(3)),
+            None
+        );
+        assert!(PATCH_GONE.contains("doesn't switch to another build"));
     }
 
     /// The game is started while an update downloads and builds: the new

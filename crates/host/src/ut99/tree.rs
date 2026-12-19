@@ -1,0 +1,812 @@
+//! The game's own files of a built tree: their sizes and digests, PG's
+//! published list of them, and the checks of a tree against both.
+//!
+//! Three places use them:
+//!
+//! - [`super::stage`] hashes every file it recorded from the tree's final
+//!   bytes ([`hash_files`]) into [`BuildRecord::hashes`].
+//! - Before a freshly built tree is put in use, its hashes are compared with
+//!   PG's published list for that build and architecture ([`compare`]): a
+//!   file missing, one too many, or one with other bytes stops the install.
+//! - Verify reads the installed tree again ([`check_installed`]) and names
+//!   every file of the build that is missing or no longer has its bytes.
+//!
+//! PG's list ([`TreeList`]) is a JSON document named by the signed manifest
+//! with its size and SHA-256 (`windows_amd64_tree`, `windows_x86_tree` of a
+//! build). It is only read, never run, and refused whole when one rule is
+//! broken ([`verify_list`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ncp_manifest::ut99::{Arch, Artifact};
+use ncp_manifest::Sha256Digest;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use super::record::{BuildRecord, FileHash, RECORD_FILE};
+use super::stage::{APPROVED_IMAGE, GAME_EXE};
+use crate::zip_safety::is_safe_entry;
+
+/// Schema version of [`TreeList`] this launcher understands.
+pub const TREE_SCHEMA: u32 = 1;
+
+/// Largest list accepted. The 469f tree has about 1 600 files, each about
+/// 150 bytes in the list.
+pub const MAX_LIST_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Most files a list may name.
+pub const MAX_LIST_FILES: usize = 20_000;
+
+/// Largest single file a list may name. The biggest game file (a texture
+/// package) is about 60 MB.
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Longest path a list may name, in bytes.
+pub const MAX_PATH_LEN: usize = 240;
+
+/// How many file names a refusal or a summary names before it only counts.
+pub const NAMED: usize = 3;
+
+/// How often hashing reports progress.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Read buffer for hashing.
+const BUFFER: usize = 1024 * 1024;
+
+/// The architecture as the list and its URL spell it.
+#[must_use]
+pub fn arch_name(arch: Arch) -> &'static str {
+    match arch {
+        Arch::WindowsAmd64 => "windows_amd64",
+        Arch::WindowsX86 => "windows_x86",
+    }
+}
+
+/// Why a published list was refused.
+#[derive(Debug, Error)]
+pub enum TreeListError {
+    /// Larger than [`MAX_LIST_BYTES`], or than the manifest names.
+    #[error("PG's file list of the game is larger than {max} bytes")]
+    TooLarge {
+        /// The most that was allowed.
+        max: u64,
+    },
+    /// Shorter than the manifest says.
+    #[error("PG's file list of the game has {actual} bytes, the signed manifest says {expected}")]
+    SizeMismatch {
+        /// The size the manifest names.
+        expected: u64,
+        /// The size that arrived.
+        actual: u64,
+    },
+    /// Not the file the manifest signs.
+    #[error("PG's file list of the game does not match the signed manifest")]
+    DigestMismatch,
+    /// Not JSON of the expected shape.
+    #[error("PG's file list of the game can't be read: {0}")]
+    Unreadable(String),
+    /// Made for another build, architecture or patch archive than the one
+    /// it is to check.
+    #[error("PG's file list is for another game build ({0})")]
+    OtherBuild(String),
+    /// A rule is broken; the whole list is refused.
+    #[error("PG's file list of the game was refused: {what}: {rule}")]
+    Refused {
+        /// The entry (its path) or part of the list.
+        what: String,
+        /// The rule it breaks.
+        rule: &'static str,
+    },
+}
+
+/// The build a list must be for.
+#[derive(Debug, Clone, Copy)]
+pub struct ListedBuild<'a> {
+    /// OldUnreal's release tag.
+    pub tag: &'a str,
+    /// The patch archive's architecture.
+    pub arch: Arch,
+    /// SHA-256 of the patch archive the tree is built from.
+    pub patch_sha256: Sha256Digest,
+}
+
+/// PG's list of every file of a built tree, checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeList {
+    /// Every file, by its path as listed (`/`-separated).
+    pub files: BTreeMap<String, FileHash>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListDoc {
+    schema: u32,
+    tag: String,
+    arch: String,
+    patch_sha256: Sha256Digest,
+    image_sha256: Sha256Digest,
+    files: Vec<ListFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListFile {
+    path: String,
+    size_bytes: u64,
+    sha256: Sha256Digest,
+}
+
+/// The most bytes to download for the list `descriptor` names.
+///
+/// # Errors
+///
+/// [`TreeListError::TooLarge`] for a descriptor over [`MAX_LIST_BYTES`].
+pub fn download_limit(descriptor: &Artifact) -> Result<u64, TreeListError> {
+    if descriptor.size_bytes > MAX_LIST_BYTES {
+        return Err(TreeListError::TooLarge {
+            max: MAX_LIST_BYTES,
+        });
+    }
+    Ok(descriptor.size_bytes)
+}
+
+/// Check downloaded list bytes against the manifest's `descriptor`, parse
+/// them and check every rule: the list is for `build` and the game image
+/// compiled into the launcher ([`APPROVED_IMAGE`]), names between one and
+/// [`MAX_LIST_FILES`] files sorted by path, each a safe relative path of at
+/// most [`MAX_PATH_LEN`] bytes, none twice (also not when compared without
+/// regard to ASCII case), none bigger than [`MAX_FILE_BYTES`], none the
+/// launcher's own record, and the game program among them.
+///
+/// # Errors
+///
+/// A size or digest mismatch, unreadable JSON, a list for another build, or
+/// the first rule broken.
+pub fn verify_list(
+    descriptor: &Artifact,
+    bytes: &[u8],
+    build: &ListedBuild<'_>,
+) -> Result<TreeList, TreeListError> {
+    let actual = bytes.len() as u64;
+    if actual > descriptor.size_bytes || actual > MAX_LIST_BYTES {
+        return Err(TreeListError::TooLarge {
+            max: descriptor.size_bytes.min(MAX_LIST_BYTES),
+        });
+    }
+    if actual != descriptor.size_bytes {
+        return Err(TreeListError::SizeMismatch {
+            expected: descriptor.size_bytes,
+            actual,
+        });
+    }
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    if &digest != descriptor.sha256.as_bytes() {
+        return Err(TreeListError::DigestMismatch);
+    }
+    let doc: ListDoc =
+        serde_json::from_slice(bytes).map_err(|e| TreeListError::Unreadable(e.to_string()))?;
+    if doc.schema != TREE_SCHEMA {
+        return Err(refuse("schema", "this launcher reads schema 1 only"));
+    }
+    if doc.tag != build.tag {
+        return Err(TreeListError::OtherBuild(format!("it is for {}", doc.tag)));
+    }
+    if doc.arch != arch_name(build.arch) {
+        return Err(TreeListError::OtherBuild(format!("it is for {}", doc.arch)));
+    }
+    if doc.patch_sha256 != build.patch_sha256 {
+        return Err(TreeListError::OtherBuild(
+            "it is for another patch archive".to_string(),
+        ));
+    }
+    if Sha256Digest::from_hex(APPROVED_IMAGE).ok() != Some(doc.image_sha256) {
+        return Err(refuse("image_sha256", "it names another game image"));
+    }
+    if doc.files.is_empty() || doc.files.len() > MAX_LIST_FILES {
+        return Err(refuse("files", "between 1 and 20000 files are allowed"));
+    }
+    let mut seen = HashSet::with_capacity(doc.files.len());
+    let mut previous: Option<&str> = None;
+    for file in &doc.files {
+        let path = file.path.as_str();
+        if path.len() > MAX_PATH_LEN
+            || !is_safe_entry(path)
+            || path.contains('\\')
+            || path.split('/').any(str::is_empty)
+        {
+            return Err(refuse(path, "not a plain relative path"));
+        }
+        if path.eq_ignore_ascii_case(RECORD_FILE) {
+            return Err(refuse(path, "the launcher's own record is not a game file"));
+        }
+        if previous.is_some_and(|p| p >= path) {
+            return Err(refuse(path, "the files must be sorted by path, each once"));
+        }
+        if !seen.insert(path.to_ascii_lowercase()) {
+            return Err(refuse(path, "listed twice under another spelling"));
+        }
+        if file.size_bytes > MAX_FILE_BYTES {
+            return Err(refuse(path, "larger than any game file"));
+        }
+        previous = Some(path);
+    }
+    if !seen.contains(&GAME_EXE.to_ascii_lowercase()) {
+        return Err(refuse("files", "the game program is not listed"));
+    }
+    Ok(TreeList {
+        files: doc
+            .files
+            .into_iter()
+            .map(|f| {
+                (
+                    f.path,
+                    FileHash {
+                        size_bytes: f.size_bytes,
+                        sha256: f.sha256,
+                    },
+                )
+            })
+            .collect(),
+    })
+}
+
+fn refuse(what: impl Into<String>, rule: &'static str) -> TreeListError {
+    TreeListError::Refused {
+        what: what.into(),
+        rule,
+    }
+}
+
+/// Size and SHA-256 of the file at `path`, read through `buffer`, adding
+/// each read to `on_bytes`.
+fn hash_file(
+    path: &Path,
+    buffer: &mut [u8],
+    on_bytes: &mut impl FnMut(u64),
+) -> io::Result<FileHash> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    loop {
+        let n = file.read(buffer)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+        size += n as u64;
+        on_bytes(n as u64);
+    }
+    Ok(FileHash {
+        size_bytes: size,
+        sha256: Sha256Digest::from_bytes(hasher.finalize().into()),
+    })
+}
+
+/// Reports `(done, total)` bytes at most every [`PROGRESS_INTERVAL`], and at
+/// the start and the end.
+struct Throttle<F: FnMut(u64, u64)> {
+    report: F,
+    done: u64,
+    total: u64,
+    last: Instant,
+}
+
+impl<F: FnMut(u64, u64)> Throttle<F> {
+    fn new(total: u64, mut report: F) -> Self {
+        report(0, total);
+        Self {
+            report,
+            done: 0,
+            total,
+            last: Instant::now(),
+        }
+    }
+
+    fn add(&mut self, bytes: u64) {
+        self.done = self.done.saturating_add(bytes);
+        if self.last.elapsed() >= PROGRESS_INTERVAL {
+            self.last = Instant::now();
+            (self.report)(self.done.min(self.total), self.total);
+        }
+    }
+
+    fn end(mut self) {
+        (self.report)(self.total, self.total);
+    }
+}
+
+/// The size and SHA-256 of each of `files` (paths from `tree`, `/`-separated)
+/// as they are on disk now. `on_progress(done, total)` counts bytes read.
+///
+/// # Errors
+///
+/// Any file that can't be read, annotated with its path.
+pub fn hash_files(
+    tree: &Path,
+    files: &BTreeSet<String>,
+    on_progress: impl FnMut(u64, u64),
+) -> io::Result<BTreeMap<String, FileHash>> {
+    let paths: Vec<(&String, PathBuf)> = files.iter().map(|f| (f, join(tree, f))).collect();
+    let mut total = 0u64;
+    for (_, path) in &paths {
+        let meta = fs::metadata(path).map_err(|e| crate::fs_util::annotate(e, "read", path))?;
+        total = total.saturating_add(meta.len());
+    }
+    let mut progress = Throttle::new(total, on_progress);
+    let mut buffer = vec![0u8; BUFFER];
+    let mut out = BTreeMap::new();
+    for (key, path) in paths {
+        let hash = hash_file(&path, &mut buffer, &mut |n| progress.add(n))
+            .map_err(|e| crate::fs_util::annotate(e, "read", &path))?;
+        out.insert(key.clone(), hash);
+    }
+    progress.end();
+    Ok(out)
+}
+
+/// `relative` (`/`-separated) under `tree`.
+fn join(tree: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .fold(tree.to_path_buf(), |p, c| p.join(c))
+}
+
+/// How a file of a built tree differs from PG's list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Difference {
+    /// PG lists it; the tree does not have it.
+    Missing(String),
+    /// The tree has it; PG does not list it.
+    Extra(String),
+    /// Both have it, with another size or digest.
+    Changed(String),
+}
+
+impl Difference {
+    /// The file's path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Missing(p) | Self::Extra(p) | Self::Changed(p) => p,
+        }
+    }
+}
+
+/// Compare the hashes of a freshly built tree (`staged`, its record's
+/// [`BuildRecord::hashes`]) with PG's list. Paths are matched without regard
+/// to ASCII case, as the game finds them on Windows. Empty when they agree.
+#[must_use]
+pub fn compare(staged: &BTreeMap<String, FileHash>, list: &TreeList) -> Vec<Difference> {
+    let listed: HashMap<String, (&String, &FileHash)> = list
+        .files
+        .iter()
+        .map(|(p, h)| (p.to_ascii_lowercase(), (p, h)))
+        .collect();
+    let built: HashMap<String, &FileHash> = staged
+        .iter()
+        .map(|(p, h)| (p.to_ascii_lowercase(), h))
+        .collect();
+    let mut out: Vec<Difference> = list
+        .files
+        .keys()
+        .filter(|p| !built.contains_key(&p.to_ascii_lowercase()))
+        .map(|p| Difference::Missing(p.clone()))
+        .collect();
+    for (path, hash) in staged {
+        match listed.get(&path.to_ascii_lowercase()) {
+            None => out.push(Difference::Extra(path.clone())),
+            Some((_, want)) if *want != hash => out.push(Difference::Changed(path.clone())),
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+/// One sentence naming up to [`NAMED`] of `differences`, for a refusal.
+#[must_use]
+pub fn describe(differences: &[Difference]) -> String {
+    let named: Vec<String> = differences
+        .iter()
+        .take(NAMED)
+        .map(|d| match d {
+            Difference::Missing(p) => format!("{} is missing", windows_path(p)),
+            Difference::Extra(p) => format!("{} should not be there", windows_path(p)),
+            Difference::Changed(p) => format!("{} has other bytes", windows_path(p)),
+        })
+        .collect();
+    let more = differences.len().saturating_sub(NAMED);
+    if more > 0 {
+        format!("{} and {more} more", named.join(", "))
+    } else {
+        named.join(", ")
+    }
+}
+
+/// `path` as Windows spells it (`System\Core.dll`).
+#[must_use]
+pub fn windows_path(path: &str) -> String {
+    path.replace('/', "\\")
+}
+
+/// What [`check_installed`] found in the game's own files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameCheck {
+    /// The tree's record holds the hashes of its files. `false` for a tree
+    /// built by a launcher before they were recorded.
+    pub recorded: bool,
+    /// Files checked.
+    pub checked: usize,
+    /// Files of the build the tree does not have, sorted.
+    pub missing: Vec<String>,
+    /// Files of the build the tree has with another size or bytes, sorted.
+    pub changed: Vec<String>,
+}
+
+impl GameCheck {
+    /// Whether every file checked is as built.
+    #[must_use]
+    pub fn intact(&self) -> bool {
+        self.missing.is_empty() && self.changed.is_empty()
+    }
+}
+
+/// Read the installed tree at `game`, whose record is `record`, and name
+/// every file of its build that is missing or differs: from the record's
+/// [`BuildRecord::hashes`], and from PG's `list` for the build when one is
+/// given (a file either names counts). Files neither names are the
+/// player's and are not read. A file with another size than expected is
+/// not hashed. `on_progress(done, total)` counts bytes read.
+///
+/// # Errors
+///
+/// A file there that can't be read, annotated with its path.
+pub fn check_installed(
+    game: &Path,
+    record: &BuildRecord,
+    list: Option<&TreeList>,
+    on_progress: impl FnMut(u64, u64),
+) -> io::Result<GameCheck> {
+    // Each file once, by lower-cased path, with what each source expects.
+    let mut expected: BTreeMap<String, (String, Vec<FileHash>)> = BTreeMap::new();
+    let sources = record
+        .hashes
+        .iter()
+        .chain(list.into_iter().flat_map(|l| l.files.iter()));
+    for (path, hash) in sources {
+        expected
+            .entry(path.to_ascii_lowercase())
+            .or_insert_with(|| (path.clone(), Vec::new()))
+            .1
+            .push(*hash);
+    }
+    let total = expected
+        .values()
+        .map(|(_, hashes)| hashes.first().map_or(0, |h| h.size_bytes))
+        .fold(0u64, u64::saturating_add);
+    let mut progress = Throttle::new(total, on_progress);
+    let mut buffer = vec![0u8; BUFFER];
+    let mut out = GameCheck {
+        recorded: !record.hashes.is_empty(),
+        checked: expected.len(),
+        ..GameCheck::default()
+    };
+    for (path, hashes) in expected.into_values() {
+        let found = find(game, &path)?;
+        let Some(file) = found else {
+            out.missing.push(path);
+            continue;
+        };
+        let len = fs::metadata(&file)
+            .map_err(|e| crate::fs_util::annotate(e, "read", &file))?
+            .len();
+        if hashes.iter().any(|h| h.size_bytes != len) {
+            progress.add(hashes[0].size_bytes);
+            out.changed.push(path);
+            continue;
+        }
+        let hash = hash_file(&file, &mut buffer, &mut |n| progress.add(n))
+            .map_err(|e| crate::fs_util::annotate(e, "read", &file))?;
+        if hashes.iter().any(|h| *h != hash) {
+            out.changed.push(path);
+        }
+    }
+    progress.end();
+    Ok(out)
+}
+
+/// The file at `relative` (`/`-separated) in `tree`, each part spelled any
+/// way, or `None` when there is no file there.
+fn find(tree: &Path, relative: &str) -> io::Result<Option<PathBuf>> {
+    let exact = join(tree, relative);
+    if fs::metadata(&exact).is_ok_and(|m| m.is_file()) {
+        return Ok(Some(exact));
+    }
+    let mut at = tree.to_path_buf();
+    for part in relative.split('/') {
+        let entries = match fs::read_dir(&at) {
+            Ok(entries) => entries,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(e) => return Err(crate::fs_util::annotate(e, "read folder", &at)),
+        };
+        let next = entries
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part));
+        match next {
+            Some(entry) => at = entry.path(),
+            None => return Ok(None),
+        }
+    }
+    Ok(fs::metadata(&at).is_ok_and(|m| m.is_file()).then_some(at))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(size: u64, fill: u8) -> FileHash {
+        FileHash {
+            size_bytes: size,
+            sha256: Sha256Digest::from_bytes([fill; 32]),
+        }
+    }
+
+    fn digest_of(bytes: &[u8]) -> Sha256Digest {
+        Sha256Digest::from_bytes(Sha256::digest(bytes).into())
+    }
+
+    fn patch() -> Sha256Digest {
+        Sha256Digest::from_bytes([2; 32])
+    }
+
+    fn build() -> ListedBuild<'static> {
+        ListedBuild {
+            tag: "v469f-rc7",
+            arch: Arch::WindowsAmd64,
+            patch_sha256: patch(),
+        }
+    }
+
+    fn doc(files: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "schema": 1,
+            "tag": "v469f-rc7",
+            "arch": "windows_amd64",
+            "patch_sha256": patch().to_string(),
+            "image_sha256": APPROVED_IMAGE,
+            "files": files,
+        })
+    }
+
+    fn file(path: &str, size: u64, fill: u8) -> serde_json::Value {
+        serde_json::json!({
+            "path": path,
+            "size_bytes": size,
+            "sha256": Sha256Digest::from_bytes([fill; 32]).to_string(),
+        })
+    }
+
+    fn listed(value: &serde_json::Value) -> Result<TreeList, TreeListError> {
+        let bytes = serde_json::to_vec(value).unwrap();
+        let descriptor = Artifact {
+            url: "https://launcher.test/ut99/tree/v469f-rc7/windows_amd64/x.json".into(),
+            sha256: digest_of(&bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        verify_list(&descriptor, &bytes, &build())
+    }
+
+    fn good() -> serde_json::Value {
+        doc(serde_json::json!([
+            file("Maps/CTF-Face.unr", 10, 1),
+            file("System/Core.dll", 20, 2),
+            file("System/UnrealTournament.exe", 30, 3),
+        ]))
+    }
+
+    #[test]
+    fn a_good_list_reads_with_every_file() {
+        let list = listed(&good()).unwrap();
+        assert_eq!(list.files.len(), 3);
+        assert_eq!(list.files["System/Core.dll"], hash(20, 2));
+    }
+
+    #[test]
+    fn a_list_for_another_build_architecture_or_patch_is_refused() {
+        for (key, value) in [
+            ("tag", serde_json::json!("v469f-rc8")),
+            ("arch", serde_json::json!("windows_x86")),
+            (
+                "patch_sha256",
+                serde_json::json!(Sha256Digest::from_bytes([9; 32]).to_string()),
+            ),
+        ] {
+            let mut d = good();
+            d[key] = value;
+            assert!(
+                matches!(listed(&d), Err(TreeListError::OtherBuild(_))),
+                "{key}"
+            );
+        }
+        let mut d = good();
+        d["image_sha256"] = serde_json::json!(Sha256Digest::from_bytes([9; 32]).to_string());
+        assert!(matches!(listed(&d), Err(TreeListError::Refused { .. })));
+    }
+
+    #[test]
+    fn unsafe_unsorted_doubled_or_oversized_entries_refuse_the_whole_list() {
+        let exe = file("System/UnrealTournament.exe", 30, 3);
+        for files in [
+            serde_json::json!([file("../System/Core.dll", 1, 1), exe.clone()]),
+            serde_json::json!([file("/System/Core.dll", 1, 1), exe.clone()]),
+            serde_json::json!([file("System\\Core.dll", 1, 1), exe.clone()]),
+            serde_json::json!([file("System//Core.dll", 1, 1), exe.clone()]),
+            serde_json::json!([file("C:/Core.dll", 1, 1), exe.clone()]),
+            serde_json::json!([exe.clone(), file("Maps/A.unr", 1, 1)]),
+            serde_json::json!([file("SYSTEM/UnrealTournament.exe", 1, 1), exe.clone()]),
+            serde_json::json!([exe.clone(), exe.clone()]),
+            serde_json::json!([file("launcher-build.json", 1, 1), exe.clone()]),
+            serde_json::json!([file("Maps/A.unr", MAX_FILE_BYTES + 1, 1), exe.clone()]),
+            serde_json::json!([file("Maps/A.unr", 1, 1)]),
+            serde_json::json!([]),
+        ] {
+            assert!(
+                matches!(
+                    listed(&doc(files.clone())),
+                    Err(TreeListError::Refused { .. })
+                ),
+                "{files}"
+            );
+        }
+        let mut extra = good();
+        extra["note"] = serde_json::json!("x");
+        assert!(matches!(listed(&extra), Err(TreeListError::Unreadable(_))));
+    }
+
+    #[test]
+    fn bytes_that_are_not_the_signed_list_are_refused() {
+        let bytes = serde_json::to_vec(&good()).unwrap();
+        let descriptor = Artifact {
+            url: "https://launcher.test/x.json".into(),
+            sha256: digest_of(&bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        let mut other = bytes.clone();
+        let last = other.len() - 2;
+        other[last] = b' ';
+        assert!(matches!(
+            verify_list(&descriptor, &other, &build()),
+            Err(TreeListError::DigestMismatch)
+        ));
+        assert!(matches!(
+            verify_list(&descriptor, &bytes[..bytes.len() - 1], &build()),
+            Err(TreeListError::SizeMismatch { .. })
+        ));
+        let mut longer = bytes.clone();
+        longer.push(b' ');
+        assert!(matches!(
+            verify_list(&descriptor, &longer, &build()),
+            Err(TreeListError::TooLarge { .. })
+        ));
+        let huge = Artifact {
+            size_bytes: MAX_LIST_BYTES + 1,
+            ..descriptor
+        };
+        assert!(matches!(
+            download_limit(&huge),
+            Err(TreeListError::TooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn a_built_tree_is_compared_file_by_file_ignoring_case() {
+        let list = listed(&good()).unwrap();
+        let mut staged: BTreeMap<String, FileHash> = list.files.clone();
+        assert!(compare(&staged, &list).is_empty());
+        // The same file spelled otherwise is the same file.
+        let face = staged.remove("Maps/CTF-Face.unr").unwrap();
+        staged.insert("maps/ctf-face.unr".into(), face);
+        assert!(compare(&staged, &list).is_empty());
+
+        staged.remove("System/Core.dll");
+        staged.insert("System/Extra.u".into(), hash(1, 7));
+        staged.insert("System/UnrealTournament.exe".into(), hash(30, 4));
+        let found = compare(&staged, &list);
+        assert_eq!(
+            found,
+            [
+                Difference::Missing("System/Core.dll".into()),
+                Difference::Extra("System/Extra.u".into()),
+                Difference::Changed("System/UnrealTournament.exe".into()),
+            ]
+        );
+        assert_eq!(
+            describe(&found),
+            "System\\Core.dll is missing, System\\Extra.u should not be there, System\\UnrealTournament.exe has other bytes"
+        );
+        let mut more = found.clone();
+        more.push(Difference::Missing("Maps/A.unr".into()));
+        assert!(describe(&more).ends_with(" and 1 more"));
+    }
+
+    fn record_of(game: &Path, files: &[&str]) -> BuildRecord {
+        let files: BTreeSet<String> = files.iter().map(|f| (*f).to_string()).collect();
+        let hashes = hash_files(game, &files, |_, _| {}).unwrap();
+        BuildRecord {
+            tag: "v469f-rc7".into(),
+            arch: Arch::WindowsAmd64,
+            sha256: patch(),
+            files,
+            hashes,
+            options: None,
+            preset: None,
+            clean_install: false,
+            settings_from: None,
+        }
+    }
+
+    #[test]
+    fn the_installed_tree_names_missing_and_changed_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        fs::create_dir_all(game.join("System")).unwrap();
+        fs::create_dir_all(game.join("Maps")).unwrap();
+        fs::write(game.join("System/Core.dll"), b"core").unwrap();
+        fs::write(game.join("System/Engine.dll"), b"engine").unwrap();
+        fs::write(game.join("Maps/CTF-Face.unr"), b"face").unwrap();
+        let record = record_of(
+            game,
+            &["System/Core.dll", "System/Engine.dll", "Maps/CTF-Face.unr"],
+        );
+        let seen = std::cell::RefCell::new(Vec::new());
+        let ok =
+            check_installed(game, &record, None, |d, t| seen.borrow_mut().push((d, t))).unwrap();
+        assert!(ok.intact() && ok.recorded);
+        assert_eq!(ok.checked, 3);
+        assert_eq!(seen.borrow().last(), Some(&(14, 14)));
+
+        // The player's own file is never looked at.
+        fs::write(game.join("System/User.ini"), b"mine").unwrap();
+        fs::remove_file(game.join("System/Engine.dll")).unwrap();
+        // Same size, other bytes; and another size.
+        fs::write(game.join("System/Core.dll"), b"CORE").unwrap();
+        fs::write(game.join("Maps/CTF-Face.unr"), b"longer face").unwrap();
+        let found = check_installed(game, &record, None, |_, _| {}).unwrap();
+        assert_eq!(found.missing, ["System/Engine.dll"]);
+        assert_eq!(found.changed, ["Maps/CTF-Face.unr", "System/Core.dll"]);
+    }
+
+    #[test]
+    fn the_published_list_counts_too_and_a_record_without_hashes_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path();
+        fs::create_dir_all(game.join("System")).unwrap();
+        fs::write(game.join("System/Core.dll"), b"core").unwrap();
+        let mut record = record_of(game, &["System/Core.dll"]);
+        record.hashes.clear();
+        let list = TreeList {
+            files: [
+                ("System/Core.dll".to_string(), hash(4, 1)),
+                ("System/Gone.dll".to_string(), hash(4, 1)),
+            ]
+            .into(),
+        };
+        let found = check_installed(game, &record, Some(&list), |_, _| {}).unwrap();
+        assert!(!found.recorded);
+        assert_eq!(found.missing, ["System/Gone.dll"]);
+        assert_eq!(found.changed, ["System/Core.dll"]);
+        let none = check_installed(game, &record, None, |_, _| {}).unwrap();
+        assert_eq!((none.recorded, none.checked), (false, 0));
+    }
+}
