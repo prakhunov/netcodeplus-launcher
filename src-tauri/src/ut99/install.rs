@@ -2311,6 +2311,52 @@ where
     }
 }
 
+/// What Repair says when the installed build's patch is here or on offer
+/// but PG's file list of that build no longer is: the rebuilt tree could
+/// not be checked, so it is not built.
+pub(super) const LIST_GONE: &str = "The game's files can't be repaired: PG no longer publishes the file list for this install's game build, so a rebuild couldn't be checked. Nothing was changed. To get the build on offer, click Check for updates.";
+
+/// What a same-build repair of the installed build `record` is made from,
+/// decided before anything is downloaded: the patch archive's size (from
+/// the manifest when it still offers that exact archive, else from the
+/// copy kept in the downloads folder, `kept_size`) and PG's file list of
+/// the build ([`tree_list_for`], fetched through `fetch`). Neither patch:
+/// [`PATCH_GONE`]. No list for the build: [`LIST_GONE`], which says the list
+/// and not the patch is what is missing.
+async fn repair_sources<F, Fut>(
+    manifest: &Ut99Manifest,
+    record: &BuildRecord,
+    kept_size: Option<u64>,
+    reference: bool,
+    fetch: F,
+) -> Result<(u64, Option<TreeList>), String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+{
+    let offered = manifest.patch_offered(&record.tag, record.arch, &record.sha256);
+    let Some(patch_size) = offered.map(|a| a.size_bytes).or(kept_size) else {
+        return Err(PATCH_GONE.into());
+    };
+    let list = tree_list_for(
+        manifest,
+        &record.tag,
+        record.arch,
+        record.sha256,
+        reference,
+        fetch,
+    )
+    .await
+    .map_err(|e| {
+        if e == NO_TREE_LIST {
+            LIST_GONE.to_string()
+        } else {
+            e
+        }
+    })?;
+    Ok((patch_size, list))
+}
+
 /// What Repair says when the patch archive the installed build was made
 /// from is neither kept in the downloads folder nor offered by the signed
 /// manifest: the same build can't be made again, and Repair never moves to
@@ -2357,14 +2403,10 @@ pub(super) async fn repair_game(
         .ok()
         .filter(std::fs::Metadata::is_file)
         .map(|m| m.len());
-    let Some(patch_size) = offered.map(|a| a.size_bytes).or(kept_size) else {
-        return Err(PATCH_GONE.into());
-    };
-    let list = tree_list_for(
+    let (patch_size, list) = repair_sources(
         manifest,
-        &record.tag,
-        record.arch,
-        record.sha256,
+        &record,
+        kept_size,
         reference_build(),
         fetch_tree_list,
     )
@@ -5000,6 +5042,60 @@ mod tests {
             None
         );
         assert!(PATCH_GONE.contains("doesn't switch to another build"));
+    }
+
+    /// Before anything is downloaded, a same-build repair says which of its
+    /// two sources is gone: the patch (neither kept nor offered) or PG's
+    /// file list of the build (the patch is kept, the build left the
+    /// manifest). Each refusal names what is true.
+    #[test]
+    fn a_repair_names_the_patch_or_the_list_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let never = |_: String, _: u64| -> std::future::Ready<Result<Vec<u8>, ncp_net::NetError>> {
+            panic!("nothing is fetched")
+        };
+        let sources = |m: &Ut99Manifest, r: &BuildRecord, kept: Option<u64>| {
+            tauri::async_runtime::block_on(repair_sources(m, r, kept, false, never))
+        };
+        let no_list = manifest_with_tree(None);
+        // Another patch archive than the manifest's, none kept.
+        let other_patch = BuildRecord {
+            sha256: digest(3),
+            ..record(&["System/UnrealTournament.exe"])
+        };
+        assert_eq!(
+            sources(&no_list, &other_patch, None),
+            Err(PATCH_GONE.to_string())
+        );
+        // That patch kept here, the build on offer without a list.
+        assert_eq!(
+            sources(&no_list, &other_patch, Some(7)),
+            Err(LIST_GONE.to_string())
+        );
+        // The build's tag left the manifest; its patch is kept.
+        let left = BuildRecord {
+            tag: "v469e".into(),
+            ..other_patch.clone()
+        };
+        assert_eq!(
+            sources(&no_list, &left, Some(7)),
+            Err(LIST_GONE.to_string())
+        );
+
+        // Patch on offer and its list published: both are had.
+        let (entry, body) = published(dir.path(), digest(1), &GAME_FILES);
+        let with_list = manifest_with_tree(Some(&entry));
+        let offered = record(&["System/UnrealTournament.exe"]);
+        let (size, list) = tauri::async_runtime::block_on(repair_sources(
+            &with_list,
+            &offered,
+            None,
+            false,
+            |_, _| std::future::ready(Ok(body.clone())),
+        ))
+        .unwrap();
+        assert_eq!(size, 1);
+        assert_eq!(list.unwrap().files.len(), 2);
     }
 
     /// The game is started while an update downloads and builds: the new
