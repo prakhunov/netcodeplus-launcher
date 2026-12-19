@@ -564,7 +564,6 @@ pub fn list() -> Vec<Item> {
             "DodgeClickTime",
             "Bob",
             "Handedness",
-            "MyAutoAim",
             "bLookUpStairs",
             "bSnapToLevel",
             "bNoFlash",
@@ -763,6 +762,9 @@ pub enum Never {
     Secret,
     /// A folder or package of the old install, or the game's own wiring.
     Path,
+    /// Aim help for offline play: does nothing on a server, so it stays at
+    /// PG's value for everyone.
+    AimHelp,
 }
 
 impl Never {
@@ -783,6 +785,7 @@ impl Never {
             }
             Self::Secret => "Saved passwords are never brought over.",
             Self::Path => "stays as it is here: it names folders of the game you picked.",
+            Self::AimHelp => "stays at PG's value. It only helps aim against bots, never online.",
         }
     }
 }
@@ -925,6 +928,12 @@ pub fn never(file: SettingsFile, section: &str, key: &str) -> Option<Never> {
     }
     if file == SettingsFile::InstaGibPlus && lower == "bunlitskins" {
         return Some(Never::PgValue);
+    }
+    if file == SettingsFile::User
+        && section.eq_ignore_ascii_case(PLAYER_PAWN)
+        && lower == "myautoaim"
+    {
+        return Some(Never::AimHelp);
     }
     if file == SettingsFile::UnrealTournament
         && section.eq_ignore_ascii_case(AUDIO)
@@ -1106,7 +1115,7 @@ mod tests {
     #[test]
     fn every_kind_of_setting_kept_has_its_reason() {
         use SettingsFile::{InstaGibPlus as Igp, UnrealTournament as Game, User};
-        let cases: [(SettingsFile, &str, &str, Never); 22] = [
+        let cases: [(SettingsFile, &str, &str, Never); 23] = [
             (
                 Game,
                 "D3D11Drv.D3D11RenderDevice",
@@ -1165,6 +1174,7 @@ mod tests {
                 Never::Network,
             ),
             (Igp, IGPLUS, "bUnlitSkins", Never::PgValue),
+            (User, PLAYER_PAWN, "MyAutoAim", Never::AimHelp),
             (Game, AUDIO, "SpeechVolume", Never::Speech),
             (User, PLAYER_PAWN, "Password", Never::Secret),
             (Igp, IGPLUS, "ServerAdminPasswords[3]", Never::Secret),

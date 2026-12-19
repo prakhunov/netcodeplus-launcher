@@ -1170,6 +1170,7 @@ impl Builder<'_> {
                             | Never::Mouse
                             | Never::Network
                             | Never::PgValue
+                            | Never::AimHelp
                             | Never::Speech),
                         ) if differs => {
                             let line = match why {
