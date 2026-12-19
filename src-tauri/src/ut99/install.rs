@@ -734,13 +734,33 @@ fn tree_estimate(image_size: u64, patch_size: u64) -> u64 {
     image_size.saturating_add(patch_size.saturating_mul(3))
 }
 
-/// Space still needed before downloading: what is left to download of each
-/// file, the tree to build, and headroom.
-fn space_before_download(image_left: u64, patch_left: u64, tree: u64) -> u64 {
-    image_left
-        .saturating_add(patch_left)
-        .saturating_add(tree)
-        .saturating_add(HEADROOM)
+/// Space still needed before downloading: what is left to download, the
+/// tree to build, and headroom.
+fn space_before_download(downloads_left: u64, tree: u64) -> u64 {
+    downloads_left.saturating_add(tree).saturating_add(HEADROOM)
+}
+
+/// Refuse, before anything is downloaded, an install the drive can't hold.
+/// The downloads land before an earlier build in `game.new` or
+/// `game.retired` is deleted ([`reclaimable`]), so they must fit in what is
+/// free now; that space counts only for the build, which starts after the
+/// delete.
+fn check_space_before_download(
+    free: Option<u64>,
+    reclaimable: u64,
+    downloads_left: u64,
+    tree: u64,
+) -> Result<(), String> {
+    check_space(
+        free,
+        downloads_left.saturating_add(HEADROOM),
+        "downloading UT99",
+    )?;
+    check_space(
+        free.map(|free| free.saturating_add(reclaimable)),
+        space_before_download(downloads_left, tree),
+        "downloading and building UT99",
+    )
 }
 
 /// Refuse when `free` (when readable) is below `needed`.
@@ -1262,25 +1282,68 @@ impl Download {
         app: &AppHandle,
         client: &ncp_net::Client,
     ) -> Result<(), String> {
+        let app = app.clone();
+        self.fetch_with(url, client, move |phase, d, t| emit(&app, phase, d, t))
+            .await
+    }
+
+    /// Try each mirror in `urls` in order until one gives the signed file.
+    /// Mirrors carry the same signed bytes and the digest is checked over the
+    /// whole file, so a partial one mirror left is resumed from the next, and
+    /// the partial the last one left stays for the next try.
+    async fn fetch_from_mirrors(
+        &self,
+        urls: &[String],
+        client: &ncp_net::Client,
+        progress: impl Fn(&'static str, u64, u64) + Clone + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let mut last = Err("the manifest names no download for the game image".to_string());
+        for url in urls {
+            last = self.fetch_with(url, client, progress.clone()).await;
+            if last.is_ok() || CANCEL.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        last
+    }
+
+    /// [`Self::fetch`] reporting progress to `progress` as `(phase, done,
+    /// total)`. A failure keeps the partial for the next try to resume,
+    /// unless its bytes are proven wrong: more or fewer bytes than signed,
+    /// or another digest.
+    async fn fetch_with(
+        &self,
+        url: &str,
+        client: &ncp_net::Client,
+        progress: impl Fn(&'static str, u64, u64) + Clone + Send + Sync + 'static,
+    ) -> Result<(), String> {
         let part = self.part();
-        let app_dl = app.clone();
         let phase = self.download_phase;
+        let report = progress.clone();
         tracing::info!(phase, url, bytes = self.size, "download starts");
-        super::log::scope(ncp_net::download_resumable(
+        let fetched = super::log::scope(ncp_net::download_resumable(
             client,
             url,
             self.size,
             &part,
             &CANCEL,
-            move |d, t| emit(&app_dl, phase, d, t),
+            move |d, t| report(phase, d, t),
         ))
-        .await
-        .map_err(download_error)
-        .inspect_err(|e| tracing::warn!(phase, url, error = %e, "download failed"))?;
+        .await;
+        if let Err(e) = fetched {
+            if matches!(
+                e,
+                ncp_net::NetError::OversizeBody { .. } | ncp_net::NetError::SizeMismatch { .. }
+            ) {
+                let _ = std::fs::remove_file(&part);
+            }
+            let e = download_error(e);
+            tracing::warn!(phase, url, error = %e, "download failed");
+            return Err(e);
+        }
 
-        let app_v = app.clone();
         let phase = self.verify_phase;
-        let digest = ncp_net::hash_file(&part, move |d, t| emit(&app_v, phase, d, t))
+        let digest = ncp_net::hash_file(&part, move |d, t| progress(phase, d, t))
             .await
             .map_err(|e| e.to_string())?;
         if digest != self.sha256 {
@@ -1707,38 +1770,29 @@ async fn install(
         None => true,
     };
     let tree = tree_estimate(image.size, patch.size);
-    // An earlier build left in the root is deleted before the new one is
-    // made, so its space counts as free here.
-    check_space(
-        ncp_host::disk::available_space(&downloads)
-            .map(|free| free.saturating_add(reclaimable(&root))),
-        space_before_download(
-            if image_ok { 0 } else { image.left() },
-            (if patch_ok { 0 } else { patch.left() })
-                .saturating_add(
-                    preset
-                        .as_ref()
-                        .filter(|_| !preset_ok)
-                        .map_or(0, Download::left),
-                )
-                .saturating_add(runtime_first.map_or(0, |redist| redist.size_bytes)),
-            tree,
-        ),
-        "downloading and building UT99",
+    check_space_before_download(
+        ncp_host::disk::available_space(&downloads),
+        reclaimable(&root),
+        (if image_ok { 0 } else { image.left() })
+            .saturating_add(if patch_ok { 0 } else { patch.left() })
+            .saturating_add(
+                preset
+                    .as_ref()
+                    .filter(|_| !preset_ok)
+                    .map_or(0, Download::left),
+            )
+            .saturating_add(runtime_first.map_or(0, |redist| redist.size_bytes)),
+        tree,
     )?;
 
     let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
     if !image_ok {
-        // Mirrors carry the same bytes; try them in order.
-        let mut last = Err("the manifest names no download for the game image".to_string());
-        for url in &base.urls {
-            last = image.fetch(url, &app, &client).await;
-            if last.is_ok() || CANCEL.load(Ordering::Relaxed) {
-                break;
-            }
-            image_left_reset(&image);
-        }
-        last?;
+        let app = app.clone();
+        image
+            .fetch_from_mirrors(&base.urls, &client, move |phase, d, t| {
+                emit(&app, phase, d, t);
+            })
+            .await?;
     }
     if !patch_ok {
         patch.fetch(&artifact.url, &app, &client).await?;
@@ -1902,12 +1956,6 @@ fn clear_for_staging(root: &Path) -> Result<(), String> {
     })?;
     begin_staging(root)
         .map_err(|e| format!("couldn't prepare the new build ({e}). Nothing was changed."))
-}
-
-/// A mirror that failed part-way leaves a partial that another mirror must not
-/// resume: its bytes may not be the same file.
-fn image_left_reset(download: &Download) {
-    let _ = std::fs::remove_file(download.part());
 }
 
 /// File name the Visual C++ runtime installer is downloaded under.
@@ -2928,7 +2976,7 @@ mod tests {
     fn space_arithmetic_and_refusal() {
         let tree = tree_estimate(650, 100);
         assert_eq!(tree, 950);
-        assert_eq!(space_before_download(10, 20, tree), 980 + HEADROOM);
+        assert_eq!(space_before_download(30, tree), 980 + HEADROOM);
         assert!(check_space(None, u64::MAX, "x").is_ok());
         assert!(check_space(Some(5), 5, "x").is_ok());
         assert!(check_space(Some(4), 5, "building UT99")
@@ -2957,8 +3005,157 @@ mod tests {
             std::os::unix::fs::symlink(game_dir(root), staging_dir(root).join("Linked")).unwrap();
             assert_eq!(reclaimable(root), 325);
         }
-        assert!(check_space(Some(100 + reclaimable(root)), 400, "x").is_ok());
-        assert!(check_space(Some(100), 400, "x").is_err());
+        // Credited for the build only: the downloads need real free space.
+        assert!(
+            check_space_before_download(Some(HEADROOM + 400), reclaimable(root), 400, 100).is_ok()
+        );
+        assert!(check_space_before_download(Some(HEADROOM + 400), 0, 400, 100).is_err());
+    }
+
+    /// A large earlier build waiting to be deleted is deleted only after the
+    /// downloads, so it can't make room for them.
+    #[test]
+    fn a_large_staged_tree_does_not_make_room_for_the_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(staging_dir(root)).unwrap();
+        // 3 GB that takes no disk: only the length is counted.
+        fs::File::create(staging_dir(root).join("Big.u"))
+            .unwrap()
+            .set_len(3_000_000_000)
+            .unwrap();
+        assert_eq!(reclaimable(root), 3_000_000_000);
+        let patch_left = 50_000_000;
+        let tree = tree_estimate(650_000_000, patch_left);
+
+        // Less real free space than the patch download and headroom need.
+        assert_eq!(
+            check_space_before_download(Some(300_000_000), reclaimable(root), patch_left, tree)
+                .unwrap_err(),
+            "not enough free space on that drive — downloading UT99 needs ~0.6 GB, have 0.3 GB. Free up space and try again."
+        );
+        // Room for the downloads; the build fits once the old tree is gone.
+        assert!(check_space_before_download(
+            Some(1_000_000_000),
+            reclaimable(root),
+            patch_left,
+            tree
+        )
+        .is_ok());
+        // Without the old tree the build does not fit.
+        assert_eq!(
+            check_space_before_download(Some(1_000_000_000), 0, patch_left, tree).unwrap_err(),
+            "not enough free space on that drive — downloading and building UT99 needs ~1.4 GB, have 1.0 GB. Free up space and try again."
+        );
+        assert!(check_space_before_download(None, 0, u64::MAX, u64::MAX).is_ok());
+    }
+
+    /// A local HTTP server answering each connection, in turn, with the next
+    /// raw reply and then closing it. Returns its address and, when joined,
+    /// the head of each request it got.
+    fn serve(replies: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            replies
+                .into_iter()
+                .map(|reply| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        stream.read_exact(&mut byte).unwrap();
+                        head.push(byte[0]);
+                    }
+                    stream.write_all(&reply).unwrap();
+                    stream.flush().unwrap();
+                    // The client writes what it got before it sees the close.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    String::from_utf8(head).unwrap().to_ascii_lowercase()
+                })
+                .collect()
+        });
+        (base, server)
+    }
+
+    fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+        let mut reply =
+            format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}\r\n").into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    fn image_download(dir: &Path, bytes: &[u8]) -> Download {
+        Download {
+            sha256: {
+                let signed = dir.join("signed");
+                fs::write(&signed, bytes).unwrap();
+                tauri::async_runtime::block_on(ncp_net::hash_file(&signed, |_, _| {})).unwrap()
+            },
+            size: bytes.len() as u64,
+            path: dir.join("image.iso"),
+            download_phase: "download_image",
+            verify_phase: "verify_image",
+        }
+    }
+
+    /// When every mirror fails, the partial the last one left stays, and the
+    /// next try resumes from it.
+    #[test]
+    fn a_failed_last_mirror_keeps_the_partial_for_the_next_try() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..100u8).collect();
+        let image = image_download(dir.path(), &bytes);
+        let client = ncp_net::Client::new().unwrap();
+
+        // The first mirror refuses; the last one breaks off after 40 bytes.
+        let (base, server) = serve(vec![
+            reply("404 Not Found", "Content-Length: 0\r\n", b""),
+            reply("200 OK", "Content-Length: 100\r\n", &bytes[..40]),
+        ]);
+        let urls = [format!("{base}/a"), format!("{base}/b")];
+        let failed =
+            tauri::async_runtime::block_on(image.fetch_from_mirrors(&urls, &client, |_, _, _| {}));
+        assert!(failed.is_err());
+        server.join().unwrap();
+        assert_eq!(fs::read(image.part()).unwrap(), &bytes[..40]);
+        assert_eq!(image.left(), 60);
+
+        // The next try asks the first mirror for the rest only.
+        let (base, server) = serve(vec![reply(
+            "206 Partial Content",
+            "Content-Length: 60\r\nContent-Range: bytes 40-99/100\r\n",
+            &bytes[40..],
+        )]);
+        let urls = [format!("{base}/a")];
+        tauri::async_runtime::block_on(image.fetch_from_mirrors(&urls, &client, |_, _, _| {}))
+            .unwrap();
+        let heads = server.join().unwrap();
+        assert!(heads[0].contains("range: bytes=40-"), "{heads:?}");
+        assert_eq!(fs::read(&image.path).unwrap(), bytes);
+        assert!(!image.part().exists());
+    }
+
+    /// A mirror sending more bytes than signed proves its partial wrong: it
+    /// is dropped, not resumed.
+    #[test]
+    fn a_mirror_sending_too_much_drops_the_partial() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let bytes: Vec<u8> = (0..100u8).collect();
+        let image = image_download(dir.path(), &bytes);
+        let client = ncp_net::Client::new().unwrap();
+        let too_much = [bytes.as_slice(), b"extra"].concat();
+        let (base, server) = serve(vec![reply("200 OK", "", &too_much)]);
+        let urls = [format!("{base}/a")];
+        let failed =
+            tauri::async_runtime::block_on(image.fetch_from_mirrors(&urls, &client, |_, _, _| {}));
+        assert!(failed.is_err());
+        server.join().unwrap();
+        assert!(!image.part().exists());
+        assert!(!image.path.exists());
     }
 
     #[test]
