@@ -588,10 +588,12 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
           <button type="button" class="link-btn" data-ut99="revert"${closed}>Restore previous build</button>
           <button type="button" class="link-btn ut99-danger" data-ut99="discard"${closed}>Delete previous build</button></div>`
       : "";
-  // Only for an installed game, and not while something else runs.
+  // Only for an installed game, and not while something else runs. Verify &
+  // Repair comes first: it is the thing to try before resetting anything.
   const restore =
     s.installed && !disabled
-      ? `<h3>Restore PG settings</h3>
+      ? `${verifyHtml(!(ut99.resetting || gameOpen()))}
+        <h3>Restore PG settings</h3>
         <div class="src">Reset one settings file to PG's defaults.</div>
         <div class="ut99-advanced-row">${SETTINGS_FILES.map(
           (f) =>
@@ -603,8 +605,7 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
         <div class="ut99-advanced-row"><code>${escape(s.install_path ?? s.default_install_path)}</code>
           <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${
             ut99.resetting || gameOpen() ? " disabled" : ""
-          }>Reinstall UT99</button></div>
-        ${verifyHtml(!(ut99.resetting || gameOpen()))}`
+          }>Reinstall UT99</button></div>`
       : "";
   return `
     <div class="ut99-advanced">

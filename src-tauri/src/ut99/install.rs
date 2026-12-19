@@ -1809,6 +1809,10 @@ fn check_against_list(
     };
     let found = tree::compare(&record.hashes, list);
     if found.is_empty() {
+        tracing::info!(
+            files = record.hashes.len(),
+            "UT99 built tree matches PG's file list"
+        );
         return Ok(());
     }
     tracing::warn!(count = found.len(), first = ?found.first(), "UT99 built tree differs from PG's file list");
