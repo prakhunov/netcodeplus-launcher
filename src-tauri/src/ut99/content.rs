@@ -805,22 +805,28 @@ where
 
 /// Put PG's copy in place of each file of `differ` (paths of the index, as
 /// Verify found them under a PG name with other bytes) that still differs,
-/// then bring every file the game lacks, as Update does. Each such file of
-/// the player's is moved into the install's `kept` folder first
-/// ([`keep_aside`]), never deleted: this is the one place a file under a PG
-/// name gives way. The caller holds the install slot for the whole step.
-/// The game is looked for again right before the first file moves (it can
-/// be started by hand while the index is fetched): while it runs nothing is
-/// moved and [`REPAIR_WHILE_OPEN`] is returned; placing then asks again
-/// before each file, as Update does. Errors are the tab's text.
+/// then bring every file the game lacks, as Update does. This is the one
+/// place a file under a PG name gives way, and it is moved, never deleted.
+///
+/// Per file, PG's copy is downloaded and checked first
+/// ([`content::replace_differing`]); only once it is ready, and right after
+/// the game is looked for, is the player's file moved into the install's
+/// `kept` folder ([`keep_aside`]) and PG's moved to its name. A failure
+/// before that changes nothing in the game folder; one after it puts the
+/// player's file back. The caller holds the install slot for the whole
+/// step. While the game runs nothing more is moved and
+/// [`REPAIR_WHILE_OPEN`] is returned.
+///
+/// Returns where PG's files stand afterwards and one sentence for what
+/// could not be repaired. Errors are the tab's text.
 pub(super) async fn repair_files(
     state_file: &Path,
     root: &Path,
     entry: Option<&Artifact>,
     differ: &[String],
-    on_progress: impl FnMut(&Progress) + Send + 'static,
+    on_progress: impl FnMut(&Progress) + Clone + Send + 'static,
     cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
-) -> Result<Totals, String> {
+) -> Result<(Totals, Option<String>), String> {
     let client = super::net_client(ncp_net::ClientConfig::default()).map_err(offline_text)?;
     repair_files_with(
         state_file,
@@ -844,72 +850,136 @@ fn kept_index(_url: String, _limit: u64) -> std::future::Ready<Result<Vec<u8>, n
 
 /// [`repair_files`] with the index downloaded through `fetch_list`, the
 /// files through `fetch_files`, and `game_running` asked whether the game
-/// runs from `root` right before the first move.
+/// runs from `root` right before each file of the player's moves.
 #[allow(clippy::too_many_arguments)]
-async fn repair_files_with<F, Fut>(
+async fn repair_files_with<F, Fut, R>(
     state_file: &Path,
     root: &Path,
     entry: Option<&Artifact>,
     differ: &[String],
     fetch_list: F,
-    fetch_files: impl content::Fetch + Send + 'static,
-    on_progress: impl FnMut(&Progress) + Send + 'static,
+    fetch_files: R,
+    on_progress: impl FnMut(&Progress) + Clone + Send + 'static,
     cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
-    game_running: impl Fn(&Path) -> bool,
-) -> Result<Totals, String>
+    game_running: impl Fn(&Path) -> bool + Send + 'static,
+) -> Result<(Totals, Option<String>), String>
 where
     F: FnOnce(String, u64) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+    R: content::Fetch + Send + 'static,
 {
-    let Some(totals) = survey_with(state_file, entry, fetch_list).await? else {
+    let Some(tree) = current_tree(state_file).filter(|t| owner::installed(&t.root).is_ok()) else {
         return Err(error_text(&ContentError::NotOurs));
     };
+    let Some(entry) = entry else {
+        return Ok((Totals::default(), None));
+    };
+    if !begin_step(tree.generation) || cancelled() {
+        return Err(error_text(&step_stopped(cancelled())));
+    }
+    let index = in_step(
+        load_index(&tree, entry, fetch_list, || current_tree(state_file)),
+        tree.generation,
+        cancelled,
+    )
+    .await?;
     if switch_pending(root) {
         return Err(error_text(&ContentError::SwitchPending));
     }
-    // Only what Verify named and still differs now.
-    let game = game_dir(root);
-    let mut aside = Vec::new();
-    for path in totals
-        .other
-        .iter()
-        .filter(|p| differ.iter().any(|d| d.eq_ignore_ascii_case(p)))
-    {
-        let found = content::find_file(&game, path).map_err(|e| error_text(&e))?;
-        let Some(relative) = found
-            .as_deref()
-            .and_then(|f| f.strip_prefix(&game).ok())
-            .and_then(Path::to_str)
-        else {
-            continue;
+    let digest = entry.sha256;
+    let root_p = root.to_path_buf();
+    let state_p = state_file.to_path_buf();
+    let differ = differ.to_vec();
+    let progress = on_progress.clone();
+    let (replaced, fetch_files) = tauri::async_runtime::spawn_blocking(move || {
+        let state_t = state_p.clone();
+        let tree_t = Some(tree.clone());
+        let mut fetch = WhileCurrent {
+            inner: fetch_files,
+            current: move || !cancelled() && current_tree(&state_t) == tree_t,
         };
-        aside.push(relative.replace('\\', "/"));
-    }
-    if !aside.is_empty() {
-        // Looked for after every wait above and right before the first
-        // move, so no file of the player's moves under a running game.
-        if game_running(root) {
-            tracing::info!("UT99 repair: the game runs, nothing was moved");
+        let mut progress = progress;
+        let out = with_layout(&root_p, digest, |layout| {
+            let running = || game_running(&root_p);
+            let layout = Layout {
+                game_running: &running,
+                ..layout
+            };
+            let mut keep = |relative: &str| -> Result<PathBuf, String> {
+                if current_tree(&state_p).as_ref() != Some(&tree) {
+                    return Err(ContentError::TreeChanged.to_string());
+                }
+                keep_aside(&root_p, &[relative.to_string()])
+                    .map(|kept| kept.into_iter().map(|k| k.kept_at).collect::<Vec<_>>())
+                    .map_err(|e| e.to_string())?
+                    .pop()
+                    .ok_or_else(|| "nothing was moved".to_string())
+            };
+            content::replace_differing(
+                &index,
+                layout,
+                &differ,
+                &mut fetch,
+                &STEP_STOP,
+                &mut progress,
+                &mut keep,
+            )
+        });
+        (out, fetch.inner)
+    })
+    .await
+    .map_err(|e| format!("the repair of PG's files failed to run: {e}"))?;
+    let note = match replaced {
+        Ok(r) => {
+            tracing::info!(
+                replaced = r.replaced.len(),
+                failed = r.failed.len(),
+                stranded = r.stranded.len(),
+                "UT99 repair: PG files under the player's bytes"
+            );
+            repair_note(&r)
+        }
+        Err(ContentError::GameRunning) => {
+            tracing::info!("UT99 repair: the game runs, nothing more was moved");
             return Err(REPAIR_WHILE_OPEN.into());
         }
-        let kept = keep_aside(root, &aside).map_err(|e| {
-            format!("Couldn't move your copy of a PG file aside ({e}). {TRY_AGAIN_REPAIR}")
-        })?;
-        tracing::info!(
-            files = kept.len(),
-            "UT99 repair: files under PG names moved to the kept folder"
-        );
-    }
-    update_files_with(
+        Err(ContentError::Cancelled) => return Err(error_text(&step_stopped(cancelled()))),
+        Err(other) => return Err(error_text(&other)),
+    };
+    let totals = update_files_with(
         state_file,
         root,
-        entry,
+        Some(entry),
         kept_index,
         fetch_files,
         on_progress,
         cancelled,
     )
-    .await
+    .await?;
+    Ok((totals, note))
+}
+
+/// One sentence for the files a Repair could not give PG's copy, or `None`
+/// when it gave every one: which stayed as they were, and where a file of
+/// the player's is that could not go back to its name.
+fn repair_note(r: &content::Replaced) -> Option<String> {
+    let mut parts = Vec::new();
+    if !r.failed.is_empty() {
+        let paths: Vec<String> = r.failed.iter().map(|(p, _)| p.replace('/', "\\")).collect();
+        parts.push(format!(
+            "PG's copy of {} couldn't be put in, so your {} stayed in the game folder.",
+            paths.join(", "),
+            if paths.len() == 1 { "file" } else { "files" }
+        ));
+    }
+    for (path, at) in &r.stranded {
+        parts.push(format!(
+            "Your copy of {} couldn't go back after PG's copy failed to go in; it is in {}.",
+            path.replace('/', "\\"),
+            at.display()
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("{} {TRY_AGAIN_REPAIR}", parts.join(" ")))
 }
 
 /// What a Repair that could not finish says to do.
@@ -1792,8 +1862,9 @@ mod tests {
         *INDEX.lock().unwrap() = None;
     }
 
-    /// Hands out the same zip for every file asked for.
-    struct Serves(Vec<u8>);
+    /// Hands out the same zip for every file asked for; with none, every
+    /// download fails, as offline.
+    struct Serves(Option<Vec<u8>>);
 
     impl content::Fetch for Serves {
         fn fetch(
@@ -1803,8 +1874,11 @@ mod tests {
             part: &Path,
             on_bytes: &mut dyn FnMut(u64),
         ) -> Result<(), FetchError> {
-            std::fs::write(part, &self.0).map_err(|e| FetchError::Failed(e.to_string()))?;
-            on_bytes(self.0.len() as u64);
+            let Some(zip) = &self.0 else {
+                return Err(FetchError::Failed("offline".into()));
+            };
+            std::fs::write(part, zip).map_err(|e| FetchError::Failed(e.to_string()))?;
+            on_bytes(zip.len() as u64);
             Ok(())
         }
     }
@@ -1875,8 +1949,9 @@ mod tests {
         let listed = std::sync::atomic::AtomicUsize::new(0);
         // The process probe: the game is started by hand while the list is
         // fetched when `starts_game`.
-        let running = AtomicBool::new(false);
-        let repair = |differ: &[String], starts_game: bool| {
+        let running = std::sync::Arc::new(AtomicBool::new(false));
+        let repair = |differ: &[String], starts_game: bool, online: bool| {
+            let probe = std::sync::Arc::clone(&running);
             tauri::async_runtime::block_on(repair_files_with(
                 &state_file,
                 &root,
@@ -1889,34 +1964,48 @@ mod tests {
                     }
                     std::future::ready(Ok(bytes.clone()))
                 },
-                Serves(zip.clone()),
+                Serves(online.then(|| zip.clone())),
                 |_| {},
                 || false,
-                |_: &Path| running.load(Ordering::SeqCst),
+                move |_: &Path| probe.load(Ordering::SeqCst),
             ))
         };
 
         // Verify did not name it: left alone.
         *INDEX.lock().unwrap() = None;
         std::fs::write(&in_game, b"my own map").unwrap();
-        let left = steady(|| repair(&[], false)).unwrap();
+        let (left, note) = steady(|| repair(&[], false, true)).unwrap();
         assert_eq!(left.other, ["Maps/CTF-Test.unr"]);
+        assert_eq!(note, None);
         assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
         assert!(!kept_dir_of(&root).exists());
 
         let differ = ["Maps/CTF-Test.unr".to_string()];
-        // Started between the survey and the first move: nothing moves.
+        // Started between the survey and the move: nothing moves.
         *INDEX.lock().unwrap() = None;
         listed.store(0, Ordering::SeqCst);
-        let refused = steady(|| repair(&differ, true));
+        let refused = steady(|| repair(&differ, true, true));
         assert!(listed.load(Ordering::SeqCst) >= 1, "the list was fetched");
         assert_eq!(refused.unwrap_err(), REPAIR_WHILE_OPEN);
         assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
         assert!(!kept_dir_of(&root).exists());
-
-        // Closed again: moved and placed.
         running.store(false, Ordering::SeqCst);
-        let after = steady(|| repair(&differ, false)).unwrap();
+
+        // PG's copy can't be downloaded: the player's map stays playable
+        // where it was, nothing goes into kept, and the tab says so.
+        let cache = root.join("downloads").join("content");
+        let _ = std::fs::remove_dir_all(&cache);
+        let (_, note) = steady(|| repair(&differ, false, false)).unwrap();
+        assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
+        assert!(!kept_dir_of(&root).exists());
+        assert_eq!(
+            note.as_deref(),
+            Some("PG's copy of Maps\\CTF-Test.unr couldn't be put in, so your file stayed in the game folder. Click Verify to check again.")
+        );
+
+        // Online again: moved and placed.
+        let (after, note) = steady(|| repair(&differ, false, true)).unwrap();
+        assert_eq!(note, None);
         assert!(
             after.other.is_empty() && after.absent.is_empty(),
             "{after:?}"

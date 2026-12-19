@@ -354,6 +354,9 @@ pub enum ContentError {
     /// or a link): nothing is placed into it.
     #[error("the game folder isn't one the launcher made")]
     NotOurs,
+    /// Our game runs: a repair moves nothing of the player's while it does.
+    #[error("the game is running")]
+    GameRunning,
     /// A file operation failed.
     #[error("couldn't {action} {}: {source}", path.display())]
     Io {
@@ -1932,6 +1935,191 @@ fn place_one(
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(Some(Ok(()))),
         Err(e) => Err(io_error("place file", &staged.target)(e)),
     }
+}
+
+// ---- repair ----------------------------------------------------------------
+
+/// What [`replace_differing`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Replaced {
+    /// Index paths that hold PG's bytes now; the player's copy of each is
+    /// in the kept folder.
+    pub replaced: Vec<String>,
+    /// Index paths whose file of the player's is where it was, and why PG's
+    /// copy did not go in.
+    pub failed: Vec<(String, String)>,
+    /// Index paths whose file of the player's could not be put back after
+    /// PG's copy failed to go in, with where that file is now.
+    pub stranded: Vec<(String, PathBuf)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: run right before a repair moves PG's checked copy to its
+    /// name, with the temporary file and the name; an error stands for a
+    /// move that fails there.
+    static BEFORE_REPAIR_PLACE: std::cell::RefCell<Option<NoReplaceHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests fail the move of a repair here ([`BEFORE_REPAIR_PLACE`]).
+#[cfg(test)]
+fn before_repair_place(tmp: &Path, to: &Path) -> io::Result<()> {
+    BEFORE_REPAIR_PLACE.with(|hook| hook.borrow_mut().as_mut().map_or(Ok(()), |f| f(tmp, to)))
+}
+
+/// Nothing happens outside tests.
+#[cfg(not(test))]
+#[inline]
+fn before_repair_place(_tmp: &Path, _to: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Put PG's copy in place of each file of `paths` (index paths) the game
+/// holds under that name with bytes PG never published there, the player's
+/// file giving way: the one place a file under a PG name does.
+///
+/// For each such file, in order, nothing in the game folder changes until
+/// PG's copy is ready: its zip is downloaded into the cache (or taken from
+/// there) and checked against its signed digest, and the file is unpacked
+/// under a temporary name beside the player's and checked (plain SHA-256,
+/// package GUID). A failure up to here leaves the player's file as it was.
+/// Then, right after the game is looked for ([`Layout::game_running`]) and
+/// the index is still approved ([`Layout::list_current`]), `keep` moves the
+/// player's file (its path from the game folder, as spelled on disk) into
+/// the kept folder and gives back where it went, and PG's copy is moved to
+/// its name with a move that never replaces. When that move fails, the
+/// player's file is moved back with a move that never replaces; when that
+/// fails too, it stays in the kept folder and [`Replaced::stranded`] says
+/// where. Nothing is ever deleted but the temporary copy and the zip of a
+/// file placed. `on_progress` counts the download bytes of these files.
+///
+/// # Errors
+///
+/// [`ContentError::GameRunning`] when the game runs right before a move,
+/// [`ContentError::ListChanged`] when the index is no longer approved,
+/// [`ContentError::Cancelled`] between files and during a download,
+/// [`ContentError::NoSpace`], or a folder that can't be used. Files
+/// replaced before such a stop stay replaced; the others are untouched.
+pub fn replace_differing(
+    index: &ContentIndex,
+    layout: Layout<'_>,
+    paths: &[String],
+    fetch: &mut dyn Fetch,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+    keep: &mut dyn FnMut(&str) -> Result<PathBuf, String>,
+) -> Result<Replaced, ContentError> {
+    links::plain_below(layout.cache.parent().unwrap_or(layout.cache), layout.cache)
+        .map_err(io_error("use folder", layout.cache))?;
+    fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
+    let (standings, _) = survey(index, layout)?;
+    let targets: Vec<&ContentFile> = index
+        .files
+        .iter()
+        .zip(&standings)
+        .filter(|(f, s)| {
+            **s == Standing::Other && paths.iter().any(|p| p.eq_ignore_ascii_case(&f.path))
+        })
+        .map(|(f, _)| f)
+        .collect();
+    let mut progress = Progress {
+        files_done: 0,
+        files_total: targets.len(),
+        bytes_done: 0,
+        bytes_total: targets.iter().map(|f| f.download.size_bytes).sum(),
+    };
+    on_progress(&progress);
+    let mut out = Replaced::default();
+    for file in targets {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ContentError::Cancelled);
+        }
+        // PG's zip, here and checked, before anything in the game changes.
+        let zip = layout.cache.join(file.zip_name());
+        let have = fs::metadata(&zip).is_ok_and(|m| m.len() == file.download.size_bytes);
+        if !have {
+            check_space(layout, layout.cache, remaining(layout.cache, file))?;
+            let part = part_path(layout.cache, file);
+            let base = progress.bytes_done;
+            let mut report = |bytes: u64| {
+                on_progress(&Progress {
+                    bytes_done: base + bytes.min(file.download.size_bytes),
+                    ..progress.clone()
+                });
+            };
+            if let Err(why) = fetch_checked(fetch, file, &part, &mut report)? {
+                tracing::warn!(file = %file.path, reason = %why, "PG content repair: download failed, the player's file stays");
+                out.failed.push((file.path.clone(), why));
+                continue;
+            }
+            fs::rename(&part, &zip).map_err(io_error("keep download", &zip))?;
+        }
+        progress.bytes_done += file.download.size_bytes;
+        progress.files_done += 1;
+        on_progress(&progress);
+        // PG's copy unpacked and checked beside the player's file.
+        check_space(layout, layout.game, file.size_bytes)?;
+        let staged = match stage_one(file, &Source::Zip(zip.clone()), layout.game)? {
+            Ok(staged) => staged,
+            Err(why) => {
+                // Not the signed file: fetched again next time.
+                remove_own(&zip);
+                out.failed.push((file.path.clone(), why));
+                continue;
+            }
+        };
+        if !(layout.list_current)() {
+            return Err(ContentError::ListChanged);
+        }
+        if (layout.game_running)() {
+            return Err(ContentError::GameRunning);
+        }
+        let Some(existing) = find_file(layout.game, &file.path)? else {
+            // Gone meanwhile: nothing of the player's to keep.
+            match persist_noclobber(staged.tmp, &staged.target) {
+                Ok(()) => {
+                    remove_own(&zip);
+                    out.replaced.push(file.path.clone());
+                }
+                Err(e) => out.failed.push((file.path.clone(), e.to_string())),
+            }
+            continue;
+        };
+        let Some(relative) = existing
+            .strip_prefix(layout.game)
+            .ok()
+            .and_then(Path::to_str)
+            .map(|r| r.replace('\\', "/"))
+        else {
+            out.failed
+                .push((file.path.clone(), "its name can't be read".into()));
+            continue;
+        };
+        let kept_at = match keep(&relative) {
+            Ok(at) => at,
+            Err(why) => {
+                out.failed.push((file.path.clone(), why));
+                continue;
+            }
+        };
+        let placed = before_repair_place(&staged.tmp, &staged.target)
+            .and_then(|()| persist_noclobber(staged.tmp, &staged.target));
+        match placed {
+            Ok(()) => {
+                remove_own(&zip);
+                out.replaced.push(file.path.clone());
+            }
+            Err(e) => {
+                tracing::warn!(file = %file.path, error = %e, "PG content repair: PG's copy did not go in, the player's file goes back");
+                match move_to_free_name(&kept_at, &existing) {
+                    Ok(true) => out.failed.push((file.path.clone(), e.to_string())),
+                    Ok(false) | Err(_) => out.stranded.push((file.path.clone(), kept_at)),
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -5914,5 +6102,141 @@ mod tests {
         assert!(d.place_failed.is_empty(), "{:?}", d.place_failed);
         assert_release(&s, &new);
         assert_eq!(trainer(&index, &s), Trainer::Ready);
+    }
+
+    // ---- repair ----
+
+    /// Runs [`replace_differing`] for `paths` with `host`, the game closed
+    /// unless `running`; `keep` moves a file of the player's into
+    /// `<root>/kept/<path>`. Returns what it did and how often `keep` ran.
+    fn repair(
+        s: &Setup,
+        index: &ContentIndex,
+        host: &mut FakeHost,
+        paths: &[&str],
+        running: bool,
+    ) -> (Result<Replaced, ContentError>, usize) {
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let probe = move || running;
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            game_running: &probe,
+            list_current: &listed,
+        };
+        let kept = s.root.join("kept");
+        let mut moves = 0;
+        let mut keep = |relative: &str| -> Result<PathBuf, String> {
+            moves += 1;
+            let to = kept.join(relative);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::rename(game.join(relative), &to).map_err(|e| e.to_string())?;
+            Ok(to)
+        };
+        let paths: Vec<String> = paths.iter().map(|p| (*p).to_string()).collect();
+        let never = AtomicBool::new(false);
+        let out = replace_differing(index, layout, &paths, host, &never, &mut |_| {}, &mut keep);
+        (out, moves)
+    }
+
+    /// A map of PG's, and the player's own bytes under its name in the game.
+    fn players_copy(s: &Setup) -> (Item, ContentIndex, PathBuf) {
+        let map = item("Maps/CTF-Repair.unr", 40);
+        let index = index_of(&[&map]);
+        let file = s.game().join("Maps/CTF-Repair.unr");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"the player's own map").unwrap();
+        (map, index, file)
+    }
+
+    #[test]
+    fn a_repair_whose_download_fails_leaves_the_players_file_where_it_was() {
+        let s = Setup::new();
+        let (_, index, file) = players_copy(&s);
+        let mut offline = FakeHost::default();
+        let (out, moves) = repair(&s, &index, &mut offline, &["Maps/CTF-Repair.unr"], false);
+        let out = out.unwrap();
+        assert_eq!(out.failed.len(), 1, "{out:?}");
+        assert!(out.replaced.is_empty() && out.stranded.is_empty());
+        assert_eq!(moves, 0, "nothing of the player's moved");
+        assert_eq!(fs::read(&file).unwrap(), b"the player's own map");
+        assert!(!s.root.join("kept").exists());
+        assert!(none_of_ours(&s.game()));
+    }
+
+    #[test]
+    fn a_repair_whose_placing_fails_puts_the_players_file_back() {
+        let s = Setup::new();
+        let (map, index, file) = players_copy(&s);
+        let mut host = FakeHost::serving(&[&map]);
+        BEFORE_REPAIR_PLACE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|_, _| Err(io::Error::other("the drive refused"))));
+        });
+        let (out, moves) = repair(&s, &index, &mut host, &["Maps/CTF-Repair.unr"], false);
+        BEFORE_REPAIR_PLACE.with(|h| *h.borrow_mut() = None);
+        let out = out.unwrap();
+        assert_eq!(moves, 1, "moved aside once");
+        assert_eq!(out.failed.len(), 1, "{out:?}");
+        assert!(out.replaced.is_empty() && out.stranded.is_empty());
+        assert_eq!(fs::read(&file).unwrap(), b"the player's own map");
+        assert!(
+            tree(&s.root.join("kept")).is_empty(),
+            "nothing left in kept"
+        );
+        assert!(none_of_ours(&s.game()));
+    }
+
+    #[test]
+    fn a_players_file_that_cant_go_back_stays_in_kept_and_is_named() {
+        let s = Setup::new();
+        let (map, index, file) = players_copy(&s);
+        let mut host = FakeHost::serving(&[&map]);
+        // Something takes the name the moment PG's copy would go in.
+        BEFORE_REPAIR_PLACE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|_, to| {
+                fs::write(to, b"someone else's")?;
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, "taken"))
+            }));
+        });
+        let (out, _) = repair(&s, &index, &mut host, &["Maps/CTF-Repair.unr"], false);
+        BEFORE_REPAIR_PLACE.with(|h| *h.borrow_mut() = None);
+        let out = out.unwrap();
+        let kept_at = s.root.join("kept/Maps/CTF-Repair.unr");
+        assert_eq!(
+            out.stranded,
+            [("Maps/CTF-Repair.unr".to_string(), kept_at.clone())]
+        );
+        assert_eq!(fs::read(&kept_at).unwrap(), b"the player's own map");
+        assert_eq!(fs::read(&file).unwrap(), b"someone else's");
+    }
+
+    #[test]
+    fn a_repair_puts_pg_s_copy_in_and_keeps_the_players_or_waits_for_the_game() {
+        let s = Setup::new();
+        let (map, index, file) = players_copy(&s);
+        let mut host = FakeHost::serving(&[&map]);
+        // The game runs: PG's copy is downloaded, nothing of the player's moves.
+        let (out, moves) = repair(&s, &index, &mut host, &["Maps/CTF-Repair.unr"], true);
+        assert!(matches!(out, Err(ContentError::GameRunning)));
+        assert_eq!(moves, 0);
+        assert_eq!(fs::read(&file).unwrap(), b"the player's own map");
+        assert!(none_of_ours(&s.game()));
+        // Closed: replaced, the zip downloaded before is used.
+        let requests = host.requests.borrow().len();
+        let (out, moves) = repair(&s, &index, &mut host, &["Maps/CTF-Repair.unr"], false);
+        let out = out.unwrap();
+        assert_eq!(out.replaced, ["Maps/CTF-Repair.unr"]);
+        assert_eq!(moves, 1);
+        assert_eq!(host.requests.borrow().len(), requests, "not fetched again");
+        assert_eq!(fs::read(&file).unwrap(), map.plain);
+        assert_eq!(
+            fs::read(s.root.join("kept/Maps/CTF-Repair.unr")).unwrap(),
+            b"the player's own map"
+        );
+        assert!(tree(&s.cache()).is_empty(), "the zip is gone once placed");
     }
 }
