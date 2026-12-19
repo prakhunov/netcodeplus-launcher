@@ -395,7 +395,6 @@ mod tests {
     const STAMP: &str = "20261218-140200";
     const USER: &str = "[Engine.HUD]\r\nHudMode=0\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=16\r\n";
     const GAME: &str = "[URL]\r\nName=Player\r\n\r\n[ALAudio.ALAudioSubsystem]\r\nSoundVolume=128\r\nMusicVolume=0\r\n";
-    const IGP: &str = "[ClientSettings]\r\nbShowFPS=False\r\n";
 
     struct Fx {
         dir: tempfile::TempDir,

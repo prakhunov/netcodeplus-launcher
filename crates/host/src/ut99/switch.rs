@@ -2356,7 +2356,8 @@ mod tests {
     #[test]
     fn update_and_reinstall_refuse_a_previous_build_the_launcher_did_not_make() {
         // Staged as the launcher stages: its note first.
-        let setups: [(&str, fn(&Path)); 2] = [
+        type Setup = (&'static str, fn(&Path));
+        let setups: [Setup; 2] = [
             ("update", |root| {
                 begin_staging(root).unwrap();
                 installed(root);
