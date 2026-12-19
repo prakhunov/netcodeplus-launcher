@@ -93,6 +93,7 @@ use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
+use super::process::game_running_in;
 use super::{fetch_verify, machine_64bit, state};
 
 /// Set by [`ut99_cancel`], polled by the downloads and between the steps of a
@@ -1013,11 +1014,11 @@ fn recover_and_sync_with(
     Ok(recovery_sentence(recovery, clean))
 }
 
-/// [`recover_and_sync_with`], looking for the game itself, for tests here
-/// and in the other modules of the tab.
+/// [`recover_and_sync_with`], looking for the game in `root` itself, for
+/// tests here and in the other modules of the tab.
 #[cfg(test)]
 pub(super) fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<String>, String> {
-    recover_and_sync_with(state_file, root, game_running).map_err(String::from)
+    recover_and_sync_with(state_file, root, || game_running_in(root)).map_err(String::from)
 }
 
 /// What the commands that use the installed game say without one.
@@ -1030,17 +1031,17 @@ pub(super) const NOT_INSTALLED: &str = "UT99 isn't installed";
 /// and the game in use must then be one the launcher built
 /// ([`owner::installed`]). Returns the root and the game's record.
 pub(super) fn installed_root(state_file: &Path) -> Result<(PathBuf, BuildRecord), String> {
-    installed_root_with(state_file, game_running)
+    installed_root_with(state_file, game_running_in)
 }
 
 /// [`installed_root`], with `game_running` asked whether the game is open
-/// (only while a switch is pending).
+/// in the recorded root (only while a switch is pending).
 fn installed_root_with(
     state_file: &Path,
-    game_running: impl FnOnce() -> bool,
+    game_running: impl FnOnce(&Path) -> bool,
 ) -> Result<(PathBuf, BuildRecord), String> {
     let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
-    recover_and_sync_with(state_file, &root, game_running)?;
+    recover_and_sync_with(state_file, &root, || game_running(&root))?;
     if state::read(state_file)?.installed_build.is_none() {
         return Err(NOT_INSTALLED.into());
     }
@@ -1381,7 +1382,7 @@ pub fn ut99_status(app: AppHandle) -> Result<Ut99Status, String> {
             ) =>
         {
             match InstallSlot::claim() {
-                Ok(_slot) => status_recovery(&path, &root, game_running)?,
+                Ok(_slot) => status_recovery(&path, &root, || game_running_in(&root))?,
                 Err(_) => None,
             }
         }
@@ -1522,7 +1523,7 @@ fn settle_root(
     mut state: Ut99State,
     picked: Option<PathBuf>,
     reinstall: bool,
-    game_running: impl Fn() -> bool,
+    game_running: impl Fn(&Path) -> bool,
 ) -> Result<Settled, String> {
     // The recorded root is proved the launcher's before anything touches it,
     // recovery included. A switch finished just before a crash leaves a game
@@ -1534,7 +1535,7 @@ fn settle_root(
         (&recorded_root, &recorded)
     {
         unless_cancelled(|| {
-            recover_and_sync_with(state_file, root, &game_running).map_err(String::from)
+            recover_and_sync_with(state_file, root, || game_running(root)).map_err(String::from)
         })?;
         state = state::read(state_file)?;
         recorded = Some(owner::check(root));
@@ -1547,7 +1548,7 @@ fn settle_root(
     );
     match choice {
         RootChoice::Update(root) => {
-            if game_running() {
+            if game_running(&root) {
                 return Err("Close Unreal Tournament first — updating replaces its files.".into());
             }
             previous_build_ours(&root, reinstall)?;
@@ -1564,14 +1565,14 @@ fn settle_root(
             })
         }
         RootChoice::Adopt(root) => {
-            if game_running() {
+            if game_running(&root) {
                 return Err(
                     "Close Unreal Tournament first — the launcher has to check that folder's game."
                         .into(),
                 );
             }
             commit()?;
-            adopt(state_file, &root, &game_running)?;
+            adopt(state_file, &root, || game_running(&root))?;
             Ok(Settled::Adopted)
         }
         RootChoice::Fresh(root) => {
@@ -1681,7 +1682,7 @@ async fn install(
         state,
         path.map(PathBuf::from),
         reinstall,
-        game_running,
+        game_running_in,
     )?
     else {
         // Released first: the status reports a running install as "busy".
@@ -1819,7 +1820,7 @@ async fn install(
         let root = root_bg;
         // A first install has no game in this root yet: a game started from
         // another folder holds none of the files the switch moves.
-        let open = || !first_install && game_running();
+        let open = || !first_install && game_running_in(&root);
         build_and_switch(
             &root,
             reinstall,
@@ -2194,10 +2195,10 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(&app)?;
     let root = state::read(&path)?.install_path.ok_or(NOT_INSTALLED)?;
-    if game_running() {
+    if game_running_in(&root) {
         return Err("Close Unreal Tournament first — going back replaces its files.".into());
     }
-    recover_owned(&root, game_running)?;
+    recover_owned(&root, || game_running_in(&root))?;
     revert(&root).map_err(|e| e.to_string())?;
     super::content::tree_changed();
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
@@ -2213,7 +2214,7 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
 pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(&app)?;
-    discard_previous(&path, game_running)?;
+    discard_previous(&path, game_running_in)?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     current_status(&path, None)
@@ -2227,10 +2228,10 @@ const DISCARD_WHILE_OPEN: &str = "Close Unreal Tournament first — deleting the
 /// moves the previous build's demos and screenshots into the game in use
 /// before it deletes anything, so it waits for the game to close too
 /// (`game_running`).
-fn discard_previous(state_file: &Path, game_running: impl Fn() -> bool) -> Result<(), String> {
+fn discard_previous(state_file: &Path, game_running: impl Fn(&Path) -> bool) -> Result<(), String> {
     let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
-    recover_owned(&root, &game_running)?;
-    if game_running() {
+    recover_owned(&root, || game_running(&root))?;
+    if game_running(&root) {
         return Err(DISCARD_WHILE_OPEN.into());
     }
     discard_old(&root).map_err(|e| e.to_string())?;
@@ -2265,9 +2266,17 @@ fn claim_for_reset(game_running: impl FnOnce() -> bool) -> Result<InstallSlot, S
     Ok(slot)
 }
 
-/// Whether the game is running, started by the launcher or by hand.
-pub(super) fn game_running() -> bool {
-    crate::commands::is_game_running("UnrealTournament.exe".to_string())
+/// Whether the game runs from the install the state file at `state_file`
+/// names; `false` with none recorded, as there is nothing to guard. For a
+/// command that holds the install slot and works on that install before it
+/// has read it (the slot keeps the recorded install from changing), and for
+/// the tab's Playing state. A command with its root in hand asks
+/// [`game_running_in`] about that root instead.
+pub(super) fn game_running_at(state_file: &Path) -> bool {
+    state::read(state_file)
+        .ok()
+        .and_then(|s| s.install_path)
+        .is_some_and(|root| game_running_in(&root))
 }
 
 /// What [`ut99_reset_settings`] did.
@@ -2294,9 +2303,9 @@ pub struct Ut99Reset {
 pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Reset, String> {
     let file = SettingsFile::from_name(&file)
         .ok_or_else(|| format!("{file} isn't a settings file the launcher can reset"))?;
-    let slot = claim_for_reset(game_running)?;
-    CANCEL.store(false, Ordering::Relaxed);
     let state_file = state::path(&app)?;
+    let slot = claim_for_reset(|| game_running_at(&state_file))?;
+    CANCEL.store(false, Ordering::Relaxed);
     let (manifest, _) = fetch_verify(&app).await?;
     let (root, _) = installed_root(&state_file)?;
     let installed = state::read(&state_file)?
@@ -2332,7 +2341,7 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     let game = game_dir(&root);
     // Looked for again: the download took time, and the game can also be
     // started by hand, which the slot does not see.
-    if game_running() {
+    if game_running_in(&root) {
         let _ = std::fs::remove_file(&download.path);
         return Err(GAME_RUNNING.into());
     }
@@ -2383,16 +2392,18 @@ pub(super) const GAME_RUNNING_CHANGE: &str =
 pub(super) fn write_installed(
     state_file: &Path,
     edits: &[Edit],
-    game_running: impl FnOnce() -> bool,
+    game_running: impl FnOnce(&Path) -> bool,
 ) -> Result<(), String> {
     // One look serves both rules: a pending switch is put in order only with
     // the game closed, and the write needs it closed. Taken when the first
     // of them asks, which is right before the write when nothing is pending.
+    // Both looks are about the recorded root, the one written to.
     let mut probe = Some(game_running);
     let mut running = None;
-    let mut ask = || *running.get_or_insert_with(|| probe.take().is_some_and(|f| f()));
+    let mut ask =
+        |root: &Path| *running.get_or_insert_with(|| probe.take().is_some_and(|f| f(root)));
     let (root, _) = installed_root_with(state_file, &mut ask)?;
-    if ask() {
+    if ask(&root) {
         return Err(GAME_RUNNING_CHANGE.into());
     }
     tune::apply(&game_dir(&root).join("System"), edits)
@@ -2403,7 +2414,7 @@ pub(super) fn write_installed(
 fn edit_installed(app: &AppHandle, edits: &[Edit]) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(app)?;
-    let written = write_installed(&path, edits, game_running);
+    let written = write_installed(&path, edits, game_running_in);
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     written?;
@@ -2471,7 +2482,7 @@ pub fn ut99_set_frame_rate_limit(app: AppHandle, limit: Option<f64>) -> Result<U
 pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
     start_game(&app, &[], |game| {
         // Only a normal Play: the aim trainer's start keeps its own game type.
-        super::check::reset_practice_session(game, game_running);
+        super::check::reset_practice_session(game, || super::process::game_running_from(game));
         Ok(())
     })
     .await
@@ -2494,7 +2505,7 @@ pub(super) async fn start_game(
     let root = state::read(&path)?
         .install_path
         .ok_or("install UT99 first — there's nothing to launch")?;
-    recover_before_play(&path, &root, game_running)?;
+    recover_before_play(&path, &root, || game_running_in(&root))?;
     let game = game_dir(&root);
     let record = owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
     match runtime_remedy(&game, record.arch, system_runtime()) {
@@ -2530,7 +2541,7 @@ pub(super) async fn start_game(
     super::content::place_before_play(app, &root, &slot);
     // A damaged settings file stops the start: its forced settings can't be
     // kept.
-    super::check::enforce_installed(&game, "before Play", game_running)?;
+    super::check::enforce_installed(&game, "before Play", || game_running_in(&root))?;
     ready(&game)?;
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
     spawn_game(&exe, &work, args)?;
@@ -3865,7 +3876,7 @@ mod tests {
             assert!(recover_before_play(&state_file, &root, || false).is_err());
             assert!(installed_root(&state_file).is_err());
             let edits = tune::renderer_edits("VulkanDrv.VulkanRenderDevice").unwrap();
-            assert!(write_installed(&state_file, &edits, || false).is_err());
+            assert!(write_installed(&state_file, &edits, |_| false).is_err());
             assert_eq!(
                 choose(&state::read(&state_file).unwrap(), None, abs(&dir, "d")),
                 RootChoice::Fresh(abs(&dir, "d"))
@@ -3892,7 +3903,7 @@ mod tests {
         let game = ini.parent().unwrap().parent().unwrap().to_path_buf();
         fs::remove_file(game.join(RECORD_FILE)).unwrap();
         let edits = tune::renderer_edits("VulkanDrv.VulkanRenderDevice").unwrap();
-        let err = write_installed(&state_file, &edits, || false).unwrap_err();
+        let err = write_installed(&state_file, &edits, |_| false).unwrap_err();
         assert!(err.contains("wasn't made by this launcher"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
     }
@@ -3906,7 +3917,7 @@ mod tests {
         fs::rename(game_dir(&root), &elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, game_dir(&root)).unwrap();
         let edits = tune::renderer_edits("VulkanDrv.VulkanRenderDevice").unwrap();
-        assert!(write_installed(&state_file, &edits, || false).is_err());
+        assert!(write_installed(&state_file, &edits, |_| false).is_err());
         assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
     }
 
@@ -4096,15 +4107,15 @@ mod tests {
         assert!(status.recovered.is_none() && status.refused.is_none());
         let edits = tune::renderer_edits("VulkanDrv.VulkanRenderDevice").unwrap();
         assert_eq!(
-            write_installed(&state_file, &edits, || true).unwrap_err(),
+            write_installed(&state_file, &edits, |_| true).unwrap_err(),
             PENDING_WHILE_OPEN
         );
         assert_eq!(
-            installed_root_with(&state_file, || true).unwrap_err(),
+            installed_root_with(&state_file, |_| true).unwrap_err(),
             PENDING_WHILE_OPEN
         );
         assert_eq!(
-            discard_previous(&state_file, || true).unwrap_err(),
+            discard_previous(&state_file, |_| true).unwrap_err(),
             PENDING_WHILE_OPEN
         );
         let built_anyway = build_and_switch(
@@ -4149,12 +4160,12 @@ mod tests {
         let trees = snapshot(&root);
 
         assert_eq!(
-            discard_previous(&state_file, || true).unwrap_err(),
+            discard_previous(&state_file, |_| true).unwrap_err(),
             DISCARD_WHILE_OPEN
         );
         assert_eq!(snapshot(&root), trees, "nothing moved");
 
-        discard_previous(&state_file, || false).unwrap();
+        discard_previous(&state_file, |_| false).unwrap();
         assert!(!old_dir(&root).exists());
         assert_eq!(
             fs::read(game_dir(&root).join("Demos").join("match.dem")).unwrap(),
@@ -4242,7 +4253,7 @@ mod tests {
 
         for (reinstall, refusal) in [(false, FOREIGN_OLD_UPDATE), (true, FOREIGN_OLD_REINSTALL)] {
             let err =
-                settle_root(&state_file, state.clone(), None, reinstall, || false).unwrap_err();
+                settle_root(&state_file, state.clone(), None, reinstall, |_| false).unwrap_err();
             assert_eq!(err, refusal);
             let err = build_and_switch(
                 &root,
@@ -4276,7 +4287,7 @@ mod tests {
             Ut99State::default(),
             Some(root.clone()),
             false,
-            || false,
+            |_| false,
         )
         .unwrap_err();
         drop(installing);
@@ -4293,11 +4304,72 @@ mod tests {
             Ut99State::default(),
             Some(root.clone()),
             false,
-            || false,
+            |_| false,
         );
         assert!(matches!(settled, Ok(Settled::Adopted)), "{settled:?}");
         assert!(!ut99_cancel());
         drop(installing);
+        assert!(!journal_path(&root).exists());
+        let state = state::read(&state_file).unwrap();
+        assert_eq!(state.install_path.as_deref(), Some(root.as_path()));
+    }
+
+    /// With no install recorded, a picked folder an earlier install made is
+    /// guarded by the game running from inside THAT folder: the state names
+    /// nothing yet, so a look at the recorded install would see no game.
+    /// A copy of the game somewhere else does not stop the take-over.
+    #[test]
+    fn a_picked_folder_is_guarded_by_the_game_running_from_it() {
+        use super::super::process::{running_in, Running};
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = interrupted_switch(&dir);
+        let state_file = abs(&dir, "other").join(STATE_FILE);
+        let trees = snapshot(&root);
+        let ours = [Running {
+            name: "UnrealTournament.exe".into(),
+            exe: Some(game_dir(&root).join("System").join("UnrealTournament.exe")),
+        }];
+        let elsewhere = [Running {
+            name: "UnrealTournament.exe".into(),
+            exe: Some(
+                abs(&dir, "copy")
+                    .join("System")
+                    .join("UnrealTournament.exe"),
+            ),
+        }];
+
+        let installing = Installing::start();
+        let err = settle_root(
+            &state_file,
+            Ut99State::default(),
+            Some(root.clone()),
+            false,
+            |r| running_in(r, &ours, false),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "Close Unreal Tournament first — the launcher has to check that folder's game."
+        );
+        // Its recovery refuses on its own too.
+        assert_eq!(
+            adopt(&state_file, &root, || running_in(&root, &ours, false)).unwrap_err(),
+            String::from(RecoverError::GameOpen)
+        );
+        assert!(journal_path(&root).exists());
+        assert_eq!(snapshot(&root), trees, "nothing moved");
+        assert!(!state_file.exists(), "no folder was recorded");
+
+        let settled = settle_root(
+            &state_file,
+            Ut99State::default(),
+            Some(root.clone()),
+            false,
+            |r| running_in(r, &elsewhere, false),
+        );
+        drop(installing);
+        assert!(matches!(settled, Ok(Settled::Adopted)), "{settled:?}");
         assert!(!journal_path(&root).exists());
         let state = state::read(&state_file).unwrap();
         assert_eq!(state.install_path.as_deref(), Some(root.as_path()));
@@ -4319,7 +4391,7 @@ mod tests {
             Ut99State::default(),
             Some(fresh.clone()),
             false,
-            || false,
+            |_| false,
         )
         .unwrap_err();
         assert_eq!(err, "cancelled");
@@ -4329,7 +4401,7 @@ mod tests {
         let (root, state_file) = interrupted_switch(&dir);
         let trees = snapshot(&root);
         let state = state::read(&state_file).unwrap();
-        let err = settle_root(&state_file, state.clone(), None, false, || false).unwrap_err();
+        let err = settle_root(&state_file, state.clone(), None, false, |_| false).unwrap_err();
         drop(installing);
         assert_eq!(err, "cancelled");
         assert!(journal_path(&root).exists());
@@ -4360,16 +4432,16 @@ mod tests {
     fn a_setting_change_is_refused_while_the_game_runs() {
         let (_dir, state_file, ini) = installed_with(GAME_INI);
         let edits = tune::renderer_edits("VulkanDrv.VulkanRenderDevice").unwrap();
-        let err = write_installed(&state_file, &edits, || true).unwrap_err();
+        let err = write_installed(&state_file, &edits, |_| true).unwrap_err();
         assert!(err.contains("Close Unreal Tournament"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
 
-        write_installed(&state_file, &edits, || false).unwrap();
+        write_installed(&state_file, &edits, |_| false).unwrap();
         assert_eq!(
             fs::read_to_string(&ini).unwrap(),
             GAME_INI.replace("D3D11Drv.D3D11RenderDevice", "VulkanDrv.VulkanRenderDevice")
         );
-        write_installed(&state_file, &[tune::hrtf_edit(false)], || false).unwrap();
+        write_installed(&state_file, &[tune::hrtf_edit(false)], |_| false).unwrap();
         let settings = installed_settings(ini.parent().unwrap().parent().unwrap()).unwrap();
         assert_eq!(
             settings.renderer.as_deref(),
@@ -4382,7 +4454,7 @@ mod tests {
     fn a_setting_change_without_an_install_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let state_file = abs(&dir, STATE_FILE);
-        let err = write_installed(&state_file, &[tune::hrtf_edit(true)], || {
+        let err = write_installed(&state_file, &[tune::hrtf_edit(true)], |_| {
             panic!("looked for the game")
         })
         .unwrap_err();
@@ -4441,7 +4513,7 @@ mod tests {
     #[test]
     fn the_frame_rate_limit_writes_both_client_sections_and_nothing_else() {
         let (_dir, state_file, ini) = installed_with(CAPPED_INI);
-        write_installed(&state_file, &limit_edits(Some(240.0)), || false).unwrap();
+        write_installed(&state_file, &limit_edits(Some(240.0)), |_| false).unwrap();
         assert_eq!(
             fs::read_to_string(&ini).unwrap(),
             CAPPED_INI.replacen("FrameRateLimit=0", "FrameRateLimit=240", 2)
@@ -4454,8 +4526,8 @@ mod tests {
 
         // Empty and 0 both turn it off: 0 in both sections.
         for off in [None, Some(0.0)] {
-            write_installed(&state_file, &limit_edits(Some(144.0)), || false).unwrap();
-            write_installed(&state_file, &limit_edits(off), || false).unwrap();
+            write_installed(&state_file, &limit_edits(Some(144.0)), |_| false).unwrap();
+            write_installed(&state_file, &limit_edits(off), |_| false).unwrap();
             assert_eq!(fs::read_to_string(&ini).unwrap(), CAPPED_INI);
             assert_eq!(installed_settings(game).unwrap().frame_rate_limit, None);
         }
@@ -4479,7 +4551,7 @@ mod tests {
     #[test]
     fn a_frame_rate_limit_change_is_refused_while_the_game_runs() {
         let (_dir, state_file, ini) = installed_with(CAPPED_INI);
-        let err = write_installed(&state_file, &limit_edits(Some(240.0)), || true).unwrap_err();
+        let err = write_installed(&state_file, &limit_edits(Some(240.0)), |_| true).unwrap_err();
         assert!(err.contains("Close Unreal Tournament"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), CAPPED_INI);
     }
@@ -4523,7 +4595,7 @@ mod tests {
         let s = current_status(&state_file, None).unwrap();
         assert!(!s.installed.unwrap().weak_frame_limiter);
         assert_eq!(s.frame_cap_note, Some(FrameCapNote::SetHere));
-        write_installed(&state_file, &limit_edits(Some(240.0)), || false).unwrap();
+        write_installed(&state_file, &limit_edits(Some(240.0)), |_| false).unwrap();
         assert!(fs::read_to_string(&ini)
             .unwrap()
             .contains("FrameRateLimit=240"));

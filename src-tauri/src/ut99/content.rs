@@ -26,7 +26,7 @@
 //! tree is replaced; partial downloads are kept and resumed.
 //!
 //! Placing holds the install slot ([`InstallSlot`]) and is skipped while the
-//! game runs ([`game_running`]), as the settings changes are; the game is
+//! game runs ([`game_running_in`], our copy only), as the settings changes are; the game is
 //! looked for again right before each file or mod set goes in.
 
 use std::cell::RefCell;
@@ -50,7 +50,8 @@ use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use super::install::{game_running, InstallSlot};
+use super::install::InstallSlot;
+use super::process::game_running_in;
 use super::{fetch_verify, metadata_client, state, METADATA_TIMEOUT};
 
 /// How long a round waits after one that settled.
@@ -531,7 +532,8 @@ pub fn cancel() {
 /// Run what a due tick asks for, unless a round already runs.
 fn run_tick(app: &AppHandle) {
     let tree = current_tree(app);
-    let action = tick_action(last(&tree).as_ref().map(|l| &l.outcome), game_running);
+    let running = || tree.as_ref().is_some_and(|t| game_running_in(&t.root));
+    let action = tick_action(last(&tree).as_ref().map(|l| &l.outcome), running);
     match action {
         Tick::Skip => {
             // Looked again after SOON: keep the outcome, move its time.
@@ -758,6 +760,7 @@ fn with_layout<T>(root: &Path, digest: Sha256Digest, work: impl FnOnce(Layout<'_
     let old = previous_tree(root);
     let cache = cache_dir(root);
     let list_current = move || authorized(&digest);
+    let game_running = || game_running_in(root);
     work(Layout {
         game: &game,
         previous: old.as_deref(),
@@ -862,7 +865,8 @@ fn place_gate(
         let Ok(slot) = InstallSlot::claim() else {
             return Ok(None);
         };
-        if may_place(&started, &current_tree(&app), game_running())? {
+        let running = started.as_ref().is_some_and(|t| game_running_in(&t.root));
+        if may_place(&started, &current_tree(&app), running)? {
             Ok(Some(Box::new(slot)))
         } else {
             Ok(None)
@@ -1203,7 +1207,7 @@ pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot
         return;
     }
     let _held = slot;
-    if game_running() || switch_pending(root) {
+    if game_running_in(root) || switch_pending(root) {
         return;
     }
     match with_layout(root, digest, |layout| {

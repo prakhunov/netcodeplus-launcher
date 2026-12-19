@@ -53,6 +53,7 @@ pub mod import;
 pub mod install;
 pub mod log;
 pub mod mouse;
+pub mod process;
 pub mod state;
 
 /// The UT99 manifest's minisign (Ed25519) public key, base64: the second line

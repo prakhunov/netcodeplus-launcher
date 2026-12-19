@@ -35,8 +35,9 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use super::install::{
-    current_status, game_running, installed_root, InstallSlot, Ut99Status, NOT_INSTALLED,
+    current_status, game_running_at, installed_root, InstallSlot, Ut99Status, NOT_INSTALLED,
 };
+use super::process::game_running_in;
 use super::{check, content, state};
 
 /// What the tab says when the settings index can't be had.
@@ -196,7 +197,7 @@ fn group_counts<'a>(groups: impl Iterator<Item = (&'a str, usize)>) -> String {
 pub async fn ut99_import_scan(app: AppHandle, path: String) -> Result<Preview, String> {
     let state_file = state::path(&app)?;
     let (root, tag) = installed_tree(&state_file)?;
-    if game_running() {
+    if game_running_in(&root) {
         return Err(ImportError::GameRunning.to_string());
     }
     let found = match check::session_index(&tag) {
@@ -208,7 +209,8 @@ pub async fn ut99_import_scan(app: AppHandle, path: String) -> Result<Preview, S
     let picked = PathBuf::from(path);
     let kept_path = picked.clone();
     let preview = tauri::async_runtime::spawn_blocking(move || {
-        scan_held(&root, &picked, &index, reserved.as_ref(), game_running)
+        let open = || game_running_in(&root);
+        scan_held(&root, &picked, &index, reserved.as_ref(), open)
     })
     .await
     .map_err(|e| format!("the settings list failed to run: {e}"))??;
@@ -279,7 +281,7 @@ pub async fn ut99_import_apply(
     rows: Vec<Pick>,
 ) -> Result<Ut99ImportDone, String> {
     let state_file = state::path(&app)?;
-    let slot = claim(game_running)?;
+    let slot = claim(|| game_running_at(&state_file))?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let file = state_file.clone();
     let applied = tauri::async_runtime::spawn_blocking(move || {
@@ -293,7 +295,9 @@ pub async fn ut99_import_apply(
             check::session_index,
             reserved_for,
             |root, request, ctx| {
-                apply::apply(root, request, ctx, &stamp, Utc::now(), &|| !game_running())
+                apply::apply(root, request, ctx, &stamp, Utc::now(), &|| {
+                    !game_running_in(root)
+                })
             },
         )
     })
@@ -314,12 +318,12 @@ fn undo_held(
     state_file: &Path,
     folder: &str,
     basis: &str,
-    game_running: &dyn Fn() -> bool,
+    game_running: &dyn Fn(&Path) -> bool,
     stamp: &str,
 ) -> Result<Undone, String> {
     let (root, _) = installed_root(state_file)?;
     let undone =
-        undo::undo_latest(&root, folder, basis, stamp, &|| !game_running()).map_err(|e| {
+        undo::undo_latest(&root, folder, basis, stamp, &|| !game_running(&root)).map_err(|e| {
             tracing::warn!(error = %e, "settings import undo: refused or stopped");
             e.to_string()
         })?;
@@ -343,11 +347,11 @@ pub async fn ut99_import_undo(
     basis: String,
 ) -> Result<Ut99ImportUndone, String> {
     let state_file = state::path(&app)?;
-    let slot = claim(game_running)?;
+    let slot = claim(|| game_running_at(&state_file))?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let file = state_file.clone();
     let undone = tauri::async_runtime::spawn_blocking(move || {
-        undo_held(&file, &folder, &basis, &game_running, &stamp)
+        undo_held(&file, &folder, &basis, &game_running_in, &stamp)
     })
     .await
     .map_err(|e| format!("the undo failed to run: {e}"))?;
@@ -614,7 +618,7 @@ mod tests {
 
     /// Undo what `shown` shows, as the tab sends it.
     fn undo_shown(fx: &Fx, shown: &Ut99LastImport, stamp: &str) -> Result<Undone, String> {
-        undo_held(&fx.state, &shown.folder, &shown.basis, &|| false, stamp)
+        undo_held(&fx.state, &shown.folder, &shown.basis, &|_| false, stamp)
     }
 
     fn system(fx: &Fx) -> PathBuf {
@@ -745,7 +749,7 @@ mod tests {
             &fx.state,
             &shown.folder,
             &shown.basis,
-            &|| true,
+            &|_| true,
             "20261218-150000",
         )
         .unwrap_err();

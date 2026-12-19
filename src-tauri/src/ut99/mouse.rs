@@ -45,9 +45,8 @@ use ncp_host::ut99::tune::{self, Edit};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-use super::install::{
-    game_running, installed_root, InstallSlot, GAME_RUNNING_CHANGE, NOT_INSTALLED,
-};
+use super::install::{installed_root, InstallSlot, GAME_RUNNING_CHANGE, NOT_INSTALLED};
+use super::process::game_running_in;
 use super::state;
 
 /// The DPI the row takes.
@@ -438,7 +437,7 @@ fn set_mouse(
     target: Target,
     fov: Option<f64>,
     shown: Option<&Ut99MouseBasis>,
-    game_running: impl FnOnce() -> bool,
+    game_running: impl FnOnce(&Path) -> bool,
 ) -> Result<String, String> {
     let target = target.check()?;
     check_fov(fov)?;
@@ -461,7 +460,7 @@ fn set_mouse(
             plan.summary()
         ));
     }
-    if game_running() {
+    if game_running(&root) {
         return Err(GAME_RUNNING_CHANGE.into());
     }
     tune::apply(&system, &plan.edits()).map_err(|e| format!("couldn't change the setting: {e}"))?;
@@ -558,7 +557,7 @@ fn change(
 ) -> Result<Ut99MouseChange, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(app)?;
-    let message = set_mouse(&path, target, fov, shown, game_running);
+    let message = set_mouse(&path, target, fov, shown, game_running_in);
     drop(slot);
     Ok(Ut99MouseChange {
         status: mouse_status(&path, target.dpi())?,
@@ -706,7 +705,7 @@ mod tests {
     #[test]
     fn sets_the_sensitivity_for_the_file_s_field_of_view() {
         let (_dir, state_file, ini) = installed_with(USER_INI);
-        let msg = set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
+        let msg = set_mouse(&state_file, cm(1600, 44.38), None, None, |_| false).unwrap();
         // 44.38 cm/360 at 1600 DPI is 1.360128 at FOV 101; at 110 it is
         // smaller by 101 / 110.
         assert_eq!(
@@ -735,7 +734,7 @@ mod tests {
         let now = mouse_status(&state_file, None).unwrap().now.unwrap();
         assert_eq!(now.fov, 90.0);
         assert!((now.cm360.unwrap() - 44.38 * 110.0 / 90.0).abs() < 0.01);
-        set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
+        set_mouse(&state_file, cm(1600, 44.38), None, None, |_| false).unwrap();
         assert!(fs::read_to_string(&ini)
             .unwrap()
             .contains("MouseSensitivity=1.526366\r\n"));
@@ -744,9 +743,9 @@ mod tests {
     #[test]
     fn nothing_to_do_writes_nothing_and_does_not_look_for_the_game() {
         let (_dir, state_file, ini) = installed_with(USER_INI);
-        set_mouse(&state_file, cm(800, 30.0), None, None, || false).unwrap();
+        set_mouse(&state_file, cm(800, 30.0), None, None, |_| false).unwrap();
         let before = fs::read_to_string(&ini).unwrap();
-        let msg = set_mouse(&state_file, cm(800, 30.0), None, None, || {
+        let msg = set_mouse(&state_file, cm(800, 30.0), None, None, |_| {
             panic!("looked for the game")
         })
         .unwrap();
@@ -759,7 +758,7 @@ mod tests {
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let game = ini.parent().unwrap().parent().unwrap().to_path_buf();
         fs::remove_file(game.join(ncp_host::ut99::record::RECORD_FILE)).unwrap();
-        let err = set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap_err();
+        let err = set_mouse(&state_file, cm(1600, 44.38), None, None, |_| false).unwrap_err();
         assert!(err.contains("wasn't made by this launcher"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), USER_INI);
         assert!(mouse_status(&state_file, None).unwrap().now.is_none());
@@ -768,7 +767,7 @@ mod tests {
     #[test]
     fn a_change_is_refused_while_the_game_runs() {
         let (_dir, state_file, ini) = installed_with(USER_INI);
-        let err = set_mouse(&state_file, cm(800, 30.0), None, None, || true).unwrap_err();
+        let err = set_mouse(&state_file, cm(800, 30.0), None, None, |_| true).unwrap_err();
         assert!(err.contains("Close Unreal Tournament"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), USER_INI);
     }
@@ -782,7 +781,7 @@ mod tests {
             fov: 104.0,
             dpi,
         };
-        let msg = set_mouse(&state_file, ut4(None), None, None, || false).unwrap();
+        let msg = set_mouse(&state_file, ut4(None), None, None, |_| false).unwrap();
         assert_eq!(
             msg,
             "Sensitivity set to 1.248845: the same turn as in UT4, mouse speed 1, field of view 110."
@@ -791,7 +790,7 @@ mod tests {
             .unwrap()
             .contains("MouseSensitivity=1.248845\r\n"));
         assert_eq!(mouse_status(&state_file, None).unwrap().dpi, None);
-        let msg = set_mouse(&state_file, ut4(Some(1600)), None, None, || false).unwrap();
+        let msg = set_mouse(&state_file, ut4(Some(1600)), None, None, |_| false).unwrap();
         assert_eq!(
             msg,
             "Your sensitivity is already 1.248845: the same turn as in UT4, 44.38 cm/360 at 1600 DPI, mouse speed 1, field of view 110. Nothing changed."
@@ -819,7 +818,7 @@ mod tests {
                 dpi: None,
             },
         ] {
-            let err = set_mouse(&state_file, target, None, None, || {
+            let err = set_mouse(&state_file, target, None, None, |_| {
                 panic!("looked for the game")
             })
             .unwrap_err();
@@ -837,7 +836,7 @@ mod tests {
         assert!(s.problem.unwrap().contains("Hor+"));
         // The mouse speed is still shown.
         assert_eq!(s.speed, Some(1.0));
-        let err = set_mouse(&state_file, cm(800, 30.0), None, None, || false).unwrap_err();
+        let err = set_mouse(&state_file, cm(800, 30.0), None, None, |_| false).unwrap_err();
         assert!(err.contains("Hor+"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), hor);
     }
@@ -848,7 +847,7 @@ mod tests {
         let state_file = dir.path().join(STATE_FILE);
         let s = mouse_status(&state_file, Some(800)).unwrap();
         assert_eq!((s.dpi, s.now, s.problem), (None, None, None));
-        let err = set_mouse(&state_file, cm(800, 30.0), None, None, || false).unwrap_err();
+        let err = set_mouse(&state_file, cm(800, 30.0), None, None, |_| false).unwrap_err();
         assert!(err.contains("isn't installed"), "{err}");
     }
 
@@ -873,7 +872,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&ini).unwrap(), USER_INI);
         assert_eq!(fs::read(&state_file).unwrap(), state_before);
 
-        set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
+        set_mouse(&state_file, cm(1600, 44.38), None, None, |_| false).unwrap();
         assert!(fs::read_to_string(&ini)
             .unwrap()
             .contains(&format!("MouseSensitivity={}\r\n", after.sensitivity)));
@@ -925,7 +924,7 @@ mod tests {
             let (_dir, state_file, path) = installed_with(&ini);
             let p = preview(&state_file, target, None).unwrap();
             assert_eq!(p.after, None);
-            let err = set_mouse(&state_file, target, None, None, || false).unwrap_err();
+            let err = set_mouse(&state_file, target, None, None, |_| false).unwrap_err();
             assert_eq!(p.refused.as_deref(), Some(err.as_str()));
             assert_eq!(fs::read_to_string(&path).unwrap(), ini);
         }
@@ -976,7 +975,7 @@ mod tests {
     #[test]
     fn a_typed_field_of_view_is_written_with_its_sensitivity_and_nothing_else() {
         let (_dir, state_file, ini) = installed_with(USER_INI);
-        let msg = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || false).unwrap();
+        let msg = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, |_| false).unwrap();
         let expected =
             sens::ut99_sensitivity_text(sens::ut99_sensitivity(44.38, 1600.0, 100.0, 1.0).unwrap());
         assert_eq!(
@@ -997,7 +996,7 @@ mod tests {
 
         // The same field of view and turn again: nothing to write, and the
         // game is not looked for.
-        let msg = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || {
+        let msg = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, |_| {
             panic!("looked for the game")
         })
         .unwrap();
@@ -1009,7 +1008,7 @@ mod tests {
             fov: 104.0,
             dpi: None,
         };
-        set_mouse(&state_file, ut4, Some(90.0), None, || false).unwrap();
+        set_mouse(&state_file, ut4, Some(90.0), None, |_| false).unwrap();
         assert_eq!(
             fs::read_to_string(&ini).unwrap(),
             user_ini_at("90.000000", "1.526366")
@@ -1020,7 +1019,7 @@ mod tests {
     fn a_missing_desired_narrow_fov_is_added_with_the_other_two() {
         let old = USER_INI.replace("DesiredNarrowFOV=110.000000\r\n", "");
         let (_dir, state_file, ini) = installed_with(&old);
-        set_mouse(&state_file, cm(1600, 44.38), Some(90.0), None, || false).unwrap();
+        set_mouse(&state_file, cm(1600, 44.38), Some(90.0), None, |_| false).unwrap();
         assert_eq!(
             fs::read_to_string(&ini).unwrap(),
             user_ini_at("90.000000", "1.526366")
@@ -1067,7 +1066,7 @@ mod tests {
         for fov in [79.9, 130.5, 0.0, f64::NAN] {
             let p = preview(&state_file, cm(1600, 44.38), Some(fov)).unwrap();
             assert_eq!(p.after, None);
-            let err = set_mouse(&state_file, cm(1600, 44.38), Some(fov), None, || {
+            let err = set_mouse(&state_file, cm(1600, 44.38), Some(fov), None, |_| {
                 panic!("looked for the game")
             })
             .unwrap_err();
@@ -1087,9 +1086,9 @@ mod tests {
         let (_dir, state_file, ini) = installed_with(USER_INI);
         // The sensitivity already gives this turn at 110; only the field of
         // view would change, and that is a write too.
-        set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
+        set_mouse(&state_file, cm(1600, 44.38), None, None, |_| false).unwrap();
         let before = fs::read_to_string(&ini).unwrap();
-        let err = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || true).unwrap_err();
+        let err = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, |_| true).unwrap_err();
         assert!(err.contains("Close Unreal Tournament"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), before);
     }
@@ -1119,7 +1118,7 @@ mod tests {
             fs::write(&ini, &in_game).unwrap();
             let state_before = fs::read(&state_file).unwrap();
 
-            let err = set_mouse(&state_file, target, None, Some(&basis), || {
+            let err = set_mouse(&state_file, target, None, Some(&basis), |_| {
                 panic!("looked for the game")
             })
             .unwrap_err();
@@ -1131,7 +1130,7 @@ mod tests {
             assert_eq!(fresh.now.unwrap().fov, 110.0);
             let after = preview(&state_file, target, None).unwrap().after.unwrap();
             assert_eq!(after.fov, 110.0);
-            set_mouse(&state_file, target, None, fresh.basis.as_ref(), || false).unwrap();
+            set_mouse(&state_file, target, None, fresh.basis.as_ref(), |_| false).unwrap();
             assert_eq!(
                 fs::read_to_string(&ini).unwrap(),
                 user_ini_at("110.000000", &after.sensitivity),
@@ -1155,7 +1154,7 @@ mod tests {
             fs::write(&ini, user_ini_at("110.000000", "6.000000")).unwrap();
 
             // The shown turn at 1600 DPI, the field of view typed.
-            let err = set_mouse(&state_file, target, Some(106.0), Some(&basis), || false);
+            let err = set_mouse(&state_file, target, Some(106.0), Some(&basis), |_| false);
             assert_eq!(err.unwrap_err(), CHANGED, "{target:?}");
             assert_eq!(
                 fs::read_to_string(&ini).unwrap(),
@@ -1167,7 +1166,7 @@ mod tests {
                 .unwrap()
                 .after
                 .unwrap();
-            let msg = set_mouse(&state_file, target, Some(106.0), None, || false).unwrap();
+            let msg = set_mouse(&state_file, target, Some(106.0), None, |_| false).unwrap();
             assert!(msg.starts_with("Field of view set to 106 "), "{msg}");
             assert_eq!(
                 fs::read_to_string(&ini).unwrap(),
@@ -1184,7 +1183,7 @@ mod tests {
     #[test]
     fn a_turn_shown_at_another_dpi_is_not_applied() {
         let (_dir, state_file, ini) = installed_with(USER_INI);
-        set_mouse(&state_file, cm(800, 30.0), None, None, || false).unwrap();
+        set_mouse(&state_file, cm(800, 30.0), None, None, |_| false).unwrap();
         let at_800 = mouse_status(&state_file, None).unwrap();
         let shown_cm = at_800.now.unwrap().cm360.unwrap();
         let before = (fs::read(&ini).unwrap(), fs::read(&state_file).unwrap());
@@ -1194,7 +1193,7 @@ mod tests {
             cm(1600, shown_cm),
             None,
             at_800.basis.as_ref(),
-            || false,
+            |_| false,
         )
         .unwrap_err();
         assert_eq!(err, CHANGED);
@@ -1213,7 +1212,7 @@ mod tests {
             ut4_match(Some(1600)),
             None,
             Some(&no_turn),
-            || false,
+            |_| false,
         )
         .unwrap();
 
@@ -1224,7 +1223,7 @@ mod tests {
             cm(1600, shown_cm),
             None,
             at_1600.basis.as_ref(),
-            || false,
+            |_| false,
         )
         .unwrap();
         assert_eq!(mouse_status(&state_file, None).unwrap().dpi, Some(1600));
@@ -1252,7 +1251,7 @@ mod tests {
                 fs::write(&ini, replaced).unwrap();
                 let state_before = fs::read(&state_file).unwrap();
 
-                let err = set_mouse(&state_file, target, None, shown.basis.as_ref(), || false)
+                let err = set_mouse(&state_file, target, None, shown.basis.as_ref(), |_| false)
                     .unwrap_err();
                 assert_eq!(err, CHANGED, "{what} {target:?}");
                 assert_eq!(&fs::read_to_string(&ini).unwrap(), replaced, "{what}");
@@ -1260,7 +1259,7 @@ mod tests {
 
                 let fresh = mouse_status(&state_file, Some(1600)).unwrap();
                 let after = preview(&state_file, target, None).unwrap().after.unwrap();
-                set_mouse(&state_file, target, None, fresh.basis.as_ref(), || false).unwrap();
+                set_mouse(&state_file, target, None, fresh.basis.as_ref(), |_| false).unwrap();
                 let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
                 assert_eq!(
                     now.sensitivity.map(sens::ut99_sensitivity_text),
@@ -1273,7 +1272,7 @@ mod tests {
             // Everything typed: written at the new file's mouse speed.
             let (_dir, state_file, ini) = installed_with(&own);
             fs::write(&ini, replaced).unwrap();
-            set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || false).unwrap();
+            set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, |_| false).unwrap();
             let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
             assert_eq!(now.fov, 100.0);
             assert!((now.cm360.unwrap() - 44.38).abs() < 0.01, "{what}");
@@ -1297,7 +1296,8 @@ mod tests {
                 .as_deref(),
             Some(why)
         );
-        let err = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || false).unwrap_err();
+        let err =
+            set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, |_| false).unwrap_err();
         assert_eq!(err, why);
         assert_eq!(fs::read_to_string(&ini).unwrap(), old);
     }
@@ -1327,12 +1327,12 @@ mod tests {
                 .after
                 .unwrap();
             assert!(after.approximate);
-            let msg = set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
+            let msg = set_mouse(&state_file, cm(1600, 44.38), None, None, |_| false).unwrap();
             assert_eq!(
                 msg,
                 "Sensitivity set to 1.248845: about 44.38 cm/360 at 1600 DPI, mouse speed 1, field of view 110."
             );
-            let msg = set_mouse(&state_file, ut4_match(None), Some(90.0), None, || false).unwrap();
+            let msg = set_mouse(&state_file, ut4_match(None), Some(90.0), None, |_| false).unwrap();
             assert!(msg.contains("about the same turn as in UT4"), "{msg}");
         }
         // The launcher's own files: exact.

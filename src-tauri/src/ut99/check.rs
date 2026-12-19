@@ -40,7 +40,8 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use super::fetch_verify;
-use super::install::{game_running, installed_root, write_installed, InstallSlot, NOT_INSTALLED};
+use super::install::{installed_root, write_installed, InstallSlot, NOT_INSTALLED};
+use super::process::game_running_in;
 use super::state;
 
 /// What the tab's "Settings check" shows.
@@ -482,9 +483,10 @@ pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, St
 /// a game the launcher did not build is not written. The caller holds the
 /// install slot. Never fails: what stops it is only logged, and a damaged
 /// file is then reported by the check itself ([`check_now`]).
-fn enforce_held(state_file: &Path, game_running: impl FnOnce() -> bool) {
-    let kept = installed_root(state_file)
-        .and_then(|(root, _)| enforce_installed(&game_dir(&root), "settings check", game_running));
+fn enforce_held(state_file: &Path, game_running: impl FnOnce(&Path) -> bool) {
+    let kept = installed_root(state_file).and_then(|(root, _)| {
+        enforce_installed(&game_dir(&root), "settings check", || game_running(&root))
+    });
     if let Err(e) = kept {
         tracing::info!(error = %e, "required settings not checked");
     }
@@ -495,7 +497,7 @@ async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
     // Under the slot, so the tree written to is the one installed while the
     // slot is held.
     match InstallSlot::claim() {
-        Ok(_slot) => enforce_held(&state_file, game_running),
+        Ok(_slot) => enforce_held(&state_file, game_running_in),
         Err(_) => {
             tracing::info!("required settings not checked: an install, update or Play is running")
         }
@@ -658,7 +660,7 @@ fn use_pg_held(
     asked: &str,
     pick: &Pick<'_>,
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
-    game_running: impl FnOnce() -> bool,
+    game_running: impl FnOnce(&Path) -> bool,
 ) -> Result<Ut99SettingsCheck, String> {
     let (root, _) = installed_root(state_file)?;
     let tag = state::read(state_file)?
@@ -766,7 +768,7 @@ pub fn ut99_settings_use_pg(
         section: &section,
         key: &key,
     };
-    let answer = use_pg_held(&state_file, &basis, &pick, session_index, game_running);
+    let answer = use_pg_held(&state_file, &basis, &pick, session_index, game_running_in);
     with_notice(installed_game(&state_file).as_deref(), answer)
 }
 
@@ -780,7 +782,13 @@ pub fn ut99_settings_use_pg_all(
 ) -> Result<Ut99SettingsCheck, String> {
     let state_file = state::path(&app)?;
     let _slot = InstallSlot::claim()?;
-    let answer = use_pg_held(&state_file, &basis, &Pick::All, session_index, game_running);
+    let answer = use_pg_held(
+        &state_file,
+        &basis,
+        &Pick::All,
+        session_index,
+        game_running_in,
+    );
     with_notice(installed_game(&state_file).as_deref(), answer)
 }
 
@@ -1142,7 +1150,7 @@ mod tests {
             };
             if writes {
                 let after =
-                    use_pg_held(&state_file, &asked, &one, session_index, || false).unwrap();
+                    use_pg_held(&state_file, &asked, &one, session_index, |_| false).unwrap();
                 assert_eq!(after.flags, []);
                 assert_eq!(
                     user_ini(&root),
@@ -1150,7 +1158,7 @@ mod tests {
                 );
             } else {
                 for pick in [Pick::All, one] {
-                    let err = use_pg_held(&state_file, &asked, &pick, session_index, || false)
+                    let err = use_pg_held(&state_file, &asked, &pick, session_index, |_| false)
                         .unwrap_err();
                     assert_eq!(err, "Check your settings again first.");
                 }
@@ -1254,7 +1262,7 @@ mod tests {
             key: "bNoMouseSmoothing",
         };
         let asked = before.basis.unwrap();
-        let after = use_pg_held(&state_file, &asked, &pick, session(&index), || false).unwrap();
+        let after = use_pg_held(&state_file, &asked, &pick, session(&index), |_| false).unwrap();
         assert_eq!(after.flags.len(), 1);
         assert_eq!(after.note, None);
         assert_eq!(
@@ -1275,10 +1283,10 @@ mod tests {
         let ini =
             |name: &str| fs::read_to_string(game_dir(&root).join("System").join(name)).unwrap();
 
-        enforce_held(&state_file, || false);
+        enforce_held(&state_file, |_| false);
         assert_eq!(ini("UnrealTournament.ini"), game_ini);
         let err =
-            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap_err();
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap_err();
         assert!(err.contains("wasn't made by this launcher"), "{err}");
         assert_eq!(ini("User.ini"), USER);
         assert_eq!(installed(&state_file).unwrap(), None);
@@ -1317,7 +1325,7 @@ mod tests {
             },
         ] {
             let answer =
-                use_pg_held(&state_file, &asked, &pick, session(&index), || false).unwrap();
+                use_pg_held(&state_file, &asked, &pick, session(&index), |_| false).unwrap();
             assert_eq!(answer.note.as_deref(), Some(INSTALL_CHANGED));
             assert_eq!(answer.flags.len(), 2);
             assert_ne!(answer.basis.as_deref(), Some(asked.as_str()));
@@ -1332,7 +1340,7 @@ mod tests {
         .save(&game_dir(&root))
         .unwrap();
         let err =
-            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap_err();
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap_err();
         assert_eq!(err, "Check your settings again first.");
         assert_eq!(user_ini(&root), theirs);
     }
@@ -1357,7 +1365,7 @@ mod tests {
         });
         let asked = shown(&root, &index).basis.unwrap();
         let after =
-            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap();
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap();
         assert_eq!(after.flags, []);
         assert_eq!(
             user_ini(&root),
@@ -1389,7 +1397,7 @@ mod tests {
         };
         for pick in [Pick::All, still_listed] {
             let answer =
-                use_pg_held(&state_file, &asked, &pick, session(&index), || false).unwrap();
+                use_pg_held(&state_file, &asked, &pick, session(&index), |_| false).unwrap();
             assert_eq!(answer.note.as_deref(), Some(SETTINGS_CHANGED));
             assert_eq!(answer.flags.len(), 2);
             assert_eq!(user_ini(&root), USER);
@@ -1402,12 +1410,12 @@ mod tests {
         )
         .unwrap();
         let answer =
-            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap();
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap();
         assert_eq!(answer.note.as_deref(), Some(SETTINGS_CHANGED));
         // The list as shown now is written whole.
         let asked = answer.basis.unwrap();
         let after =
-            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap();
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap();
         assert_eq!((after.flags.len(), after.note), (0, None));
     }
 
@@ -1424,7 +1432,7 @@ mod tests {
             key: "bNoMouseSmoothing",
         };
         let err =
-            use_pg_held(&state_file, &asked, &not_listed, session(&index), || false).unwrap_err();
+            use_pg_held(&state_file, &asked, &not_listed, session(&index), |_| false).unwrap_err();
         assert_eq!(err, "That setting isn't on the list. Check again.");
         assert_eq!(user_ini(&root), one_flag);
     }
@@ -1435,7 +1443,7 @@ mod tests {
         let index = two_flags();
         let asked = shown(&root, &index).basis.unwrap();
         let err =
-            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || true).unwrap_err();
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| true).unwrap_err();
         assert_eq!(err, super::super::install::GAME_RUNNING_CHANGE);
         assert_eq!(user_ini(&root), USER);
     }
@@ -1566,7 +1574,7 @@ mod tests {
         };
         for pick in [Pick::All, one] {
             let answer =
-                use_pg_held(&state_file, &asked, &pick, session(&index), || false).unwrap();
+                use_pg_held(&state_file, &asked, &pick, session(&index), |_| false).unwrap();
             assert!(answer.unavailable.is_some());
         }
         assert_eq!(fs::read(&path).unwrap(), DAMAGED);
@@ -1586,7 +1594,7 @@ mod tests {
         let path = game_dir(&root).join("System/UnrealTournament.ini");
         take_notice(None);
 
-        enforce_held(&state_file, || false);
+        enforce_held(&state_file, |_| false);
         assert_eq!(take_notice(Some(&game_dir(&root))), None);
         assert_eq!(fs::read_to_string(&path).unwrap(), game);
 
@@ -1606,7 +1614,7 @@ mod tests {
         assert_eq!(check.flags, []);
         let asked = check.basis.unwrap();
         let answer =
-            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap();
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| false).unwrap();
         assert_eq!((answer.flags, answer.note), (vec![], None));
         assert_eq!(fs::read_to_string(&path).unwrap(), game);
     }
