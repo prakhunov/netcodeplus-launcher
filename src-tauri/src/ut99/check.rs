@@ -4,9 +4,10 @@
 //!   (vertical sync, how the mouse is read) differ in the installed game's
 //!   ini files from PG's preset. The settings index the signed manifest names
 //!   for the installed build is downloaded once per digest in a session (size
-//!   cap and SHA-256 checked first); the player's ini files are read again on
-//!   every call. Nothing changes unless the player asks: "Use PG's value" on
-//!   one setting, or on all of them ([`ut99_settings_use_pg`],
+//!   cap and SHA-256 checked first) and kept until a newer verified manifest
+//!   withdraws or replaces it; the player's ini files are read again on every
+//!   call. Nothing changes unless the player asks: "Use PG's value" on one
+//!   setting, or on all of them ([`ut99_settings_use_pg`],
 //!   [`ut99_settings_use_pg_all`]), written like a renderer change: install
 //!   slot held, game closed. Everything a write depends on (which tree and
 //!   build are installed, their index, the ini files) is read under the
@@ -19,6 +20,7 @@
 //!   settings. Built into the launcher; no network and no index needed. What
 //!   it changed is logged and shown once in the tab.
 
+use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,6 +34,7 @@ use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::record::RECORD_FILE;
 use ncp_host::ut99::switch::game_dir;
 use ncp_host::ut99::tune::{Edit, TuneError, When};
+use ncp_manifest::ut99::Ut99Manifest;
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::AppHandle;
@@ -90,13 +93,39 @@ const INSTALL_CHANGED: &str = "Your install changed. Check again.";
 /// game saved its settings, a renderer was picked, a file was edited).
 const SETTINGS_CHANGED: &str = "Your settings changed since the check. Check again.";
 
-/// The last index read this session: its digest, the build tag and the
+/// The settings index this session read: its digest, the build tag and the
 /// preset digest it was checked against, and what the launcher reads from
 /// it.
-#[derive(Default)]
-struct IndexCache(Option<(Sha256Digest, String, Option<Sha256Digest>, Arc<Index>)>);
+struct Kept {
+    digest: Sha256Digest,
+    tag: String,
+    preset: Option<Sha256Digest>,
+    index: Arc<Index>,
+}
+
+/// The settings index this session read, and the sequence of the newest
+/// verified manifest the check has seen.
+///
+/// The index is kept only while the newest manifest still names it for its
+/// build with the same preset: a newer manifest that names another index or
+/// preset for that build, or none, or drops the build, drops it at once
+/// ([`IndexCache::note`]). An index read under a manifest older than the
+/// newest seen is not kept ([`IndexCache::put`]), so a download that ends
+/// after a newer manifest withdrew its index can't bring it back. Without a
+/// newer manifest (offline) the kept index stays usable.
+struct IndexCache {
+    kept: Option<Kept>,
+    newest: Option<u64>,
+}
 
 impl IndexCache {
+    const fn new() -> Self {
+        Self {
+            kept: None,
+            newest: None,
+        }
+    }
+
     /// The index with `digest`, if that is the one kept and it was checked
     /// against the build `tag` and the preset `preset`: a manifest that
     /// names the same index for another build or preset gets it checked
@@ -107,39 +136,70 @@ impl IndexCache {
         tag: &str,
         preset: Option<&Sha256Digest>,
     ) -> Option<Arc<Index>> {
-        self.0
+        self.kept
             .as_ref()
-            .filter(|(kept, kept_tag, kept_preset, _)| {
-                kept == digest && kept_tag == tag && kept_preset.as_ref() == preset
-            })
-            .map(|(_, _, _, index)| Arc::clone(index))
+            .filter(|k| k.digest == *digest && k.tag == tag && k.preset.as_ref() == preset)
+            .map(|k| Arc::clone(&k.index))
     }
 
-    /// The index kept for the build `tag`, whatever its digest, with its
-    /// digest.
+    /// The index kept for the build `tag`, with its digest.
     fn for_tag(&self, tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
-        self.0
+        self.kept
             .as_ref()
-            .filter(|(_, kept, _, _)| kept == tag)
-            .map(|(digest, _, _, index)| (*digest, Arc::clone(index)))
+            .filter(|k| k.tag == tag)
+            .map(|k| (k.digest, Arc::clone(&k.index)))
     }
 
-    /// Keep `index`, read from the index with `digest` and checked against
-    /// the build `tag` and the preset `preset`, in place of any other.
+    /// A verified manifest was read. One older than the newest seen changes
+    /// nothing. Otherwise it is the newest, and the kept index is dropped
+    /// unless this manifest names it, with the same preset, for the build it
+    /// was read for.
+    fn note(&mut self, manifest: &Ut99Manifest) {
+        if self.newest.is_some_and(|newest| newest > manifest.sequence) {
+            return;
+        }
+        self.newest = Some(manifest.sequence);
+        let still_named = self.kept.as_ref().is_some_and(|k| {
+            manifest.build_by_tag(&k.tag).is_some_and(|build| {
+                build
+                    .preset_settings
+                    .as_ref()
+                    .is_some_and(|entry| entry.sha256 == k.digest)
+                    && build.preset.as_ref().map(|p| p.sha256) == k.preset
+            })
+        });
+        if !still_named {
+            self.kept = None;
+        }
+    }
+
+    /// Keep `index`, read from the index with `digest` that the manifest
+    /// with `sequence` names for the build `tag` and the preset `preset`, in
+    /// place of any other; not kept when a newer manifest has been seen
+    /// since. Returned either way, for the call that read it.
     fn put(
         &mut self,
+        sequence: u64,
         digest: Sha256Digest,
         tag: &str,
         preset: Option<Sha256Digest>,
         index: Index,
     ) -> Arc<Index> {
         let index = Arc::new(index);
-        self.0 = Some((digest, tag.to_string(), preset, Arc::clone(&index)));
+        if self.newest.is_none_or(|newest| newest <= sequence) {
+            self.newest = Some(sequence);
+            self.kept = Some(Kept {
+                digest,
+                tag: tag.to_string(),
+                preset,
+                index: Arc::clone(&index),
+            });
+        }
         index
     }
 }
 
-static INDEX: Mutex<IndexCache> = Mutex::new(IndexCache(None));
+static INDEX: Mutex<IndexCache> = Mutex::new(IndexCache::new());
 
 /// What the launcher set to keep the required settings and the tab has not
 /// shown yet, with the tree it was set in: shown only while that tree is
@@ -418,7 +478,9 @@ async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
 
 /// The settings index the signed manifest names for the build `tag`, with
 /// its digest: the one this session read, or downloaded now (size cap and
-/// SHA-256 checked first). `None` when the manifest names none.
+/// SHA-256 checked first). `None` when the manifest names none. The
+/// manifest read here also drops a kept index it withdraws or replaces
+/// ([`IndexCache::note`]).
 ///
 /// # Errors
 ///
@@ -428,6 +490,35 @@ pub(super) async fn index_for_build(
     tag: &str,
 ) -> Result<Option<(Sha256Digest, Arc<Index>)>, String> {
     let (manifest, _) = fetch_verify(app).await?;
+    index_from(&INDEX, &manifest, tag, |url, limit| async move {
+        let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+        match super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await {
+            Ok(bytes) => Ok(bytes),
+            Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
+                Err(IndexError::TooLarge { max: limit }.to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await
+}
+
+/// [`index_for_build`] with the verified `manifest`, the session's `cache`
+/// and `fetch` to download a URL with a byte limit.
+async fn index_from<F, Fut>(
+    cache: &Mutex<IndexCache>,
+    manifest: &Ut99Manifest,
+    tag: &str,
+    fetch: F,
+) -> Result<Option<(Sha256Digest, Arc<Index>)>, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, String>>,
+{
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .note(manifest);
     let build = manifest.build_by_tag(tag);
     let (entry, limit) = match check::download_limit(build.and_then(|b| b.preset_settings.as_ref()))
     {
@@ -436,7 +527,7 @@ pub(super) async fn index_for_build(
         Err(e) => return Err(e.to_string()),
     };
     let preset = build.and_then(|b| b.preset.as_ref()).map(|p| p.sha256);
-    let cached = INDEX.lock().unwrap_or_else(PoisonError::into_inner).get(
+    let cached = cache.lock().unwrap_or_else(PoisonError::into_inner).get(
         &entry.sha256,
         tag,
         preset.as_ref(),
@@ -444,19 +535,12 @@ pub(super) async fn index_for_build(
     let index = match cached {
         Some(index) => index,
         None => {
-            let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
-            let bytes =
-                match super::log::scope(ncp_net::fetch_bytes(&client, &entry.url, limit)).await {
-                    Ok(bytes) => bytes,
-                    Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
-                        return Err(IndexError::TooLarge { max: limit }.to_string())
-                    }
-                    Err(e) => return Err(e.to_string()),
-                };
+            let bytes = fetch(entry.url.clone(), limit).await?;
             check::verify(entry, &bytes).map_err(|e| e.to_string())?;
             let index =
                 check::parse_index(&bytes, tag, preset.as_ref()).map_err(|e| e.to_string())?;
-            INDEX.lock().unwrap_or_else(PoisonError::into_inner).put(
+            cache.lock().unwrap_or_else(PoisonError::into_inner).put(
+                manifest.sequence,
                 entry.sha256,
                 tag,
                 preset,
@@ -609,7 +693,10 @@ fn use_pg_held(
     check_now(&root, &index, about)
 }
 
-/// The index this session read for the build `tag`, with its digest.
+/// The index this session read for the build `tag`, with its digest: none
+/// once a newer verified manifest withdrew or replaced it
+/// ([`IndexCache::note`]). Needs no network, so a list still valid works
+/// offline.
 pub(super) fn session_index(tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
     INDEX
         .lock()
@@ -657,11 +744,12 @@ pub fn ut99_settings_use_pg_all(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ncp_host::ut99::check::Checked;
     use ncp_host::ut99::record::BuildRecord;
     use ncp_host::ut99::state::STATE_FILE;
-    use ncp_manifest::ut99::Arch;
+    use ncp_manifest::ut99::{Arch, Artifact, Build};
 
     use super::*;
 
@@ -691,9 +779,9 @@ mod tests {
             Sha256Digest::from_bytes([4; 32]),
         );
         let tag = "v469f-rc7";
-        let mut cache = IndexCache::default();
+        let mut cache = IndexCache::new();
         assert!(cache.get(&a, tag, Some(&p)).is_none() && cache.for_tag(tag).is_none());
-        cache.put(a, tag, Some(p), index("bNoMouseSmoothing"));
+        cache.put(1, a, tag, Some(p), index("bNoMouseSmoothing"));
         assert_eq!(
             cache.get(&a, tag, Some(&p)).unwrap().checked[0].key,
             "bNoMouseSmoothing"
@@ -707,12 +795,284 @@ mod tests {
         assert_eq!(cache.for_tag(tag).unwrap().0, a);
         assert!(cache.for_tag("v469e").is_none());
         // A new index replaces the old one.
-        cache.put(b, tag, None, index("bAlwaysMouseLook"));
+        cache.put(1, b, tag, None, index("bAlwaysMouseLook"));
         assert!(cache.get(&a, tag, Some(&p)).is_none());
         assert_eq!(
             cache.get(&b, tag, None).unwrap().checked[0].key,
             "bAlwaysMouseLook"
         );
+    }
+
+    /// A manifest with `sequence` whose stable build [`TAG`] names the
+    /// settings index `settings` and a preset with digest `preset`.
+    fn manifest(
+        sequence: u64,
+        settings: Option<&Artifact>,
+        preset: Option<Sha256Digest>,
+    ) -> Ut99Manifest {
+        let artifact = |name: &str, sha256| Artifact {
+            url: format!("https://example.test/{name}"),
+            sha256,
+            size_bytes: 1,
+        };
+        let stable = Build {
+            tag: TAG.to_string(),
+            windows_amd64: Some(artifact("patch", Sha256Digest::from_bytes([1; 32]))),
+            windows_x86: None,
+            preset: preset.map(|p| artifact("preset.zip", p)),
+            preset_settings: settings.cloned(),
+        };
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-17T00:00:00Z",
+            "expires_at": "2027-03-17T00:00:00Z",
+            "sequence": sequence,
+            "min_launcher_version": "1.0.0",
+            "base_game": {
+                "urls": ["https://example.test/iso"],
+                "sha256": Sha256Digest::from_bytes([9; 32]).to_string(),
+                "size_bytes": 1
+            },
+            "stable": stable,
+        }))
+        .unwrap()
+    }
+
+    /// A settings index for [`TAG`] and the preset `preset` that checks
+    /// `key` in `User.ini`, written in `dir`: its bytes and its manifest
+    /// entry, with the digest from the downloader's own hasher.
+    fn published(dir: &Path, preset: &Sha256Digest, key: &str) -> (Vec<u8>, Artifact) {
+        let bytes = serde_json::json!({
+            "schema": 1,
+            "build": TAG,
+            "preset_sha256": preset.to_string(),
+            "files": [{ "file": "User.ini", "sections": [{ "section": "Engine.PlayerPawn", "settings": [
+                { "key": key, "value": "True", "comment": [], "group": 1, "disabled": false,
+                  "visible": true, "check": true }
+            ]}]}]
+        })
+        .to_string()
+        .into_bytes();
+        let path = dir.join(format!("{key}.json"));
+        fs::write(&path, &bytes).unwrap();
+        let sha256 = tauri::async_runtime::block_on(ncp_net::hash_file(&path, |_, _| {})).unwrap();
+        let entry = Artifact {
+            url: format!("https://example.test/{key}.json"),
+            sha256,
+            size_bytes: bytes.len() as u64,
+        };
+        (bytes, entry)
+    }
+
+    /// A cold lookup: the manifest `m` just verified, `fetch` for the
+    /// download.
+    fn cold<F, Fut>(
+        cache: &Mutex<IndexCache>,
+        m: &Ut99Manifest,
+        fetch: F,
+    ) -> Result<Option<(Sha256Digest, Arc<Index>)>, String>
+    where
+        F: FnOnce(String, u64) -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, String>>,
+    {
+        tauri::async_runtime::block_on(index_from(cache, m, TAG, fetch))
+    }
+
+    /// A warm lookup, as [`session_index`] makes it: no manifest, no
+    /// network.
+    fn warm(cache: &Mutex<IndexCache>) -> Option<(Sha256Digest, Arc<Index>)> {
+        cache.lock().unwrap().for_tag(TAG)
+    }
+
+    /// A download that serves `bytes`, counted in `calls`.
+    fn serve<'a>(
+        bytes: &'a [u8],
+        calls: &'a AtomicUsize,
+    ) -> impl FnOnce(String, u64) -> std::future::Ready<Result<Vec<u8>, String>> + 'a {
+        move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(bytes.to_vec()))
+        }
+    }
+
+    /// The first key the index checks.
+    fn key_of(found: &(Sha256Digest, Arc<Index>)) -> &str {
+        &found.1.checked[0].key
+    }
+
+    /// A newer manifest that names no index for the build drops the kept
+    /// one: a warm lookup finds nothing, as a cold one does. An older
+    /// manifest changes nothing, and with no newer manifest at all
+    /// (offline) the list read before stays usable.
+    #[test]
+    fn a_withdrawn_list_is_gone_warm_and_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Sha256Digest::from_bytes([3; 32]);
+        let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
+        let cache = Mutex::new(IndexCache::new());
+        let calls = AtomicUsize::new(0);
+        let named = manifest(5, Some(&entry), Some(p));
+
+        let found = cold(&cache, &named, serve(&bytes, &calls))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found.0, key_of(&found)),
+            (entry.sha256, "bNoMouseSmoothing")
+        );
+        // Offline: the same list, no download.
+        assert_eq!(warm(&cache).unwrap().0, entry.sha256);
+        // The same manifest again: read from the session, not downloaded.
+        assert!(cold(&cache, &named, serve(&bytes, &calls))
+            .unwrap()
+            .is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // An older manifest without it (a stale copy) changes nothing.
+        assert!(
+            cold(&cache, &manifest(4, None, Some(p)), serve(&bytes, &calls))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(warm(&cache).unwrap().0, entry.sha256);
+
+        // The newer one withdraws it: warm and cold agree there is none.
+        let withdrawn = manifest(6, None, Some(p));
+        assert!(cold(&cache, &withdrawn, serve(&bytes, &calls))
+            .unwrap()
+            .is_none());
+        assert!(warm(&cache).is_none());
+        // The build itself gone from the manifest withdraws it too.
+        let cache = Mutex::new(IndexCache::new());
+        cold(&cache, &named, serve(&bytes, &calls))
+            .unwrap()
+            .unwrap();
+        let mut other = manifest(7, Some(&entry), Some(p));
+        other.stable.tag = "v469g".to_string();
+        assert!(cold(&cache, &other, serve(&bytes, &calls))
+            .unwrap()
+            .is_none());
+        assert!(warm(&cache).is_none());
+    }
+
+    /// A newer manifest that names another preset or another index for the
+    /// same build drops the kept list at once, even when the new one can't
+    /// be downloaded; a cold lookup then reads only what the new manifest
+    /// names.
+    #[test]
+    fn a_replaced_list_or_preset_drops_the_old_list_warm_and_cold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, q) = (
+            Sha256Digest::from_bytes([3; 32]),
+            Sha256Digest::from_bytes([4; 32]),
+        );
+        let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
+        let (new_bytes, new_entry) = published(dir.path(), &q, "bAlwaysMouseLook");
+        let cache = Mutex::new(IndexCache::new());
+        let calls = AtomicUsize::new(0);
+        cold(
+            &cache,
+            &manifest(5, Some(&entry), Some(p)),
+            serve(&bytes, &calls),
+        )
+        .unwrap()
+        .unwrap();
+
+        // Same tag, same index, another preset: the old list belongs to the
+        // old preset, so it is dropped and read again, and refused.
+        let err = cold(
+            &cache,
+            &manifest(6, Some(&entry), Some(q)),
+            serve(&bytes, &calls),
+        )
+        .unwrap_err();
+        assert_eq!(err, IndexError::OtherPreset.to_string());
+        assert!(warm(&cache).is_none());
+
+        // The list for the new preset: read and kept.
+        let found = cold(
+            &cache,
+            &manifest(7, Some(&new_entry), Some(q)),
+            serve(&new_bytes, &calls),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(key_of(&found), "bAlwaysMouseLook");
+        assert_eq!(key_of(&warm(&cache).unwrap()), "bAlwaysMouseLook");
+
+        // Another index for the same build and preset, not downloadable
+        // now: the kept one is dropped all the same.
+        let (_, newer_entry) = published(dir.path(), &q, "bMaxMouseSmoothing");
+        let offline =
+            |_: String, _: u64| std::future::ready(Err::<Vec<u8>, String>("offline".to_string()));
+        let err = cold(&cache, &manifest(8, Some(&newer_entry), Some(q)), offline).unwrap_err();
+        assert_eq!(err, "offline");
+        assert!(warm(&cache).is_none());
+    }
+
+    /// A download that ends after a newer manifest withdrew its list
+    /// answers the call that started it, but is not kept for later ones.
+    #[test]
+    fn a_download_that_ends_after_a_withdrawal_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Sha256Digest::from_bytes([3; 32]);
+        let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
+        let cache = Mutex::new(IndexCache::new());
+        let withdrawn = manifest(6, None, Some(p));
+        let late = |_: String, _: u64| {
+            // Another lookup verifies the newer manifest meanwhile.
+            cache.lock().unwrap().note(&withdrawn);
+            std::future::ready(Ok(bytes.clone()))
+        };
+        let found = cold(&cache, &manifest(5, Some(&entry), Some(p)), late)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.0, entry.sha256);
+        assert!(warm(&cache).is_none());
+    }
+
+    /// Serialises the tests that use the session's index ([`INDEX`]).
+    static SESSION: Mutex<()> = Mutex::new(());
+
+    /// "Use PG's value" after a newer manifest withdrew the list the tab
+    /// showed writes nothing: the session's index (the one the import's
+    /// Apply also takes) is gone.
+    #[test]
+    fn a_stale_apply_after_a_withdrawal_writes_nothing() {
+        let _serial = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
+        *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = IndexCache::new();
+        let dir = tempfile::tempdir().unwrap();
+        let p = Sha256Digest::from_bytes([3; 32]);
+        let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
+        let calls = AtomicUsize::new(0);
+        let (_game, state_file, root) = installed_game(GAME, USER, None);
+
+        let (digest, index) = cold(
+            &INDEX,
+            &manifest(5, Some(&entry), Some(p)),
+            serve(&bytes, &calls),
+        )
+        .unwrap()
+        .unwrap();
+        let shown = check_now(&root, &index, basis(&root, TAG, &digest)).unwrap();
+        assert_eq!(shown.flags.len(), 1);
+        let asked = shown.basis.unwrap();
+
+        cold(&INDEX, &manifest(6, None, Some(p)), serve(&bytes, &calls)).unwrap();
+        assert!(session_index(TAG).is_none());
+        for pick in [
+            Pick::All,
+            Pick::One {
+                file: "User.ini",
+                section: "Engine.PlayerPawn",
+                key: "bNoMouseSmoothing",
+            },
+        ] {
+            let err = use_pg_held(&state_file, &asked, &pick, session_index, || false).unwrap_err();
+            assert_eq!(err, "Check your settings again first.");
+        }
+        assert_eq!(user_ini(&root), USER);
+        *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = IndexCache::new();
     }
 
     /// An installed game at `<dir>/root/game` with `user_ini` as its
@@ -1125,6 +1485,45 @@ mod tests {
             assert!(answer.unavailable.is_some());
         }
         assert_eq!(fs::read(&path).unwrap(), DAMAGED);
+    }
+
+    /// A value in quotes with blanks after it is read as the game reads it
+    /// (blanks off, then the quotes): the required settings keep
+    /// `LODBias="-1"`, the check does not flag `UseVSync="True"`, "Use PG's
+    /// value" for all has nothing to set, and no byte of the file changes.
+    #[test]
+    fn a_quoted_value_with_blanks_after_it_is_neither_flagged_nor_rewritten() {
+        let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
+        let game = GAME
+            .replace("UseVSync=True", "UseVSync=\"True\"  ")
+            .replace("LODBias=0.000000", "LODBias=\"-1\"  ");
+        let (_dir, state_file, root) = installed_game(&game, USER, None);
+        let path = game_dir(&root).join("System/UnrealTournament.ini");
+        take_notice(None);
+
+        enforce_held(&state_file, || false);
+        assert_eq!(take_notice(Some(&game_dir(&root))), None);
+        assert_eq!(fs::read_to_string(&path).unwrap(), game);
+
+        let index = Index {
+            checked: vec![Checked {
+                file: SettingsFile::UnrealTournament,
+                section: "D3D11Drv.D3D11RenderDevice".into(),
+                key: "UseVSync".into(),
+                value: "True".into(),
+                comment: vec![],
+                game_default: None,
+            }],
+            forced: vec![],
+            known: vec![],
+        };
+        let check = shown(&root, &index);
+        assert_eq!(check.flags, []);
+        let asked = check.basis.unwrap();
+        let answer =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), || false).unwrap();
+        assert_eq!((answer.flags, answer.note), (vec![], None));
+        assert_eq!(fs::read_to_string(&path).unwrap(), game);
     }
 
     #[test]
