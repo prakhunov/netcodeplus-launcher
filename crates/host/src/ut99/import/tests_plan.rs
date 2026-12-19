@@ -285,6 +285,59 @@ fn a_layer_this_install_keeps_or_a_shape_counts_as_drawn() {
     assert!(!plan.preview.kept.iter().any(|k| k == NO_LAYER));
 }
 
+#[test]
+fn a_factory_on_with_no_layer_in_use_is_not_imported() {
+    let fx = fixture();
+    fx.put_old(
+        "System/InstaGibPlus.ini",
+        "[ClientSettings]\r\nbUseCrosshairFactory=True\r\nCrosshairPreset=2\r\n\
+         CrosshairLayers[0]=(Texture=\"\",ScaleX=4,ScaleY=4,bUse=False)\r\n",
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, IGPLUS_UNIT).is_none());
+    assert_eq!(
+        plan.preview.kept,
+        ["InstaGibPlus crosshair is left out: in the folder you picked it is switched on with no layer in use, and with that the game shows no crosshair. This install's crosshair stays as it is."]
+    );
+
+    // The same layers with the factory off: imported as before.
+    let fx = fixture();
+    fx.put_old(
+        "System/InstaGibPlus.ini",
+        "[ClientSettings]\r\nbUseCrosshairFactory=False\r\nCrosshairPreset=2\r\n\
+         CrosshairLayers[0]=(Texture=\"\",ScaleX=4,ScaleY=4,bUse=False)\r\n",
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert!(unit.ticked);
+    assert_eq!(keys(unit), ["CrosshairPreset", "CrosshairLayers[0]"]);
+    assert!(plan.preview.kept.is_empty());
+}
+
+#[test]
+fn old_layers_that_switch_off_this_install_s_only_layer_are_not_imported() {
+    // This install draws its layer 0; the other folder has no factory
+    // setting and its layer 0 isn't in use.
+    let fx = fixture();
+    fx.put(
+        "System/InstaGibPlus.ini",
+        target_igplus(
+            "True",
+            ["(Texture=\"\",ScaleX=4,ScaleY=4,bUse=True)", OFF, OFF, OFF],
+        ),
+    );
+    fx.put_old(
+        "System/InstaGibPlus.ini",
+        "[ClientSettings]\r\nCrosshairLayers[0]=(Texture=\"\",ScaleX=2,ScaleY=2,bUse=False)\r\n",
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, IGPLUS_UNIT).is_none());
+    assert_eq!(
+        plan.preview.kept,
+        ["InstaGibPlus crosshair is left out: its layers from the folder you picked leave no layer in use, and with that the game shows no crosshair. This install's crosshair stays as it is."]
+    );
+}
+
 // ---- mouse axis binds ----------------------------------------------------------------
 
 const MOUSE_UNIT: &str = "unit:mouse";

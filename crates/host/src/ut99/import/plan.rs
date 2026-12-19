@@ -1227,12 +1227,29 @@ impl Builder<'_> {
             ));
         }
         // With the factory on, InstaGibPlus hides the game's crosshair and
-        // draws only the layers in use: when every such layer was left out,
-        // the import would leave no crosshair at all.
-        if drew_layer && self.factory_on(keys, &values) && !self.layer_drawn(keys, &values) {
+        // draws only the layers in use: a result with no such layer shows no
+        // crosshair at all, whether layers were left out or the other
+        // folder's setup has none in use.
+        if id == policy::IGPLUS_CROSSHAIR_UNIT
+            && (drew_layer || !changed.is_empty())
+            && self.factory_on(keys, &values)
+            && !self.layer_drawn(keys, &values)
+        {
+            let old_on = keys
+                .iter()
+                .find(|k| k.key.eq_ignore_ascii_case("bUseCrosshairFactory"))
+                .and_then(|k| self.old_value(k))
+                .is_some_and(|(v, _)| is_true(&v));
+            let why = if drew_layer {
+                "none of its layers can come over, and without one the game shows no crosshair."
+            } else if old_on {
+                "in the folder you picked it is switched on with no layer in use, and with that the game shows no crosshair."
+            } else {
+                "its layers from the folder you picked leave no layer in use, and with that the game shows no crosshair."
+            };
             self.kept.extend(left_out);
             self.kept.push(format!(
-                "{label} is left out: none of its layers can come over, and without one the game shows no crosshair. This install's crosshair stays as it is."
+                "{label} is left out: {why} This install's crosshair stays as it is."
             ));
             return None;
         }
