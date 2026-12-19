@@ -65,6 +65,8 @@ pub(crate) fn undo_latest(
     })
 }
 
+/// Only the link tests (Unix symlinks) stop an Undo part-way.
+#[cfg(unix)]
 pub(crate) fn undo_with(
     root: &Path,
     which: (&str, Option<&str>),

@@ -15,8 +15,9 @@ use super::apply::{Applied, Pick, Request, Steps};
 use super::package::tests::sound_pack;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::read::read_folder;
-use super::shim::{apply_with, undo_latest, undo_with};
 #[cfg(unix)]
+use super::shim::undo_with;
+use super::shim::{apply_with, undo_latest};
 use super::undo::latest;
 use super::{ImportError, State};
 #[cfg(unix)]
