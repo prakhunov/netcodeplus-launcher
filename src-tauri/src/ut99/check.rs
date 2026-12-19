@@ -492,16 +492,21 @@ fn enforce_held(state_file: &Path, game_running: impl FnOnce(&Path) -> bool) {
     }
 }
 
-async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
-    let state_file = state::path(app)?;
-    // Under the slot, so the tree written to is the one installed while the
-    // slot is held.
+/// Keep the required settings under the install slot, so the tree written
+/// to is the one installed while the slot is held; skipped while an install,
+/// update or Play holds it.
+fn enforce_now(state_file: &Path) {
     match InstallSlot::claim() {
-        Ok(_slot) => enforce_held(&state_file, game_running_in),
+        Ok(_slot) => enforce_held(state_file, game_running_in),
         Err(_) => {
             tracing::info!("required settings not checked: an install, update or Play is running")
         }
     }
+}
+
+async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
+    let state_file = state::path(app)?;
+    enforce_now(&state_file);
     let Some((root, tag)) = installed(&state_file)? else {
         return Ok(Ut99SettingsCheck::unavailable("UT99 isn't installed."));
     };
@@ -511,6 +516,38 @@ async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
         ));
     };
     check_now(&root, &index, basis(&root, &tag, &digest))
+}
+
+/// [`ut99_settings_check`] without any network, for the tab's refresh when
+/// the game closes: the required settings are kept, and the ini files are
+/// compared with the settings list this session already holds for the
+/// installed build ([`session_index`]). `None` when it holds none: the tab
+/// keeps the last answer until the next check.
+#[tauri::command]
+pub fn ut99_settings_check_local(app: AppHandle) -> Result<Option<Ut99SettingsCheck>, String> {
+    let state_file = state::path(&app)?;
+    let game = installed_game(&state_file);
+    settings_check_local(&state_file, session_index)?
+        .map(|checked| with_notice(game.as_deref(), Ok(checked)))
+        .transpose()
+}
+
+/// [`ut99_settings_check_local`] with the tab's state file at `state_file`
+/// and the session's list for a build tag from `index_for`.
+pub(super) fn settings_check_local(
+    state_file: &Path,
+    index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
+) -> Result<Option<Ut99SettingsCheck>, String> {
+    enforce_now(state_file);
+    let Some((root, tag)) = installed(state_file)? else {
+        return Ok(Some(Ut99SettingsCheck::unavailable(
+            "UT99 isn't installed.",
+        )));
+    };
+    let Some((digest, index)) = index_for(&tag) else {
+        return Ok(None);
+    };
+    check_now(&root, &index, basis(&root, &tag, &digest)).map(Some)
 }
 
 /// The settings index the signed manifest names for the build `tag`, with

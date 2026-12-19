@@ -6,8 +6,10 @@
 // for all of them. The backend (src-tauri ut99::check) reads the files fresh
 // on every call and writes only when the player clicks, with the game
 // closed. It also keeps the settings PG's servers require; when it changed
-// one, this part says so once. Asked again when the tab refreshes, after a
-// settings reset or a renderer change, and after Play.
+// one, this part says so once. Asked again when the tab refreshes and after
+// a settings reset or a renderer change. After Play and when the game
+// closes it is worked out from the settings list this session already
+// holds, without the network.
 //
 // Also the note about old ini files, shown where a player looks before and
 // after installing.
@@ -63,6 +65,8 @@ const check = {
 };
 let asked = 0;
 let wired = false;
+// Our game runs: "Use PG's value" needs it closed, so it is shown off.
+let locked = false;
 
 function escape(value: string): string {
   return value
@@ -79,7 +83,7 @@ function where(file: string, section: string, key: string): string {
 
 function useButton(i: number): string {
   return ` <button type="button" class="link-btn" data-ut99-check="use" data-i="${i}"${
-    check.writing ? " disabled" : ""
+    check.writing || locked ? " disabled" : ""
   }>Use PG's value</button>`;
 }
 
@@ -123,7 +127,7 @@ function body(): string {
   const all =
     many > 1
       ? ` <button type="button" class="link-btn" data-ut99-check="all"${
-          check.writing ? " disabled" : ""
+          check.writing || locked ? " disabled" : ""
         }>Use PG's value for all ${many}</button>`
       : "";
   return `<div class="ut99-recommendations">
@@ -172,6 +176,27 @@ export async function refreshUt99SettingsCheck(): Promise<void> {
     check.error = String(err);
   }
   redraw();
+}
+
+// Check again from the settings list this session already holds: no
+// network. With none held, the last answer stays on screen.
+export async function refreshUt99SettingsCheckLocal(): Promise<void> {
+  const mine = ++asked;
+  try {
+    const r = await invoke<Ut99SettingsCheck | null>("ut99_settings_check_local");
+    if (mine !== asked || r === null) return;
+    take(r);
+  } catch (err) {
+    if (mine !== asked) return;
+    check.result = null;
+    check.error = String(err);
+  }
+  redraw();
+}
+
+// Whether the game runs; read when the part is drawn next.
+export function setUt99SettingsCheckLocked(on: boolean): void {
+  locked = on;
 }
 
 // The installed tree changed: the old answer was about other files.
@@ -226,9 +251,9 @@ async function useAll(): Promise<void> {
 // the top of the tab, before and after the install, where nobody misses it.
 // In the installed view "Import settings" opens the folder picker of the
 // "Settings from another UT99" card.
-export function oldIniNoteHtml(installed: boolean): string {
+export function oldIniNoteHtml(installed: boolean, disabled = false): string {
   const importSettings = installed
-    ? `<button type="button" class="link-btn" data-ut99-import="pick">Import settings</button>`
+    ? `<button type="button" class="link-btn" data-ut99-import="pick"${disabled ? " disabled" : ""}>Import settings</button>`
     : "Import settings";
   return `<div class="ut99-old-ini" role="note">
     <strong>Don't copy your old INI files into this install.</strong>

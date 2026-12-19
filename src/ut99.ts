@@ -18,7 +18,9 @@ import {
   initUt99SettingsCheck,
   oldIniNoteHtml,
   refreshUt99SettingsCheck,
+  refreshUt99SettingsCheckLocal,
   resetUt99SettingsCheck,
+  setUt99SettingsCheckLocked,
   settingsCheckHtml,
 } from "./ut99-check";
 import { importHtml, initUt99Import, resetUt99Import, type Ut99LastImport } from "./ut99-import";
@@ -61,6 +63,9 @@ interface Ut99Status {
   adopted: boolean;
   // The latest settings import into this install; null before one.
   last_import: Ut99LastImport | null;
+  // Our copy of the game runs now (from this install folder); looked for on
+  // every status, no network.
+  game_running: boolean;
 }
 
 // Mirrors src-tauri ut99::install::Ut99Settings: read from the installed
@@ -163,9 +168,24 @@ const ut99 = {
   recovered: null as string | null,
   // One-line result of the last action (already escaped HTML).
   message: "",
+  // Play or Aim trainer was clicked and the game has not appeared yet.
+  launching: false,
 };
 
 let ut99Wired = false;
+
+// How often the tab looks whether the game runs, only while it is launching
+// or running: a process lookup, no network.
+const GAME_POLL_MS = 3000;
+
+// How long Launching waits for the game to appear.
+const LAUNCH_WAIT_MS = 30000;
+
+// The next look at the game, while one is due.
+let gamePoll: number | null = null;
+
+// When the last Launching began.
+let launchedAt = 0;
 
 function escape(value: string): string {
   return value
@@ -270,7 +290,7 @@ export async function initUt99(): Promise<void> {
   ut99Wired = true;
   initUt99Scale();
   initUt99Mouse();
-  initUt99AimTrainer();
+  initUt99AimTrainer({ starting: startLaunching, failed: stopLaunching });
   initUt99SettingsCheck();
   // After an Import or Undo: the tab's status, then the settings check and
   // the mouse card read the files again.
@@ -415,6 +435,8 @@ async function refreshUt99(): Promise<void> {
     void refreshUt99Mouse();
     void refreshUt99AimTrainer();
     if (s.installed) void refreshUt99SettingsCheck();
+    // A game started outside the launcher shows as Playing too.
+    if (s.game_running) followGame();
   } catch (err) {
     if (mine !== ut99Refresh) return;
     ut99.message = `<span class="warn">${escape(String(err))}</span>`;
@@ -500,7 +522,7 @@ function updateHtml(s: Ut99Status): string {
   const answer =
     parts.length > 0
       ? `<div class="warn">Update available: ${escape(parts.join("; "))}.
-      <button type="button" data-ut99="update">Update</button></div>`
+      <button type="button" data-ut99="update"${gameOpen() ? " disabled" : ""}>Update</button></div>`
       : problems.length === 0 && m?.up_to_date
       ? `<div class="ok">✓ Up to date</div>`
       : "";
@@ -513,13 +535,15 @@ function updateHtml(s: Ut99Status): string {
 // away until asked for.
 function optionsHtml(s: Ut99Status, disabled: boolean): string {
   const dis = disabled ? " disabled" : "";
+  // Shown but off while the game runs: each needs it closed.
+  const closed = gameOpen() ? " disabled" : "";
   const toggle = `<button type="button" data-ut99="advanced" aria-controls="ut99-options"
     aria-expanded="${ut99.advancedOpen}">Advanced options</button>`;
   const previous =
     s.can_revert && !disabled
       ? `<div class="ut99-advanced-row">Previous build
-          <button type="button" class="link-btn" data-ut99="revert">Restore previous build</button>
-          <button type="button" class="link-btn ut99-danger" data-ut99="discard">Delete previous build</button></div>`
+          <button type="button" class="link-btn" data-ut99="revert"${closed}>Restore previous build</button>
+          <button type="button" class="link-btn ut99-danger" data-ut99="discard"${closed}>Delete previous build</button></div>`
       : "";
   // Only for an installed game, and not while something else runs.
   const restore =
@@ -529,12 +553,14 @@ function optionsHtml(s: Ut99Status, disabled: boolean): string {
         <div class="ut99-advanced-row">${SETTINGS_FILES.map(
           (f) =>
             `<button type="button" class="ut99-secondary" data-ut99="reset" data-file="${f}"${
-              ut99.resetting ? " disabled" : ""
+              ut99.resetting || gameOpen() ? " disabled" : ""
             }>${f}</button>`,
         ).join(" ")}</div>
         <h3>Installation</h3>
         <div class="ut99-advanced-row"><code>${escape(s.install_path ?? s.default_install_path)}</code>
-          <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${ut99.resetting ? " disabled" : ""}>Reinstall UT99</button></div>`
+          <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${
+            ut99.resetting || gameOpen() ? " disabled" : ""
+          }>Reinstall UT99</button></div>`
       : "";
   return `
     <div class="ut99-advanced">
@@ -656,17 +682,22 @@ function drawUt99(): void {
     ? `<div class="ut99-blocker">The Visual C++ runtime files are missing from the game folder. Click Update to put them back.</div>`
     : "";
   const blocked = s.vc_runtime_missing || s.runtime_files_missing;
+  const open = gameOpen();
+  const play = ut99.launching ? "Launching…" : s.game_running ? "Playing" : "Play UT99";
+  // Everything that only works with the game closed is shown off meanwhile.
+  const busy = s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting;
+  setUt99SettingsCheckLocked(open);
   panel.innerHTML = `
     ${frameNoteHtml(s)}
-    ${oldIniNoteHtml(true)}
+    ${oldIniNoteHtml(true, open)}
     <div class="ut99-card ut99-overview">
       <div class="ut99-row ut99-launch">
         <div>
           <h3>${blocked ? "Setup required" : "Ready to play"}</h3>
           <div class="src">OldUnreal ${escape(s.installed.tag)} · ${archLabel(s.installed.arch)}</div>
         </div>
-        ${aimTrainerHtml(blocked)}
-        <button type="button" class="ut99-primary" data-ut99="play"${blocked ? " disabled" : ""}>Play UT99</button>
+        ${aimTrainerHtml(blocked || open)}
+        <button type="button" class="ut99-primary" data-ut99="play"${blocked || open ? " disabled" : ""}>${play}</button>
       </div>
       ${runtime}
       ${msg}
@@ -681,11 +712,8 @@ function drawUt99(): void {
     <h3 class="ut99-section">Game settings</h3>
     <div class="ut99-grid">
       ${settingsHtml(s)}
-      ${mouseHtml(s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting)}
-      ${importHtml(
-        s.last_import,
-        s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting,
-      )}
+      ${mouseHtml(busy || open)}
+      ${importHtml(s.last_import, busy || open)}
     </div>
     ${optionsHtml(s, false)}`;
 }
@@ -703,7 +731,9 @@ function settingsHtml(s: Ut99Status): string {
   const set = s.settings;
   if (!set) return notice;
   const dis =
-    s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting ? " disabled" : "";
+    s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting || gameOpen()
+      ? " disabled"
+      : "";
   const custom = set.renderer_offered
     ? ""
     : `<option value="" selected disabled>${set.renderer ? `Custom (${escape(set.renderer)})` : "Custom"}</option>`;
@@ -883,14 +913,87 @@ async function cancelUt99(): Promise<void> {
 }
 
 async function launchUt99(): Promise<void> {
+  startLaunching();
   try {
     await invoke("ut99_launch");
-    setMessage(`<span class="ok">Launched UT99.</span>`);
-    // Play may have set settings our servers require: say so.
-    void refreshUt99SettingsCheck();
+    // Play may have set settings our servers require: say so, from the
+    // settings list this session already holds (no network).
+    void refreshUt99SettingsCheckLocal();
   } catch (err) {
+    stopLaunching();
     setMessage(`<span class="warn">Launch failed: ${escape(String(err))}</span>`);
   }
+}
+
+// Whether our game runs or is launching: Play, Aim trainer and everything
+// that only works with the game closed are off meanwhile.
+function gameOpen(): boolean {
+  return ut99.launching || !!ut99.status?.game_running;
+}
+
+// Play or Aim trainer was clicked: the button reads "Launching…" until the
+// game is seen.
+function startLaunching(): void {
+  ut99.launching = true;
+  launchedAt = Date.now();
+  ut99.message = "";
+  drawUt99();
+  followGame();
+}
+
+// The start failed before the game could appear.
+function stopLaunching(): void {
+  ut99.launching = false;
+  drawUt99();
+}
+
+// Look whether the game runs again in a few seconds, while it is launching
+// or running. A process lookup only: no network.
+function followGame(): void {
+  if (gamePoll === null) gamePoll = window.setTimeout(() => void lookForGame(), GAME_POLL_MS);
+}
+
+async function lookForGame(): Promise<void> {
+  gamePoll = null;
+  let running = false;
+  try {
+    running = await invoke<boolean>("ut99_game_running");
+  } catch {
+    running = false;
+  }
+  const s = ut99.status;
+  if (running) {
+    if (ut99.launching || (s && !s.game_running)) {
+      ut99.launching = false;
+      if (s) ut99.status = { ...s, game_running: true };
+      drawUt99();
+    }
+    followGame();
+    return;
+  }
+  if (ut99.launching) {
+    if (Date.now() - launchedAt < LAUNCH_WAIT_MS) return followGame();
+    ut99.launching = false;
+    ut99.message = `<span class="warn">Unreal Tournament didn't start within 30 seconds.</span>`;
+    drawUt99();
+    return;
+  }
+  if (s?.game_running) await refreshAfterGame();
+}
+
+// The game closed: the tab reads again what is on disk. No network: the
+// settings check uses the list this session already holds.
+async function refreshAfterGame(): Promise<void> {
+  try {
+    keepRecovered(await invoke<Ut99Status>("ut99_status"));
+  } catch (err) {
+    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+  }
+  void refreshUt99Mouse();
+  void refreshUt99AimTrainer();
+  void refreshUt99SettingsCheckLocal();
+  drawUt99();
+  if (ut99.status?.game_running) followGame();
 }
 
 // Installs Microsoft's Visual C++ runtime, which the 64-bit build needs.

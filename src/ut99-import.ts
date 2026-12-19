@@ -13,6 +13,7 @@ import { confirm, open } from "@tauri-apps/plugin-dialog";
 
 import { groupBox, picksOf, selectedText, setGroup } from "./ut99-import-pick";
 import { invoke } from "./ut99-log";
+import { refreshUt99Mouse } from "./ut99-sens";
 import "./ut99-import.css";
 
 // Mirrors ncp_host::ut99::import::plan::Entry.
@@ -427,6 +428,8 @@ async function apply(): Promise<void> {
     // latest now: the list is out of date and Undo is offered.
     const now = await refreshStatus();
     if (now !== undefined && (now?.folder ?? null) !== before) imp.preview = null;
+    // User.ini may have changed before it stopped, as after a whole import.
+    void refreshUt99Mouse();
   } finally {
     imp.busy = false;
   }

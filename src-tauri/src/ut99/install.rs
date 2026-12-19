@@ -288,6 +288,10 @@ pub struct Ut99Status {
     /// The latest settings import into this install, for the "Settings
     /// from another UT99" card; `None` before one.
     pub last_import: Option<super::import::Ut99LastImport>,
+    /// Our copy of the game runs now, from the recorded install root
+    /// ([`game_running_in`]), started by the launcher or by hand. Looked for
+    /// on every status; no network.
+    pub game_running: bool,
 }
 
 /// The settings the tab shows outside the advanced options, as the installed
@@ -898,6 +902,7 @@ fn build_status(
         refused: None,
         adopted: false,
         last_import: None,
+        game_running: false,
     }
 }
 
@@ -1138,15 +1143,17 @@ pub(super) fn current_status(
     state_file: &Path,
     recovered: Option<String>,
 ) -> Result<Ut99Status, String> {
-    current_status_with(state_file, recovered, system_runtime())
+    current_status_with(state_file, recovered, system_runtime(), game_running_in)
 }
 
-/// [`current_status`] with `system` from [`system_runtime`] (passed in so
-/// tests do not depend on the machine they run on).
+/// [`current_status`] with `system` from [`system_runtime`] and `running`
+/// asked whether the game runs from a root (passed in so tests do not
+/// depend on the machine they run on).
 fn current_status_with(
     state_file: &Path,
     recovered: Option<String>,
     system: Option<RuntimeState>,
+    running: impl FnOnce(&Path) -> bool,
 ) -> Result<Ut99Status, String> {
     let mut state = state::read(state_file)?;
     let default = default_root(&default_base());
@@ -1185,6 +1192,7 @@ fn current_status_with(
         vc_runtime,
     );
     status.refused = refused;
+    status.game_running = state.install_path.as_deref().is_some_and(running);
     if let Some(root) = root.filter(|_| state.installed_build.is_some()) {
         status.settings = installed_settings(&game_dir(root));
         // Without a readable ini there is no limit box to point to: only the
@@ -2435,10 +2443,23 @@ fn claim_for_reset(game_running: impl FnOnce() -> bool) -> Result<InstallSlot, S
 /// the tab's Playing state. A command with its root in hand asks
 /// [`game_running_in`] about that root instead.
 pub(super) fn game_running_at(state_file: &Path) -> bool {
+    game_running_at_with(state_file, game_running_in)
+}
+
+/// [`game_running_at`] with `running` asked about the recorded root.
+fn game_running_at_with(state_file: &Path, running: impl FnOnce(&Path) -> bool) -> bool {
     state::read(state_file)
         .ok()
         .and_then(|s| s.install_path)
-        .is_some_and(|root| game_running_in(&root))
+        .is_some_and(|root| running(&root))
+}
+
+/// Whether our copy of the game runs now, for the tab's Launching and
+/// Playing states: a process lookup against the recorded install root, no
+/// network and nothing else read.
+#[tauri::command]
+pub fn ut99_game_running(app: AppHandle) -> Result<bool, String> {
+    Ok(game_running_at(&state::path(&app)?))
 }
 
 /// What [`ut99_reset_settings`] did.
@@ -2569,8 +2590,11 @@ pub(super) fn write_installed(
     if ask(&root) {
         return Err(GAME_RUNNING_CHANGE.into());
     }
-    tune::apply(&game_dir(&root).join("System"), edits)
-        .map_err(|e| format!("couldn't change the setting: {e}"))
+    tune::apply(&game_dir(&root).join("System"), edits).map_err(|e| match e {
+        // Its sentence already says what to do.
+        tune::TuneError::MissingFile { .. } => e.to_string(),
+        other => format!("couldn't change the setting: {other}"),
+    })
 }
 
 /// [`write_installed`] with the install slot held, then the tab's status.
@@ -4848,7 +4872,7 @@ mod tests {
         })
         .unwrap();
 
-        let status = current_status_with(&state_file, None, wine).unwrap();
+        let status = current_status_with(&state_file, None, wine, |_| false).unwrap();
         assert!(status.runtime_files_missing);
         assert!(!status.vc_runtime_missing);
 
@@ -4872,7 +4896,7 @@ mod tests {
         ));
         assert_eq!(placed, Ok(None));
         assert!(
-            !current_status_with(&state_file, None, wine)
+            !current_status_with(&state_file, None, wine, |_| false)
                 .unwrap()
                 .runtime_files_missing
         );
@@ -4890,5 +4914,78 @@ mod tests {
         assert_eq!(played, Ok(()));
         assert!(started);
         assert_eq!(net_count::now(), network, "Play made a network call");
+    }
+
+    /// After Play the tab polls whether our game runs (Launching), shows
+    /// Playing while it does, and refreshes from what is on disk once it is
+    /// closed: the status and the settings check from the list this session
+    /// holds. None of it makes a network call, and a copy of the game in
+    /// another folder is neither Playing nor its end.
+    #[test]
+    fn launching_playing_and_closing_make_no_network_call() {
+        use super::super::net_count;
+        use super::super::process::{running_in, Running};
+        let (dir, state_file, _) = installed_with(GAME_INI);
+        let root = abs(&dir, "UnrealTournament99");
+        state::update(&state_file, |s| {
+            s.installed_build = Some(installed_from(&record(&["System/UnrealTournament.exe"])));
+        })
+        .unwrap();
+        let ours = Running {
+            name: "UnrealTournament.exe".into(),
+            exe: Some(game_dir(&root).join("System").join("UnrealTournament.exe")),
+        };
+        let elsewhere = Running {
+            name: "UnrealTournament.exe".into(),
+            exe: Some(
+                abs(&dir, "OtherUT")
+                    .join("System")
+                    .join("UnrealTournament.exe"),
+            ),
+        };
+        let with = |procs: &[Running]| {
+            let procs = procs.to_vec();
+            move |root: &Path| running_in(root, &procs, false)
+        };
+        let network = net_count::now();
+
+        // Launching: the poll looks until the game appears.
+        assert!(!game_running_at_with(
+            &state_file,
+            with(std::slice::from_ref(&elsewhere))
+        ));
+        assert!(game_running_at_with(
+            &state_file,
+            with(&[elsewhere.clone(), ours.clone()])
+        ));
+        // Playing, also in a status read meanwhile.
+        let playing = current_status_with(&state_file, None, None, with(&[ours])).unwrap();
+        assert!(playing.game_running);
+        // Closed: the poll sees it, and the tab refreshes from disk only.
+        assert!(!game_running_at_with(
+            &state_file,
+            with(std::slice::from_ref(&elsewhere))
+        ));
+        let idle = current_status_with(&state_file, None, None, with(&[elsewhere])).unwrap();
+        assert!(!idle.game_running);
+        // No list held this session: the last answer stays on screen.
+        assert_eq!(
+            super::super::check::settings_check_local(&state_file, |_| None),
+            Ok(None)
+        );
+        assert_eq!(net_count::now(), network, "a network call on the way");
+    }
+
+    /// A setting change into a settings file that is not there says what to
+    /// click, without "couldn't change the setting" in front.
+    #[test]
+    fn a_missing_settings_file_is_one_sentence() {
+        let (_dir, state_file, ini) = installed_with(GAME_INI);
+        fs::remove_file(&ini).unwrap();
+        let err = write_installed(&state_file, &[tune::hrtf_edit(true)], |_| false).unwrap_err();
+        assert_eq!(
+            err,
+            "UnrealTournament.ini is missing. To add PG's, click Advanced options, Restore PG settings, UnrealTournament.ini."
+        );
     }
 }

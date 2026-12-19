@@ -26,6 +26,8 @@ const trainer = {
 };
 let wired = false;
 let asked = 0;
+// The tab's Launching state: begun on a click, ended when the start fails.
+let launch = { starting: () => {}, failed: () => {} };
 
 function escape(value: string): string {
   return value
@@ -86,22 +88,24 @@ async function startTrainer(): Promise<void> {
   if (trainer.starting) return;
   trainer.starting = true;
   trainer.message = "";
-  redraw();
+  launch.starting();
   try {
     await invoke("ut99_aimtrainer_launch");
-    trainer.message = `<div class="ok">Started the aim trainer.</div>`;
   } catch (err) {
     trainer.message = `<div class="warn">${escape(String(err))}</div>`;
+    launch.failed();
   } finally {
     trainer.starting = false;
   }
   await refreshUt99AimTrainer();
 }
 
-// Wires the button. Called once at launcher start.
-export function initUt99AimTrainer(): void {
+// Wires the button; `hooks` begin and end the tab's Launching state. Called
+// once at launcher start.
+export function initUt99AimTrainer(hooks: { starting: () => void; failed: () => void }): void {
   if (wired) return;
   wired = true;
+  launch = hooks;
   document.getElementById("view-ut99")?.addEventListener("click", (ev) => {
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ut99-aim]");
     if (!btn || btn.disabled) return;
