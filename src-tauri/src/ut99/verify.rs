@@ -37,7 +37,7 @@ use ncp_manifest::ut99::{Arch, Ut99Manifest};
 use serde::Serialize;
 use tauri::AppHandle;
 
-use super::content::{self, TreeKey};
+use super::content::{self, TreeKey, REPAIR_WHILE_OPEN};
 use super::install::{
     cancel_requested, current_status, emit, fetch_tree_list, files_step_text, installed_root,
     place_runtime_files, repair_game, repair_runtime, runtime_remedy, system_runtime, InstallSlot,
@@ -126,10 +126,6 @@ const VERIFY_FIRST: &str = "Click Verify first. Repair fixes what Verify found."
 
 /// What Repair says when the install is not the one Verify read.
 const CHANGED_SINCE_VERIFY: &str = "Your install changed since Verify. Click Verify again.";
-
-/// What Repair says while the game runs.
-const REPAIR_WHILE_OPEN: &str =
-    "Close Unreal Tournament first — Repair puts files into the game folder.";
 
 /// `n` and the noun, singular or plural.
 fn count(n: usize, one: &str, many: &str) -> String {

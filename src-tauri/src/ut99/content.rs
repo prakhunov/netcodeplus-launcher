@@ -808,8 +808,11 @@ where
 /// then bring every file the game lacks, as Update does. Each such file of
 /// the player's is moved into the install's `kept` folder first
 /// ([`keep_aside`]), never deleted: this is the one place a file under a PG
-/// name gives way. The caller holds the install slot for the whole step and
-/// has checked that the game is closed. Errors are the tab's text.
+/// name gives way. The caller holds the install slot for the whole step.
+/// The game is looked for again right before the first file moves (it can
+/// be started by hand while the index is fetched): while it runs nothing is
+/// moved and [`REPAIR_WHILE_OPEN`] is returned; placing then asks again
+/// before each file, as Update does. Errors are the tab's text.
 pub(super) async fn repair_files(
     state_file: &Path,
     root: &Path,
@@ -828,6 +831,7 @@ pub(super) async fn repair_files(
         NetFetch { client },
         on_progress,
         cancelled,
+        game_running_in,
     )
     .await
 }
@@ -838,8 +842,9 @@ fn kept_index(_url: String, _limit: u64) -> std::future::Ready<Result<Vec<u8>, n
     std::future::ready(Err(ncp_net::NetError::Cancelled))
 }
 
-/// [`repair_files`] with the index downloaded through `fetch_list` and the
-/// files through `fetch_files`.
+/// [`repair_files`] with the index downloaded through `fetch_list`, the
+/// files through `fetch_files`, and `game_running` asked whether the game
+/// runs from `root` right before the first move.
 #[allow(clippy::too_many_arguments)]
 async fn repair_files_with<F, Fut>(
     state_file: &Path,
@@ -850,6 +855,7 @@ async fn repair_files_with<F, Fut>(
     fetch_files: impl content::Fetch + Send + 'static,
     on_progress: impl FnMut(&Progress) + Send + 'static,
     cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
+    game_running: impl Fn(&Path) -> bool,
 ) -> Result<Totals, String>
 where
     F: FnOnce(String, u64) -> Fut,
@@ -880,6 +886,12 @@ where
         aside.push(relative.replace('\\', "/"));
     }
     if !aside.is_empty() {
+        // Looked for after every wait above and right before the first
+        // move, so no file of the player's moves under a running game.
+        if game_running(root) {
+            tracing::info!("UT99 repair: the game runs, nothing was moved");
+            return Err(REPAIR_WHILE_OPEN.into());
+        }
         let kept = keep_aside(root, &aside).map_err(|e| {
             format!("Couldn't move your copy of a PG file aside ({e}). {TRY_AGAIN_REPAIR}")
         })?;
@@ -902,6 +914,10 @@ where
 
 /// What a Repair that could not finish says to do.
 const TRY_AGAIN_REPAIR: &str = "Click Verify to check again.";
+
+/// What Repair says while the game runs.
+pub(super) const REPAIR_WHILE_OPEN: &str =
+    "Close Unreal Tournament first — Repair puts files into the game folder.";
 
 // ---- Update --------------------------------------------------------------------
 
@@ -1857,29 +1873,50 @@ mod tests {
         std::fs::create_dir_all(&maps).unwrap();
         let in_game = maps.join("CTF-Test.unr");
         let listed = std::sync::atomic::AtomicUsize::new(0);
-        let repair = |differ: &[String]| {
+        // The process probe: the game is started by hand while the list is
+        // fetched when `starts_game`.
+        let running = AtomicBool::new(false);
+        let repair = |differ: &[String], starts_game: bool| {
             tauri::async_runtime::block_on(repair_files_with(
                 &state_file,
                 &root,
                 Some(&entry),
                 differ,
-                counting(&listed, &bytes),
+                |_url: String, _limit: u64| {
+                    listed.fetch_add(1, Ordering::SeqCst);
+                    if starts_game {
+                        running.store(true, Ordering::SeqCst);
+                    }
+                    std::future::ready(Ok(bytes.clone()))
+                },
                 Serves(zip.clone()),
                 |_| {},
                 || false,
+                |_: &Path| running.load(Ordering::SeqCst),
             ))
         };
 
         // Verify did not name it: left alone.
         *INDEX.lock().unwrap() = None;
         std::fs::write(&in_game, b"my own map").unwrap();
-        let left = steady(|| repair(&[])).unwrap();
+        let left = steady(|| repair(&[], false)).unwrap();
         assert_eq!(left.other, ["Maps/CTF-Test.unr"]);
         assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
         assert!(!kept_dir_of(&root).exists());
 
         let differ = ["Maps/CTF-Test.unr".to_string()];
-        let after = steady(|| repair(&differ)).unwrap();
+        // Started between the survey and the first move: nothing moves.
+        *INDEX.lock().unwrap() = None;
+        listed.store(0, Ordering::SeqCst);
+        let refused = steady(|| repair(&differ, true));
+        assert!(listed.load(Ordering::SeqCst) >= 1, "the list was fetched");
+        assert_eq!(refused.unwrap_err(), REPAIR_WHILE_OPEN);
+        assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
+        assert!(!kept_dir_of(&root).exists());
+
+        // Closed again: moved and placed.
+        running.store(false, Ordering::SeqCst);
+        let after = steady(|| repair(&differ, false)).unwrap();
         assert!(
             after.other.is_empty() && after.absent.is_empty(),
             "{after:?}"
