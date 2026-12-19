@@ -11,7 +11,6 @@ use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 
 use super::apply::{apply, apply_with, Pick, Request};
-use super::package::tests::{sound_pack, texture_pack};
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::policy::{self, Group};
 use super::read::read_folder;
@@ -61,6 +60,7 @@ const TARGET_IGP: &str = "[ClientSettings]\r\nbUseOldMouseInput=False\r\nbNoSmoo
     bAutoDemo=True\r\nbShowFPS=False\r\nsHitSound[0]=InstaGibPlusAssets_v2.HitSound\r\n\
     sHitSound[1]=finalzjehitsounds.(All).clack\r\nSelectedHitSound=0\r\nbUseCrosshairFactory=False\r\n\
     CrosshairPreset=0\r\nCrosshairLayers[0]=(Texture=\"\",OffsetX=0,Color=(R=0,G=0,B=0,A=0),bUse=False)\r\n\
+    CrosshairLayers[1]=(Texture=\"\",OffsetX=0,Color=(R=0,G=0,B=0,A=0),bUse=False)\r\n\
     HitMarkerColor=(R=255,G=0,B=0,A=255)\r\nServerAdminPasswords[0]=\r\n";
 
 /// Made-up saved passwords the old files hold; none may show in the list.
@@ -742,140 +742,470 @@ fn nothing_on_the_never_list_is_offered() {
 
 // ---- packs ------------------------------------------------------------------------
 
-fn crosshair_old(pack: &str) -> String {
-    format!(
-        "[Engine.HUD]\r\nCrosshair=0\r\n[Botpack.ChallengeHUD]\r\nCrosshairCount=1\r\nCrossHairs[0]={pack}.Group.Cross\r\n"
+/// A pack defining the textures `textures` (no group) and the sounds
+/// `sounds` (in group `(All)`).
+fn pack(textures: &[&str], sounds: &[&str]) -> Vec<u8> {
+    let mut exports: Vec<(i64, i32, &str)> = vec![(-5, 0, "(All)")];
+    exports.extend(textures.iter().map(|t| (-3, 0, *t)));
+    exports.extend(sounds.iter().map(|s| (-4, 1, *s)));
+    super::package::tests::package(
+        &[
+            ("Core", "Package", 0, "Core"),
+            ("Core", "Package", 0, "Engine"),
+            ("Core", "Class", -2, "Texture"),
+            ("Core", "Class", -2, "Sound"),
+            ("Core", "Class", -1, "Package"),
+        ],
+        &exports,
     )
 }
 
+/// An old `User.ini` with these crosshair list entries (slot, value) and
+/// this pick, the other slots as this install has them.
+fn crosshair_old(pick: usize, slots: &[(usize, &str)]) -> String {
+    let list: String = (0..20)
+        .map(|i| {
+            let value = slots.iter().find(|(s, _)| *s == i).map_or_else(
+                || format!("Botpack.CHair{}", i + 1),
+                |(_, v)| (*v).to_string(),
+            );
+            format!("CrossHairs[{i}]={value}\r\n")
+        })
+        .collect();
+    format!(
+        "[Engine.HUD]\r\nCrosshair={pick}\r\n[Botpack.ChallengeHUD]\r\nCrosshairCount=20\r\n{list}"
+    )
+}
+
+fn left_out<'a>(plan: &'a Plan, id: &str) -> &'a [String] {
+    &row(plan, id).unwrap().left_out
+}
+
 #[test]
-fn a_missing_package_drops_its_unit_and_a_package_named_here_counts_as_present() {
+fn a_crosshair_whose_pack_is_nowhere_is_left_out_and_the_rest_comes_over() {
     let fx = fixture();
-    fx.write_old("User.ini", crosshair_old("DewXHair"));
-    let plan = plan_of(&fx);
-    assert!(row(&plan, "unit:crosshairs").is_none());
-    assert!(plan.preview.kept.contains(
-        &"Your crosshair list and pick: needs DewXHair.utx, which this install doesn't have."
-            .to_string()
-    ));
-    // A pack this install has, and one its own file names (sent by the
-    // servers), count as present.
-    fx.write_old("User.ini", crosshair_old("ZaxXHair"));
-    assert!(row(&plan_of(&fx), "unit:crosshairs").is_some());
+    fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&["Cross"], &[])).unwrap();
+    // The pick is a crosshair that comes over: it keeps pointing at it.
     fx.write_old(
-        "InstaGibPlus.ini",
-        "[ClientSettings]\r\nsHitSound[0]=InstaGibPlusAssets_v2.HitSoundFriendly\r\n",
+        "User.ini",
+        crosshair_old(0, &[(0, "MyXHair.Cross"), (1, "DewXHair.Cross")]),
     );
     let plan = plan_of(&fx);
-    assert!(row(&plan, "unit:hit_sounds").unwrap().packs.is_empty());
-    // A character whose model package is missing is never copied.
+    let unit = row(&plan, "unit:crosshairs").unwrap();
+    let keys: Vec<&str> = unit.entries.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(keys, ["Crosshair", "CrossHairs[0]"]);
+    assert_eq!(
+        unit.left_out,
+        ["CrossHairs[1] (DewXHair.Cross): needs DewXHair, which neither this install nor your other folder has."]
+    );
+    assert_eq!(unit.packs[0].name, "MyXHair.utx");
+    import(&fx, &plan, &[]).unwrap();
+    assert_eq!(
+        user_value(&fx, "Engine.HUD", "Crosshair").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        user_value(&fx, "Botpack.ChallengeHUD", "CrossHairs[0]").as_deref(),
+        Some("MyXHair.Cross")
+    );
+    // The slot left out keeps this install's value; no slot moves.
+    assert_eq!(
+        user_value(&fx, "Botpack.ChallengeHUD", "CrossHairs[1]").as_deref(),
+        Some("Botpack.CHair2")
+    );
+    assert_eq!(
+        user_value(&fx, "Botpack.ChallengeHUD", "CrossHairs[2]").as_deref(),
+        Some("Botpack.CHair3")
+    );
+
+    // The pick is the crosshair left out: this install's pick stays.
+    let fx = fixture();
+    fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&["Cross"], &[])).unwrap();
+    fx.write_old(
+        "User.ini",
+        crosshair_old(1, &[(0, "MyXHair.Cross"), (1, "DewXHair.Cross")]),
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, "unit:crosshairs").unwrap();
+    assert!(!unit.entries.iter().any(|e| e.key == "Crosshair"));
+    assert!(
+        unit.left_out[1].starts_with("Crosshair: your selected crosshair (#1) couldn't come over")
+    );
+    import(&fx, &plan, &[]).unwrap();
+    assert_eq!(
+        user_value(&fx, "Engine.HUD", "Crosshair").as_deref(),
+        Some("9")
+    );
+}
+
+#[test]
+fn the_named_object_is_looked_up_in_the_pack_that_will_be_used() {
+    // This install has the pack, but not the object.
+    let fx = fixture();
+    fs::write(
+        fx.game().join("Textures/ZaxXHair.utx"),
+        pack(&["LGCross12"], &[]),
+    )
+    .unwrap();
+    fx.write_old(
+        "User.ini",
+        crosshair_old(1, &[(0, "ZaxXHair.Nope"), (1, "ZaxXHair.LGCross12")]),
+    );
+    let plan = plan_of(&fx);
+    assert_eq!(
+        left_out(&plan, "unit:crosshairs"),
+        ["CrossHairs[0] (ZaxXHair.Nope): ZaxXHair.utx in this install has no texture Nope."]
+    );
+    let keys: Vec<&str> = row(&plan, "unit:crosshairs")
+        .unwrap()
+        .entries
+        .iter()
+        .map(|e| e.key.as_str())
+        .collect();
+    assert_eq!(keys, ["Crosshair", "CrossHairs[1]"]);
+    // The other folder's copy of a same-name pack doesn't count: the game
+    // uses this install's.
+    fs::write(fx.old.join("Textures/ZaxXHair.utx"), pack(&["Nope"], &[])).unwrap();
+    assert_eq!(left_out(&plan_of(&fx), "unit:crosshairs").len(), 1);
+
+    // Two references into a pack that would be copied: checked against the
+    // other folder's file; only the object it has comes over.
+    let fx = fixture();
+    fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&["Cross"], &[])).unwrap();
+    fx.write_old(
+        "User.ini",
+        crosshair_old(0, &[(0, "MyXHair.Cross"), (1, "MyXHair.Missing")]),
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, "unit:crosshairs").unwrap();
+    assert!(unit.entries.iter().any(|e| e.key == "CrossHairs[0]"));
+    assert_eq!(
+        unit.left_out,
+        ["CrossHairs[1] (MyXHair.Missing): MyXHair.utx in your other folder has no texture Missing."]
+    );
+    assert_eq!(unit.packs.len(), 1);
+    // A texture reference into a sound is not a texture.
+    fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&[], &["Cross"])).unwrap();
+    assert!(row(&plan_of(&fx), "unit:crosshairs").is_none());
+}
+
+#[test]
+fn a_hit_sound_and_a_crosshair_layer_go_entry_by_entry_too() {
+    let fx = fixture();
+    fs::write(fx.old.join("Sounds/MySounds.uax"), pack(&[], &["Ding"])).unwrap();
+    fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&["Dot"], &[])).unwrap();
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nsHitSound[1]=Gone.(All).Bell\r\n\
+         SelectedHitSound=1\r\nSelectedTeamHitSound=0\r\nbUseCrosshairFactory=True\r\n\
+         CrosshairLayers[0]=(Texture=\"MyXHair.Dot\",bUse=True)\r\nCrosshairLayers[1]=(Texture=\"Gone.Ring\",bUse=True)\r\n",
+    );
+    let plan = plan_of(&fx);
+    let sounds = row(&plan, "unit:hit_sounds").unwrap();
+    let keys: Vec<&str> = sounds.entries.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(
+        keys,
+        ["sHitSound[0]"],
+        "SelectedTeamHitSound=0 is this install's already"
+    );
+    assert_eq!(sounds.left_out.len(), 2);
+    assert!(sounds.left_out[0].starts_with("sHitSound[1] (Gone.(All).Bell): needs Gone"));
+    assert!(sounds.left_out[1].starts_with("SelectedHitSound: your selected hit sound (#1)"));
+    let layers = row(&plan, "unit:igplus_crosshair").unwrap();
+    let keys: Vec<&str> = layers.entries.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(keys, ["bUseCrosshairFactory", "CrosshairLayers[0]"]);
+    assert_eq!(layers.left_out.len(), 1);
+    assert!(layers.left_out[0].starts_with("CrosshairLayers[1]"));
+}
+
+#[test]
+fn a_character_part_that_is_nowhere_stays_this_install_s() {
+    let fx = fixture();
+    fs::write(
+        fx.game().join("System/Botpack.u"),
+        super::package::tests::package(
+            &[("Core", "Package", 0, "Core")],
+            &[(0, 0, "TMale2"), (0, 0, "VoiceMaleTwo")],
+        ),
+    )
+    .unwrap();
+    // A model that is nowhere takes its skin and face with it.
+    fx.write_old(
+        "User.ini",
+        "[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nClass=CustomModels.Ninja\r\nskin=CustomSkins.ninja\r\n\
+         Face=CustomSkins.Shadow\r\nteam=1\r\nVoice=BotPack.VoiceMaleTwo\r\n",
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, "unit:character").unwrap();
+    let keys: Vec<&str> = unit.entries.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(keys, ["team"]);
+    assert_eq!(unit.left_out.len(), 3);
+    assert!(unit.left_out[0].starts_with("Class (CustomModels.Ninja): needs CustomModels"));
+    // A voice class the installed package has comes over; one it lacks
+    // doesn't.
+    fx.write_old(
+        "User.ini",
+        "[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nVoice=BotPack.VoiceFemaleOne\r\n",
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "unit:character").is_none());
+    assert!(plan
+        .preview
+        .kept
+        .iter()
+        .any(|k| k.contains("Botpack.u in this install has no class VoiceFemaleOne")));
+    // A model only the other folder has is never copied.
+    fs::create_dir_all(fx.old.join("System")).unwrap();
+    fs::write(
+        fx.old.join("System/CustomModels.u"),
+        super::package::tests::package(&[("Core", "Package", 0, "Core")], &[(0, 0, "Ninja")]),
+    )
+    .unwrap();
     fx.write_old(
         "User.ini",
         "[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nClass=CustomModels.Ninja\r\n",
     );
-    assert!(row(&plan_of(&fx), "unit:character").is_none());
-}
-
-#[test]
-fn a_crosshair_pack_is_copied_only_when_its_name_is_free_and_it_passes() {
-    let fx = fixture();
-    fx.write_old("User.ini", crosshair_old("MyXHair"));
-    fs::write(fx.old.join("Textures/myxhair.UTX"), texture_pack()).unwrap();
-    let index = index_of(&fx);
-    // Without a verified content index nothing is copied.
-    let plan = plan_with(&fx, &index, None);
-    assert!(row(&plan, "unit:crosshairs").is_none());
+    let plan = plan_of(&fx);
     assert!(plan
         .preview
         .kept
         .iter()
-        .any(|k| k.contains("Try again when PG's files are up to date")));
-    // With it, the pack comes along.
+        .any(|k| k.contains("doesn't copy models")));
+}
+
+#[test]
+fn a_pack_is_copied_only_under_a_free_name_with_a_verified_index() {
+    let fx = fixture();
+    // The pick is another slot, so the row stays when the entry is left out.
+    fx.write_old("User.ini", crosshair_old(1, &[(0, "MyXHair.Cross")]));
+    fs::write(fx.old.join("Textures/myxhair.UTX"), pack(&["Cross"], &[])).unwrap();
+    let index = index_of(&fx);
+    // Without a verified content index nothing is copied.
+    let plan = plan_with(&fx, &index, None);
+    assert!(
+        left_out(&plan, "unit:crosshairs")[0].contains("Try again when PG's files are up to date")
+    );
+    // With it, the pack comes along, spelled as on disk.
     let plan = plan_of(&fx);
-    let unit = row(&plan, "unit:crosshairs").unwrap();
-    assert_eq!(unit.packs.len(), 1);
-    assert_eq!(unit.packs[0].name, "MyXHair.utx");
+    assert_eq!(
+        row(&plan, "unit:crosshairs").unwrap().packs[0].name,
+        "myxhair.UTX"
+    );
     // A name the content index reserves (its download may still be pending),
     // in another folder and case, is not taken.
     let reserved = Reserved::new(["Music/MYXHAIR.umx"]);
     let plan = plan_with(&fx, &index, Some(&reserved));
-    assert!(row(&plan, "unit:crosshairs").is_none());
-    assert!(plan
-        .preview
-        .kept
-        .iter()
-        .any(|k| k.contains("a PG file has that name")));
+    assert!(left_out(&plan, "unit:crosshairs")[0].contains("a PG file has that name"));
     // A preset pack name is reserved too.
-    fx.write_old("User.ini", crosshair_old("crossdot"));
-    fs::write(fx.old.join("Textures/CrossDot.utx"), texture_pack()).unwrap();
-    assert!(row(&plan_of(&fx), "unit:crosshairs").is_none());
-    // A file of that name in another folder of this install counts as taken.
-    fx.write_old("User.ini", crosshair_old("MyXHair"));
-    fs::write(fx.game().join("Maps/MyXHair.unr"), b"map").unwrap();
-    let plan = plan_of(&fx);
-    assert!(row(&plan, "unit:crosshairs").is_none());
-    assert!(plan
-        .preview
-        .kept
-        .iter()
-        .any(|k| k.contains("another file of that name")));
-    fs::remove_file(fx.game().join("Maps/MyXHair.unr")).unwrap();
-    // A pack with code in it is not copied.
-    let bad = super::package::tests::package(
+    fx.write_old("User.ini", crosshair_old(1, &[(0, "CrossDot.Cross")]));
+    fs::write(fx.old.join("Textures/CrossDot.utx"), pack(&["Cross"], &[])).unwrap();
+    assert!(left_out(&plan_of(&fx), "unit:crosshairs")[0].contains("a PG file has that name"));
+    // A custom pack made in the editor (with a class in it) is the player's
+    // own and comes over.
+    let with_class = super::package::tests::package(
         &[
             ("Core", "Package", 0, "Engine"),
             ("Core", "Class", -1, "Texture"),
         ],
-        &[(-2, 1, "Cross"), (0, 0, "Group")],
+        &[(-2, 0, "Cross"), (0, 0, "Mine")],
     );
-    fs::write(fx.old.join("Textures/myxhair.UTX"), bad).unwrap();
+    fs::write(fx.old.join("Textures/myxhair.UTX"), with_class).unwrap();
+    fx.write_old("User.ini", crosshair_old(0, &[(0, "MyXHair.Cross")]));
+    assert_eq!(
+        row(&plan_of(&fx), "unit:crosshairs").unwrap().packs.len(),
+        1
+    );
+    // A file that isn't a package is not copied.
+    fs::write(fx.old.join("Textures/myxhair.UTX"), b"not a package").unwrap();
+    assert!(row(&plan_of(&fx), "unit:crosshairs").is_none());
+}
+
+/// What the writes of an import did, in order: `pack <name>` and `ini <name>`.
+type Log = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+/// [`apply_with`] for every row of `plan`, logging each write in `log`;
+/// `fail_pack` names a pack whose copy fails, and `race` is put at every
+/// pack's place right before it is copied, as if it showed up then.
+fn import_logged(
+    fx: &Fx,
+    plan: &Plan,
+    log: &Log,
+    fail_pack: Option<&str>,
+    race: Option<&[u8]>,
+) -> Result<super::apply::Applied, ImportError> {
+    let index = index_of(fx);
+    let reserved = Reserved::new([]);
+    let picks = picks(plan, &[]);
+    let (packs, inis) = (log.clone(), log.clone());
+    apply_with(
+        &fx.root,
+        Request {
+            picked: &fx.old,
+            digest: &plan.preview.digest,
+            picks: &picks,
+        },
+        &Context {
+            index: &index,
+            reserved: Some(&reserved),
+        },
+        (STAMP, Utc::now()),
+        &|| true,
+        &mut super::apply::Steps {
+            place_pack: &mut |dir, target, bytes| {
+                let name = target.file_name().unwrap().to_string_lossy().into_owned();
+                packs.borrow_mut().push(format!("pack {name}"));
+                if fail_pack == Some(name.as_str()) {
+                    return Err(std::io::Error::other("disk full"));
+                }
+                if let Some(theirs) = race {
+                    fs::write(target, theirs)?;
+                }
+                super::write_file(dir, target, bytes, false)
+            },
+            write_ini: &mut |path, doc| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                inis.borrow_mut().push(format!("ini {name}"));
+                doc.save(path)
+            },
+        },
+    )
+}
+
+fn two_packs(fx: &Fx) {
+    fs::write(fx.old.join("Sounds/MySounds.uax"), pack(&[], &["Ding"])).unwrap();
+    fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&["Cross"], &[])).unwrap();
+    fx.write_old("User.ini", crosshair_old(0, &[(0, "MyXHair.Cross")]));
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nbShowFPS=True\r\n",
+    );
+}
+
+#[test]
+fn every_pack_is_in_place_before_any_settings_file_is_written() {
+    let fx = fixture();
+    two_packs(&fx);
     let plan = plan_of(&fx);
-    assert!(row(&plan, "unit:crosshairs").is_none());
+    let log = Log::default();
+    let applied = import_logged(&fx, &plan, &log, None, None).unwrap();
+    assert_eq!(
+        *log.borrow(),
+        [
+            "pack MyXHair.utx",
+            "pack MySounds.uax",
+            "ini InstaGibPlus.ini",
+            "ini User.ini"
+        ]
+    );
+    assert_eq!(
+        applied.record.packs,
+        ["Textures/MyXHair.utx", "Sounds/MySounds.uax"]
+    );
+    assert_eq!(
+        fs::read(fx.game().join("Sounds/MySounds.uax")).unwrap(),
+        pack(&[], &["Ding"])
+    );
+    // Undo leaves the packs.
+    undo(&fx.root, &applied.folder, "20261218-150000", &|| true).unwrap();
+    assert!(fx.game().join("Sounds/MySounds.uax").is_file());
+}
+
+#[test]
+fn a_failed_copy_leaves_every_settings_file_as_it_was() {
+    let fx = fixture();
+    two_packs(&fx);
+    let before = system_bytes(&fx);
+    let plan = plan_of(&fx);
+    let log = Log::default();
+    let err = import_logged(&fx, &plan, &log, Some("MySounds.uax"), None).unwrap_err();
+    assert!(err.to_string().contains("MySounds.uax"), "{err}");
+    assert_eq!(*log.borrow(), ["pack MyXHair.utx", "pack MySounds.uax"]);
+    assert_eq!(system_bytes(&fx), before);
+    // The pack copied before the failure stays: it is the player's own.
+    assert!(fx.game().join("Textures/MyXHair.utx").is_file());
+    // The snapshot was taken before the first write of any kind.
+    let dir = fx.game().join(SNAPSHOTS).join(STAMP);
+    assert_eq!(Record::load(&dir).unwrap().packs, ["Textures/MyXHair.utx"]);
+}
+
+#[test]
+fn a_same_name_pack_counts_only_with_the_same_bytes() {
+    // The same bytes appear after the list was made: they count as present.
+    let fx = fixture();
+    two_packs(&fx);
+    let plan = plan_of(&fx);
+    fs::write(fx.game().join("Sounds/MySounds.uax"), pack(&[], &["Ding"])).unwrap();
+    let applied = import(&fx, &plan, &[]).unwrap();
+    assert_eq!(applied.record.packs, ["Textures/MyXHair.utx"]);
+    assert_eq!(
+        super::read::get(
+            &IniDoc::parse(&fx.read("InstaGibPlus.ini")),
+            "ClientSettings",
+            "sHitSound[0]"
+        )
+        .as_deref(),
+        Some("MySounds.(All).Ding")
+    );
+
+    // Other bytes: never overwritten, nothing written, and the list made
+    // again leaves the entries out that the file there can't serve.
+    let fx = fixture();
+    two_packs(&fx);
+    let plan = plan_of(&fx);
+    let theirs = pack(&[], &["Other"]);
+    fs::write(fx.game().join("Sounds/MySounds.uax"), &theirs).unwrap();
+    let before = system_bytes(&fx);
+    assert_eq!(import(&fx, &plan, &[]).unwrap_err(), ImportError::Changed);
+    assert_eq!(system_bytes(&fx), before);
+    assert_eq!(
+        fs::read(fx.game().join("Sounds/MySounds.uax")).unwrap(),
+        theirs
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "unit:hit_sounds").is_none());
     assert!(plan
         .preview
         .kept
         .iter()
-        .any(|k| k.contains("wasn't copied")));
+        .any(|k| k.contains("MySounds.uax in this install has no sound (All).Ding")));
 }
 
+/// A file of a pack's name that shows up while the import copies it.
 #[test]
-fn a_copied_pack_lands_and_never_replaces_a_file() {
+fn a_pack_that_shows_up_during_the_copy_is_never_overwritten() {
+    // Other bytes than the pack's: the import stops before any settings
+    // file, and that file stays as it is.
     let fx = fixture();
-    fx.write_old(
-        "InstaGibPlus.ini",
-        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nSelectedHitSound=0\r\nbShowFPS=True\r\n",
-    );
-    fs::write(fx.old.join("Sounds/MySounds.uax"), sound_pack()).unwrap();
+    two_packs(&fx);
     let plan = plan_of(&fx);
+    let log = Log::default();
+    let theirs = pack(&["Other"], &[]);
+    let err = import_logged(&fx, &plan, &log, None, Some(&theirs)).unwrap_err();
+    assert_eq!(err, ImportError::Changed);
+    assert_eq!(*log.borrow(), ["pack MyXHair.utx"]);
     assert_eq!(
-        row(&plan, "unit:hit_sounds").unwrap().packs[0].name,
-        "MySounds.uax"
+        fs::read(fx.game().join("Textures/MyXHair.utx")).unwrap(),
+        theirs
     );
-    // A file of that name shows up after the list was made: it stays.
-    fs::write(fx.game().join("Sounds/MySounds.uax"), b"theirs").unwrap();
-    let applied = import(&fx, &plan, &[]).unwrap();
-    assert!(applied.record.packs.is_empty());
-    assert_eq!(
-        fs::read(fx.game().join("Sounds/MySounds.uax")).unwrap(),
-        b"theirs"
-    );
+    assert_eq!(fx.read("User.ini"), target_user().as_bytes());
+    assert_eq!(fx.read("InstaGibPlus.ini"), TARGET_IGP.as_bytes());
 
+    // The same bytes as the pack's: it counts, and the settings are written.
     let fx = fixture();
-    fx.write_old(
-        "InstaGibPlus.ini",
-        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nSelectedHitSound=0\r\n",
-    );
-    fs::write(fx.old.join("Sounds/MySounds.uax"), sound_pack()).unwrap();
+    fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&["Cross"], &[])).unwrap();
+    fx.write_old("User.ini", crosshair_old(0, &[(0, "MyXHair.Cross")]));
     let plan = plan_of(&fx);
-    let applied = import(&fx, &plan, &[]).unwrap();
-    assert_eq!(applied.record.packs, ["Sounds/MySounds.uax"]);
-    assert_eq!(
-        fs::read(fx.game().join("Sounds/MySounds.uax")).unwrap(),
-        sound_pack()
+    let log = Log::default();
+    let applied = import_logged(&fx, &plan, &log, None, Some(&pack(&["Cross"], &[]))).unwrap();
+    assert!(
+        applied.record.packs.is_empty(),
+        "nothing of ours was copied"
     );
-    // Undo leaves the pack.
-    undo(&fx.root, &applied.folder, "20261218-150000", &|| true).unwrap();
-    assert!(fx.game().join("Sounds/MySounds.uax").is_file());
+    assert_eq!(*log.borrow(), ["pack MyXHair.utx", "ini User.ini"]);
+    assert_eq!(
+        user_value(&fx, "Botpack.ChallengeHUD", "CrossHairs[0]").as_deref(),
+        Some("MyXHair.Cross")
+    );
 }
 
 // ---- Import ----------------------------------------------------------------------
@@ -1195,12 +1525,15 @@ fn a_failure_on_the_second_file_leaves_writing_and_undo_restores_all() {
         },
         (STAMP, Utc::now()),
         &|| true,
-        &mut |path, doc| {
-            writes += 1;
-            if writes == 2 {
-                return Err(std::io::Error::other("disk full"));
-            }
-            doc.save(path)
+        &mut super::apply::Steps {
+            place_pack: &mut |dir, target, bytes| super::write_file(dir, target, bytes, false),
+            write_ini: &mut |path, doc| {
+                writes += 1;
+                if writes == 2 {
+                    return Err(std::io::Error::other("disk full"));
+                }
+                doc.save(path)
+            },
         },
     )
     .unwrap_err();
@@ -1370,11 +1703,13 @@ fn undo_refuses_a_snapshot_that_is_not_the_one_made() {
 /// key of the old files). Reads, never writes, the folders it is given:
 ///
 /// - `IMPORT_REAL_PRESET`: an unpacked preset zip (`System/*.ini`, packs);
-/// - `IMPORT_REAL_TREE`: a launcher-made game folder, whose file names
-///   stand in for the packages a fresh install has;
+/// - `IMPORT_REAL_TREE`: a launcher-made game folder, whose package files
+///   are linked in as the packages a fresh install has (their export
+///   tables are read);
 /// - `IMPORT_REAL_INDEX`: the settings index of that build;
 /// - `IMPORT_REAL_CONTENT`: the content index;
 /// - `IMPORT_REAL_OLD`: the old folders, separated by `;`.
+#[cfg(unix)]
 #[test]
 #[ignore = "reads real folders named by environment variables"]
 fn real_old_installs_in_counts() {
@@ -1385,19 +1720,21 @@ fn real_old_installs_in_counts() {
     let tree = env("IMPORT_REAL_TREE");
     for folder in ["System", "Textures", "Sounds", "Music", "Maps"] {
         fs::create_dir_all(game.join(folder)).unwrap();
-        for source in [tree.join(folder), preset.join(folder)] {
+        for source in [preset.join(folder), tree.join(folder)] {
             let Ok(entries) = fs::read_dir(&source) else {
                 continue;
             };
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let text = name.to_string_lossy().to_ascii_lowercase();
+                let dest = game.join(folder).join(&name);
+                if dest.exists() || (text.ends_with(".ini") && !source.starts_with(&preset)) {
+                    continue;
+                }
                 if text.ends_with(".ini") {
-                    if source.starts_with(&preset) {
-                        fs::copy(entry.path(), game.join(folder).join(&name)).unwrap();
-                    }
+                    fs::copy(entry.path(), dest).unwrap();
                 } else {
-                    fs::write(game.join(folder).join(&name), b"").unwrap();
+                    std::os::unix::fs::symlink(entry.path(), dest).unwrap();
                 }
             }
         }
@@ -1448,18 +1785,32 @@ fn real_old_installs_in_counts() {
             let units = group.rows.iter().filter(|r| r.unit).count();
             let settings: usize = group.rows.iter().map(|r| r.entries.len()).sum();
             let unticked = group.rows.iter().filter(|r| !r.ticked).count();
+            let left: usize = group.rows.iter().map(|r| r.left_out.len()).sum();
             println!(
-                "   {}: {} rows ({} units, {} unticked), {} settings, {} notes",
+                "   {}: {} rows ({} units, {} unticked), {} settings, {} left out, {} notes",
                 group.label,
                 group.rows.len(),
                 units,
                 unticked,
                 settings,
+                left,
                 group.notes.len()
             );
         }
         println!("   kept as it is: {} lines", plan.preview.kept.len());
         println!("   packs to copy: {}", plan.packs.len());
+        // Only package references (file names of packs), never other values.
+        for line in plan.preview.rows().flat_map(|r| r.left_out.iter()) {
+            println!("   left out: {line}");
+        }
+        for line in plan
+            .preview
+            .kept
+            .iter()
+            .filter(|k| k.contains(" has no ") || k.contains("needs "))
+        {
+            println!("   kept: {line}");
+        }
         println!("   demos or screenshots there: {}", plan.preview.demos);
         for row in plan.preview.rows() {
             for e in &row.entries {

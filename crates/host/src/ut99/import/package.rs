@@ -1,16 +1,15 @@
 //! Checking a crosshair or hit sound pack before the import copies it from
 //! the other folder.
 //!
-//! A pack is copied only when all of these hold:
-//!
-//! - it is at most [`MAX_PACK_BYTES`] and starts with the package tag;
-//! - its name, import and export tables read completely (a port of
-//!   `read_exports` of FragMath's `scripts/ut/assemble-launcher-preset.py`,
-//!   which the preset build runs on PG's own packs);
-//! - every object it defines is of one of the stock asset classes in
-//!   [`ALLOWED`]: no class (code), no script text, nothing of a class the
-//!   pack defines itself;
-//! - it defines the object the setting names, as a texture or a sound.
+//! A crosshair or hit sound pack is the player's own file, as it was in
+//! their other install, and the launcher does not stand in its way. It is
+//! copied when it is a package the game can read at all: at most
+//! [`MAX_PACK_BYTES`], starting with the package tag, with name, import and
+//! export tables that read completely (a port of `read_exports` of
+//! FragMath's `scripts/ut/assemble-launcher-preset.py`). Its kind follows
+//! from where it goes: a `.utx` from `Textures`, a `.uax` from `Sounds`.
+//! What it holds is not judged. Where it may go (never over a file, never
+//! under a reserved name) is decided by [`super::plan`].
 
 use thiserror::Error;
 
@@ -23,31 +22,6 @@ const PACKAGE_TAG: u32 = 0x9E2A_83C1;
 /// The most entries a table may have; real packs have a few hundred.
 const MAX_TABLE: usize = 100_000;
 
-/// The classes an object of a copied pack may have: `(package, class)` of
-/// the stock game. Textures (with their palettes and the procedural
-/// textures of `Fire`), sounds, and the groups that hold them.
-pub const ALLOWED: [(&str, &str); 10] = [
-    ("Core", "Package"),
-    ("Engine", "Texture"),
-    ("Engine", "Palette"),
-    ("Engine", "Sound"),
-    ("Fire", "FractalTexture"),
-    ("Fire", "FireTexture"),
-    ("Fire", "WaterTexture"),
-    ("Fire", "WaveTexture"),
-    ("Fire", "WetTexture"),
-    ("Fire", "IceTexture"),
-];
-
-/// What a setting needs from a pack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wanted {
-    /// A texture (`Texture` or one of its subclasses in [`ALLOWED`]).
-    Texture,
-    /// A `Sound`.
-    Sound,
-}
-
 /// Why a pack is not copied.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PackRefused {
@@ -55,14 +29,8 @@ pub enum PackRefused {
     #[error("it is larger than 16 MB")]
     TooLarge,
     /// Not an Unreal package, or its tables don't read.
-    #[error("it isn't a texture or sound package the launcher can read")]
+    #[error("it isn't a package the game can read")]
     Unreadable,
-    /// An object of a class not in [`ALLOWED`].
-    #[error("it holds more than textures and sounds")]
-    NotAssets,
-    /// The named object is missing or of another kind.
-    #[error("it doesn't have the texture or sound your setting names")]
-    Missing,
 }
 
 /// One object a package defines.
@@ -242,43 +210,17 @@ pub fn read_exports(data: &[u8]) -> Option<Vec<Export>> {
         .collect()
 }
 
-/// Check the pack `data` for the object `object` (its groups and name after
-/// the package name, as the setting names it) of kind `wanted`. A bare name
-/// matches that name in any group, as the game's loader does; `(All)` is a
-/// real group name. Names compare without regard to ASCII case.
+/// Check that `data` is a pack the import may copy (see the module docs).
 ///
 /// # Errors
 ///
 /// [`PackRefused`], for the first rule the pack breaks.
-pub fn check(data: &[u8], object: &[&str], wanted: Wanted) -> Result<(), PackRefused> {
+pub fn check(data: &[u8]) -> Result<(), PackRefused> {
     if data.len() as u64 > MAX_PACK_BYTES {
         return Err(PackRefused::TooLarge);
     }
-    let exports = read_exports(data).ok_or(PackRefused::Unreadable)?;
-    let allowed = |e: &Export| {
-        !e.local_class
-            && e.class_package.as_deref().is_some_and(|p| {
-                ALLOWED
-                    .iter()
-                    .any(|(ap, ac)| ap.eq_ignore_ascii_case(p) && ac.eq_ignore_ascii_case(&e.class))
-            })
-    };
-    if !exports.iter().all(allowed) {
-        return Err(PackRefused::NotAssets);
-    }
-    let found = exports.iter().find(|e| {
-        let same = |a: &String, b: &&str| a.eq_ignore_ascii_case(b);
-        (e.path.len() == object.len() && e.path.iter().zip(object).all(|(a, b)| same(a, b)))
-            || (object.len() == 1 && e.path.last().is_some_and(|n| same(n, &object[0])))
-    });
-    let kind_ok = |e: &Export| match wanted {
-        Wanted::Texture => e.class.to_ascii_lowercase().ends_with("texture"),
-        Wanted::Sound => e.class.eq_ignore_ascii_case("Sound"),
-    };
-    match found {
-        Some(e) if kind_ok(e) => Ok(()),
-        _ => Err(PackRefused::Missing),
-    }
+    read_exports(data).ok_or(PackRefused::Unreadable)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -398,122 +340,52 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_texture_pack_passes_with_its_object_by_path_or_bare_name() {
-        let pack = texture_pack();
-        assert_eq!(check(&pack, &["Group", "Cross"], Wanted::Texture), Ok(()));
-        assert_eq!(check(&pack, &["cross"], Wanted::Texture), Ok(()));
-        assert_eq!(
-            check(&pack, &["Other", "Cross"], Wanted::Texture),
-            Err(PackRefused::Missing)
-        );
-        assert_eq!(
-            check(&pack, &["Group", "Cross"], Wanted::Sound),
-            Err(PackRefused::Missing)
-        );
-        assert_eq!(
-            check(&pack, &["CrossPal"], Wanted::Texture),
-            Err(PackRefused::Missing)
-        );
-    }
-
-    #[test]
-    fn a_sound_pack_passes() {
-        assert_eq!(
-            check(&sound_pack(), &["(All)", "Ding"], Wanted::Sound),
-            Ok(())
-        );
+    fn texture_and_sound_packs_pass() {
+        assert_eq!(check(&texture_pack()), Ok(()));
+        assert_eq!(check(&sound_pack()), Ok(()));
+        let exports = read_exports(&texture_pack()).unwrap();
+        assert_eq!(exports[1].path, ["Group", "Cross"]);
+        assert_eq!(exports[1].class, "Texture");
     }
 
     #[test]
     fn a_truncated_pack_or_a_wrong_tag_is_refused() {
         let pack = texture_pack();
-        assert_eq!(
-            check(&pack[..pack.len() - 3], &["Cross"], Wanted::Texture),
-            Err(PackRefused::Unreadable)
-        );
+        assert_eq!(check(&pack[..pack.len() - 3]), Err(PackRefused::Unreadable));
         let mut wrong = pack.clone();
         wrong[0] ^= 1;
-        assert_eq!(
-            check(&wrong, &["Cross"], Wanted::Texture),
-            Err(PackRefused::Unreadable)
-        );
-        assert_eq!(
-            check(&[], &["Cross"], Wanted::Texture),
-            Err(PackRefused::Unreadable)
-        );
+        assert_eq!(check(&wrong), Err(PackRefused::Unreadable));
+        assert_eq!(check(&[]), Err(PackRefused::Unreadable));
     }
 
+    /// What a custom pack holds is not judged: one made in the editor with
+    /// a class and its script text, as PG's own crosshair pack has, passes.
     #[test]
-    fn a_pack_with_a_class_or_script_text_is_refused() {
-        // An export whose class index is 0 is a class: code.
-        let with_class = package(
-            &[
-                ("Core", "Package", 0, "Engine"),
-                ("Core", "Class", -1, "Texture"),
-            ],
-            &[(-2, 0, "Cross"), (0, 0, "Sneaky")],
-        );
-        assert_eq!(
-            check(&with_class, &["Cross"], Wanted::Texture),
-            Err(PackRefused::NotAssets)
-        );
-        // An object of a class the pack defines itself.
-        let local = package(
-            &[
-                ("Core", "Package", 0, "Engine"),
-                ("Core", "Class", -1, "Texture"),
-            ],
-            &[(-2, 0, "Cross"), (0, 0, "MyTexture"), (2, 0, "Odd")],
-        );
-        assert_eq!(
-            check(&local, &["Cross"], Wanted::Texture),
-            Err(PackRefused::NotAssets)
-        );
-        // Script text, as some packs made in the editor carry.
-        let text = package(
+    fn a_pack_with_a_class_or_script_text_passes() {
+        let made_in_editor = package(
             &[
                 ("Core", "Package", 0, "Core"),
                 ("Core", "Package", 0, "Engine"),
                 ("Core", "Class", -2, "Texture"),
                 ("Core", "Class", -1, "TextBuffer"),
             ],
-            &[(-3, 0, "Cross"), (-4, 0, "ScriptText")],
+            &[(-3, 0, "Cross"), (0, 0, "Mine"), (-4, 2, "ScriptText")],
         );
-        assert_eq!(
-            check(&text, &["Cross"], Wanted::Texture),
-            Err(PackRefused::NotAssets)
-        );
-        // A class of the right name from another package.
-        let other = package(
-            &[
-                ("Core", "Package", 0, "MyMod"),
-                ("Core", "Class", -1, "Texture"),
-            ],
-            &[(-2, 0, "Cross")],
-        );
-        assert_eq!(
-            check(&other, &["Cross"], Wanted::Texture),
-            Err(PackRefused::NotAssets)
-        );
+        assert_eq!(check(&made_in_editor), Ok(()));
     }
 
     #[test]
     fn a_pack_over_the_limit_is_refused() {
         let mut pack = texture_pack();
         pack.resize(MAX_PACK_BYTES as usize + 1, 0);
-        assert_eq!(
-            check(&pack, &["Cross"], Wanted::Texture),
-            Err(PackRefused::TooLarge)
-        );
+        assert_eq!(check(&pack), Err(PackRefused::TooLarge));
         pack.truncate(MAX_PACK_BYTES as usize);
-        assert_eq!(check(&pack, &["Group", "Cross"], Wanted::Texture), Ok(()));
+        assert_eq!(check(&pack), Ok(()));
     }
 
-    /// The packs PG's preset ships pass, except the one that carries a class
-    /// (it is PG's own, already in every install). Needs a FragMath
-    /// checkout: `FRAGMATH_PRESET_DIR` set to its `launcher/ut99/preset`.
-    /// The same files were read by FragMath's Python reader, which lists
-    /// the same classes.
+    /// Every pack PG's preset ships reads, with the classes FragMath's
+    /// Python reader lists for them. Needs a FragMath checkout:
+    /// `FRAGMATH_PRESET_DIR` set to its `launcher/ut99/preset`.
     #[test]
     #[ignore = "reads the preset packs of a FragMath checkout"]
     fn the_shipped_preset_packs_read_as_the_python_reader_reads_them() {
@@ -539,37 +411,15 @@ pub(crate) mod tests {
             classes("Textures/ZaxXHair.utx"),
             ["Class", "Palette", "TextBuffer", "Texture"]
         );
-        assert_eq!(
-            check(
-                &read("Textures/CrossDot.utx"),
-                &["CrossDot0"],
-                Wanted::Texture
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            check(
-                &read("Sounds/finalzjehitsounds.uax"),
-                &["(All)", "clack"],
-                Wanted::Sound
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            check(
-                &read("Textures/1337patsui.utx"),
-                &["1337patsui"],
-                Wanted::Texture
-            ),
-            Ok(())
-        );
-        assert_eq!(
-            check(
-                &read("Textures/ZaxXHair.utx"),
-                &["LGCross12"],
-                Wanted::Texture
-            ),
-            Err(PackRefused::NotAssets)
-        );
+        for pack in [
+            "Textures/CrossDot.utx",
+            "Textures/CustomXHair.utx",
+            "Textures/1337patsui.utx",
+            "Textures/ZaxXHair.utx",
+            "Sounds/finalzjehitsounds.uax",
+            "Sounds/xgamesoundz.uax",
+        ] {
+            assert_eq!(check(&read(pack)), Ok(()), "{pack}");
+        }
     }
 }
