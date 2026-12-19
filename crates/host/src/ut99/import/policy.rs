@@ -762,20 +762,23 @@ pub enum Never {
 }
 
 impl Never {
-    /// The reason, for the "Kept as it is" list.
+    /// The reason, for the "Kept as it is" list. `Forced` and `Secret` are
+    /// whole sentences; the others complete "<setting> …".
     #[must_use]
     pub fn reason(self) -> &'static str {
         match self {
             Self::Forced(sentence) => sentence,
-            Self::Mouse => "PG's value stays, for the lowest input lag.",
-            Self::Network => "kept at PG's value for PG's servers.",
-            Self::PgValue => "PG's value stays: it helps you see other players.",
+            Self::Mouse => "stays at PG's value, for the lowest input lag.",
+            Self::Network => "stays at PG's value, which suits PG's servers.",
+            Self::PgValue => "stays at PG's value, which helps you see other players.",
             Self::Speech => {
-                "PG's value stays: it carries the footsteps and jumps of other players."
+                "stays at PG's value: it carries the footsteps and jumps of other players."
             }
-            Self::Device => "set it in this tab or in the game.",
+            Self::Device => {
+                "stays as it is here. You can change it in the launcher or in the game."
+            }
             Self::Secret => "Saved passwords are never brought over.",
-            Self::Path => "it names folders of your other UT99.",
+            Self::Path => "stays as it is here: it names folders of the game you picked.",
         }
     }
 }
