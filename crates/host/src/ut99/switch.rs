@@ -100,6 +100,11 @@ const KEPT: &str = "kept";
 /// root.
 const RETIRED: &str = "game.retired";
 
+/// Folder name, under the install root, the incoming build's own copies that
+/// give way to the player's are moved to during an operation
+/// ([`Plan::displaced`]); deleted once the operation is done.
+const DISPLACED: &str = "game.displaced";
+
 /// File name of the journal in the install root.
 const JOURNAL_FILE: &str = "switch-journal.json";
 
@@ -1193,20 +1198,16 @@ where
     } else {
         Scope::Everything
     };
+    // Copies an earlier operation displaced are left only when deleting
+    // them failed after it was done: they are the launcher's, and go now.
+    clear_displaced(root).map_err(SwitchError::NotStarted)?;
     let plan = plan(root, game, Some(&old_record), Some(incoming), scope)
         .map_err(SwitchError::NotStarted)?;
-    let journal =
-        Journal::new(operation, leftover, &plan.moves).map_err(SwitchError::NotStarted)?;
+    let journal = Journal::new(operation, leftover, &plan.moves, &plan.displaced)
+        .map_err(SwitchError::NotStarted)?;
     // The walk and the deletions above take time: the boundary's checks are
     // asked again right before the first move.
     still()?;
-    // The incoming build's own copies that give way to the player's go
-    // first (see [`Plan::displaced`]); they are the launcher's files, so an
-    // operation stopped after this only lacks them, which Verify ignores.
-    for file in &plan.displaced {
-        fs::remove_file(file)
-            .map_err(|e| SwitchError::NotStarted(annotate(e, "make room for your file", file)))?;
-    }
     // From here until the trees are whole again, done or undone, the journal
     // lets the next start put them in order. Nothing has moved yet.
     if let Err(e) = save(&journal, root) {
@@ -1215,7 +1216,15 @@ where
     }
 
     let mut done = Done::default();
-    match move_trees(root, &trees, leftover, &plan.moves, &mut done, &mut rename) {
+    match move_trees(
+        root,
+        &trees,
+        leftover,
+        &plan.moves,
+        &plan.displaced,
+        &mut done,
+        &mut rename,
+    ) {
         Ok(()) => {
             finish(root, game, &mut rename, still);
             // Any build staged before is gone or in use, or is the tree just
@@ -1263,12 +1272,14 @@ where
 /// Move the trees of an operation and carry `moves`, noting each step in
 /// `done` so it can be undone: the tree found in `outgoing` (when `leftover`)
 /// to [`retired_dir`], the game in use to `outgoing`, the incoming tree to
-/// `game`, then the player's files.
+/// `game`, its copies that give way to the player's to [`DISPLACED`], then
+/// the player's files.
 fn move_trees<F>(
     root: &Path,
     trees: &Trees,
     leftover: bool,
     moves: &[Move],
+    displaced: &[PathBuf],
     done: &mut Done,
     rename: &mut F,
 ) -> io::Result<()>
@@ -1287,7 +1298,24 @@ where
     rename(&trees.incoming, &trees.game)
         .map_err(|e| annotate(e, "move the new build into place", &trees.incoming))?;
     done.moved_in = true;
+    displace(&trees.game, root, displaced, done, rename)?;
     carry(&trees.outgoing, &trees.game, root, moves, done, rename)
+}
+
+/// Delete [`DISPLACED`] under `root`, if it is there: the incoming build's
+/// own copies an operation that is done displaced. Called only with no
+/// journal pending, or once the journal is gone.
+fn clear_displaced(root: &Path) -> io::Result<()> {
+    let dir = root.join(DISPLACED);
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(annotate(e, "inspect", &dir)),
+        // A link there is not followed: only the link goes.
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            fs::remove_file(&dir).map_err(|e| annotate(e, "delete", &dir))
+        }
+        Ok(_) => fs::remove_dir_all(&dir).map_err(|e| annotate(e, "delete", &dir)),
+    }
 }
 
 /// Close an operation that is done: remove its journal, and only then delete
@@ -1303,6 +1331,9 @@ where
     if let Err(e) = remove_journal(root) {
         tracing::warn!("{e}");
         return;
+    }
+    if let Err(e) = clear_displaced(root) {
+        tracing::warn!("{e}");
     }
     if let Err(e) = clear_retired(root, Some(game), rename, still) {
         tracing::warn!("{e}");
@@ -1348,8 +1379,11 @@ struct Plan {
     carried: usize,
     anti_cheat_dropped: usize,
     /// The incoming build's own copies, as built, of files of
-    /// [`crate::ut99::record::REWRITTEN_FILES`] the player changed: they give way to the player's
-    /// copy, carried to their path, and are deleted right before the moves.
+    /// [`crate::ut99::record::REWRITTEN_FILES`] the player changed, by their
+    /// path in that tree: they give way to the player's copy, carried to
+    /// their path. Each is moved to [`DISPLACED`] after the trees moved and
+    /// before the carries, in the journal like them, and deleted once the
+    /// operation is done.
     displaced: Vec<PathBuf>,
 }
 
@@ -1427,7 +1461,7 @@ fn plan(
         ) {
             if new_record.owns_as_built(tree, &theirs.key)? {
                 new_files.remove(&fold(&file.key));
-                displacing = Some(tree.join(&theirs.path));
+                displacing = Some(theirs.path.clone());
             }
         }
         let to = if has_incoming {
@@ -1583,6 +1617,69 @@ struct Done {
     created: Vec<PathBuf>,
 }
 
+/// Move the file at `from_rel` in the tree at `from_tree` to `to_rel` under
+/// `base`, creating its folders there, noting the move and the folders in
+/// `done`. Never through a link or junction ([`links`]).
+fn move_one<F>(
+    from_tree: &Path,
+    from_rel: &Path,
+    base: &Path,
+    to_rel: &Path,
+    step: &str,
+    done: &mut Done,
+    rename: &mut F,
+) -> io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    let from = from_tree.join(from_rel);
+    links::plain_below(from_tree, from.parent().unwrap_or(from_tree))
+        .map_err(|e| annotate(e, step, &from))?;
+    links::plain_folder(base).map_err(|e| annotate(e, "create folder", base))?;
+    if let Some(parent) = to_rel.parent() {
+        let mut dir = base.to_path_buf();
+        for component in parent.components() {
+            dir.push(component);
+            if !links::plain_folder(&dir).map_err(|e| annotate(e, "create folder", &dir))? {
+                fs::create_dir(&dir).map_err(|e| annotate(e, "create folder", &dir))?;
+                done.created.push(dir.clone());
+            }
+        }
+    }
+    let to = base.join(to_rel);
+    rename(&from, &to).map_err(|e| annotate(e, step, &from))?;
+    done.carried.push((from, to));
+    Ok(())
+}
+
+/// Move the incoming build's own copies `displaced` (paths in the tree at
+/// `tree`) to [`DISPLACED`] under `root`, so the player's copies can take
+/// their place.
+fn displace<F>(
+    tree: &Path,
+    root: &Path,
+    displaced: &[PathBuf],
+    done: &mut Done,
+    rename: &mut F,
+) -> io::Result<()>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+{
+    for relative in displaced {
+        let to_rel = Path::new(DISPLACED).join(relative);
+        move_one(
+            tree,
+            relative,
+            root,
+            &to_rel,
+            "make room for your file",
+            done,
+            rename,
+        )?;
+    }
+    Ok(())
+}
+
 /// Carry the planned files from the tree at `from_tree` into `to_tree`, or
 /// keep them in [`kept_dir`] under `root`. No file is moved out of or into a
 /// folder that is a link or junction ([`links`]): the move that would is an
@@ -1600,28 +1697,12 @@ where
 {
     for planned in moves {
         let (base, to_rel) = planned.target(to_tree, root);
-        let from = from_tree.join(&planned.from);
-        links::plain_below(from_tree, from.parent().unwrap_or(from_tree))
-            .map_err(|e| annotate(e, "carry over your file", &from))?;
-        links::plain_folder(base).map_err(|e| annotate(e, "create folder", base))?;
-        if let Some(parent) = to_rel.parent() {
-            let mut dir = base.to_path_buf();
-            for component in parent.components() {
-                dir.push(component);
-                if !links::plain_folder(&dir).map_err(|e| annotate(e, "create folder", &dir))? {
-                    fs::create_dir(&dir).map_err(|e| annotate(e, "create folder", &dir))?;
-                    done.created.push(dir.clone());
-                }
-            }
-        }
-        let to = base.join(to_rel);
         let step = if planned.kept {
             "keep your file aside"
         } else {
             "carry over your file"
         };
-        rename(&from, &to).map_err(|e| annotate(e, step, &from))?;
-        done.carried.push((from, to));
+        move_one(from_tree, &planned.from, base, &to_rel, step, done, rename)?;
     }
     Ok(())
 }
@@ -1717,6 +1798,7 @@ where
         return Ok(Recovery::Nothing);
     };
     let moves = journal.checked_moves().map_err(bad)?;
+    let displaced = journal.checked_displaced().map_err(bad)?;
     let unresolved = |reason: String| SwitchError::Unresolved {
         journal: journal_file.clone(),
         reason,
@@ -1796,9 +1878,54 @@ where
         )));
     }
 
+    // Where each displaced copy is: still in the incoming tree, or already
+    // in [`DISPLACED`]. Once it is there, the player's copy may be at its
+    // place in the incoming tree; before, what is there is the build's.
+    let displaced_dir = root.join(DISPLACED);
+    let incoming_record = if displaced.is_empty() {
+        None
+    } else {
+        BuildRecord::load(next).ok()
+    };
+    let mut already_displaced = Vec::with_capacity(displaced.len());
+    for relative in &displaced {
+        let source = next.join(relative);
+        let dest = displaced_dir.join(relative);
+        links::plain_below(next, source.parent().unwrap_or(next))
+            .and_then(|()| links::plain_below(root, dest.parent().unwrap_or(root)))
+            .map_err(|e| unresolved(e.to_string()))?;
+        let moved = exists(&dest).map_err(failed)?;
+        if !moved && !exists(&source).map_err(failed)? {
+            return Err(unresolved(format!(
+                "the build's own copy is neither at {} nor at {}",
+                source.display(),
+                dest.display()
+            )));
+        }
+        // With none in [`DISPLACED`], the file in its place is the build's
+        // copy while its bytes are as built; else it is the player's,
+        // carried after a finished operation deleted the displaced copy.
+        let gone = !moved
+            && !incoming_record
+                .as_ref()
+                .map_or(Ok(true), |record| {
+                    record.owns_as_built(next, &slash_path(relative)?)
+                })
+                .map_err(failed)?;
+        already_displaced.push(moved || gone);
+    }
+    let spelled = |path: &Path| path.to_string_lossy().to_ascii_lowercase();
+    let not_yet_displaced: HashSet<String> = displaced
+        .iter()
+        .zip(&already_displaced)
+        .filter(|(_, moved)| !**moved)
+        .map(|(relative, _)| spelled(&next.join(relative)))
+        .collect();
+
     // Where each planned file is, before anything moves: still in the tree
     // that was in use, or already carried (or kept); never both, never
-    // neither. A folder on either side that is a link or junction now is
+    // neither. At the place of a copy not displaced yet, the file there is
+    // the build's, not the carried one. A folder on either side that is a link or junction now is
     // never looked or moved through.
     let mut already_carried = Vec::with_capacity(moves.len());
     for planned in &moves {
@@ -1808,10 +1935,9 @@ where
         links::plain_below(previous, source.parent().unwrap_or(previous))
             .and_then(|()| links::plain_below(base, dest.parent().unwrap_or(base)))
             .map_err(|e| unresolved(e.to_string()))?;
-        match (
-            exists(&source).map_err(failed)?,
-            exists(&dest).map_err(failed)?,
-        ) {
+        let carried_there = exists(&dest).map_err(failed)?
+            && (planned.kept || !not_yet_displaced.contains(&spelled(&dest)));
+        match (exists(&source).map_err(failed)?, carried_there) {
             (true, false) => already_carried.push(false),
             (false, true) => already_carried.push(true),
             (true, true) => {
@@ -1832,6 +1958,20 @@ where
     }
 
     if forward {
+        let pending_displaced: Vec<PathBuf> = displaced
+            .iter()
+            .zip(&already_displaced)
+            .filter(|(_, moved)| !**moved)
+            .map(|(relative, _)| relative.clone())
+            .collect();
+        displace(
+            next,
+            root,
+            &pending_displaced,
+            &mut Done::default(),
+            &mut rename,
+        )
+        .map_err(failed)?;
         let pending: Vec<Move> = moves
             .into_iter()
             .zip(already_carried)
@@ -1858,6 +1998,20 @@ where
             rename(&dest, &previous.join(&planned.from))
                 .map_err(|e| failed(annotate(e, "put your file back", &dest)))?;
         }
+        for (relative, _) in displaced
+            .iter()
+            .zip(&already_displaced)
+            .rev()
+            .filter(|(_, moved)| **moved)
+        {
+            let from = displaced_dir.join(relative);
+            // Deleted only once the operation was done, which is not undone.
+            if !exists(&from).map_err(failed)? {
+                continue;
+            }
+            rename(&from, &next.join(relative))
+                .map_err(|e| failed(annotate(e, "put the build's own copy back", &from)))?;
+        }
         if *previous != trees.game {
             rename(previous, &trees.game)
                 .map_err(|e| failed(annotate(e, "move the game back into place", previous)))?;
@@ -1868,6 +2022,11 @@ where
         }
     }
     remove_journal(root).map_err(failed)?;
+    // Done or undone, nothing displaced is needed any more: done, they are
+    // the launcher's copies; undone, only their empty folders are left.
+    if let Err(e) = clear_displaced(root) {
+        tracing::warn!("{e}");
+    }
     if forward && aside {
         // Done, so the tree moved out of the way can go, its demos and
         // screenshots first. A failure leaves it at `game.retired` for the
@@ -2162,6 +2321,12 @@ struct Journal {
     retired: bool,
     /// The player's files to carry or keep, in the order they move.
     moves: Vec<PlannedMove>,
+    /// The incoming build's own copies that give way to the player's, by
+    /// `/`-separated path in that tree, moved to [`DISPLACED`] before the
+    /// carries ([`Plan::displaced`]). Missing in a journal written before
+    /// this was, which displaces none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    displaced: Vec<String>,
 }
 
 /// One of the player's files to carry or keep, by `/`-separated relative
@@ -2181,7 +2346,16 @@ struct PlannedMove {
 impl Journal {
     /// The journal of `operation` making `moves`, moving the tree in its
     /// `outgoing` folder out of the way first when `retired`.
-    fn new(operation: Operation, retired: bool, moves: &[Move]) -> io::Result<Self> {
+    fn new(
+        operation: Operation,
+        retired: bool,
+        moves: &[Move],
+        displaced: &[PathBuf],
+    ) -> io::Result<Self> {
+        let displaced = displaced
+            .iter()
+            .map(|relative| slash_path(relative))
+            .collect::<io::Result<_>>()?;
         let (incoming, outgoing) = operation.roles();
         let moves = moves
             .iter()
@@ -2199,6 +2373,7 @@ impl Journal {
             outgoing: outgoing.to_string(),
             retired,
             moves,
+            displaced,
         })
     }
 
@@ -2235,6 +2410,21 @@ impl Journal {
                 path,
             )
         })
+    }
+
+    /// The displaced copies, each a path inside a tree, none twice.
+    fn checked_displaced(&self) -> io::Result<Vec<PathBuf>> {
+        let mut seen = HashSet::new();
+        self.displaced
+            .iter()
+            .map(|relative| match inside_tree(relative) {
+                Some(path) if seen.insert(relative.to_ascii_lowercase()) => Ok(path),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{relative:?} is not a file to displace inside the game folder"),
+                )),
+            })
+            .collect()
     }
 
     /// The planned moves, once the journal is known to name the folders of
@@ -2626,6 +2816,104 @@ mod tests {
         crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
         crate::ut99::boundary::testing::guarded(root, discard_old).unwrap();
         assert_eq!(read(&game_dir(root).join(UNREALED)), again);
+    }
+
+    /// The new build in use with the player's changed `UnrealEd.ini`, and the
+    /// previous build with its own stock copy: going back displaces it.
+    fn edited_with_stock_previous(root: &Path) {
+        build_hashed(&game_dir(root), "v469f", NEW_OWNED, PLAYER);
+        build_hashed(&old_dir(root), "v469e", OLD_OWNED, &[]);
+        put(&game_dir(root), UNREALED, &edited_unrealed());
+    }
+
+    fn edited_unrealed() -> String {
+        format!("v469f:{UNREALED}{GAME_LOG}")
+    }
+
+    #[test]
+    fn going_back_with_a_failed_journal_write_leaves_the_stock_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        edited_with_stock_previous(root);
+        let before = snapshot(root);
+        let fail = |_: &Journal, _: &Path| Err(io::Error::other("injected failure"));
+        let err = replace_with(root, Operation::Revert, move_entry, fail, &unchecked).unwrap_err();
+        assert!(matches!(err, SwitchError::NotStarted(_)), "{err}");
+        assert_eq!(snapshot(root), before);
+    }
+
+    #[test]
+    fn a_failed_carry_after_the_stock_copy_gave_way_puts_it_back() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        edited_with_stock_previous(root);
+        let before = snapshot(root);
+        // The carry of the player's copy itself fails.
+        let rename = |from: &Path, to: &Path| {
+            if from.starts_with(staging_dir(root)) && from.ends_with(UNREALED) {
+                return Err(io::Error::other("injected failure"));
+            }
+            move_entry(from, to)
+        };
+        let err = replace(root, Operation::Revert, rename).unwrap_err();
+        assert!(matches!(err, SwitchError::RolledBack(_)), "{err}");
+        assert_eq!(snapshot(root), before);
+        assert_eq!(read(&game_dir(root).join(UNREALED)), edited_unrealed());
+        assert_eq!(
+            read(&old_dir(root).join(UNREALED)),
+            format!("v469e:{UNREALED}")
+        );
+    }
+
+    #[test]
+    fn going_back_killed_at_any_step_keeps_both_copies() {
+        let before = install_snapshot(edited_with_stock_previous);
+        let finished = install_snapshot(|root| {
+            edited_with_stock_previous(root);
+            replace(root, Operation::Revert, move_entry).unwrap();
+        });
+        let mut steps = 0;
+        {
+            let root = tempfile::tempdir().unwrap();
+            edited_with_stock_previous(root.path());
+            replace(root.path(), Operation::Revert, |from: &Path, to: &Path| {
+                steps += 1;
+                move_entry(from, to)
+            })
+            .unwrap();
+        }
+        let mut finished_seen = false;
+        for crash_at in 1..=steps {
+            let root = tempfile::tempdir().unwrap();
+            edited_with_stock_previous(root.path());
+            crash(root.path(), Operation::Revert, crash_at);
+            let outcome = recover_with(root.path(), move_entry)
+                .unwrap_or_else(|e| panic!("killed before rename #{crash_at}: {e}"));
+            let now = snapshot(root.path());
+            match outcome {
+                Recovery::Finished(_) => {
+                    finished_seen = true;
+                    assert_eq!(now, finished, "killed before rename #{crash_at}");
+                    assert_eq!(
+                        read(&game_dir(root.path()).join(UNREALED)),
+                        edited_unrealed()
+                    );
+                }
+                Recovery::RolledBack(_) => {
+                    assert_eq!(now, before, "killed before rename #{crash_at}");
+                }
+                Recovery::Nothing => panic!("no journal after rename #{crash_at}"),
+            }
+        }
+        assert!(finished_seen);
+        let root = tempfile::tempdir().unwrap();
+        edited_with_stock_previous(root.path());
+        crash_before_removing_the_journal(root.path(), Operation::Revert);
+        assert_eq!(
+            recover_with(root.path(), move_entry).unwrap(),
+            Recovery::Finished(Operation::Revert)
+        );
+        assert_eq!(snapshot(root.path()), finished);
     }
 
     #[test]
