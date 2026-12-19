@@ -83,6 +83,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ncp_host::ut99::boundary::SlotHeld;
 use ncp_host::ut99::owner::{self, NotOurs, Owned, DOWNLOADS, MARKER};
 use ncp_host::ut99::pc::{self, Display};
 use ncp_host::ut99::preset::{apply_to_staged, reset_file, SettingsFile};
@@ -116,12 +117,26 @@ static CANCEL: AtomicBool = AtomicBool::new(false);
 /// ([`ut99_install`], [`ut99_reinstall`], [`ut99_install_vc_runtime`],
 /// [`ut99_revert`], [`ut99_discard_previous`], [`ut99_reset_settings`], and
 /// [`ut99_launch`] while it puts the runtime files in place). Claimed by
-/// compare-exchange; released by [`InstallSlot`]'s `Drop`
-/// on every exit path.
+/// compare-exchange; released when the last [`InstallSlot`] of the claim is
+/// dropped, on every exit path.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// RAII release for [`ACTIVE`].
-pub(super) struct InstallSlot;
+/// A held claim of [`ACTIVE`]: the install slot. [`InstallSlot::share`]
+/// gives a blocking thread its own handle of the same claim, so the slot
+/// stays held until that thread is done with the game folder, even when the
+/// command that claimed it is gone.
+pub(super) struct InstallSlot {
+    _claim: std::sync::Arc<Claim>,
+}
+
+/// Releases [`ACTIVE`] when the last handle of a claim goes.
+struct Claim;
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        ACTIVE.store(false, Ordering::Release);
+    }
+}
 
 impl InstallSlot {
     pub(super) fn claim() -> Result<Self, String> {
@@ -131,15 +146,13 @@ impl InstallSlot {
         {
             return Err(SLOT_TAKEN.into());
         }
-        Ok(Self)
+        Ok(Self {
+            _claim: std::sync::Arc::new(Claim),
+        })
     }
 }
 
-impl Drop for InstallSlot {
-    fn drop(&mut self) {
-        ACTIVE.store(false, Ordering::Release);
-    }
-}
+impl SlotHeld for InstallSlot {}
 
 /// What a command says while another one holds the install slot. The slot
 /// is held by installs and updates, and briefly by placing maps, Play and

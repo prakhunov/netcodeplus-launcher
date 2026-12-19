@@ -18,6 +18,9 @@
 //!   finishing a switch that was interrupted.
 //! - [`owner`]: proving an install root is one the launcher made, before
 //!   anything under it is used, recovered or written.
+//! - [`boundary`]: the one way into the live game folder: every change to
+//!   it runs inside [`boundary::with_closed_owned_game`], with the root
+//!   proved the launcher's and the game closed right then.
 //! - [`links`]: the folders inside the install the launcher writes into,
 //!   refused when one is a link or junction.
 //! - [`preset`]: writing PG's settings preset into the tree of a first
@@ -54,6 +57,7 @@
 //!   published list of them, and the checks of a tree against both.
 
 pub mod aimtrainer;
+pub mod boundary;
 pub mod check;
 pub mod content;
 pub mod force;
