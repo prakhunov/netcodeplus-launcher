@@ -13,7 +13,7 @@
 //!   `Core.dll`). Installing system-wide does not help there; Microsoft's
 //!   three files next to the game do, because Windows (and Wine) look in the
 //!   program's folder first. They come from a zip the launcher was built to
-//!   trust ([`APPROVED_RUNTIME_FILES`], [`place_files`]).
+//!   trust ([`APPROVED_RUNTIME_FILES`], [`stage_files`], [`commit_files`]).
 //! - On real Windows a Microsoft runtime older than the patch needs
 //!   ([`APPROVED_INSTALLERS`]) brings it up to date.
 //!
@@ -34,7 +34,8 @@ use ncp_manifest::Sha256Digest;
 use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 
-use super::commit;
+use super::boundary::Closed;
+use super::commit::{self, SetFile};
 use crate::zip_safety::{is_safe_entry, joined_is_within};
 
 /// SHA-256 of every Microsoft installer this launcher is willing to run.
@@ -202,7 +203,7 @@ pub enum Remedy {
     /// Run Microsoft's installer ([`APPROVED_INSTALLERS`]): the system folder
     /// lacks the runtime or holds an old one.
     Installer,
-    /// Put Microsoft's files next to the game ([`place_files`]): the system
+    /// Put Microsoft's files next to the game ([`stage_files`], [`commit_files`]): the system
     /// folder holds Wine's stand-ins, or the game's folder holds a bad copy
     /// that would be loaded before the system folder's.
     GameFiles,
@@ -240,7 +241,7 @@ pub fn remedy(game_system: FolderCheck, system: Option<RuntimeState>) -> Remedy 
 /// `MSVCP140.dll`). So the system folder decides, as [`remedy`] decides for
 /// a tree without the files: a missing or old runtime needs the installer
 /// first. Wine's stand-ins are enough for `UCC.exe`, which only unpacks maps;
-/// the game's own files are put next to it after the build ([`place_files`]).
+/// the game's own files are put next to it after the build ([`stage_files`]).
 #[must_use]
 pub fn needed_before_build(system: Option<RuntimeState>) -> bool {
     remedy(FolderCheck([RuntimeState::Missing; 3]), system) == Remedy::Installer
@@ -314,37 +315,70 @@ pub enum RuntimeFilesError {
     },
 }
 
-/// Put Microsoft's runtime DLLs from the zip at `archive` into the game's
-/// `System` folder `system`, replacing whatever copies are there.
+/// Microsoft's runtime DLLs unpacked and checked into temporary files of the
+/// game's `System` folder, waiting for [`commit_files`]. Dropped, the
+/// temporary files are deleted.
+pub struct StagedRuntime {
+    system: PathBuf,
+    files: Vec<SetFile>,
+}
+
+/// The first half of putting Microsoft's runtime DLLs from the zip at
+/// `archive` into the game's `System` folder `system`, which changes nothing
+/// the game uses: all three are unpacked into temporary files there.
 ///
 /// Refused before the zip is even read when `sha256` is not one of
 /// [`APPROVED_RUNTIME_FILES`]; then the file is hashed again through the
 /// handle it is unpacked from ([`super::verified`]), so what was verified is
-/// what is unpacked. Only the three names of
-/// [`DLLS`] are taken from the zip, as top-level files; any other entry is
-/// never written. All three are unpacked into temporary files in `system`
-/// before any is moved into place, so a zip lacking one leaves nothing
-/// behind, and each move replaces its file whole.
+/// what is unpacked. Only the three names of [`DLLS`] are taken from the
+/// zip, as top-level files; any other entry is never written. A zip lacking
+/// one leaves nothing behind. A `system` that is missing, a link or a
+/// junction is refused.
 ///
 /// # Errors
 ///
 /// [`RuntimeFilesError::Unapproved`], [`RuntimeFilesError::Digest`],
-/// [`RuntimeFilesError::Zip`] and [`RuntimeFilesError::Entry`] before
-/// anything is moved into place; [`RuntimeFilesError::Io`] while writing.
-pub fn place_files(
+/// [`RuntimeFilesError::Zip`], [`RuntimeFilesError::Entry`] and
+/// [`RuntimeFilesError::Io`]; nothing the game uses changed.
+pub fn stage_files(
     archive: &Path,
     sha256: &Sha256Digest,
     system: &Path,
-) -> Result<(), RuntimeFilesError> {
-    place_files_with(archive, sha256, system, &APPROVED_RUNTIME_FILES)
+) -> Result<StagedRuntime, RuntimeFilesError> {
+    stage_files_with(archive, sha256, system, &APPROVED_RUNTIME_FILES)
 }
 
-fn place_files_with(
+/// The second half, inside the boundary: the three DLLs replace the copies
+/// there as one set ([`commit::replace_set`]): each copy there is moved
+/// aside beside itself until all three new ones are in, and every one is
+/// put back when any move fails, so the game never has a mix of old and new
+/// files. The old copies are deleted once the set is in.
+///
+/// # Errors
+///
+/// [`RuntimeFilesError::Io`]: `System` became a link, or a move failed and
+/// the old set is back.
+pub fn commit_files(inside: &Closed<'_>, staged: StagedRuntime) -> Result<(), RuntimeFilesError> {
+    // Looked at again right before the moves.
+    super::links::plain_folder(&staged.system).map_err(io_error("use folder", &staged.system))?;
+    commit::replace_set(inside, staged.files).map_err(|e| {
+        for (name, at) in &e.left {
+            tracing::warn!(file = %name.display(), at = %at.display(), "a runtime file could not go back");
+        }
+        RuntimeFilesError::Io {
+            action: "place file",
+            path: staged.system.clone(),
+            source: e.error,
+        }
+    })
+}
+
+fn stage_files_with(
     archive: &Path,
     sha256: &Sha256Digest,
     system: &Path,
     approved_list: &[&str],
-) -> Result<(), RuntimeFilesError> {
+) -> Result<StagedRuntime, RuntimeFilesError> {
     if !listed(approved_list, sha256) {
         return Err(RuntimeFilesError::Unapproved);
     }
@@ -396,10 +430,14 @@ fn place_files_with(
         planned.push((*dll, slot));
     }
 
-    // A `System` that is a link or junction is never written through.
-    super::links::plain_folder(system).map_err(io_error("use folder", system))?;
-    fs::create_dir_all(system).map_err(io_error("create folder", system))?;
-    let mut unpacked: Vec<(TempPath, PathBuf)> = Vec::with_capacity(planned.len());
+    // A `System` that is a link or junction is never written through, and
+    // one that is missing is not made here: every build has it.
+    if !super::links::plain_folder(system).map_err(io_error("use folder", system))? {
+        return Err(io_error("use folder", system)(
+            io::ErrorKind::NotFound.into(),
+        ));
+    }
+    let mut files = Vec::with_capacity(planned.len());
     for (dll, (index, size)) in planned {
         // An existing copy spelled another way is the one replaced.
         let target = match find(system, dll) {
@@ -410,12 +448,15 @@ fn place_files_with(
             })?,
         };
         let entry = zip.by_index(index).map_err(zip_error)?;
-        unpacked.push((write_temp(entry, dll, size, system)?, target));
+        files.push(SetFile {
+            tmp: write_temp(entry, dll, size, system)?,
+            target,
+        });
     }
-    for (tmp, target) in unpacked {
-        commit::persist_over(tmp, &target).map_err(io_error("place file", &target))?;
-    }
-    Ok(())
+    Ok(StagedRuntime {
+        system: system.to_path_buf(),
+        files,
+    })
 }
 
 /// Unpack `entry` (declared `size` bytes) into a temporary file in `dir`,
@@ -714,10 +755,59 @@ mod tests {
         DLLS.iter().map(|d| (*d, bytes)).collect()
     }
 
+    /// [`stage_files_with`], then [`commit_files`] inside a test guard.
+    fn place_files_with(
+        archive: &Path,
+        sha: &Sha256Digest,
+        system: &Path,
+        approved: &[&str],
+    ) -> Result<(), RuntimeFilesError> {
+        let staged = stage_files_with(archive, sha, system, approved)?;
+        crate::ut99::boundary::testing::guarded(system, |g| commit_files(g, staged))
+    }
+
+    /// [`place_files_with`] with the approved digests.
+    fn place_files(
+        archive: &Path,
+        sha: &Sha256Digest,
+        system: &Path,
+    ) -> Result<(), RuntimeFilesError> {
+        place_files_with(archive, sha, system, &APPROVED_RUNTIME_FILES)
+    }
+
     /// Place with `sha` as the only approved digest.
     fn place(archive: &Path, sha: &Sha256Digest, system: &Path) -> Result<(), RuntimeFilesError> {
         let hex = sha.to_string();
         place_files_with(archive, sha, system, &[hex.as_str()])
+    }
+
+    /// A move of the set failing leaves the copies there as they were, and
+    /// no temporary file.
+    #[test]
+    fn a_failed_move_leaves_the_old_runtime_files_whole() {
+        let dir = TempDir::new().unwrap();
+        let system = dir.path().join("System");
+        fs::create_dir(&system).unwrap();
+        for dll in DLLS {
+            fs::write(system.join(dll), wine()).unwrap();
+        }
+        let (zip, sha) = runtime_zip(dir.path(), &standard(&good()));
+        let hex = sha.to_string();
+        let staged = stage_files_with(&zip, &sha, &system, &[hex.as_str()]).unwrap();
+        // The third DLL's own move fails, as on a locked file.
+        let mut step = |k: usize, from: &Path, to: &Path| {
+            if k == 6 {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                crate::ut99::no_replace::move_to_free_name(from, to)
+            }
+        };
+        let err = commit::replace_set_with(staged.files, &mut step).unwrap_err();
+        assert!(err.left.is_empty(), "{:?}", err.left);
+        assert_eq!(names_in(&system), DLLS);
+        for dll in DLLS {
+            assert_eq!(fs::read(system.join(dll)).unwrap(), wine(), "{dll}");
+        }
     }
 
     fn names_in(dir: &Path) -> Vec<String> {

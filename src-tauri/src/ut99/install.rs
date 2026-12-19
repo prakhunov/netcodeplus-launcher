@@ -83,7 +83,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ncp_host::ut99::boundary::{self, GameProbe, Ownership, Refused, SlotHeld};
+use ncp_host::ut99::boundary::{self, Closed, GameProbe, Ownership, Refused, SlotHeld};
 use ncp_host::ut99::owner::{self, NotOurs, Owned, DOWNLOADS, MARKER};
 use ncp_host::ut99::pc::{self, Display};
 use ncp_host::ut99::preset::{apply_to_staged, commit_reset, prepare_reset, Reset, SettingsFile};
@@ -1954,7 +1954,7 @@ async fn install(
     let state_file = state::path(&app)?;
     let (manifest, state) = fetch_verify(&app).await?;
     if !reinstall && repair_only(&state, &manifest) {
-        let (runtime_note, files_note) = repair(&app, &state_file, &manifest).await?;
+        let (runtime_note, files_note) = repair(&app, &state_file, &manifest, &slot).await?;
         // Released first: the status reports a running install as "busy".
         drop(installing);
         drop(slot);
@@ -2181,7 +2181,7 @@ async fn install(
             }
             Remedy::GameFiles => {
                 runtime_note =
-                    place_runtime_files(&app, &manifest, &downloads, &client, &game_dir(&root))
+                    place_runtime_files(&app, &manifest, &downloads, &client, &root, &slot)
                         .await
                         .err()
                         .inspect(|e| tracing::warn!(error = %e, "VC runtime files not placed"));
@@ -2281,6 +2281,7 @@ async fn repair(
     app: &AppHandle,
     state_file: &Path,
     manifest: &Ut99Manifest,
+    slot: &InstallSlot,
 ) -> Result<(Option<String>, Option<String>), String> {
     let (root, record) = installed_root(state_file)?;
     // Finishing an interrupted switch may have put another build in place.
@@ -2299,7 +2300,7 @@ async fn repair(
             .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
         let client =
             super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-        place_runtime_files(app, manifest, &downloads, &client, &game).await
+        place_runtime_files(app, manifest, &downloads, &client, &root, slot).await
     })
     .await?;
     let files_note = files_step(app, state_file, &root, manifest.content.as_ref()).await?;
@@ -2683,15 +2684,17 @@ fn runtime_files_name(sha256: &Sha256Digest) -> String {
 
 /// Download the zip of Microsoft's runtime files the manifest names
 /// (resumable, cancellable, verified like the patch), put the three DLLs into
-/// the `System` folder of the tree at `game`, and delete the zip again.
-/// Refused, before anything is downloaded, when the manifest names none or
-/// one whose digest this launcher was not built to trust.
+/// the `System` folder of the game at `root` as one set, and delete the zip
+/// again. Refused, before anything is downloaded, when the manifest names
+/// none or one whose digest this launcher was not built to trust. `slot` is
+/// the install slot the caller holds.
 pub(super) async fn place_runtime_files(
     app: &AppHandle,
     manifest: &Ut99Manifest,
     downloads: &Path,
     client: &ncp_net::Client,
-    game: &Path,
+    root: &Path,
+    slot: &InstallSlot,
 ) -> Result<(), String> {
     let files = manifest
         .vc_runtime_files_amd64
@@ -2715,34 +2718,49 @@ pub(super) async fn place_runtime_files(
     }
     let archive = file.path.clone();
     let sha256 = files.sha256;
-    let game = game.to_path_buf();
+    let root = root.to_path_buf();
+    let held = slot.share();
     tauri::async_runtime::spawn_blocking(move || {
-        // The game can be started by hand during the download.
-        let running = || super::process::game_running_from(&game);
-        place_downloaded_runtime(&archive, &game, running, |system| {
-            vcruntime::place_files(&archive, &sha256, system).map_err(|e| e.to_string())
-        })
+        place_downloaded_runtime(
+            &archive,
+            &root,
+            &held,
+            &game_running_in,
+            |system| vcruntime::stage_files(&archive, &sha256, system).map_err(|e| e.to_string()),
+            |inside, staged| vcruntime::commit_files(inside, staged).map_err(|e| e.to_string()),
+        )
     })
     .await
     .map_err(|e| format!("the runtime files step failed to run: {e}"))?
 }
 
 /// Put the runtime files of the checked zip `archive` into the `System`
-/// folder of the tree at `game` (`place`), unless the game runs from that
-/// install (`running`, asked right before the first write): then nothing is
-/// written and the zip stays for the next Update. Once placing ran, the zip
-/// is deleted: it is only needed once, and fetched again should the files
-/// go missing again.
-fn place_downloaded_runtime(
+/// folder of the game at `root`: `stage` unpacks and checks them there under
+/// temporary names, then `commit` puts them in place inside the boundary
+/// (the game closed by `probe`, the root the launcher's). While the game
+/// runs nothing is written and the zip stays for the next Update. Once
+/// placing ran, or the zip turned out unusable, the zip is deleted: it is
+/// only needed once, and fetched again should the files go missing again.
+fn place_downloaded_runtime<S>(
     archive: &Path,
-    game: &Path,
-    running: impl FnOnce() -> bool,
-    place: impl FnOnce(&Path) -> Result<(), String>,
+    root: &Path,
+    slot: &dyn SlotHeld,
+    probe: &dyn GameProbe,
+    stage: impl FnOnce(&Path) -> Result<S, String>,
+    commit: impl FnOnce(&Closed<'_>, S) -> Result<(), String>,
 ) -> Result<(), String> {
-    if running() {
-        return Err(REPAIR_WHILE_OPEN.into());
-    }
-    let placed = place(&game.join("System"));
+    let staged = match stage(&game_dir(root).join("System")) {
+        Ok(staged) => staged,
+        Err(e) => {
+            let _ = std::fs::remove_file(archive);
+            return Err(e);
+        }
+    };
+    let placed =
+        boundary::with_closed_owned_game(root, slot, probe, Ownership::Installed, |inside| {
+            commit(inside, staged)
+        })
+        .map_err(|e| refused_text(root, &e, REPAIR_WHILE_OPEN))?;
     let _ = std::fs::remove_file(archive);
     placed
 }
@@ -5767,10 +5785,11 @@ mod tests {
         );
     }
 
-    /// The game is started by hand while the runtime files download: right
-    /// before the first write it is found running from the install, so
-    /// nothing goes into `System`, the closed-game sentence is returned and
-    /// the download stays. Once it is closed, the next Update places them.
+    /// The game is started by hand while the runtime files download or are
+    /// unpacked: right before the first move it is found running from the
+    /// install, so nothing goes into `System` under its own name, the
+    /// closed-game sentence is returned and the download stays. Once it is
+    /// closed, the next Update places them.
     #[test]
     fn runtime_files_wait_for_a_game_started_during_their_download() {
         let dir = tempfile::tempdir().unwrap();
@@ -5778,34 +5797,41 @@ mod tests {
         let game = game_dir(&root);
         let system = game.join("System");
         fs::create_dir_all(&system).unwrap();
+        record(&[]).save(&game).unwrap();
         let archive = abs(&dir, "vc-runtime-000000000000.zip");
         fs::write(&archive, b"zip").unwrap();
         let ours = super::super::process::Running {
             name: "UnrealTournament.exe".into(),
             exe: Some(system.join("UnrealTournament.exe")),
         };
-        let running = |procs: &[super::super::process::Running]| {
-            super::super::process::running_in(&root, procs, false)
+        // Started while the files are unpacked.
+        let unpacked = std::cell::Cell::new(false);
+        let running = |r: &Path| {
+            unpacked.get()
+                && super::super::process::running_in(r, std::slice::from_ref(&ours), false)
         };
-        let place = |system: &Path| {
+        let stage = |system: &Path| {
+            unpacked.set(true);
+            Ok(system.to_path_buf())
+        };
+        let place = |_: &Closed<'_>, system: PathBuf| {
             vcruntime::DLLS
                 .iter()
                 .try_for_each(|dll| fs::write(system.join(dll), good_dll()))
                 .map_err(|e| e.to_string())
         };
+        let slot = super::super::boundary_tests::Slot;
 
-        let refused = place_downloaded_runtime(
-            &archive,
-            &game,
-            || running(std::slice::from_ref(&ours)),
-            |_| panic!("wrote into a running game"),
-        );
+        let refused = place_downloaded_runtime(&archive, &root, &slot, &running, stage, |_, _| {
+            panic!("wrote into a running game")
+        });
         assert_eq!(refused, Err(REPAIR_WHILE_OPEN.to_string()));
         assert_eq!(fs::read_dir(&system).unwrap().count(), 0);
         assert!(archive.is_file(), "the download is kept");
 
+        let closed = |_: &Path| false;
         assert_eq!(
-            place_downloaded_runtime(&archive, &game, || running(&[]), place),
+            place_downloaded_runtime(&archive, &root, &slot, &closed, stage, place),
             Ok(())
         );
         assert_eq!(

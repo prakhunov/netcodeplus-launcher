@@ -439,7 +439,7 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
                 .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
             let client =
                 super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-            place_runtime_files(&app, &manifest, &downloads, &client, &game).await
+            place_runtime_files(&app, &manifest, &downloads, &client, &root, &slot).await
         })
         .await?
     } else {
