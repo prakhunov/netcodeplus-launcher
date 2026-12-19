@@ -199,8 +199,8 @@ function previewHtml(p: Preview): string {
   // held back; otherwise the list is empty for another reason, named below.
   const nothingText =
     p.unread.length === 0 && p.kept.length === 0
-      ? "The settings in that folder already match this install. Nothing to import."
-      : "There are no settings to import from that folder.";
+      ? "The settings in the folder you picked already match this install. Nothing to import."
+      : "There are no settings to import from the folder you picked.";
   const nothing = p.groups.length === 0 ? `<div class="${p.unread.length ? "warn" : "ok"}">${nothingText}</div>` : "";
   const kept = p.kept.length
     ? `<div class="ut99-row ut99-import-kept"><span>Kept as it is: ${p.kept.length} setting${p.kept.length === 1 ? "" : "s"}</span>
@@ -208,8 +208,8 @@ function previewHtml(p: Preview): string {
         ${imp.keptOpen ? `<ul class="ut99-import-keptlist">${p.kept.map((k) => `<li>${escape(k)}</li>`).join("")}</ul>` : ""}`
     : "";
   const demos = p.demos
-    ? `<div class="ut99-row"><span class="src">Your demos and screenshots stay in that folder.</span>
-        <button type="button" class="link-btn" data-ut99-import="source">Open that folder</button></div>`
+    ? `<div class="ut99-row"><span class="src">Your demos and screenshots stay in the folder you picked.</span>
+        <button type="button" class="link-btn" data-ut99-import="source">Open the folder</button></div>`
     : "";
   const n = rows(p)
     .filter((r) => imp.ticked.has(r.id))

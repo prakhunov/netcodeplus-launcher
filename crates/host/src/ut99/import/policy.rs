@@ -772,7 +772,7 @@ impl Never {
             Self::Network => "stays at PG's value, which suits PG's servers.",
             Self::PgValue => "stays at PG's value, which helps you see other players.",
             Self::Speech => {
-                "stays at PG's value: it carries the footsteps and jumps of other players."
+                "stays at PG's value: it carries the jumps, landings and deaths of other players."
             }
             Self::Device => {
                 "stays as it is here. You can change it in the launcher or in the game."
