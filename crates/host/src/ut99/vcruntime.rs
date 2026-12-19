@@ -741,17 +741,33 @@ mod tests {
         let (zip, sha) = runtime_zip(dir.path(), &standard(&good()));
         place(&zip, &sha, &system).unwrap();
         assert_eq!(check(&system).state(), RuntimeState::Ok);
-        // The existing copy is replaced under its own spelling; nothing else
-        // is touched and no temporary file is left.
-        assert_eq!(
-            names_in(&system),
-            [
-                "Core.dll",
-                "MSVCP140.dll",
-                "vcruntime140.dll",
-                "vcruntime140_1.dll"
-            ]
-        );
+        // Exactly one copy is left, nothing else is touched and no temporary
+        // file stays. Where names are case-sensitive the existing copy keeps
+        // its own spelling; Windows keeps whichever spelling the replacing
+        // move used, and the game finds the file either way.
+        let names = names_in(&system);
+        if cfg!(windows) {
+            let lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+            assert_eq!(
+                lower,
+                [
+                    "core.dll",
+                    "msvcp140.dll",
+                    "vcruntime140.dll",
+                    "vcruntime140_1.dll"
+                ]
+            );
+        } else {
+            assert_eq!(
+                names,
+                [
+                    "Core.dll",
+                    "MSVCP140.dll",
+                    "vcruntime140.dll",
+                    "vcruntime140_1.dll"
+                ]
+            );
+        }
         assert_eq!(fs::read(system.join("MSVCP140.dll")).unwrap(), good());
         assert_eq!(fs::read(system.join("Core.dll")).unwrap(), b"core");
     }
