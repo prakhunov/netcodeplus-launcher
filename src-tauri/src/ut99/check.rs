@@ -530,7 +530,8 @@ pub(super) async fn index_for_build(
 ) -> Result<Option<(Sha256Digest, Arc<Index>)>, String> {
     let (manifest, _) = fetch_verify(app).await?;
     index_from(&INDEX, &manifest, tag, |url, limit| async move {
-        let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+        let client =
+            super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
         match super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await {
             Ok(bytes) => Ok(bytes),
             Err(ncp_net::NetError::ResponseTooLarge { .. }) => {

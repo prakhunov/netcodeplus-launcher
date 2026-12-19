@@ -145,7 +145,6 @@ pub async fn ut99_aimtrainer_launch(app: AppHandle) -> Result<(), String> {
     start_game(&app, &[START], |game| {
         ready_to_start(game, || game_running_from(game), |g| trainer_state(g).0)
     })
-    .await
 }
 
 #[cfg(test)]

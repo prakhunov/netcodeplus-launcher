@@ -699,7 +699,7 @@ where
 /// Fetch the index over the network with [`FRESH_TIMEOUT`] for the whole
 /// request, so a slow host cannot hold the tab's manifest check.
 async fn fetch_index_quick(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::NetError> {
-    let client = ncp_net::Client::with_config(ncp_net::ClientConfig {
+    let client = super::net_client(ncp_net::ClientConfig {
         request_timeout: FRESH_TIMEOUT,
         connect_timeout: FRESH_TIMEOUT,
         ..ncp_net::ClientConfig::default()
@@ -793,7 +793,7 @@ pub(super) async fn update_files(
     on_progress: impl FnMut(&Progress) + Send + 'static,
     cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
 ) -> Result<Totals, String> {
-    let client = ncp_net::Client::new().map_err(offline_text)?;
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(offline_text)?;
     update_files_with(
         state_file,
         root,
@@ -1616,7 +1616,14 @@ mod tests {
                 move || cancelled,
             ))
         };
-        let after = steady(|| update(false)).unwrap();
+        // Another test's cancel (the install tests take some) also stops a
+        // running step; such a stop is tried again, a few times at most.
+        let stopped = error_text(&ContentError::TreeChanged);
+        let after = (0..50)
+            .map(|_| steady(|| update(false)))
+            .find(|r| r.as_ref().err() != Some(&stopped))
+            .expect("stopped by other tests every time")
+            .unwrap();
         assert!(tries.load(Ordering::SeqCst) > 0);
         assert_eq!(
             after_update(&after).unwrap(),

@@ -68,6 +68,7 @@
 //! the runtime too.
 
 use std::ffi::OsString;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1137,6 +1138,16 @@ pub(super) fn current_status(
     state_file: &Path,
     recovered: Option<String>,
 ) -> Result<Ut99Status, String> {
+    current_status_with(state_file, recovered, system_runtime())
+}
+
+/// [`current_status`] with `system` from [`system_runtime`] (passed in so
+/// tests do not depend on the machine they run on).
+fn current_status_with(
+    state_file: &Path,
+    recovered: Option<String>,
+    system: Option<RuntimeState>,
+) -> Result<Ut99Status, String> {
     let mut state = state::read(state_file)?;
     let default = default_root(&default_base());
     let mut refused = None;
@@ -1161,7 +1172,7 @@ pub(super) fn current_status(
     let can_revert = root.is_some_and(|r| old_dir(r).join(RECORD_FILE).is_file());
     let kept = root.map_or(0, |r| count_files(&kept_dir(r)));
     let vc_runtime = match (root, &state.installed_build) {
-        (Some(root), Some(build)) => runtime_remedy(&game_dir(root), build.arch, system_runtime()),
+        (Some(root), Some(build)) => runtime_remedy(&game_dir(root), build.arch, system),
         _ => Remedy::Nothing,
     };
     let mut status = build_status(
@@ -1808,7 +1819,7 @@ async fn install(
         tree,
     )?;
 
-    let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
     if !image_ok {
         let app = app.clone();
         image
@@ -2052,26 +2063,46 @@ async fn repair(
     }
     tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 update: the build is current, only what is missing is put back");
     let game = game_dir(&root);
-    let runtime_note = match runtime_remedy(&game, record.arch, system_runtime()) {
-        Remedy::GameFiles => {
-            let downloads = root.join(DOWNLOADS);
-            std::fs::create_dir_all(&downloads)
-                .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
-            let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
-            match place_runtime_files(app, manifest, &downloads, &client, &game).await {
-                Ok(()) => None,
-                Err(e) if e == "cancelled" => return Err(e),
-                Err(e) => {
-                    tracing::warn!(error = %e, "VC runtime files not placed");
-                    Some(e)
-                }
-            }
-        }
-        // The installer has a button of its own: Windows asks for permission.
-        Remedy::Nothing | Remedy::Installer => None,
-    };
+    let runtime_note = repair_runtime(&game, record.arch, system_runtime(), || async {
+        let downloads = root.join(DOWNLOADS);
+        std::fs::create_dir_all(&downloads)
+            .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+        let client =
+            super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
+        place_runtime_files(app, manifest, &downloads, &client, &game).await
+    })
+    .await?;
     let files_note = files_step(app, state_file, &root, manifest.content.as_ref()).await?;
     Ok((runtime_note, files_note))
+}
+
+/// The runtime part of an Update that only repairs: when the game at `game`,
+/// a build of `arch`, lacks the runtime files that belong next to it
+/// (`system` from [`system_runtime`]), `place` downloads and puts them there
+/// ([`place_runtime_files`]). `Ok(None)` when nothing was needed or they
+/// went in, `Ok(Some(why))` when they could not be put there, `Err` for the
+/// player's cancel. The system-wide installer has a button of its own:
+/// Windows asks for permission.
+async fn repair_runtime<Fut>(
+    game: &Path,
+    arch: Arch,
+    system: Option<RuntimeState>,
+    place: impl FnOnce() -> Fut,
+) -> Result<Option<String>, String>
+where
+    Fut: Future<Output = Result<(), String>>,
+{
+    match runtime_remedy(game, arch, system) {
+        Remedy::GameFiles => match place().await {
+            Ok(()) => Ok(None),
+            Err(e) if e == "cancelled" => Err(e),
+            Err(e) => {
+                tracing::warn!(error = %e, "VC runtime files not placed");
+                Ok(Some(e))
+            }
+        },
+        Remedy::Nothing | Remedy::Installer => Ok(None),
+    }
 }
 
 /// Clear the way for a new build at `game.new` in `root` and note that the
@@ -2313,7 +2344,7 @@ pub async fn ut99_install_vc_runtime(app: AppHandle) -> Result<Ut99Status, Strin
     let downloads = root.join(DOWNLOADS);
     std::fs::create_dir_all(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
-    let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
     install_vc_runtime(&app, redist, &downloads, &client).await?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
@@ -2460,7 +2491,8 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
         verify_phase: "verify_preset",
     };
     if !download.kept_is_good(&app).await? {
-        let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+        let client =
+            super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
         download
             .fetch(&preset.url, &app, &client)
             .await
@@ -2606,9 +2638,10 @@ pub fn ut99_set_frame_rate_limit(app: AppHandle, limit: Option<f64>) -> Result<U
 /// Start the installed game. The previous build is left alone: a game that
 /// starts is not proof the player is happy with it.
 ///
-/// The 64-bit build's runtime is checked first. A missing system-wide runtime
-/// stops the start (the tab offers the installer); where the runtime's files
-/// belong next to the game, they are downloaded and put there first.
+/// Play makes no network call. The 64-bit build's runtime is checked first:
+/// a missing system-wide runtime stops the start (the tab offers the
+/// installer), and so do missing runtime files where they belong next to the
+/// game (Update puts them back).
 #[tauri::command]
 pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
     start_game(&app, &[], |game| {
@@ -2616,45 +2649,54 @@ pub async fn ut99_launch(app: AppHandle) -> Result<(), String> {
         super::check::reset_practice_session(game, || super::process::game_running_from(game));
         Ok(())
     })
-    .await
 }
+
+/// What Play says when the Visual C++ runtime is missing from the system.
+const RUNTIME_MISSING: &str =
+    "The Visual C++ runtime is missing — install it from the UT99 tab first.";
+
+/// What Play says when the Visual C++ runtime files that belong next to the
+/// game are missing.
+const RUNTIME_FILES_MISSING: &str = "The Visual C++ runtime files are missing from the game folder. Click Update in the UT99 tab to put them back.";
 
 /// What Play does, with `args` for the game. `ready` is asked last, with
 /// the game folder, after the files are placed and right before the start;
 /// an error from it stops the start. A switch that was interrupted is put in
-/// order first ([`recover_before_play`]).
-pub(super) async fn start_game(
+/// order first ([`recover_before_play`]). No network.
+pub(super) fn start_game(
     app: &AppHandle,
     args: &[&str],
     ready: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let path = state::path(app)?;
+    start_from(&path, args, system_runtime(), ready, |exe, work, args| {
+        spawn_game(exe, work, args).map(drop)
+    })
+}
+
+/// [`start_game`] with the tab's state file at `state_file`, `system` from
+/// [`system_runtime`], and `spawn` starting the game program in its folder.
+fn start_from(
+    state_file: &Path,
+    args: &[&str],
+    system: Option<RuntimeState>,
+    ready: impl FnOnce(&Path) -> Result<(), String>,
+    spawn: impl FnOnce(&Path, &Path, &[&str]) -> Result<(), String>,
 ) -> Result<(), String> {
     // Held until the game has been started, so a settings reset can't
     // replace a file between this check and the start.
     let slot = InstallSlot::claim()
         .map_err(|_| "wait for the UT99 install or update to finish first".to_string())?;
-    let path = state::path(app)?;
-    let root = state::read(&path)?
+    let root = state::read(state_file)?
         .install_path
         .ok_or("install UT99 first — there's nothing to launch")?;
-    recover_before_play(&path, &root, || game_running_in(&root))?;
+    recover_before_play(state_file, &root, || game_running_in(&root))?;
     let game = game_dir(&root);
     let record = owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
-    match runtime_remedy(&game, record.arch, system_runtime()) {
+    match runtime_remedy(&game, record.arch, system) {
         Remedy::Nothing => {}
-        Remedy::Installer => {
-            return Err(
-                "The Visual C++ runtime is missing — install it from the UT99 tab first.".into(),
-            );
-        }
-        Remedy::GameFiles => {
-            CANCEL.store(false, Ordering::Relaxed);
-            let (manifest, _) = fetch_verify(app).await?;
-            let downloads = root.join(DOWNLOADS);
-            std::fs::create_dir_all(&downloads)
-                .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
-            let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
-            place_runtime_files(app, &manifest, &downloads, &client, &game).await?;
-        }
+        Remedy::Installer => return Err(RUNTIME_MISSING.into()),
+        Remedy::GameFiles => return Err(RUNTIME_FILES_MISSING.into()),
     }
     let exe = game_exe(&game, &record)?;
     if !exe.is_file() {
@@ -2669,14 +2711,15 @@ pub(super) async fn start_game(
     // A failure here only costs the demo, so it is ignored: it must not stop
     // the game.
     std::fs::create_dir_all(game.join("Demos")).ok();
+    // What an earlier Update downloaded and could not place yet, from the
+    // index it verified: no network.
     super::content::place_before_play(&root, &slot);
     // A damaged settings file stops the start: its forced settings can't be
     // kept.
     super::check::enforce_installed(&game, "before Play", || game_running_in(&root))?;
     ready(&game)?;
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
-    spawn_game(&exe, &work, args)?;
-    Ok(())
+    spawn(&exe, &work, args)
 }
 
 /// What Play says while a switch that was interrupted can't be put in order
@@ -3424,8 +3467,14 @@ mod tests {
         assert!(!none.vc_runtime_missing);
     }
 
+    /// Serialises the tests here that take the install slot themselves.
+    static SLOT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn reset_is_refused_while_the_install_slot_is_taken_or_the_game_runs() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let held = InstallSlot::claim().unwrap();
         let err = claim_for_reset(|| false).err().unwrap();
         assert!(err.contains("busy with UT99"), "{err}");
@@ -4733,5 +4782,113 @@ mod tests {
         let s = current_status(&state_file, None).unwrap();
         assert_eq!(s.settings.unwrap().frame_rate_limit, Some(240));
         assert_eq!(s.frame_cap_note, None);
+    }
+
+    /// Bytes a runtime DLL check reads as version 14.44: a
+    /// `VS_FIXEDFILEINFO` signature, its struct version, then
+    /// `dwFileVersionMS`.
+    fn good_dll() -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x80];
+        bytes.extend_from_slice(&[0xBD, 0x04, 0xEF, 0xFE]);
+        bytes.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        bytes.extend_from_slice(&((14u32 << 16) | 44).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        bytes
+    }
+
+    /// [`start_from`] for a test: waits while another test holds the
+    /// install slot, and says whether the game program was started.
+    fn play(state_file: &Path, system: Option<RuntimeState>) -> (Result<(), String>, bool) {
+        loop {
+            let started = std::cell::Cell::new(false);
+            let done = start_from(
+                state_file,
+                &[],
+                system,
+                |_| Ok(()),
+                |_, _, _| {
+                    started.set(true);
+                    Ok(())
+                },
+            );
+            if done
+                .as_ref()
+                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            return (done, started.get());
+        }
+    }
+
+    /// Under Wine the 64-bit build needs Microsoft's runtime files next to
+    /// it. After an install whose placing of them failed, the status says so
+    /// (read from disk), Play refuses naming Update without any network
+    /// call, Update puts them back, and then Play starts the game, again
+    /// without any network call.
+    #[test]
+    fn missing_runtime_files_are_reported_refused_by_play_and_repaired_by_update() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        use super::super::net_count;
+        let wine = Some(RuntimeState::WineBuiltin);
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let system = game_dir(&root).join("System");
+        fs::create_dir_all(&system).unwrap();
+        let built = record(&["System/UnrealTournament.exe"]);
+        built.save(&game_dir(&root)).unwrap();
+        fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
+        let state_file = abs(&dir, STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(installed_from(&built));
+        })
+        .unwrap();
+
+        let status = current_status_with(&state_file, None, wine).unwrap();
+        assert!(status.runtime_files_missing);
+        assert!(!status.vc_runtime_missing);
+
+        let network = net_count::now();
+        let (refused, started) = play(&state_file, wine);
+        assert_eq!(refused, Err(RUNTIME_FILES_MISSING.to_string()));
+        assert!(!started);
+        assert_eq!(net_count::now(), network, "Play made a network call");
+
+        // Update's runtime step, its download stood in for by the files.
+        let placed = tauri::async_runtime::block_on(repair_runtime(
+            &game_dir(&root),
+            Arch::WindowsAmd64,
+            wine,
+            || async {
+                vcruntime::DLLS
+                    .iter()
+                    .try_for_each(|dll| fs::write(system.join(dll), good_dll()))
+                    .map_err(|e| e.to_string())
+            },
+        ));
+        assert_eq!(placed, Ok(None));
+        assert!(
+            !current_status_with(&state_file, None, wine)
+                .unwrap()
+                .runtime_files_missing
+        );
+        // Nothing left to repair: the step does not even try.
+        let again = tauri::async_runtime::block_on(repair_runtime(
+            &game_dir(&root),
+            Arch::WindowsAmd64,
+            wine,
+            || async { panic!("fetched files that are there") },
+        ));
+        assert_eq!(again, Ok(None));
+
+        let network = net_count::now();
+        let (played, started) = play(&state_file, wine);
+        assert_eq!(played, Ok(()));
+        assert!(started);
+        assert_eq!(net_count::now(), network, "Play made a network call");
     }
 }

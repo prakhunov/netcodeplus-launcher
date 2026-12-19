@@ -22,7 +22,7 @@ pub async fn ut99_help(app: AppHandle) -> Result<Option<String>, String> {
         Err(HelpError::NotPublished) => return Ok(None),
         Err(e) => return Err(e.to_string()),
     };
-    let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
     let bytes = match super::log::scope(ncp_net::fetch_bytes(&client, &entry.url, limit)).await {
         Ok(bytes) => bytes,
         Err(ncp_net::NetError::ResponseTooLarge { .. }) => {

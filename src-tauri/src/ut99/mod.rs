@@ -90,10 +90,37 @@ pub(super) const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 /// after `timeout` (the client's total request timeout also covers reading
 /// the body, not only the headers).
 pub(super) fn metadata_client(timeout: Duration) -> Result<ncp_net::Client, ncp_net::NetError> {
-    ncp_net::Client::with_config(ncp_net::ClientConfig {
+    net_client(ncp_net::ClientConfig {
         request_timeout: timeout,
         ..ncp_net::ClientConfig::default()
     })
+}
+
+/// The client of every request the tab makes: no UT99 code reaches the
+/// network without one from here, so a test can count the tab's network
+/// work ([`net_count`]).
+pub(super) fn net_client(
+    config: ncp_net::ClientConfig,
+) -> Result<ncp_net::Client, ncp_net::NetError> {
+    #[cfg(test)]
+    net_count::NETWORK.with(|n| n.set(n.get() + 1));
+    ncp_net::Client::with_config(config)
+}
+
+/// The clients [`net_client`] made on this thread, for the tests that prove
+/// a path makes no network call.
+#[cfg(test)]
+pub(super) mod net_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(in crate::ut99) static NETWORK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The clients made on this thread so far.
+    pub(crate) fn now() -> usize {
+        NETWORK.with(Cell::get)
+    }
 }
 
 /// What the tab says when a metadata request (the manifest, a signature, an
