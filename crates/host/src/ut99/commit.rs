@@ -125,7 +125,7 @@ fn not_a_file(target: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "{} is a folder, a link or something else than a file, which the launcher does not replace",
+            "{} is not a normal file, so the launcher left it alone",
             target.display()
         ),
     )
