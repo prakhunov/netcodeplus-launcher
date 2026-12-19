@@ -7,6 +7,8 @@
 //! - [`policy`]: what may come over, compiled in.
 //! - [`plan`]: the list the player sees: this install's value next to the
 //!   old one, grouped, with what stays as it is and why.
+//! - [`look`]: the picture look of the old renderer, carried into every
+//!   renderer here.
 //! - [`package`]: the check a crosshair or hit sound pack passes before it
 //!   is copied.
 //! - [`apply`]: writing exactly the rows the player saw, after keeping a
@@ -30,6 +32,7 @@ use thiserror::Error;
 use crate::fs_util::annotate;
 
 pub mod apply;
+pub mod look;
 pub mod package;
 pub mod plan;
 pub mod policy;

@@ -11,6 +11,7 @@ use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 
 use super::apply::{apply, apply_with, Pick, Request};
+use super::look;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::policy::{self, Group};
 use super::read::read_folder;
@@ -1980,4 +1981,254 @@ fn real_old_installs_in_counts() {
             }
         }
     }
+}
+
+// ---- the picture look -------------------------------------------------------------
+
+/// A made-up Direct3D 11 binary and its MD5.
+const OLD_D3D11: &[u8] = b"a 32-bit D3D11Drv.dll";
+const OLD_D3D11_MD5: &str = "02cf161ae19755a2231931e25347eedd";
+/// Another one.
+const OTHER_D3D11: &[u8] = b"another D3D11Drv.dll";
+const OTHER_D3D11_MD5: &str = "ffc15849ed1f7b78c213c71941ecc70f";
+
+fn d3d11_build(
+    bytes: &[u8],
+    md5: &'static str,
+    profile: look::model::Profile,
+) -> look::builds::Build {
+    look::builds::Build {
+        renderer: look::model::Renderer::D3d11,
+        file: "D3D11DRV.DLL",
+        size: bytes.len() as u64,
+        md5,
+        ident: "UT v469f - RC7",
+        platform: look::model::Platform::Windows,
+        arch: look::model::Arch::X86,
+        profile,
+    }
+}
+
+fn with_builds<T>(builds: Vec<look::builds::Build>, f: impl FnOnce() -> T) -> T {
+    look::TEST_BUILDS.set(Some(builds));
+    let out = f();
+    look::TEST_BUILDS.set(None);
+    out
+}
+
+const OLD_LOOK: &str = "[URL]\r\nProtocol=unreal\r\n\r\n[Engine.Engine]\r\n\
+    GameRenderDevice=D3D11Drv.D3D11RenderDevice\r\nViewportManager=WinDrv.WindowsClient\r\n\r\n\
+    [WinDrv.WindowsClient]\r\nBrightness=0.600000\r\nStartupFullscreen=True\r\n\r\n\
+    [D3D11Drv.D3D11RenderDevice]\r\nGammaMode=D3D9\r\nGammaOffset=0.2\r\nGammaOffsetBlue=0.05\r\n\
+    LightMode=BrighterActors\r\nAntialiasMode=MSAA_4x\r\nBloom=True\r\nBloomAmount=90\r\nUseVSync=True\r\n\
+    LODBias=2\r\nHighDetailActors=False\r\n\r\n\
+    [OpenGLDrv.OpenGLRenderDevice]\r\nGammaOffset=3\r\nSwapInterval=1\r\n";
+
+fn old_look(fx: &Fx) {
+    fx.write_old("UnrealTournament.ini", OLD_LOOK);
+    fx.write_old("User.ini", old_user_469e());
+    fx.write_old("D3D11Drv.dll", OLD_D3D11);
+}
+
+fn ut_value(fx: &Fx, section: &str, key: &str) -> Option<String> {
+    super::read::get(
+        &IniDoc::parse(&fx.read("UnrealTournament.ini")),
+        section,
+        key,
+    )
+}
+
+#[test]
+fn the_picture_rows_come_with_the_rest_and_undo_puts_every_byte_back() {
+    let fx = fixture();
+    old_look(&fx);
+    with_builds(
+        vec![d3d11_build(
+            OLD_D3D11,
+            OLD_D3D11_MD5,
+            look::model::Profile::Rc7,
+        )],
+        || {
+            let plan = plan_of(&fx);
+            let picture = plan
+                .preview
+                .groups
+                .iter()
+                .find(|g| g.group == Group::Picture)
+                .expect("a Picture group");
+            let ids: Vec<&str> = picture.rows.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                [look::TONE, look::LIGHT, look::AA, look::FILTER, look::BLOOM]
+            );
+            assert!(picture.rows.iter().all(|r| r.ticked && r.unit));
+            assert_eq!(picture.notes.len(), 1);
+            assert!(picture.notes[0].contains("Direct3D 11"));
+            // Only the look's own keys, none of the old file's others.
+            for e in picture.rows.iter().flat_map(|r| &r.entries) {
+                assert!(!look::write::never(&e.section, &e.key), "{}", e.key);
+                assert_ne!(e.section, "Engine.Engine");
+            }
+            // The other groups are there as before.
+            assert!(row(&plan, "unit:binds").is_some() || plan.preview.groups.len() > 1);
+            let kept = plan.preview.kept.join("\n");
+            assert!(kept.contains("Other renderer, display"), "{kept}");
+
+            let before = system_bytes(&fx);
+            let applied = import(&fx, &plan, &[]).unwrap();
+            assert!(applied
+                .groups
+                .iter()
+                .any(|(g, rows, _)| *g == Group::Picture && *rows == 5));
+            assert_eq!(
+                ut_value(&fx, "WinDrv.WindowsClient", "Brightness").as_deref(),
+                Some("0.600000")
+            );
+            assert_eq!(
+                ut_value(&fx, "SDLDrv.SDLClient", "Brightness").as_deref(),
+                Some("0.600000")
+            );
+            let d3d11 = "D3D11Drv.D3D11RenderDevice";
+            assert_eq!(
+                ut_value(&fx, d3d11, "GammaOffset").as_deref(),
+                Some("0.200000")
+            );
+            assert_eq!(
+                ut_value(&fx, d3d11, "LightMode").as_deref(),
+                Some("BrighterActors")
+            );
+            assert_eq!(ut_value(&fx, d3d11, "Bloom").as_deref(), Some("True"));
+            assert_eq!(
+                ut_value(&fx, "VulkanDrv.VulkanRenderDevice", "BloomAmount").as_deref(),
+                Some("90")
+            );
+            assert_eq!(
+                ut_value(&fx, "VulkanDrv.VulkanRenderDevice", "GammaOffsetBlue").as_deref(),
+                Some("0.050000")
+            );
+            // k = 1.4, 1.4, 1.45 at B = 0.6: ICBIND DX9 mode.
+            assert_eq!(
+                ut_value(&fx, "ICBINDx11Drv.ICBINDx11RenderDevice", "GammaMode").as_deref(),
+                Some("DX9")
+            );
+            assert_eq!(
+                ut_value(&fx, "D3D9Drv.D3D9RenderDevice", "Brightness").as_deref(),
+                Some("0")
+            );
+            // Never written: the old lag, forced and PG-kept values, the
+            // renderer choice, the other renderer's section.
+            assert_eq!(ut_value(&fx, d3d11, "UseVSync").as_deref(), Some("False"));
+            assert_eq!(ut_value(&fx, d3d11, "LODBias").as_deref(), Some("0.000000"));
+            assert_eq!(ut_value(&fx, d3d11, "HighDetailActors"), None);
+            assert_eq!(
+                ut_value(&fx, "OpenGLDrv.OpenGLRenderDevice", "SwapInterval"),
+                None
+            );
+            assert_ne!(
+                ut_value(&fx, "OpenGLDrv.OpenGLRenderDevice", "GammaOffset").as_deref(),
+                Some("3")
+            );
+            assert_eq!(
+                ut_value(&fx, "Engine.Engine", "GameRenderDevice").as_deref(),
+                Some("D3D11Drv.D3D11RenderDevice")
+            );
+
+            undo(&fx.root, &applied.folder, "20261218-150000", &|| true).unwrap();
+            // Undo keeps what the import wrote as backups; every other
+            // file has its bytes from before the import.
+            let after: Vec<_> = system_bytes(&fx)
+                .into_iter()
+                .filter(|(n, _)| !n.contains(".backup-"))
+                .collect();
+            assert_eq!(after, before);
+        },
+    );
+}
+
+#[test]
+fn a_renderer_file_changed_after_the_list_is_refused() {
+    let fx = fixture();
+    old_look(&fx);
+    with_builds(
+        vec![
+            d3d11_build(OLD_D3D11, OLD_D3D11_MD5, look::model::Profile::Rc7),
+            d3d11_build(OTHER_D3D11, OTHER_D3D11_MD5, look::model::Profile::Rc7),
+        ],
+        || {
+            let plan = plan_of(&fx);
+            let before = system_bytes(&fx);
+            // The same formulas, the same rows; still another file.
+            fx.write_old("D3D11Drv.dll", OTHER_D3D11);
+            assert_eq!(
+                import(&fx, &plan, &[look::TONE]).unwrap_err(),
+                ImportError::Changed
+            );
+            assert_eq!(system_bytes(&fx), before);
+            // A list made now imports.
+            let plan = plan_of(&fx);
+            import(&fx, &plan, &[look::TONE]).unwrap();
+        },
+    );
+}
+
+#[test]
+fn a_build_that_can_t_be_told_skips_only_the_look() {
+    let fx = fixture();
+    // The settings in the folder itself; the renderer in System and
+    // System64, of builds with different formulas.
+    fs::remove_file(fx.old.join("System/UnrealTournament.ini")).unwrap();
+    fs::write(fx.old.join("UnrealTournament.ini"), OLD_LOOK).unwrap();
+    fs::write(fx.old.join("User.ini"), old_user_469e()).unwrap();
+    fs::create_dir_all(fx.old.join("System64")).unwrap();
+    fs::write(fx.old.join("System/D3D11Drv.dll"), OLD_D3D11).unwrap();
+    fs::write(fx.old.join("System64/D3D11Drv.dll"), OTHER_D3D11).unwrap();
+    with_builds(
+        vec![
+            d3d11_build(OLD_D3D11, OLD_D3D11_MD5, look::model::Profile::Rc7),
+            d3d11_build(
+                OTHER_D3D11,
+                OTHER_D3D11_MD5,
+                look::model::Profile::Rc7NoClampProof,
+            ),
+        ],
+        || {
+            let plan = plan_of(&fx);
+            assert!(!plan
+                .preview
+                .groups
+                .iter()
+                .any(|g| g.group == Group::Picture));
+            assert!(plan
+                .preview
+                .kept
+                .iter()
+                .any(|k| k == look::Skip::Ambiguous.sentence()));
+            assert!(plan.preview.rows().count() > 0, "the other rows stay");
+            assert!(plan
+                .preview
+                .kept
+                .iter()
+                .any(|k| k.starts_with("Brightness, renderer")));
+        },
+    );
+}
+
+#[test]
+fn an_unknown_renderer_file_says_so_and_the_rest_imports() {
+    let fx = fixture();
+    old_look(&fx);
+    // No table entry matches.
+    with_builds(Vec::new(), || {
+        let plan = plan_of(&fx);
+        assert!(!plan
+            .preview
+            .groups
+            .iter()
+            .any(|g| g.group == Group::Picture));
+        assert!(plan
+            .preview
+            .kept
+            .contains(&"We can't bring the picture settings over from this install: its renderer isn't one we know.".to_string()));
+        import(&fx, &plan, &[]).unwrap();
+    });
 }

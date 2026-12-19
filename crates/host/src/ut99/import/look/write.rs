@@ -1,0 +1,326 @@
+//! What each unit of the look writes into the six renderer sections (and,
+//! for brightness, the two client sections), with one line per renderer
+//! that can't draw it exactly.
+
+use super::model::{Aa, Bloom, Filter, Light, Renderer, Tone, World};
+use super::tone::{self, fmt6, written_b};
+
+/// The client sections the game reads `Brightness` from.
+pub const CLIENTS: [&str; 2] = ["WinDrv.WindowsClient", "SDLDrv.SDLClient"];
+
+/// Keys the look never writes, whatever the old install has: what PG keeps
+/// for low input lag, what depends on the hardware or the driver, forced
+/// settings, and picture settings that stay PG's.
+pub const NEVER: [&str; 39] = [
+    // Input lag: sync, frame limits, buffering, fullscreen kinds.
+    "UseVSync",
+    "SwapInterval",
+    "VSyncMode",
+    "AdaptiveVSyncNumSamples",
+    "AdaptiveVSyncCutoff",
+    "DisableFreeGSync",
+    "FrameRateLimit",
+    "ReduceMouseLag",
+    "NumAdditionalBuffers",
+    "UseTripleBuffering",
+    "UseLowLatencySwapchain",
+    "VkLowLatency",
+    "VkExclusiveFullscreen",
+    "RequestDoubleBuffer",
+    "UseExclusiveFullscreen",
+    "RefreshRate",
+    "StartupFullscreen",
+    "StartupBorderless",
+    // Hardware, driver, output format.
+    "MinDepthBits",
+    "OpenGLLibName",
+    "Hdr",
+    "HdrScale",
+    "ScreenFormat",
+    "AdditionalHDRExpansion",
+    "HDRWhiteBalanceNits",
+    "AutodetectedWhiteBalance",
+    "FramebufferBpc",
+    "ColorCorrectionMode",
+    "UseFragmentProgram",
+    // Forced.
+    "LODBias",
+    "MaxLogTextureSize",
+    // PG's own picture settings.
+    "HighDetailActors",
+    "TextureDetail",
+    "SkinDetail",
+    "Decals",
+    "DetailTextures",
+    "DetailMax",
+    // The renderer choice.
+    "GameRenderDevice",
+    "WindowedRenderDevice",
+];
+
+/// Whether the look may never write `key` in `section`: a key of
+/// [`NEVER`]; Direct3D 9's `UseShaderGamma` (an extra drawing step); any
+/// client key but `Brightness`; any section but the six renderers' and the
+/// two clients'.
+#[must_use]
+pub fn never(section: &str, key: &str) -> bool {
+    let is = |name: &str| name.eq_ignore_ascii_case(key);
+    if NEVER.iter().any(|n| is(n)) {
+        return true;
+    }
+    if CLIENTS.iter().any(|c| c.eq_ignore_ascii_case(section)) {
+        return !is("Brightness");
+    }
+    match Renderer::from_section(section) {
+        Some(Renderer::D3d9) => is("UseShaderGamma"),
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// One value a unit writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Set {
+    /// The section of `UnrealTournament.ini`.
+    pub section: &'static str,
+    /// The key.
+    pub key: &'static str,
+    /// The value.
+    pub value: String,
+}
+
+/// What a unit writes, and the lines under its row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Out {
+    /// The values, in renderer order.
+    pub sets: Vec<Set>,
+    /// One line per renderer whose picture is not the same.
+    pub lines: Vec<String>,
+}
+
+impl Out {
+    fn set(&mut self, r: Renderer, key: &'static str, value: impl Into<String>) {
+        self.sets.push(Set {
+            section: r.section(),
+            key,
+            value: value.into(),
+        });
+    }
+
+    fn close(&mut self, r: Renderer) {
+        self.lines
+            .push(format!("{}: close, not identical.", r.name()));
+    }
+}
+
+fn flag(on: bool) -> &'static str {
+    if on {
+        "True"
+    } else {
+        "False"
+    }
+}
+
+/// Brightness and colours.
+#[must_use]
+pub fn tone(t: &Tone) -> Out {
+    let b = written_b(t.b);
+    let mut out = Out::default();
+    for client in CLIENTS {
+        out.sets.push(Set {
+            section: client,
+            key: "Brightness",
+            value: fmt6(b),
+        });
+    }
+    for w in tone::write(t, b) {
+        for (key, value) in &w.keys {
+            out.set(w.renderer, key, value.clone());
+        }
+        if !w.exact() {
+            out.close(w.renderer);
+        }
+    }
+    out
+}
+
+/// Lighting style.
+#[must_use]
+pub fn light(l: Light) -> Out {
+    let mut out = Out::default();
+    let one = l.world == World::OneX;
+    for r in Renderer::ALL {
+        let exact = match r {
+            Renderer::D3d11 | Renderer::Vulkan => {
+                let mode = match (l.world, l.bright_actors) {
+                    (World::OneX, _) => "OneXBlending",
+                    (_, true) => "BrighterActors",
+                    _ => "Normal",
+                };
+                out.set(r, "LightMode", mode);
+                l.world != World::FourX && !(one && l.bright_actors)
+            }
+            Renderer::Icbind => {
+                out.set(r, "bOneXLightmaps", flag(one));
+                l.world != World::FourX && !l.bright_actors
+            }
+            Renderer::OpenGl | Renderer::D3d9 => {
+                out.set(r, "OneXBlending", flag(one));
+                l.world != World::FourX && !l.bright_actors
+            }
+            // XOpenGL's OneXBlending=True is the others' normal light; it
+            // has no half-bright map light.
+            Renderer::XOpenGl => {
+                out.set(r, "OneXBlending", flag(l.world != World::FourX));
+                out.set(r, "ActorXBlending", flag(!l.bright_actors));
+                !one
+            }
+        };
+        if !exact {
+            out.close(r);
+        }
+    }
+    out
+}
+
+/// The nearest of `options`; a tie goes to the smaller.
+fn nearest(n: u32, options: &[u32]) -> u32 {
+    options
+        .iter()
+        .copied()
+        .min_by_key(|o| (o.abs_diff(n), *o))
+        .unwrap_or(n)
+}
+
+/// Anti-aliasing. A kind a renderer lacks becomes 4x multisampling.
+#[must_use]
+pub fn aa(a: Aa) -> Out {
+    let mut out = Out::default();
+    for r in Renderer::ALL {
+        // `None`: this renderer lacks the kind, so 4x multisampling.
+        let msaa = match a {
+            Aa::Off | Aa::Below(_) => Some(0),
+            Aa::Msaa(n) => Some(n),
+            Aa::PostEdge(_) | Aa::Super(_) => None,
+        };
+        let substitute = msaa.is_none()
+            && !matches!(
+                (r, a),
+                (Renderer::OpenGl, Aa::PostEdge(_) | Aa::Super(_))
+                    | (Renderer::Icbind, Aa::Super(_))
+            );
+        let n = msaa.unwrap_or(4);
+        let mut exact = !substitute;
+        match r {
+            Renderer::D3d11 | Renderer::Vulkan => {
+                let (mode, got) = match n {
+                    0 | 1 => ("Off", n),
+                    _ => match nearest(n, &[2, 4]) {
+                        2 => ("MSAA_2x", 2),
+                        _ => ("MSAA_4x", 4),
+                    },
+                };
+                out.set(r, "AntialiasMode", mode);
+                exact &= got == n;
+            }
+            Renderer::Icbind => match a {
+                Aa::Super(s) | Aa::Below(s) => {
+                    out.set(r, "NumAASamples", "1");
+                    out.set(r, "ResolutionScale", fmt6(s));
+                }
+                _ => {
+                    out.set(r, "NumAASamples", n.max(1).to_string());
+                    out.set(r, "ResolutionScale", fmt6(1.0));
+                }
+            },
+            Renderer::OpenGl => match a {
+                Aa::PostEdge(v2) => {
+                    out.set(
+                        r,
+                        "AntiAliasingMode",
+                        if v2 { "CMAA2" } else { "CMAA_Intel" },
+                    );
+                }
+                Aa::Super(s) => {
+                    out.set(r, "AntiAliasingMode", "SSAA");
+                    exact = (s - 2.0).abs() < 1e-9;
+                }
+                _ if n < 2 => out.set(r, "AntiAliasingMode", "Disabled"),
+                _ => {
+                    let got = nearest(n, &[2, 4, 8, 16]);
+                    out.set(r, "AntiAliasingMode", "MSAA");
+                    out.set(r, "NumAASamples", got.to_string());
+                    exact &= got == n;
+                }
+            },
+            Renderer::XOpenGl => {
+                out.set(r, "UseAA", flag(n >= 2));
+                if n >= 2 {
+                    out.set(r, "NumAASamples", n.to_string());
+                }
+            }
+            Renderer::D3d9 => {
+                out.set(r, "UseAA", flag(n >= 2));
+                if n >= 2 {
+                    let got = n.min(16);
+                    out.set(r, "NumAASamples", got.to_string());
+                    exact &= got == n;
+                }
+            }
+        }
+        if !exact {
+            out.close(r);
+        }
+    }
+    out
+}
+
+/// Texture filtering. Direct3D 11 and Vulkan have no setting for it.
+#[must_use]
+pub fn filter(f: Filter) -> Out {
+    let mut out = Out::default();
+    let whole = f.af.round();
+    let integer = (f.af - whole).abs() < 1e-9;
+    for r in Renderer::ALL {
+        let exact = match r {
+            Renderer::D3d11 | Renderer::Vulkan => continue,
+            Renderer::Icbind => {
+                let got = whole.clamp(1.0, 16.0);
+                out.set(r, "NumAFSamples", format!("{got:.0}"));
+                (got == whole || f.af < 1.0) && integer && f.trilinear && !f.off
+            }
+            Renderer::OpenGl => {
+                out.set(r, "MaxAnisotropy", format!("{whole:.0}"));
+                out.set(r, "ForceNoSmooth", flag(f.off));
+                integer && f.trilinear
+            }
+            Renderer::XOpenGl => {
+                out.set(r, "MaxAnisotropy", fmt6(f.af));
+                out.set(r, "UseTrilinear", flag(f.trilinear));
+                out.set(r, "NoFiltering", flag(f.off));
+                true
+            }
+            Renderer::D3d9 => {
+                out.set(r, "MaxAnisotropy", format!("{whole:.0}"));
+                out.set(r, "UseTrilinear", flag(f.trilinear));
+                out.set(r, "NoFiltering", flag(f.off));
+                integer
+            }
+        };
+        if !exact {
+            out.close(r);
+        }
+    }
+    out
+}
+
+/// Bloom: the same setting in Direct3D 11 and Vulkan.
+#[must_use]
+pub fn bloom(b: Bloom) -> Out {
+    let mut out = Out::default();
+    for r in [Renderer::D3d11, Renderer::Vulkan] {
+        out.set(r, "Bloom", flag(b.on));
+        out.set(r, "BloomAmount", b.amount.to_string());
+    }
+    out
+}
