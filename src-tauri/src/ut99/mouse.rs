@@ -14,6 +14,13 @@
 //! Play meanwhile) and only while the game is closed: it saves its settings
 //! when it closes and would undo the change.
 //!
+//! The row's boxes the player has not typed in show what the file held when
+//! it was read ([`Ut99MouseStatus::basis`]). A change built on them sends
+//! that basis back, and is refused without a write when the file holds
+//! something else now (the player changed it in the game meanwhile): the
+//! row then reads the file again instead of writing a value the player
+//! never chose. A field of view is sent only when the player typed one.
+//!
 //! UT4 keeps its sensitivity and field of view in a binary profile
 //! (`user_profile_*.local`, synced with the player's account) that the
 //! launcher does not read, so the player types both.
@@ -28,7 +35,7 @@ use ncp_host::ut99::owner;
 use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::switch::game_dir;
 use ncp_host::ut99::tune::{self, Edit};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use super::install::{
@@ -69,6 +76,52 @@ fn check_fov(fov: Option<f64>) -> Result<(), String> {
     }
 }
 
+/// The refusal when the file changed since the boxes the player did not
+/// type in were filled from it.
+const CHANGED: &str =
+    "Your mouse settings in the game changed. Check the values and click Apply sensitivity again.";
+
+/// What the row's boxes the player did not type in were filled from: the
+/// mouse values of `User.ini` as read then, and the DPI the turn shown was
+/// worked out at. Opaque to the row; it sends it back with a change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ut99MouseBasis {
+    /// The file's sensitivity, field of view and mouse speeds, as read.
+    values: String,
+    /// The DPI of the turn shown; `None` when the change does not rest on
+    /// a shown turn.
+    dpi: Option<u32>,
+}
+
+impl Ut99MouseBasis {
+    /// The basis of the values `m` with the turn shown at `dpi`.
+    fn of(m: &Ut99Mouse, dpi: Option<u32>) -> Self {
+        Self {
+            values: values_text(m),
+            dpi,
+        }
+    }
+
+    /// Whether the boxes shown from this basis no longer show what `now`
+    /// gives for `target`: other values in the file, or a turn shown at
+    /// another DPI than the one the change is for.
+    fn is_stale(&self, now: &Ut99Mouse, target: Target) -> bool {
+        self.values != values_text(now) || self.dpi.is_some_and(|d| target.dpi() != Some(d))
+    }
+}
+
+/// The mouse values of `m` that the row's boxes are filled from, exactly:
+/// the field of view to the six decimals the game keeps, the rest as read.
+fn values_text(m: &Ut99Mouse) -> String {
+    format!(
+        "{:?}|{}|{:?}|{:?}",
+        m.sensitivity,
+        fov_text(m.fov),
+        m.turn_speed,
+        m.look_speed
+    )
+}
+
 /// The mouse row's state.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Ut99MouseStatus {
@@ -82,6 +135,9 @@ pub struct Ut99MouseStatus {
     /// The mouse speed (`MouseX`'s `Speed=`) when it can be read, also when
     /// something else stops the turn from being worked out.
     pub speed: Option<f64>,
+    /// What `now` was read as, to send back with a change that rests on a
+    /// box the player did not type in; `None` without `now`.
+    pub basis: Option<Ut99MouseBasis>,
 }
 
 /// The installed game's turn, read from its `User.ini` just now.
@@ -208,6 +264,7 @@ fn mouse_status(state_file: &Path, dpi: Option<u32>) -> Result<Ut99MouseStatus, 
         now: None,
         problem: None,
         speed: None,
+        basis: None,
     };
     let Some(system) = installed_system(state_file)? else {
         return Ok(status);
@@ -232,6 +289,7 @@ fn mouse_status(state_file: &Path, dpi: Option<u32>) -> Result<Ut99MouseStatus, 
                 speed: m.turn_speed,
                 look: Ut99MouseLook::of(&m, dpi),
             });
+            status.basis = Some(Ut99MouseBasis::of(&m, dpi));
         }
     }
     Ok(status)
@@ -343,24 +401,34 @@ impl Plan {
 
 /// Set the installed game's sensitivity from `target` at field of view
 /// `fov` (else the file's), reading `User.ini` right before the write; a
-/// new field of view is written with it, in one write. The caller holds the
-/// install slot. Refused while the game runs (`game_running`, looked for
-/// only when there is something to write). Remembers the DPI. Returns the
-/// sentence for the player.
+/// new field of view is written with it, in one write. `shown` is what the
+/// boxes the change rests on and the player did not type in were filled
+/// from: when the file no longer gives it, nothing is written, not even the
+/// DPI ([`CHANGED`]). The caller holds the install slot. Refused while the
+/// game runs (`game_running`, looked for only when there is something to
+/// write). Remembers the DPI. Returns the sentence for the player.
 fn set_mouse(
     state_file: &Path,
     target: Target,
     fov: Option<f64>,
+    shown: Option<&Ut99MouseBasis>,
     game_running: impl FnOnce() -> bool,
 ) -> Result<String, String> {
     let target = target.check()?;
     check_fov(fov)?;
     let (root, _) = installed_root(state_file)?;
     let system = game_dir(&root).join("System");
+    let plan = Plan::make(&system, target, fov);
+    if let (Ok(plan), Some(shown)) = (&plan, shown) {
+        if shown.is_stale(&plan.now, target) {
+            tracing::info!("mouse: User.ini changed since the row showed it; nothing written");
+            return Err(CHANGED.into());
+        }
+    }
     if let Some(dpi) = target.dpi() {
         state::update(state_file, |s| s.mouse_dpi = Some(dpi))?;
     }
-    let plan = Plan::make(&system, target, fov)?;
+    let plan = plan?;
     if plan.unchanged() {
         return Ok(format!(
             "Your sensitivity is already {}. Nothing changed.",
@@ -452,10 +520,15 @@ fn preview(
 }
 
 /// [`set_mouse`] with the install slot held, then the row's state.
-fn change(app: &AppHandle, target: Target, fov: Option<f64>) -> Result<Ut99MouseChange, String> {
+fn change(
+    app: &AppHandle,
+    target: Target,
+    fov: Option<f64>,
+    shown: Option<&Ut99MouseBasis>,
+) -> Result<Ut99MouseChange, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(app)?;
-    let message = set_mouse(&path, target, fov, game_running);
+    let message = set_mouse(&path, target, fov, shown, game_running);
     drop(slot);
     Ok(Ut99MouseChange {
         status: mouse_status(&path, target.dpi())?,
@@ -473,22 +546,26 @@ pub fn ut99_mouse(app: AppHandle, dpi: Option<u32>) -> Result<Ut99MouseStatus, S
 /// Set the installed game's `MouseSensitivity` so a full turn takes `cm360`
 /// centimetres at `dpi`, at field of view `ut99_fov` (written with it) or,
 /// without one, the one its `User.ini` holds now, and at the `MouseX` speed
-/// it holds now. Remembers `dpi`.
+/// it holds now. Remembers `dpi`. `shown` is the row's basis when a box the
+/// change rests on was not typed by the player; refused without a write
+/// when the file no longer gives it.
 #[tauri::command]
 pub fn ut99_set_mouse(
     app: AppHandle,
     dpi: u32,
     cm360: f64,
     ut99_fov: Option<f64>,
+    shown: Option<Ut99MouseBasis>,
 ) -> Result<Ut99MouseChange, String> {
-    change(&app, Target::Cm360 { dpi, cm360 }, ut99_fov)
+    change(&app, Target::Cm360 { dpi, cm360 }, ut99_fov, shown.as_ref())
 }
 
 /// Set the installed game's `MouseSensitivity` to turn as far per mouse
 /// movement as UT4 menu sensitivity `sensitivity` at UT4 field of view
 /// `fov`, at UT99 field of view `ut99_fov` (written with it) or, without
 /// one, the one its `User.ini` holds now. Needs no DPI; `dpi`, when given,
-/// is remembered and named in the message.
+/// is remembered and named in the message. `shown` as for
+/// [`ut99_set_mouse`].
 #[tauri::command]
 pub fn ut99_mouse_from_ut4(
     app: AppHandle,
@@ -496,6 +573,7 @@ pub fn ut99_mouse_from_ut4(
     fov: f64,
     dpi: Option<u32>,
     ut99_fov: Option<f64>,
+    shown: Option<Ut99MouseBasis>,
 ) -> Result<Ut99MouseChange, String> {
     change(
         &app,
@@ -505,6 +583,7 @@ pub fn ut99_mouse_from_ut4(
             dpi,
         },
         ut99_fov,
+        shown.as_ref(),
     )
 }
 
@@ -592,7 +671,7 @@ mod tests {
     #[test]
     fn sets_the_sensitivity_for_the_file_s_field_of_view() {
         let (_dir, state_file, ini) = installed_with(USER_INI);
-        let msg = set_mouse(&state_file, cm(1600, 44.38), None, || false).unwrap();
+        let msg = set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
         // 44.38 cm/360 at 1600 DPI is 1.360128 at FOV 101; at 110 it is
         // smaller by 101 / 110.
         assert_eq!(
@@ -621,7 +700,7 @@ mod tests {
         let now = mouse_status(&state_file, None).unwrap().now.unwrap();
         assert_eq!(now.fov, 90.0);
         assert!((now.cm360.unwrap() - 44.38 * 110.0 / 90.0).abs() < 0.01);
-        set_mouse(&state_file, cm(1600, 44.38), None, || false).unwrap();
+        set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
         assert!(fs::read_to_string(&ini)
             .unwrap()
             .contains("MouseSensitivity=1.526366\r\n"));
@@ -630,9 +709,9 @@ mod tests {
     #[test]
     fn nothing_to_do_writes_nothing_and_does_not_look_for_the_game() {
         let (_dir, state_file, ini) = installed_with(USER_INI);
-        set_mouse(&state_file, cm(800, 30.0), None, || false).unwrap();
+        set_mouse(&state_file, cm(800, 30.0), None, None, || false).unwrap();
         let before = fs::read_to_string(&ini).unwrap();
-        let msg = set_mouse(&state_file, cm(800, 30.0), None, || {
+        let msg = set_mouse(&state_file, cm(800, 30.0), None, None, || {
             panic!("looked for the game")
         })
         .unwrap();
@@ -645,7 +724,7 @@ mod tests {
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let game = ini.parent().unwrap().parent().unwrap().to_path_buf();
         fs::remove_file(game.join(ncp_host::ut99::record::RECORD_FILE)).unwrap();
-        let err = set_mouse(&state_file, cm(1600, 44.38), None, || false).unwrap_err();
+        let err = set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap_err();
         assert!(err.contains("wasn't made by this launcher"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), USER_INI);
         assert!(mouse_status(&state_file, None).unwrap().now.is_none());
@@ -654,7 +733,7 @@ mod tests {
     #[test]
     fn a_change_is_refused_while_the_game_runs() {
         let (_dir, state_file, ini) = installed_with(USER_INI);
-        let err = set_mouse(&state_file, cm(800, 30.0), None, || true).unwrap_err();
+        let err = set_mouse(&state_file, cm(800, 30.0), None, None, || true).unwrap_err();
         assert!(err.contains("Close Unreal Tournament"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), USER_INI);
     }
@@ -668,7 +747,7 @@ mod tests {
             fov: 104.0,
             dpi,
         };
-        let msg = set_mouse(&state_file, ut4(None), None, || false).unwrap();
+        let msg = set_mouse(&state_file, ut4(None), None, None, || false).unwrap();
         assert_eq!(
             msg,
             "Sensitivity set to 1.248845: the same turn as in UT4, mouse speed 1, field of view 110."
@@ -677,7 +756,7 @@ mod tests {
             .unwrap()
             .contains("MouseSensitivity=1.248845\r\n"));
         assert_eq!(mouse_status(&state_file, None).unwrap().dpi, None);
-        let msg = set_mouse(&state_file, ut4(Some(1600)), None, || false).unwrap();
+        let msg = set_mouse(&state_file, ut4(Some(1600)), None, None, || false).unwrap();
         assert_eq!(
             msg,
             "Your sensitivity is already 1.248845: the same turn as in UT4, 44.38 cm/360 at 1600 DPI, mouse speed 1, field of view 110. Nothing changed."
@@ -705,8 +784,10 @@ mod tests {
                 dpi: None,
             },
         ] {
-            let err =
-                set_mouse(&state_file, target, None, || panic!("looked for the game")).unwrap_err();
+            let err = set_mouse(&state_file, target, None, None, || {
+                panic!("looked for the game")
+            })
+            .unwrap_err();
             assert!(err.starts_with("Type "), "{err}");
         }
         assert!(!state_file.exists());
@@ -721,7 +802,7 @@ mod tests {
         assert!(s.problem.unwrap().contains("Hor+"));
         // The mouse speed is still shown.
         assert_eq!(s.speed, Some(1.0));
-        let err = set_mouse(&state_file, cm(800, 30.0), None, || false).unwrap_err();
+        let err = set_mouse(&state_file, cm(800, 30.0), None, None, || false).unwrap_err();
         assert!(err.contains("Hor+"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), hor);
     }
@@ -732,7 +813,7 @@ mod tests {
         let state_file = dir.path().join(STATE_FILE);
         let s = mouse_status(&state_file, Some(800)).unwrap();
         assert_eq!((s.dpi, s.now, s.problem), (None, None, None));
-        let err = set_mouse(&state_file, cm(800, 30.0), None, || false).unwrap_err();
+        let err = set_mouse(&state_file, cm(800, 30.0), None, None, || false).unwrap_err();
         assert!(err.contains("isn't installed"), "{err}");
     }
 
@@ -757,7 +838,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&ini).unwrap(), USER_INI);
         assert_eq!(fs::read(&state_file).unwrap(), state_before);
 
-        set_mouse(&state_file, cm(1600, 44.38), None, || false).unwrap();
+        set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
         assert!(fs::read_to_string(&ini)
             .unwrap()
             .contains(&format!("MouseSensitivity={}\r\n", after.sensitivity)));
@@ -809,7 +890,7 @@ mod tests {
             let (_dir, state_file, path) = installed_with(&ini);
             let p = preview(&state_file, target, None).unwrap();
             assert_eq!(p.after, None);
-            let err = set_mouse(&state_file, target, None, || false).unwrap_err();
+            let err = set_mouse(&state_file, target, None, None, || false).unwrap_err();
             assert_eq!(p.refused.as_deref(), Some(err.as_str()));
             assert_eq!(fs::read_to_string(&path).unwrap(), ini);
         }
@@ -860,7 +941,7 @@ mod tests {
     #[test]
     fn a_typed_field_of_view_is_written_with_its_sensitivity_and_nothing_else() {
         let (_dir, state_file, ini) = installed_with(USER_INI);
-        let msg = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), || false).unwrap();
+        let msg = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || false).unwrap();
         let expected =
             sens::ut99_sensitivity_text(sens::ut99_sensitivity(44.38, 1600.0, 100.0, 1.0).unwrap());
         assert_eq!(
@@ -881,7 +962,7 @@ mod tests {
 
         // The same field of view and turn again: nothing to write, and the
         // game is not looked for.
-        let msg = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), || {
+        let msg = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || {
             panic!("looked for the game")
         })
         .unwrap();
@@ -893,7 +974,7 @@ mod tests {
             fov: 104.0,
             dpi: None,
         };
-        set_mouse(&state_file, ut4, Some(90.0), || false).unwrap();
+        set_mouse(&state_file, ut4, Some(90.0), None, || false).unwrap();
         assert_eq!(
             fs::read_to_string(&ini).unwrap(),
             user_ini_at("90.000000", "1.526366")
@@ -904,7 +985,7 @@ mod tests {
     fn a_missing_desired_narrow_fov_is_added_with_the_other_two() {
         let old = USER_INI.replace("DesiredNarrowFOV=110.000000\r\n", "");
         let (_dir, state_file, ini) = installed_with(&old);
-        set_mouse(&state_file, cm(1600, 44.38), Some(90.0), || false).unwrap();
+        set_mouse(&state_file, cm(1600, 44.38), Some(90.0), None, || false).unwrap();
         assert_eq!(
             fs::read_to_string(&ini).unwrap(),
             user_ini_at("90.000000", "1.526366")
@@ -951,7 +1032,7 @@ mod tests {
         for fov in [79.9, 130.5, 0.0, f64::NAN] {
             let p = preview(&state_file, cm(1600, 44.38), Some(fov)).unwrap();
             assert_eq!(p.after, None);
-            let err = set_mouse(&state_file, cm(1600, 44.38), Some(fov), || {
+            let err = set_mouse(&state_file, cm(1600, 44.38), Some(fov), None, || {
                 panic!("looked for the game")
             })
             .unwrap_err();
@@ -971,10 +1052,146 @@ mod tests {
         let (_dir, state_file, ini) = installed_with(USER_INI);
         // The sensitivity already gives this turn at 110; only the field of
         // view would change, and that is a write too.
-        set_mouse(&state_file, cm(1600, 44.38), None, || false).unwrap();
+        set_mouse(&state_file, cm(1600, 44.38), None, None, || false).unwrap();
         let before = fs::read_to_string(&ini).unwrap();
-        let err = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), || true).unwrap_err();
+        let err = set_mouse(&state_file, cm(1600, 44.38), Some(100.0), None, || true).unwrap_err();
         assert!(err.contains("Close Unreal Tournament"), "{err}");
         assert_eq!(fs::read_to_string(&ini).unwrap(), before);
+    }
+
+    /// UT4 0.5572519 at field of view 104: 44.38 cm/360 at 1600 DPI.
+    fn ut4_match(dpi: Option<u32>) -> Target {
+        Target::Ut4 {
+            sensitivity: 0.557_251_9,
+            fov: 104.0,
+            dpi,
+        }
+    }
+
+    /// The row showed field of view 106; the player set 110 in the game and
+    /// quit; then Apply with the field of view box untouched. Neither way
+    /// writes the 106 the row showed, nor anything else: the change is
+    /// refused, the file and the remembered DPI stay. Read again, the row
+    /// shows 110 and the change follows it.
+    #[test]
+    fn a_field_of_view_changed_in_the_game_since_it_was_shown_is_never_overwritten() {
+        for target in [cm(1600, 44.38), ut4_match(Some(1600))] {
+            let (_dir, state_file, ini) = installed_with(&user_ini_at("106.000000", "6.000000"));
+            let shown = mouse_status(&state_file, Some(1600)).unwrap();
+            assert_eq!(shown.now.unwrap().fov, 106.0);
+            let basis = shown.basis.unwrap();
+            let in_game = user_ini_at("110.000000", "6.000000");
+            fs::write(&ini, &in_game).unwrap();
+            let state_before = fs::read(&state_file).unwrap();
+
+            let err = set_mouse(&state_file, target, None, Some(&basis), || {
+                panic!("looked for the game")
+            })
+            .unwrap_err();
+            assert_eq!(err, CHANGED, "{target:?}");
+            assert_eq!(fs::read_to_string(&ini).unwrap(), in_game);
+            assert_eq!(fs::read(&state_file).unwrap(), state_before);
+
+            let fresh = mouse_status(&state_file, Some(1600)).unwrap();
+            assert_eq!(fresh.now.unwrap().fov, 110.0);
+            let after = preview(&state_file, target, None).unwrap().after.unwrap();
+            assert_eq!(after.fov, 110.0);
+            set_mouse(&state_file, target, None, fresh.basis.as_ref(), || false).unwrap();
+            assert_eq!(
+                fs::read_to_string(&ini).unwrap(),
+                user_ini_at("110.000000", &after.sensitivity),
+                "{target:?}"
+            );
+        }
+    }
+
+    /// A field of view the player typed is a choice: it is written even
+    /// though the game's changed since the row was read, by either way. A
+    /// change that also rests on the turn the row showed (the distance box
+    /// left as shown) is still refused when the file changed.
+    #[test]
+    fn a_typed_field_of_view_is_written_though_the_game_s_changed() {
+        for target in [cm(1600, 44.38), ut4_match(None)] {
+            let (_dir, state_file, ini) = installed_with(&user_ini_at("106.000000", "6.000000"));
+            let basis = mouse_status(&state_file, Some(1600))
+                .unwrap()
+                .basis
+                .unwrap();
+            fs::write(&ini, user_ini_at("110.000000", "6.000000")).unwrap();
+
+            // The shown turn at 1600 DPI, the field of view typed.
+            let err = set_mouse(&state_file, target, Some(106.0), Some(&basis), || false);
+            assert_eq!(err.unwrap_err(), CHANGED, "{target:?}");
+            assert_eq!(
+                fs::read_to_string(&ini).unwrap(),
+                user_ini_at("110.000000", "6.000000")
+            );
+
+            // Everything typed: nothing rests on what the row showed.
+            let after = preview(&state_file, target, Some(106.0))
+                .unwrap()
+                .after
+                .unwrap();
+            let msg = set_mouse(&state_file, target, Some(106.0), None, || false).unwrap();
+            assert!(msg.starts_with("Field of view set to 106 "), "{msg}");
+            assert_eq!(
+                fs::read_to_string(&ini).unwrap(),
+                user_ini_at("106.000000", &after.sensitivity),
+                "{target:?}"
+            );
+        }
+    }
+
+    /// The distance box showed the turn at 800 DPI; the player typed 1600
+    /// and clicked Apply before the box was worked out again. That distance
+    /// is not the player's at 1600 DPI, so nothing is written and the DPI is
+    /// not remembered. Shown again at 1600, it applies.
+    #[test]
+    fn a_turn_shown_at_another_dpi_is_not_applied() {
+        let (_dir, state_file, ini) = installed_with(USER_INI);
+        set_mouse(&state_file, cm(800, 30.0), None, None, || false).unwrap();
+        let at_800 = mouse_status(&state_file, None).unwrap();
+        let shown_cm = at_800.now.unwrap().cm360.unwrap();
+        let before = (fs::read(&ini).unwrap(), fs::read(&state_file).unwrap());
+
+        let err = set_mouse(
+            &state_file,
+            cm(1600, shown_cm),
+            None,
+            at_800.basis.as_ref(),
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(err, CHANGED);
+        assert_eq!(
+            (fs::read(&ini).unwrap(), fs::read(&state_file).unwrap()),
+            before
+        );
+        // The UT4 way does not rest on the distance box: the DPI the row
+        // showed it at does not matter.
+        let no_turn = Ut99MouseBasis {
+            dpi: None,
+            ..at_800.basis.clone().unwrap()
+        };
+        set_mouse(
+            &state_file,
+            ut4_match(Some(1600)),
+            None,
+            Some(&no_turn),
+            || false,
+        )
+        .unwrap();
+
+        let at_1600 = mouse_status(&state_file, Some(1600)).unwrap();
+        let shown_cm = at_1600.now.unwrap().cm360.unwrap();
+        set_mouse(
+            &state_file,
+            cm(1600, shown_cm),
+            None,
+            at_1600.basis.as_ref(),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(mouse_status(&state_file, None).unwrap().dpi, Some(1600));
     }
 }
