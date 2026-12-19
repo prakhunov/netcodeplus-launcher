@@ -320,7 +320,8 @@ pub enum RuntimeFilesError {
 /// temporary files are deleted.
 pub struct StagedRuntime {
     system: PathBuf,
-    files: Vec<SetFile>,
+    /// Each file's staged bytes and the path they replace.
+    files: Vec<(TempPath, PathBuf)>,
 }
 
 /// The first half of putting Microsoft's runtime DLLs from the zip at
@@ -359,9 +360,19 @@ pub fn stage_files(
 /// [`RuntimeFilesError::Io`]: `System` became a link, or a move failed and
 /// the old set is back.
 pub fn commit_files(inside: &Closed<'_>, staged: StagedRuntime) -> Result<(), RuntimeFilesError> {
-    // Looked at again right before the moves.
-    super::links::plain_folder(&staged.system).map_err(io_error("use folder", &staged.system))?;
-    commit::replace_set(inside, staged.files).map_err(|e| {
+    // Each place made by the guard, `System` looked at again right before
+    // the moves.
+    let set = staged
+        .files
+        .into_iter()
+        .map(|(tmp, target)| {
+            inside
+                .file_at(&target)
+                .map(|dest| SetFile { tmp, dest })
+                .map_err(io_error("use folder", &staged.system))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    commit::replace_set(inside, set).map_err(|e| {
         for (name, at) in &e.left {
             tracing::warn!(file = %name.display(), at = %at.display(), "a runtime file could not go back");
         }
@@ -448,10 +459,7 @@ fn stage_files_with(
             })?,
         };
         let entry = zip.by_index(index).map_err(zip_error)?;
-        files.push(SetFile {
-            tmp: write_temp(entry, dll, size, system)?,
-            target,
-        });
+        files.push((write_temp(entry, dll, size, system)?, target));
     }
     Ok(StagedRuntime {
         system: system.to_path_buf(),
@@ -763,7 +771,9 @@ mod tests {
         approved: &[&str],
     ) -> Result<(), RuntimeFilesError> {
         let staged = stage_files_with(archive, sha, system, approved)?;
-        crate::ut99::boundary::testing::guarded(system, |g| commit_files(g, staged))
+        // `system` is `<root>/game/System`.
+        let root = system.parent().and_then(Path::parent).unwrap();
+        crate::ut99::boundary::testing::guarded(root, |g| commit_files(g, staged))
     }
 
     /// [`place_files_with`] with the approved digests.
@@ -786,8 +796,8 @@ mod tests {
     #[test]
     fn a_failed_move_leaves_the_old_runtime_files_whole() {
         let dir = TempDir::new().unwrap();
-        let system = dir.path().join("System");
-        fs::create_dir(&system).unwrap();
+        let system = dir.path().join("game").join("System");
+        fs::create_dir_all(&system).unwrap();
         for dll in DLLS {
             fs::write(system.join(dll), wine()).unwrap();
         }
@@ -842,8 +852,8 @@ mod tests {
     #[test]
     fn approved_zip_replaces_wine_stand_ins_with_microsofts_files() {
         let dir = TempDir::new().unwrap();
-        let system = dir.path().join("System");
-        fs::create_dir(&system).unwrap();
+        let system = dir.path().join("game").join("System");
+        fs::create_dir_all(&system).unwrap();
         fs::write(system.join("MSVCP140.dll"), wine()).unwrap();
         fs::write(system.join("Core.dll"), b"core").unwrap();
         let (zip, sha) = runtime_zip(dir.path(), &standard(&good()));
@@ -883,7 +893,7 @@ mod tests {
     #[test]
     fn unapproved_digest_is_refused_before_the_zip_is_read() {
         let dir = TempDir::new().unwrap();
-        let system = dir.path().join("System");
+        let system = dir.path().join("game").join("System");
         let (zip, sha) = runtime_zip(dir.path(), &standard(&good()));
         let err = place_files_with(&zip, &sha, &system, &APPROVED_RUNTIME_FILES).unwrap_err();
         assert!(matches!(err, RuntimeFilesError::Unapproved), "{err:?}");
@@ -929,8 +939,8 @@ mod tests {
     fn a_zip_missing_one_name_writes_nothing() {
         for absent in DLLS {
             let dir = TempDir::new().unwrap();
-            let system = dir.path().join("System");
-            fs::create_dir(&system).unwrap();
+            let system = dir.path().join("game").join("System");
+            fs::create_dir_all(&system).unwrap();
             fs::write(system.join("vcruntime140.dll"), wine()).unwrap();
             let bytes = good();
             let entries: Vec<(&str, &[u8])> = DLLS
@@ -952,7 +962,7 @@ mod tests {
     #[test]
     fn a_name_twice_is_refused() {
         let dir = TempDir::new().unwrap();
-        let system = dir.path().join("System");
+        let system = dir.path().join("game").join("System");
         let bytes = good();
         let mut entries = standard(&bytes);
         entries.push(("MSVCP140.DLL", bytes.as_slice()));

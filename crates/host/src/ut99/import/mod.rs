@@ -215,6 +215,9 @@ pub(crate) fn write_file(
     bytes: &[u8],
     replace: bool,
 ) -> io::Result<()> {
+    let dest = inside
+        .file_at(target)
+        .map_err(|e| annotate(e, "place file", target))?;
     let mut tmp =
         NamedTempFile::new_in(dir).map_err(|e| annotate(e, "create temporary file", dir))?;
     tmp.write_all(bytes)
@@ -223,9 +226,9 @@ pub(crate) fn write_file(
     let tmp =
         crate::ut99::commit::finish(tmp).map_err(|e| annotate(e, "sync temporary file", &path))?;
     let placed = if replace {
-        crate::ut99::commit::replace_atomic(inside, tmp, target)
+        crate::ut99::commit::replace_atomic(inside, tmp, &dest)
     } else {
-        crate::ut99::commit::place_new(inside, tmp, target)
+        crate::ut99::commit::place_new(inside, tmp, &dest)
     };
     placed.map_err(|e| annotate(e, "place file", target))
 }

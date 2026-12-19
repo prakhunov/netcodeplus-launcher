@@ -423,7 +423,10 @@ pub fn commit_reset(
         None => None,
     };
     let target = existing.unwrap_or_else(|| system.path.join(file.name()));
-    commit::replace_atomic(inside, tmp, &target).map_err(io_error("place file", &target))?;
+    let dest = inside
+        .file_at(&target)
+        .map_err(io_error("place file", &target))?;
+    commit::replace_atomic(inside, tmp, &dest).map_err(io_error("place file", &target))?;
     Ok(Reset {
         backup,
         placed,
@@ -465,8 +468,11 @@ fn place_packages(
         let key = name.to_ascii_lowercase();
         if !folder.files.contains(&key) {
             let target = folder.path.join(name);
+            let dest = inside
+                .file_at(&target)
+                .map_err(io_error("place file", &target))?;
             let tmp = copy_to_temp(&source, &folder.path)?;
-            match commit::place_new(inside, tmp, &target) {
+            match commit::place_new(inside, tmp, &dest) {
                 Ok(()) => {
                     placed.push(format!("{}/{name}", folder.name));
                     folder.files.insert(key);
@@ -539,7 +545,7 @@ fn spelled_in(dir: &Path, name: &str) -> Result<PathBuf, PresetError> {
 /// Copy `current` to a new file `<stem>.backup-<stamp>[-n].ini` in `dir`,
 /// never over an existing one, flushed to disk. Returns its path.
 pub(super) fn write_backup(
-    _inside: &Closed<'_>,
+    inside: &Closed<'_>,
     current: &Path,
     dir: &Path,
     file: SettingsFile,
@@ -554,10 +560,13 @@ pub(super) fn write_backup(
             format!("{stem}.backup-{stamp}-{n}.ini")
         };
         let path = dir.join(name);
+        let dest = inside
+            .file_at(&path)
+            .map_err(io_error("create backup", &path))?;
         let mut out = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
+            .open(dest.path())
         {
             Ok(out) => out,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

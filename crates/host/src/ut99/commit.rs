@@ -4,7 +4,9 @@
 //! Bytes that go into the live game folder are written and checked first,
 //! outside [`super::boundary`], into a temporary file of the launcher's in
 //! the folder they go to ([`finish`] flushes it to disk and closes it). The
-//! commit then runs inside the boundary and takes its guard. What happens
+//! commit then runs inside the boundary and takes its guard and a place
+//! made by that guard ([`Dest`]: a relative path checked by name and for
+//! links when the guard made it), never a bare path. What happens
 //! to a file already at the name is the caller's policy, one function each:
 //!
 //! - [`place_new`]: the name must be free; a move that never replaces.
@@ -31,7 +33,7 @@ use std::time::Duration;
 
 use tempfile::{NamedTempFile, TempPath};
 
-use super::boundary::Closed;
+use super::boundary::{Closed, Dest};
 use super::no_replace::move_to_free_name;
 use crate::fs_util::is_transient_lock;
 
@@ -101,27 +103,42 @@ pub(crate) fn persist_over(tmp: TempPath, target: &Path) -> io::Result<()> {
     })
 }
 
-/// Policy "new": put the staged `tmp` at `target`, which must be free. A file
+/// Policy "new": put the staged `tmp` at `dest`, which must be free. A file
 /// there (under any spelling the drive treats as the same) stays, and the
 /// error is of kind [`io::ErrorKind::AlreadyExists`].
+///
+/// A bare path is not a place:
+///
+/// ```compile_fail,E0308
+/// use std::path::Path;
+/// use ncp_host::ut99::boundary::{with_closed_owned_game, Ownership, SlotHeld};
+/// use ncp_host::ut99::commit;
+/// struct Slot;
+/// impl SlotHeld for Slot {}
+/// let probe = |_: &Path| false;
+/// let tmp = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+/// let _ = with_closed_owned_game(Path::new("/a"), &Slot, &probe, Ownership::Installed, |a| {
+///     commit::place_new(a, tmp, Path::new("/b/game/System/User.ini"))
+/// });
+/// ```
 ///
 /// # Errors
 ///
 /// The move's error; the temporary file is deleted.
-pub fn place_new(_inside: &Closed<'_>, tmp: TempPath, target: &Path) -> io::Result<()> {
-    persist_new(tmp, target)
+pub fn place_new<'a>(_inside: &Closed<'a>, tmp: TempPath, dest: &Dest<'a>) -> io::Result<()> {
+    persist_new(tmp, dest.path())
 }
 
-/// Policy "atomic": put the staged `tmp` at `target` in one rename over the
+/// Policy "atomic": put the staged `tmp` at `dest` in one rename over the
 /// file there, so the file is never absent. For files the game can't do
 /// without for an instant (its settings), whose backups the caller makes.
 ///
 /// # Errors
 ///
-/// The move's error; the file at `target` is as it was and the temporary
+/// The move's error; the file at `dest` is as it was and the temporary
 /// file is deleted.
-pub fn replace_atomic(_inside: &Closed<'_>, tmp: TempPath, target: &Path) -> io::Result<()> {
-    persist_over(tmp, target)
+pub fn replace_atomic<'a>(_inside: &Closed<'a>, tmp: TempPath, dest: &Dest<'a>) -> io::Result<()> {
+    persist_over(tmp, dest.path())
 }
 
 /// What [`replace_keeping`] did when it did not replace the file.
@@ -136,26 +153,27 @@ pub(crate) enum NotReplaced {
     Stranded(PathBuf, io::Error),
 }
 
-/// Policy "kept": `keep` moves the file at `target` away and says where it
-/// went (the player's file into the kept folder), then `place` puts the
-/// staged `tmp` in with a move that never replaces ([`persist_new`]; tests
-/// fail it). When that fails, the old file is moved back to `target` with a
-/// move that never replaces.
+/// Policy "kept": `keep` moves the file at `old` away and says where it went
+/// (the player's file into the kept folder), then `place` puts the staged
+/// `tmp` at `new` (the same file, perhaps spelled otherwise) with a move
+/// that never replaces ([`persist_new`]; tests fail it). When that fails,
+/// the old file is moved back to `old` with a move that never replaces.
 ///
 /// # Errors
 ///
 /// [`NotReplaced`]. The temporary file is deleted in every case.
-pub(crate) fn replace_keeping(
-    _inside: &Closed<'_>,
+pub(crate) fn replace_keeping<'a>(
+    _inside: &Closed<'a>,
     tmp: TempPath,
-    target: &Path,
+    old: &Dest<'a>,
+    new: &Dest<'a>,
     keep: impl FnOnce() -> Result<PathBuf, String>,
     place: impl FnOnce(TempPath, &Path) -> io::Result<()>,
 ) -> Result<(), NotReplaced> {
     let kept_at = keep().map_err(NotReplaced::Kept)?;
-    match place(tmp, target) {
+    match place(tmp, new.path()) {
         Ok(()) => Ok(()),
-        Err(e) => match move_to_free_name(&kept_at, target) {
+        Err(e) => match move_to_free_name(&kept_at, old.path()) {
             Ok(true) => Err(NotReplaced::Back(e)),
             Ok(false) | Err(_) => Err(NotReplaced::Stranded(kept_at, e)),
         },
@@ -166,12 +184,12 @@ pub(crate) fn replace_keeping(
 /// old copy has while [`replace_set`] runs.
 pub const SET_ASIDE_MARK: &str = ".ncp-old-";
 
-/// One file of a set for [`replace_set`]: its staged bytes and its name.
-pub struct SetFile {
+/// One file of a set for [`replace_set`]: its staged bytes and its place.
+pub struct SetFile<'a> {
     /// The staged, checked bytes.
     pub tmp: TempPath,
     /// Where they go; a file there is the old one.
-    pub target: PathBuf,
+    pub dest: Dest<'a>,
 }
 
 /// Why [`replace_set`] did not put the set in. `left` names every file that
@@ -197,7 +215,11 @@ pub struct SetNotPlaced {
 /// # Errors
 ///
 /// [`SetNotPlaced`]; every temporary file is deleted.
-pub fn replace_set(_inside: &Closed<'_>, set: Vec<SetFile>) -> Result<(), SetNotPlaced> {
+pub fn replace_set<'a>(_inside: &Closed<'a>, set: Vec<SetFile<'a>>) -> Result<(), SetNotPlaced> {
+    let set = set
+        .into_iter()
+        .map(|f| (f.tmp, f.dest.into_path()))
+        .collect();
     replace_set_with(set, &mut |_, from, to| move_to_free_name(from, to))
 }
 
@@ -207,13 +229,12 @@ pub(crate) type SetMove<'a> = dyn FnMut(usize, &Path, &Path) -> io::Result<bool>
 
 /// [`replace_set`] with every move made by `step`.
 pub(crate) fn replace_set_with(
-    set: Vec<SetFile>,
+    set: Vec<(TempPath, PathBuf)>,
     step: &mut SetMove<'_>,
 ) -> Result<(), SetNotPlaced> {
     let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(set.len());
     let mut k = 0;
-    for file in set {
-        let target = file.target;
+    for (tmp, target) in set {
         let aside = match fs::symlink_metadata(&target) {
             Ok(_) => match move_aside(&target, &mut k, step) {
                 Ok(aside) => Some(aside),
@@ -223,7 +244,7 @@ pub(crate) fn replace_set_with(
             Err(error) => return Err(undo_set(done, error, step, &mut k)),
         };
         k += 1;
-        let placed = step(k, &file.tmp, &target).and_then(|moved| {
+        let placed = step(k, &tmp, &target).and_then(|moved| {
             if moved {
                 Ok(())
             } else {
@@ -237,11 +258,11 @@ pub(crate) fn replace_set_with(
         // failed one is deleted.
         match placed {
             Ok(()) => {
-                let _ = file.tmp.keep();
+                let _ = tmp.keep();
                 done.push((target, aside));
             }
             Err(error) => {
-                drop(file.tmp);
+                drop(tmp);
                 let mut left = Vec::new();
                 // Not placed: only its old file goes back.
                 if let Some(aside) = aside {
@@ -378,33 +399,61 @@ mod tests {
         assert_eq!(got.unwrap(), 3);
     }
 
+    /// A root with `game/System`, and that folder.
+    fn system(dir: &tempfile::TempDir) -> PathBuf {
+        let system = dir.path().join("game").join("System");
+        fs::create_dir_all(&system).unwrap();
+        system
+    }
+
     #[test]
     fn place_new_never_replaces_and_atomic_always_does() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("User.ini");
+        let system = system(&dir);
+        let target = system.join("User.ini");
         fs::write(&target, b"mine").unwrap();
         guarded(dir.path(), |g| {
-            let err = place_new(g, staged(dir.path(), b"new"), &target).unwrap_err();
+            let dest = g.file("System/User.ini").unwrap();
+            let err = place_new(g, staged(&system, b"new"), &dest).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
             assert_eq!(fs::read(&target).unwrap(), b"mine");
-            replace_atomic(g, staged(dir.path(), b"new"), &target).unwrap();
+            replace_atomic(g, staged(&system, b"new"), &dest).unwrap();
             assert_eq!(fs::read(&target).unwrap(), b"new");
         });
         // No temporary file is left either way.
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&system).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_place_through_a_linked_folder_is_never_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = system(&dir);
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("game").join("Maps")).unwrap();
+        guarded(dir.path(), |g| {
+            assert!(g.file("Maps/CTF-Face.unr").is_err());
+            assert!(g.file_at(&outside.path().join("CTF-Face.unr")).is_err());
+        });
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&system).unwrap().count(), 0);
     }
 
     #[test]
     fn a_kept_file_goes_back_when_the_new_one_fails_to_go_in() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("CTF-Face.unr");
+        let maps = dir.path().join("game").join("Maps");
+        fs::create_dir_all(&maps).unwrap();
+        let target = maps.join("CTF-Face.unr");
         let kept = dir.path().join("kept.unr");
         fs::write(&target, b"player's").unwrap();
         let got = guarded(dir.path(), |g| {
+            let dest = g.file("Maps/CTF-Face.unr").unwrap();
             replace_keeping(
                 g,
-                staged(dir.path(), b"PG's"),
-                &target,
+                staged(&maps, b"PG's"),
+                &dest,
+                &dest,
                 || {
                     fs::rename(&target, &kept)
                         .map(|()| kept.clone())
@@ -418,13 +467,10 @@ mod tests {
         assert!(!kept.exists());
     }
 
-    fn runtime(dir: &Path) -> Vec<SetFile> {
+    fn runtime(dir: &Path) -> Vec<(TempPath, PathBuf)> {
         ["a.dll", "b.dll", "c.dll"]
             .iter()
-            .map(|n| SetFile {
-                tmp: staged(dir, format!("new {n}").as_bytes()),
-                target: dir.join(n),
-            })
+            .map(|n| (staged(dir, format!("new {n}").as_bytes()), dir.join(n)))
             .collect()
     }
 
@@ -440,13 +486,23 @@ mod tests {
     #[test]
     fn a_set_goes_in_whole_and_the_old_files_go_once_it_is_in() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.dll"), b"old a").unwrap();
-        fs::write(dir.path().join("c.dll"), b"old c").unwrap();
-        let set = runtime(dir.path());
-        guarded(dir.path(), |g| replace_set(g, set)).unwrap();
-        assert_eq!(names(dir.path()), ["a.dll", "b.dll", "c.dll"]);
-        assert_eq!(fs::read(dir.path().join("b.dll")).unwrap(), b"new b.dll");
-        assert_eq!(fs::read(dir.path().join("c.dll")).unwrap(), b"new c.dll");
+        let system = system(&dir);
+        fs::write(system.join("a.dll"), b"old a").unwrap();
+        fs::write(system.join("c.dll"), b"old c").unwrap();
+        guarded(dir.path(), |g| {
+            let set = runtime(&system)
+                .into_iter()
+                .map(|(tmp, target)| SetFile {
+                    tmp,
+                    dest: g.file_at(&target).unwrap(),
+                })
+                .collect();
+            replace_set(g, set)
+        })
+        .unwrap();
+        assert_eq!(names(&system), ["a.dll", "b.dll", "c.dll"]);
+        assert_eq!(fs::read(system.join("b.dll")).unwrap(), b"new b.dll");
+        assert_eq!(fs::read(system.join("c.dll")).unwrap(), b"new c.dll");
     }
 
     #[test]

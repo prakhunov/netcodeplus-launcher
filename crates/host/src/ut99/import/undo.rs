@@ -292,7 +292,8 @@ pub(crate) fn undo_with(
                 }
                 // Created by the import: its bytes are in the backup just made.
                 (None, Some((path, _))) => {
-                    fs::remove_file(&path).map_err(|e| stop(e.to_string()))?;
+                    let made = inside.file_at(&path).map_err(|e| stop(e.to_string()))?;
+                    fs::remove_file(made.path()).map_err(|e| stop(e.to_string()))?;
                 }
                 (None, None) => {}
             }

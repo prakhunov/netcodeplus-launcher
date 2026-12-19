@@ -95,7 +95,8 @@ fn new_snapshot(
             format!("{stamp}-{n}")
         };
         let dir = parent.join(&name);
-        match fs::create_dir(&dir) {
+        let dest = inside.folder_at(&dir).map_err(|e| ImportError::io(&e))?;
+        match fs::create_dir(dest.path()) {
             Ok(()) => return Ok((name, dir)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(ImportError::io(&e)),
@@ -148,8 +149,9 @@ pub fn apply(
                 write_file(inside, dir, target, bytes, false)
             },
             write_ini: &mut |inside, path, doc| {
+                let dest = inside.file_at(path)?;
                 let tmp = doc.staged_beside(path)?;
-                commit::replace_atomic(inside, tmp, path)
+                commit::replace_atomic(inside, tmp, &dest)
             },
         },
     )

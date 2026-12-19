@@ -860,8 +860,11 @@ pub fn keep_aside(inside: &Closed<'_>, relatives: &[String]) -> Result<Vec<KeptF
     for (relative, key) in planned {
         let from = game.join(&relative);
         let to_rel = folders.place(&relative, key).map_err(SwitchError::Keep)?;
-        links::plain_below(&game, from.parent().unwrap_or(&game))
-            .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?;
+        // The player's file, by plain names with no link on the way.
+        let from = inside
+            .file(key)
+            .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?
+            .into_path();
         let is_file = fs::symlink_metadata(&from)
             .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?
             .is_file();
@@ -888,12 +891,16 @@ pub fn keep_aside(inside: &Closed<'_>, relatives: &[String]) -> Result<Vec<KeptF
                     .map_err(|e| SwitchError::Keep(annotate(e, "create folder", &dir)))?;
             }
         }
-        let to = kept_root.join(&to_rel);
-        no_replace::move_without_replacing(&from, &to)
+        // Where it goes, made by the guard from the root: plain names, no
+        // link on the way, looked at after the folders were made.
+        let to = slash_path(&to_rel)
+            .and_then(|to_rel| inside.in_root(&format!("{KEPT}/{to_rel}")))
+            .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?;
+        no_replace::move_without_replacing(&from, to.path())
             .map_err(|e| SwitchError::Keep(annotate(e, "keep your file aside", &from)))?;
         kept.push(KeptFile {
             original: relative,
-            kept_at: to,
+            kept_at: to.into_path(),
         });
     }
     Ok(kept)

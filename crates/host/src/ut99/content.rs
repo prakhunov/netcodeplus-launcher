@@ -42,7 +42,7 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
-use super::boundary::Closed;
+use super::boundary::{Closed, Dest};
 use super::commit::{self, NotReplaced};
 use super::links;
 use super::preset::is_device_name;
@@ -1888,9 +1888,11 @@ fn stage_one(
         None => {
             let canonical = canonical_folder(folder_name).unwrap_or(folder_name);
             let path = game.join(canonical);
-            let made = enter(&mut |_inside| {
-                links::plain_below(game, game).map_err(io_error("use folder", game))?;
-                fs::create_dir(&path).map_err(io_error("create folder", &path))
+            let made = enter(&mut |inside| {
+                let dest = inside
+                    .folder(canonical)
+                    .map_err(io_error("use folder", &path))?;
+                fs::create_dir(dest.path()).map_err(io_error("create folder", &path))
             })?;
             if !made {
                 return Ok(None);
@@ -1924,11 +1926,14 @@ fn stage_one(
     })))
 }
 
-/// The folder `target` is in, looked at again right before a move into it:
-/// refused when it or a folder above it inside `game` became a link.
-fn still_plain(game: &Path, target: &Path) -> Result<(), ContentError> {
-    let folder = target.parent().unwrap_or(game);
-    links::plain_below(game, folder).map_err(io_error("use folder", folder))
+/// The place of `target` (a path in the game in use) made by the guard,
+/// right before a move into it ([`Closed::file_at`]): refused when its
+/// folder or a folder above it became a link, or when it is not in the
+/// guard's game.
+fn dest_in<'a>(inside: &Closed<'a>, target: &Path) -> Result<Dest<'a>, ContentError> {
+    inside
+        .file_at(target)
+        .map_err(io_error("use folder", target.parent().unwrap_or(target)))
 }
 
 /// Place one file from `source` with a move that refuses to replace
@@ -1957,8 +1962,8 @@ fn place_one(
         let Some(Staged { tmp, target }) = staged.take() else {
             return Ok(());
         };
-        still_plain(layout.game, &target)?;
-        match commit::place_new(inside, tmp, &target) {
+        let dest = dest_in(inside, &target)?;
+        match commit::place_new(inside, tmp, &dest) {
             Ok(()) => Ok(()),
             // Something got there first (under this spelling): it stays.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
@@ -2113,10 +2118,10 @@ pub fn replace_differing(
             let Some(Staged { tmp, target }) = staged.take() else {
                 return Ok(());
             };
-            still_plain(layout.game, &target)?;
+            let dest = dest_in(inside, &target)?;
             let Some(existing) = find_file(layout.game, &file.path)? else {
                 // Gone meanwhile: nothing of the player's to keep.
-                match commit::place_new(inside, tmp, &target) {
+                match commit::place_new(inside, tmp, &dest) {
                     Ok(()) => {
                         remove_own(&zip);
                         out.replaced.push(file.path.clone());
@@ -2137,15 +2142,14 @@ pub fn replace_differing(
             };
             // PG's copy goes in under the index's spelling; the player's file
             // goes back under its own.
+            let old = dest_in(inside, &existing)?;
             let placed = commit::replace_keeping(
                 inside,
                 tmp,
-                &existing,
+                &old,
+                &dest,
                 || keep(inside, &relative),
-                |tmp, _| {
-                    before_repair_place(&tmp, &target)
-                        .and_then(|()| commit::persist_new(tmp, &target))
-                },
+                |tmp, to| before_repair_place(&tmp, to).and_then(|()| commit::persist_new(tmp, to)),
             );
             match placed {
                 Ok(()) => {
@@ -2311,7 +2315,7 @@ fn move_aside(k: usize, old: &Path, file: &ContentFile) -> Result<PathBuf, Stopp
 /// under its name, or, when the player saved a new file there meanwhile,
 /// deleted (it is PG's superseded copy and the player's file stays).
 fn move_in<'a>(
-    _inside: &Closed<'_>,
+    inside: &Closed<'_>,
     k: usize,
     staged: Staged,
     slot: Slot,
@@ -2329,7 +2333,10 @@ fn move_in<'a>(
             (old, Some(aside))
         }
     };
-    match commit::persist_new(staged.tmp, &target) {
+    let placed = dest_in(inside, &target)
+        .map_err(|e| io::Error::other(e.to_string()))
+        .and_then(|dest| commit::place_new(inside, staged.tmp, &dest));
+    match placed {
         Ok(()) => Ok(Some(Moved {
             file,
             at: target,
@@ -2606,7 +2613,7 @@ fn place_set(
             return Err(ContentError::ListChanged);
         }
         for s in &staged {
-            still_plain(layout.game, &s.target)?;
+            dest_in(inside, &s.target)?;
         }
         let mut moved = Vec::with_capacity(set.len());
         for (k, ((s, slot), &i)) in staged.into_iter().zip(slots).zip(set).enumerate() {
@@ -2927,8 +2934,13 @@ mod tests {
         };
         let never = AtomicBool::new(false);
         // The game is closed: files go in as they arrive.
-        let d = download(index, layout, host, &never, &mut |_| {}, &open).unwrap();
-        let mut p = place(index, layout, &open, &never).unwrap();
+        let d = download(index, layout, host, &never, &mut |_| {}, &|w: &mut Work<
+            '_,
+        >| {
+            open(&game, w)
+        })
+        .unwrap();
+        let mut p = place(index, layout, &|w: &mut Work<'_>| open(&game, w), &never).unwrap();
         p.placed.splice(0..0, d.placed.iter().cloned());
         p.failed.splice(0..0, d.place_failed.iter().cloned());
         (d, p)
@@ -2937,9 +2949,11 @@ mod tests {
     /// The commit of tests.
     type Work<'w> = dyn FnMut(&Closed<'_>) -> Result<(), ContentError> + 'w;
 
-    /// The boundary of tests, the game closed: the commit runs.
-    fn open(work: &mut Work<'_>) -> Result<bool, ContentError> {
-        crate::ut99::boundary::testing::guarded(Path::new("."), |g| work(g)).map(|()| true)
+    /// The boundary of tests for the game folder `game` (`<root>/game`), the
+    /// game closed: the commit runs.
+    fn open(game: &Path, work: &mut Work<'_>) -> Result<bool, ContentError> {
+        let root = game.parent().unwrap();
+        crate::ut99::boundary::testing::guarded(root, |g| work(g)).map(|()| true)
     }
 
     /// The boundary of tests, the game running: nothing runs.
@@ -2948,11 +2962,15 @@ mod tests {
     }
 
     /// The boundary of tests, the game running whenever `running` says so.
-    fn open_unless(running: &dyn Fn() -> bool, work: &mut Work<'_>) -> Result<bool, ContentError> {
+    fn open_unless(
+        game: &Path,
+        running: &dyn Fn() -> bool,
+        work: &mut Work<'_>,
+    ) -> Result<bool, ContentError> {
         if running() {
             Ok(false)
         } else {
-            open(work)
+            open(game, work)
         }
     }
 
@@ -3124,7 +3142,7 @@ mod tests {
                 &mut FakeHost::serving(&[&map]),
                 &never,
                 &mut |_| {},
-                &open,
+                &|w: &mut Work<'_>| open(&game, w),
             )
         };
 
@@ -3279,7 +3297,7 @@ mod tests {
         let t = totals(&index, layout).unwrap();
         assert_eq!((t.files_ready, t.files_in_game, t.files_missing), (1, 0, 0));
         // Once it is closed, placing needs no download.
-        let p = place(&index, layout, &open, &never).unwrap();
+        let p = place(&index, layout, &|w: &mut Work<'_>| open(&game, w), &never).unwrap();
         assert_eq!(p.placed.len(), 1);
     }
 
@@ -3334,7 +3352,7 @@ mod tests {
         let enter = |work: &mut Work<'_>| {
             asked.set(asked.get() + 1);
             if asked.get() == 1 {
-                open(work)
+                open(&game, work)
             } else {
                 Err(ContentError::TreeChanged)
             }
@@ -3592,7 +3610,7 @@ mod tests {
         // Bytes that are not PG's while the name is taken: left as they are.
         let moves_aside = system.join(own_name("AimTrainerMoves.ini", ASIDE_MARK));
         fs::write(&moves_aside, b"my moves").unwrap();
-        crate::ut99::boundary::testing::guarded(Path::new("."), |g| {
+        crate::ut99::boundary::testing::guarded(&s.root, |g| {
             remove_stale_temps(g, &index, &s.game())
         })
         .unwrap();
@@ -3672,14 +3690,14 @@ mod tests {
             ..layout
         };
         download(&index, layout, &mut host, &never, &mut |_| {}, &shut).unwrap();
-        place(&index, layout, &open, &never).unwrap();
+        place(&index, layout, &|w: &mut Work<'_>| open(&game, w), &never).unwrap();
         let layout = Layout {
             free_space: &tight,
             ..layout
         };
         download(&index, layout, &mut host, &never, &mut |_| {}, &shut).unwrap();
         assert_eq!(
-            place(&index, layout, &open, &never)
+            place(&index, layout, &|w: &mut Work<'_>| open(&game, w), &never)
                 .unwrap()
                 .totals
                 .files_in_game,
@@ -3725,7 +3743,7 @@ mod tests {
             ..layout
         };
         assert!(matches!(
-            place(&index, layout, &open, &never),
+            place(&index, layout, &|w: &mut Work<'_>| open(&game, w), &never),
             Err(ContentError::NoSpace { .. })
         ));
         assert_eq!(tree(&s.game()), vec!["Maps/CTF-A.unr"]);
@@ -3735,7 +3753,7 @@ mod tests {
             free_space: &plenty,
             ..layout
         };
-        let p = place(&index, layout, &open, &never).unwrap();
+        let p = place(&index, layout, &|w: &mut Work<'_>| open(&game, w), &never).unwrap();
         assert_eq!(p.placed.len(), 2);
         assert!(tree(&s.cache()).is_empty());
     }
@@ -3831,7 +3849,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tree(&s.cache()).len(), 2);
-        let p = place(&index, layout, &open, &never).unwrap();
+        let p = place(&index, layout, &|w: &mut Work<'_>| open(&game, w), &never).unwrap();
         assert_eq!(p.placed.len(), 2);
         assert_eq!(p.totals.files_missing, 0);
         assert_eq!(
@@ -3880,7 +3898,15 @@ mod tests {
             host: FakeHost::serving(&[&map]),
             fails: FETCH_ATTEMPTS - 1,
         };
-        let d = download(&index, layout, &mut flaky, &never, &mut |_| {}, &open).unwrap();
+        let d = download(
+            &index,
+            layout,
+            &mut flaky,
+            &never,
+            &mut |_| {},
+            &|w: &mut Work<'_>| open(&game, w),
+        )
+        .unwrap();
         assert!(d.failed.is_empty());
         assert_eq!(d.placed, vec![map.entry.path.clone()]);
 
@@ -3898,7 +3924,15 @@ mod tests {
             host: FakeHost::serving(&[&map]),
             fails: FETCH_ATTEMPTS,
         };
-        let d = download(&index, layout, &mut flaky, &never, &mut |_| {}, &open).unwrap();
+        let d = download(
+            &index,
+            layout,
+            &mut flaky,
+            &never,
+            &mut |_| {},
+            &|w: &mut Work<'_>| open(&game, w),
+        )
+        .unwrap();
         assert_eq!(
             d.failed,
             vec![(map.entry.path.clone(), "timed out".to_string())]
@@ -3930,7 +3964,7 @@ mod tests {
             &mut host,
             &never,
             &mut |p| seen.push(p.bytes_done),
-            &open,
+            &|w: &mut Work<'_>| open(&game, w),
         )
         .unwrap();
         assert!(seen.windows(2).all(|w| w[0] <= w[1]));
@@ -3982,7 +4016,7 @@ mod tests {
             &mut FakeHost::serving(&refs),
             &never,
             &mut |_| {},
-            &open,
+            &|w: &mut Work<'_>| open(&game, w),
         )
         .unwrap();
         assert_eq!(d.placed.len(), 3);
@@ -5198,7 +5232,7 @@ mod tests {
             fetch,
             cancel,
             &mut |_| {},
-            &|work: &mut Work<'_>| open_unless(running, work),
+            &|work: &mut Work<'_>| open_unless(&game, running, work),
         )
     }
 
@@ -5228,7 +5262,13 @@ mod tests {
             shared_drive: false,
             list_current: &listed,
         };
-        place(index, layout, &open, &AtomicBool::new(false)).unwrap()
+        place(
+            index,
+            layout,
+            &|w: &mut Work<'_>| open(&game, w),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -5850,7 +5890,12 @@ mod tests {
             shared_drive: false,
             list_current: current,
         };
-        place(index, layout, &open, &AtomicBool::new(false))
+        place(
+            index,
+            layout,
+            &|w: &mut Work<'_>| open(&game, w),
+            &AtomicBool::new(false),
+        )
     }
 
     #[test]
@@ -6146,7 +6191,7 @@ mod tests {
         };
         let paths: Vec<String> = paths.iter().map(|p| (*p).to_string()).collect();
         let never = AtomicBool::new(false);
-        let enter = |work: &mut Work<'_>| open_unless(&probe, work);
+        let enter = |work: &mut Work<'_>| open_unless(&game, &probe, work);
         let out = replace_differing(
             index,
             layout,
@@ -6289,7 +6334,7 @@ mod tests {
                 fs::rename(&maps, &outside).unwrap();
                 std::os::unix::fs::symlink(&outside, &maps).unwrap();
             }
-            open(work)
+            open(&game, work)
         };
         let never = AtomicBool::new(false);
         let mut host = FakeHost::serving(&[&map]);

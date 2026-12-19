@@ -27,7 +27,7 @@
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::links;
 use super::owner::{self, NotOurs, Owned};
@@ -139,6 +139,7 @@ impl<'a> Door<'a> {
             door: self,
             owned,
             _local: PhantomData,
+            _brand: PhantomData,
         };
         Ok(work(&guard))
     }
@@ -272,14 +273,125 @@ pub fn with_closed_owned_game<T>(
 /// Proof that the boundary was entered: the root was the launcher's, no tree
 /// of it a link, and the game closed, when the closure that holds it began.
 /// Only [`Door::enter`] makes one, and it never leaves that closure.
+///
+/// Its lifetime is invariant, so it also brands every [`Dest`] the guard
+/// makes: inside the closure each entry's lifetime is its own, and a place
+/// made by one guard can't be handed to a commit with another (for example
+/// the guard of a second install entered inside the first):
+///
+/// ```compile_fail,E0521
+/// use std::path::Path;
+/// use ncp_host::ut99::boundary::{with_closed_owned_game, Ownership, SlotHeld};
+/// use ncp_host::ut99::commit;
+/// struct Slot;
+/// impl SlotHeld for Slot {}
+/// let probe = |_: &Path| false;
+/// let tmp = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+/// let _ = with_closed_owned_game(Path::new("/a"), &Slot, &probe, Ownership::Installed, |a| {
+///     let dest = a.file("System/User.ini").unwrap();
+///     with_closed_owned_game(Path::new("/b"), &Slot, &probe, Ownership::Installed, |b| {
+///         commit::replace_atomic(b, tmp, &dest)
+///     })
+/// });
+/// ```
+///
+/// The same with the guard that made it compiles:
+///
+/// ```
+/// use std::path::Path;
+/// use ncp_host::ut99::boundary::{with_closed_owned_game, Ownership, SlotHeld};
+/// use ncp_host::ut99::commit;
+/// struct Slot;
+/// impl SlotHeld for Slot {}
+/// let probe = |_: &Path| false;
+/// let tmp = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+/// let _ = with_closed_owned_game(Path::new("/a"), &Slot, &probe, Ownership::Installed, |a| {
+///     let dest = a.file("System/User.ini").unwrap();
+///     commit::replace_atomic(a, tmp, &dest)
+/// });
+/// ```
 pub struct Closed<'a> {
     door: &'a Door<'a>,
     owned: Owned,
     /// Neither `Send` nor `Sync`: the guard stays on the thread that entered.
     _local: PhantomData<*const ()>,
+    /// Invariant in `'a`: the brand of the [`Dest`]s this guard makes.
+    _brand: PhantomData<fn(&'a ()) -> &'a ()>,
 }
 
-impl Closed<'_> {
+/// A place inside the install root of one guard, made only by that guard
+/// ([`Closed::file`], [`Closed::folder`], [`Closed::in_root`]) from a
+/// relative path checked by name and looked at on disk right then: every
+/// folder on the way is a plain folder (no link or junction). It carries the
+/// guard's brand, so it can't be used with another guard, and like the guard
+/// it can't leave the boundary's closure. The commit primitives
+/// ([`super::commit`]) take one instead of a path.
+#[derive(Debug)]
+pub struct Dest<'a> {
+    path: PathBuf,
+    /// The brand of the guard that made it.
+    _brand: PhantomData<fn(&'a ()) -> &'a ()>,
+    /// Not `Send` or `Sync`, like the guard.
+    _local: PhantomData<*const ()>,
+}
+
+impl Dest<'_> {
+    /// Where it is.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Where it is, for a commit primitive that hands it on.
+    pub(crate) fn into_path(self) -> PathBuf {
+        self.path
+    }
+}
+
+/// Refuse `relative` unless it is a relative, `/`-separated path of plain
+/// names, looked at by name only, before anything on disk: no empty name
+/// (so no leading, doubled or trailing `/`), no `.` or `..`, no drive or
+/// root, no character Windows does not allow in a name (`\` and `:`
+/// included), no name ending in a dot or a space (Windows drops them, so the
+/// name on disk would be another), no device name (`CON`, `NUL`, `COM1`, …).
+/// Done before any folder is looked at: [`links::plain_below`] stops at the
+/// first folder not there yet, so `missing/../outside` would otherwise never
+/// have its `..` seen.
+fn plain_relative(relative: &str) -> io::Result<()> {
+    let refuse = |why: &str| {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{relative:?} is not a place inside the install: {why}"),
+        ))
+    };
+    if relative.is_empty() {
+        return refuse("it is empty");
+    }
+    for name in relative.split('/') {
+        if name.is_empty() {
+            return refuse("a name is empty");
+        }
+        if name == "." || name == ".." {
+            return refuse("it leads out of its folder");
+        }
+        if name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"\\|?*".contains(c))
+        {
+            return refuse("a name has characters Windows does not allow");
+        }
+        if name.ends_with(['.', ' ']) {
+            return refuse("a name ends with a dot or a space");
+        }
+        let stem = name.split('.').next().unwrap_or(name);
+        if super::preset::is_device_name(stem.trim_end()) {
+            return refuse("a name is reserved by Windows");
+        }
+    }
+    Ok(())
+}
+
+impl<'a> Closed<'a> {
     /// The install root.
     #[must_use]
     pub fn root(&self) -> &Path {
@@ -311,22 +423,110 @@ impl Closed<'_> {
         self.door.check().map(drop)
     }
 
-    /// The folder `relative` (`/`-separated) of the game in use, refused when
-    /// it or any folder on the way to it is a link or junction or a file,
-    /// looked at now ([`links::plain_below`]). It need not exist yet.
+    /// The file `relative` (`/`-separated) of the game in use. Refused when
+    /// the path is not plain names ([`plain_relative`], checked first), or
+    /// when a folder on the way to it is a link or junction or a file,
+    /// looked at now ([`links::plain_below`]). Neither it nor its folders
+    /// need exist yet.
     ///
     /// # Errors
     ///
-    /// The first folder on the way that is a link or a file, or can't be
-    /// looked at.
-    pub fn folder(&self, relative: &str) -> io::Result<PathBuf> {
+    /// A path that is not plain names, absolute or with `..` included; the
+    /// first folder on the way that is a link or a file, or can't be looked
+    /// at.
+    pub fn file(&self, relative: &str) -> io::Result<Dest<'a>> {
+        self.place(&self.game(), relative, false)
+    }
+
+    /// The folder `relative` (`/`-separated) of the game in use: as
+    /// [`Self::file`], and the folder itself must not be a link or a file
+    /// either.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::file`].
+    pub fn folder(&self, relative: &str) -> io::Result<Dest<'a>> {
+        self.place(&self.game(), relative, true)
+    }
+
+    /// The file `relative` (`/`-separated) of the install root itself, for
+    /// the launcher's folders beside the game (the kept folder): as
+    /// [`Self::file`], from the root.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::file`].
+    pub fn in_root(&self, relative: &str) -> io::Result<Dest<'a>> {
+        self.place(self.door.root, relative, false)
+    }
+
+    /// The file at `path`, which must be inside the game in use of this
+    /// guard: [`Self::file`] with its path from there. For code that found
+    /// the file by walking the game folder; a path anywhere else is refused.
+    ///
+    /// # Errors
+    ///
+    /// `path` not inside this guard's game; as [`Self::file`].
+    pub(crate) fn file_at(&self, path: &Path) -> io::Result<Dest<'a>> {
+        self.at(path, false)
+    }
+
+    /// The folder at `path`, which must be inside the game in use of this
+    /// guard: [`Self::folder`] with its path from there.
+    ///
+    /// # Errors
+    ///
+    /// `path` not inside this guard's game; as [`Self::folder`].
+    pub(crate) fn folder_at(&self, path: &Path) -> io::Result<Dest<'a>> {
+        self.at(path, true)
+    }
+
+    /// [`Self::file_at`] or, when `folder`, [`Self::folder_at`].
+    fn at(&self, path: &Path, folder: bool) -> io::Result<Dest<'a>> {
         let game = self.game();
-        let dir = relative
+        let relative = path.strip_prefix(&game).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not inside {}", path.display(), game.display()),
+            )
+        })?;
+        let names = relative
+            .components()
+            .map(|c| match c {
+                Component::Normal(name) => name.to_str().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is not a name the launcher writes", path.display()),
+                    )
+                }),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} leads out of {}", path.display(), game.display()),
+                )),
+            })
+            .collect::<io::Result<Vec<&str>>>()?;
+        self.place(&game, &names.join("/"), folder)
+    }
+
+    /// `relative` below `base` (the game or the root of this guard), checked
+    /// by name first and then on disk: its folders, and itself when
+    /// `folder`.
+    fn place(&self, base: &Path, relative: &str, folder: bool) -> io::Result<Dest<'a>> {
+        plain_relative(relative)?;
+        let path = relative
             .split('/')
-            .filter(|c| !c.is_empty())
-            .fold(game.clone(), |p, c| p.join(c));
-        links::plain_below(&game, &dir)?;
-        Ok(dir)
+            .fold(base.to_path_buf(), |p, c| p.join(c));
+        let last_folder = if folder {
+            path.as_path()
+        } else {
+            path.parent().unwrap_or(base)
+        };
+        links::plain_below(base, last_folder)?;
+        Ok(Dest {
+            path,
+            _brand: PhantomData,
+            _local: PhantomData,
+        })
     }
 }
 
@@ -355,6 +555,7 @@ pub(crate) mod testing {
             door: &door,
             owned,
             _local: PhantomData,
+            _brand: PhantomData,
         })
     }
 }
@@ -508,20 +709,82 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_is_given_only_when_no_link_is_on_the_way() {
+    fn a_place_is_given_only_when_no_link_is_on_the_way() {
         let dir = tempfile::tempdir().unwrap();
         let root = installed(&dir);
         let probe = |_: &Path| false;
         with_closed_owned_game(&root, &Slot, &probe, Ownership::Installed, |g| {
-            assert_eq!(g.folder("System").unwrap(), game_dir(&root).join("System"));
-            assert_eq!(g.folder("Demos").unwrap(), game_dir(&root).join("Demos"));
+            let game = game_dir(&root);
+            assert_eq!(g.folder("System").unwrap().path(), game.join("System"));
+            assert_eq!(g.folder("Demos").unwrap().path(), game.join("Demos"));
+            assert_eq!(
+                g.file("System/User.ini").unwrap().path(),
+                game.join("System").join("User.ini")
+            );
+            assert_eq!(
+                g.in_root("kept/v469f-1/Maps/CTF-Face.unr").unwrap().path(),
+                root.join("kept/v469f-1/Maps/CTF-Face.unr")
+            );
+            assert_eq!(
+                g.file_at(&game.join("Maps").join("CTF-Face.unr"))
+                    .unwrap()
+                    .path(),
+                game.join("Maps").join("CTF-Face.unr")
+            );
             #[cfg(unix)]
             {
-                std::os::unix::fs::symlink(dir.path(), game_dir(&root).join("Maps")).unwrap();
+                std::os::unix::fs::symlink(dir.path(), game.join("Maps")).unwrap();
                 assert!(g.folder("Maps").is_err());
                 assert!(g.folder("Maps/Sub").is_err());
+                assert!(g.file("Maps/CTF-Face.unr").is_err());
+                assert!(g.file_at(&game.join("Maps").join("CTF-Face.unr")).is_err());
+                std::os::unix::fs::symlink(dir.path(), root.join("kept")).unwrap();
+                assert!(g.in_root("kept/v469f-1/x.unr").is_err());
             }
         })
         .unwrap();
+    }
+
+    #[test]
+    fn a_place_that_is_not_plain_names_is_refused_before_the_disk_is_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = installed(&dir);
+        let probe = |_: &Path| false;
+        with_closed_owned_game(&root, &Slot, &probe, Ownership::Installed, |g| {
+            let bad = [
+                "",
+                "/etc/passwd",
+                "../outside",
+                "System/../../outside",
+                // `links::plain_below` stops at the first folder not there,
+                // so these would never have their `..` looked at on disk.
+                "missing/../outside",
+                "missing/../../outside",
+                "System/missing/../../outside",
+                "System/./User.ini",
+                "System//User.ini",
+                "System/",
+                "C:/Windows/win.ini",
+                "System\\User.ini",
+                "System/User.ini.",
+                "System/User.ini ",
+                "System/CON",
+                "System/nul.ini",
+                "System/a\u{1}b.ini",
+            ];
+            for relative in bad {
+                assert!(g.file(relative).is_err(), "file {relative:?}");
+                assert!(g.folder(relative).is_err(), "folder {relative:?}");
+                assert!(g.in_root(relative).is_err(), "in_root {relative:?}");
+            }
+            // A path into another install is not this guard's.
+            let other = dir.path().join("Other").join("game").join("System");
+            assert!(g.file_at(&other.join("User.ini")).is_err());
+            assert!(g.file_at(&root.join("kept").join("x.ini")).is_err());
+        })
+        .unwrap();
+        // Nothing was made by the refusals.
+        assert!(!game_dir(&root).join("missing").exists());
+        assert!(!dir.path().join("outside").exists());
     }
 }
