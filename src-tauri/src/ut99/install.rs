@@ -61,7 +61,6 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::PoisonError;
 
 use ncp_host::ut99::pc::{self, Display};
 use ncp_host::ut99::preset::{apply_to_staged, reset_file, SettingsFile};
@@ -75,14 +74,13 @@ use ncp_host::ut99::switch::{
 };
 use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
 use ncp_host::ut99::vcruntime::{self, Remedy, RuntimeState};
-use ncp_host::{BuildOptions, InstalledBuild, LauncherState, Ut99State};
+use ncp_host::{BuildOptions, InstalledBuild, Ut99State};
 use ncp_manifest::ut99::{Arch, Artifact, Ut99Manifest};
 use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use super::{fetch_verify, machine_64bit, STATE_LOCK};
-use crate::commands::state_path;
+use super::{fetch_verify, machine_64bit, state};
 
 /// Set by [`ut99_cancel`], polled by the downloads and between the steps of a
 /// build. One install runs at a time, so a single flag suffices.
@@ -415,7 +413,7 @@ fn prepare_fresh_root(state_file: &Path, root: &Path, recorded: bool) -> Result<
         std::fs::write(&marker, OWNED_MARKER_TEXT)
             .map_err(|e| format!("couldn't prepare the UT99 folder {}: {e}", root.display()))?;
     }
-    update_ut99(state_file, |s| {
+    state::update(state_file, |s| {
         s.install_path = Some(root.to_path_buf());
         s.installed_build = None;
         s.preset_applied = None;
@@ -661,32 +659,6 @@ fn build_status(
 
 // ---- state and disk ---------------------------------------------------------
 
-/// Change only the UT99 part of the state file at `path`: lock, re-read, apply
-/// `change`, write, with no await in between (see [`STATE_LOCK`]). Writes only
-/// when something changed.
-pub(super) fn update_ut99(
-    path: &Path,
-    change: impl FnOnce(&mut Ut99State),
-) -> Result<LauncherState, String> {
-    let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut state = ncp_host::state::read(path)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-    let before = state.ut99.clone();
-    change(&mut state.ut99);
-    if state.ut99 != before {
-        ncp_host::state::write(path, &state).map_err(|e| e.to_string())?;
-    }
-    Ok(state)
-}
-
-pub(super) fn read_state(path: &Path) -> Result<LauncherState, String> {
-    let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(ncp_host::state::read(path)
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default())
-}
-
 /// Files under `dir`, recursively; 0 when it does not exist.
 fn count_files(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -712,7 +684,7 @@ pub(super) fn recover_and_sync(state_file: &Path, root: &Path) -> Result<Option<
     if let Ok(live) = BuildRecord::load(&game_dir(root)) {
         // After a revert the tree that was left sits where a staged one would.
         let aside = BuildRecord::load(&staging_dir(root)).ok();
-        update_ut99(state_file, |s| {
+        state::update(state_file, |s| {
             if s.install_path.as_deref() == Some(root) {
                 sync_to(s, &recovery, &live, aside.as_ref());
             }
@@ -769,17 +741,17 @@ fn went_back_to(s: &mut Ut99State, record: &BuildRecord) {
 
 /// The status for the tab, reading the state file at `state_file`.
 fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99Status, String> {
-    let state = read_state(state_file)?;
+    let state = state::read(state_file)?;
     let default = default_root(&default_base());
-    let root = state.ut99.install_path.as_deref();
+    let root = state.install_path.as_deref();
     let can_revert = root.is_some_and(|r| old_dir(r).join(RECORD_FILE).is_file());
     let kept = root.map_or(0, |r| count_files(&kept_dir(r)));
-    let vc_runtime = match (root, &state.ut99.installed_build) {
+    let vc_runtime = match (root, &state.installed_build) {
         (Some(root), Some(build)) => runtime_remedy(&game_dir(root), build.arch, system_runtime()),
         _ => Remedy::Nothing,
     };
     let mut status = build_status(
-        &state.ut99,
+        &state,
         &default,
         ACTIVE.load(Ordering::Acquire),
         can_revert,
@@ -787,7 +759,7 @@ fn current_status(state_file: &Path, recovered: Option<String>) -> Result<Ut99St
         recovered,
         vc_runtime,
     );
-    if let Some(root) = root.filter(|_| state.ut99.installed_build.is_some()) {
+    if let Some(root) = root.filter(|_| state.installed_build.is_some()) {
         status.settings = installed_settings(&game_dir(root));
         status.display = pc::display();
     }
@@ -936,8 +908,8 @@ impl Download {
 /// none is running, first finishes or undoes a switch that was interrupted.
 #[tauri::command]
 pub fn ut99_status(app: AppHandle) -> Result<Ut99Status, String> {
-    let path = state_path(&app)?;
-    let root = read_state(&path)?.ut99.install_path;
+    let path = state::path(&app)?;
+    let root = state::read(&path)?.install_path;
     let recovered = match root {
         Some(root) if root.is_dir() => match InstallSlot::claim() {
             Ok(_slot) => recover_and_sync(&path, &root)?,
@@ -956,8 +928,8 @@ pub fn ut99_set_options(
     testing_channel: bool,
     prefer_32bit: bool,
 ) -> Result<Ut99Status, String> {
-    let path = state_path(&app)?;
-    update_ut99(&path, |s| {
+    let path = state::path(&app)?;
+    state::update(&path, |s| {
         s.testing_channel = testing_channel;
         s.prefer_32bit = prefer_32bit;
     })?;
@@ -1025,7 +997,7 @@ async fn install(
 ) -> Result<Ut99Status, String> {
     let _slot = InstallSlot::claim()?;
     CANCEL.store(false, Ordering::Relaxed);
-    let state_file = state_path(&app)?;
+    let state_file = state::path(&app)?;
     let (manifest, mut state) = fetch_verify(&app).await?;
     // The image never changes: one with another digest is not even
     // downloaded, so nothing of it is ever extracted.
@@ -1035,13 +1007,13 @@ async fn install(
 
     // A switch finished just before a crash leaves a game the state does not
     // name yet; pick it up before deciding whether this is an update.
-    if let Some(root) = state.ut99.install_path.clone().filter(|r| r.is_dir()) {
+    if let Some(root) = state.install_path.clone().filter(|r| r.is_dir()) {
         recover_and_sync(&state_file, &root)?;
-        state = read_state(&state_file)?;
+        state = state::read(&state_file)?;
     }
 
     let default = default_root(&default_base());
-    let (root, first_install) = match choose_root(&state.ut99, path.map(PathBuf::from), default)? {
+    let (root, first_install) = match choose_root(&state, path.map(PathBuf::from), default)? {
         RootChoice::Update(root) => {
             if crate::commands::is_game_running("UnrealTournament.exe".to_string()) {
                 return Err("Close Unreal Tournament first — updating replaces its files.".into());
@@ -1052,7 +1024,7 @@ async fn install(
             return Err("UT99 isn't installed yet — install it first.".into());
         }
         RootChoice::Fresh(root) => {
-            let recorded = state.ut99.install_path.as_deref() == Some(root.as_path());
+            let recorded = state.install_path.as_deref() == Some(root.as_path());
             prepare_fresh_root(&state_file, &root, recorded)?;
             (root, true)
         }
@@ -1062,18 +1034,18 @@ async fn install(
     // Taken from the same read that selects the build, so the tree records
     // the boxes that actually chose it.
     let options = BuildOptions {
-        testing_channel: state.ut99.testing_channel,
-        prefer_32bit: state.ut99.prefer_32bit,
+        testing_channel: state.testing_channel,
+        prefer_32bit: state.prefer_32bit,
     };
-    let allow_64bit = machine_64bit() && !state.ut99.prefer_32bit;
+    let allow_64bit = machine_64bit() && !state.prefer_32bit;
     let selected = manifest
-        .select_build(state.ut99.testing_channel, allow_64bit)
+        .select_build(state.testing_channel, allow_64bit)
         .ok_or("the current UT99 release has no build this PC can run")?;
     let tag = selected.build.tag.clone();
     let arch = selected.arch;
     tracing::info!(
         kind = if reinstall { "reinstall" } else if first_install { "install" } else { "update or switch" },
-        from = ?state.ut99.installed_build.as_ref().map(|b| (&b.tag, b.arch)),
+        from = ?state.installed_build.as_ref().map(|b| (&b.tag, b.arch)),
         tag = %tag,
         arch = ?arch,
         root = %root.display(),
@@ -1258,7 +1230,7 @@ async fn install(
     };
 
     let installed = installed_from(&record);
-    update_ut99(&state_file, |s| {
+    state::update(&state_file, |s| {
         s.install_path = Some(root.clone());
         s.installed_build = Some(installed);
         if record.preset.is_some() {
@@ -1500,14 +1472,13 @@ fn run_vc_installer(_exe: &Path) -> Result<Option<i32>, String> {
 pub async fn ut99_install_vc_runtime(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     CANCEL.store(false, Ordering::Relaxed);
-    let state_file = state_path(&app)?;
+    let state_file = state::path(&app)?;
     let (manifest, state) = fetch_verify(&app).await?;
     let redist = manifest
         .vc_redist_amd64
         .as_ref()
         .ok_or("there's no Visual C++ runtime installer on offer right now — try again later")?;
     let root = state
-        .ut99
         .install_path
         .ok_or("install UT99 first — the runtime is only needed for the game")?;
     let downloads = root.join(DOWNLOADS);
@@ -1524,9 +1495,8 @@ pub async fn ut99_install_vc_runtime(app: AppHandle) -> Result<Ut99Status, Strin
 #[tauri::command]
 pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
-    let path = state_path(&app)?;
-    let root = read_state(&path)?
-        .ut99
+    let path = state::path(&app)?;
+    let root = state::read(&path)?
         .install_path
         .ok_or("UT99 isn't installed")?;
     if crate::commands::is_game_running("UnrealTournament.exe".to_string()) {
@@ -1538,7 +1508,7 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     revert(&root).map_err(|e| e.to_string())?;
     super::content::tree_changed();
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
-    update_ut99(&path, |s| went_back_to(s, &record))?;
+    state::update(&path, |s| went_back_to(s, &record))?;
     tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 went back to the previous build");
     // Released first: the status reports a held slot as "busy".
     drop(slot);
@@ -1549,9 +1519,8 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
 #[tauri::command]
 pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
-    let path = state_path(&app)?;
-    let root = read_state(&path)?
-        .ut99
+    let path = state::path(&app)?;
+    let root = state::read(&path)?
         .install_path
         .ok_or("UT99 isn't installed")?;
     if recover(&root).map_err(|e| e.to_string())? != Recovery::Nothing {
@@ -1622,12 +1591,11 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
         .ok_or_else(|| format!("{file} isn't a settings file the launcher can reset"))?;
     let slot = claim_for_reset(game_running)?;
     CANCEL.store(false, Ordering::Relaxed);
-    let state_file = state_path(&app)?;
+    let state_file = state::path(&app)?;
     let (manifest, state) = fetch_verify(&app).await?;
-    let root = state.ut99.install_path.ok_or("UT99 isn't installed")?;
+    let root = state.install_path.ok_or("UT99 isn't installed")?;
     recover_and_sync(&state_file, &root)?;
-    let installed = read_state(&state_file)?
-        .ut99
+    let installed = state::read(&state_file)?
         .installed_build
         .ok_or("UT99 isn't installed")?;
     tracing::info!(file = file.name(), tag = %installed.tag, "settings reset starts");
@@ -1713,13 +1681,12 @@ pub(super) fn write_installed(
     edits: &[Edit],
     game_running: impl FnOnce() -> bool,
 ) -> Result<(), String> {
-    let root = read_state(state_file)?
-        .ut99
+    let root = state::read(state_file)?
         .install_path
         .filter(|root| root.is_dir())
         .ok_or("UT99 isn't installed")?;
     recover_and_sync(state_file, &root)?;
-    if read_state(state_file)?.ut99.installed_build.is_none() {
+    if state::read(state_file)?.installed_build.is_none() {
         return Err("UT99 isn't installed".into());
     }
     if game_running() {
@@ -1732,7 +1699,7 @@ pub(super) fn write_installed(
 /// [`write_installed`] with the install slot held, then the tab's status.
 fn edit_installed(app: &AppHandle, edits: &[Edit]) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
-    let path = state_path(app)?;
+    let path = state::path(app)?;
     let written = write_installed(&path, edits, game_running);
     // Released first: the status reports a held slot as "busy".
     drop(slot);
@@ -1786,9 +1753,8 @@ pub(super) async fn start_game(
     // replace a file between this check and the start.
     let slot = InstallSlot::claim()
         .map_err(|_| "wait for the UT99 install or update to finish first".to_string())?;
-    let path = state_path(app)?;
-    let root = read_state(&path)?
-        .ut99
+    let path = state::path(app)?;
+    let root = state::read(&path)?
         .install_path
         .ok_or("install UT99 first — there's nothing to launch")?;
     recover_before_play(&path, &root, game_running)?;
@@ -1890,9 +1856,8 @@ fn spawn_game(_exe: &Path, _work: &Path, _args: &[&str]) -> Result<std::process:
 #[tauri::command]
 pub fn ut99_open_folder(app: AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    let path = state_path(&app)?;
-    let root = read_state(&path)?
-        .ut99
+    let path = state::path(&app)?;
+    let root = state::read(&path)?
         .install_path
         .filter(|r| r.is_dir())
         .ok_or("the UT99 folder isn't there to open")?;
@@ -1905,6 +1870,8 @@ pub fn ut99_open_folder(app: AppHandle) -> Result<(), String> {
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
+
+    use ncp_host::ut99::state::STATE_FILE;
 
     use super::*;
 
@@ -1958,7 +1925,7 @@ mod tests {
     #[test]
     fn a_folder_the_launcher_never_used_is_refused_and_left_intact() {
         let dir = tempfile::tempdir().unwrap();
-        let state_file = abs(&dir, "state.json");
+        let state_file = abs(&dir, STATE_FILE);
         // A `game.new` and a `downloads` of the player's, each alone and both.
         for (staging, downloads) in [(true, false), (false, true), (true, true)] {
             let root = abs(&dir, &format!("Games-{staging}-{downloads}"));
@@ -1983,7 +1950,7 @@ mod tests {
     #[test]
     fn the_launchers_own_folder_is_retried_by_its_marker_or_its_record() {
         let dir = tempfile::tempdir().unwrap();
-        let state_file = abs(&dir, "state.json");
+        let state_file = abs(&dir, STATE_FILE);
         let root = abs(&dir, "UnrealTournament99");
         prepare_fresh_root(&state_file, &root, false).unwrap();
         assert_eq!(
@@ -2011,7 +1978,7 @@ mod tests {
     fn a_linked_leftover_folder_is_not_the_launchers() {
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
-        prepare_fresh_root(&abs(&dir, "state.json"), &root, false).unwrap();
+        prepare_fresh_root(&abs(&dir, STATE_FILE), &root, false).unwrap();
         let elsewhere = abs(&dir, "elsewhere");
         fs::create_dir(&elsewhere).unwrap();
         fs::write(elsewhere.join("mine.txt"), b"mine").unwrap();
@@ -2416,36 +2383,36 @@ mod tests {
         record(&["System/UnrealTournament.exe"])
             .save(&game_dir(&root))
             .unwrap();
-        let state_file = abs(&dir, "state.json");
-        update_ut99(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
+        let state_file = abs(&dir, STATE_FILE);
+        state::update(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
 
         assert_eq!(recover_and_sync(&state_file, &root).unwrap(), None);
-        let state = read_state(&state_file).unwrap();
-        assert_eq!(state.ut99.installed_build.unwrap().tag, "v469f-rc7");
+        let state = state::read(&state_file).unwrap();
+        assert_eq!(state.installed_build.unwrap().tag, "v469f-rc7");
     }
 
     #[test]
     fn options_write_leaves_other_state_alone() {
         let dir = tempfile::tempdir().unwrap();
-        let path = abs(&dir, "state.json");
-        let mut before = LauncherState {
-            highest_manifest_sequence: 40,
-            ..LauncherState::default()
-        };
-        before.ut99.highest_manifest_sequence = 7;
-        before.ut99.install_path = Some(PathBuf::from("/games/UnrealTournament99"));
-        before.ut99.installed_build = Some(installed_from(&record(&[])));
-        ncp_host::state::write(&path, &before).unwrap();
+        let path = abs(&dir, STATE_FILE);
+        let before = state::update(&path, |s| {
+            s.highest_manifest_sequence = 7;
+            s.install_path = Some(PathBuf::from("/games/UnrealTournament99"));
+            s.installed_build = Some(installed_from(&record(&[])));
+        })
+        .unwrap();
 
-        update_ut99(&path, |s| {
+        state::update(&path, |s| {
             s.testing_channel = true;
             s.prefer_32bit = true;
         })
         .unwrap();
-        let mut expected = before;
-        expected.ut99.testing_channel = true;
-        expected.ut99.prefer_32bit = true;
-        assert_eq!(read_state(&path).unwrap(), expected);
+        let expected = Ut99State {
+            testing_channel: true,
+            prefer_32bit: true,
+            ..before
+        };
+        assert_eq!(state::read(&path).unwrap(), expected);
     }
 
     /// A pending root: recorded, no build installed.
@@ -2462,13 +2429,13 @@ mod tests {
     fn restart_between_switch_and_state_write_is_recovered_by_status() {
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
-        let state_file = abs(&dir, "state.json");
+        let state_file = abs(&dir, STATE_FILE);
         prepare_fresh_root(&state_file, &root, false).unwrap();
         let staging = staging_dir(&root);
         fs::create_dir_all(staging.join("System")).unwrap();
         fs::write(staging.join("System").join("UnrealTournament.exe"), b"MZ").unwrap();
         // The 32-bit box selected this build.
-        update_ut99(&state_file, |s| s.prefer_32bit = true).unwrap();
+        state::update(&state_file, |s| s.prefer_32bit = true).unwrap();
         BuildRecord {
             options: Some(BuildOptions {
                 testing_channel: false,
@@ -2482,19 +2449,19 @@ mod tests {
         // ... and the state write never happens.
         let mut expected = pending(&root);
         expected.prefer_32bit = true;
-        assert_eq!(read_state(&state_file).unwrap().ut99, expected);
+        assert_eq!(state::read(&state_file).unwrap(), expected);
 
         assert_eq!(recover_and_sync(&state_file, &root).unwrap(), None);
         let s = current_status(&state_file, None).unwrap();
         assert_eq!(s.installed.unwrap().tag, "v469f-rc7");
         // The recovered state keeps the box that selected the new build.
-        assert!(read_state(&state_file).unwrap().ut99.prefer_32bit);
+        assert!(state::read(&state_file).unwrap().prefer_32bit);
         assert_eq!(
             s.install_path.as_deref(),
             Some(root.to_string_lossy().as_ref())
         );
         // Now an update: a picked folder is ignored.
-        let state = read_state(&state_file).unwrap().ut99;
+        let state = state::read(&state_file).unwrap();
         assert_eq!(
             choose_root(&state, Some(abs(&dir, "elsewhere")), abs(&dir, "d")).unwrap(),
             RootChoice::Update(root)
@@ -2664,10 +2631,10 @@ mod tests {
         );
 
         // Moving re-records the new root and leaves the old folder alone.
-        let state_file = abs(&dir, "state.json");
-        update_ut99(&state_file, |s| *s = pending(&root)).unwrap();
+        let state_file = abs(&dir, STATE_FILE);
+        state::update(&state_file, |s| *s = pending(&root)).unwrap();
         prepare_fresh_root(&state_file, &other, false).unwrap();
-        assert_eq!(read_state(&state_file).unwrap().ut99, pending(&other));
+        assert_eq!(state::read(&state_file).unwrap(), pending(&other));
         assert!(root.join(DOWNLOADS).join("a.zip.part").is_file());
     }
 
@@ -2699,7 +2666,7 @@ mod tests {
         let root = abs(&dir, "UnrealTournament99");
         // The state file's folder is a file, so the write fails.
         fs::write(abs(&dir, "config"), b"x").unwrap();
-        let state_file = abs(&dir, "config").join("state.json");
+        let state_file = abs(&dir, "config").join(STATE_FILE);
 
         assert!(prepare_fresh_root(&state_file, &root, false).is_err());
         assert!(!game_dir(&root).exists());
@@ -2738,8 +2705,8 @@ mod tests {
             "moves": [{ "from": "System/User.ini", "to": "System/User.ini", "kept": false }],
         });
         fs::write(journal_path(&root), serde_json::to_vec(&journal).unwrap()).unwrap();
-        let state_file = abs(dir, "state.json");
-        update_ut99(&state_file, |s| {
+        let state_file = abs(dir, STATE_FILE);
+        state::update(&state_file, |s| {
             s.install_path = Some(root.clone());
             s.installed_build = Some(installed_from(&left));
         })
@@ -2758,7 +2725,7 @@ mod tests {
             fs::read(game_dir(&root).join("System").join("User.ini")).unwrap(),
             b"[binds]"
         );
-        let state = read_state(&state_file).unwrap().ut99;
+        let state = state::read(&state_file).unwrap();
         assert_eq!(state.installed_build.unwrap().sha256, digest(2));
         // Nothing pending now: the game is not even looked for.
         recover_before_play(&state_file, &root, || panic!("looked for the game")).unwrap();
@@ -2796,7 +2763,7 @@ mod tests {
             fs::read(old_dir(&root).join("System").join("User.ini")).unwrap(),
             b"[binds]"
         );
-        let state = read_state(&state_file).unwrap().ut99;
+        let state = state::read(&state_file).unwrap();
         assert_eq!(state.installed_build.unwrap().sha256, digest(1));
     }
 
@@ -2814,8 +2781,8 @@ mod tests {
             .unwrap();
         let ini = system.join("UnrealTournament.ini");
         fs::write(&ini, game_ini).unwrap();
-        let state_file = abs(&dir, "state.json");
-        update_ut99(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
+        let state_file = abs(&dir, STATE_FILE);
+        state::update(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
         (dir, state_file, ini)
     }
 
@@ -2844,7 +2811,7 @@ mod tests {
     #[test]
     fn a_setting_change_without_an_install_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        let state_file = abs(&dir, "state.json");
+        let state_file = abs(&dir, STATE_FILE);
         let err = write_installed(&state_file, &[tune::hrtf_edit(true)], || {
             panic!("looked for the game")
         })
@@ -2860,7 +2827,7 @@ mod tests {
         let (_dir, state_file, _) = installed_with(&custom);
         recover_and_sync(
             &state_file,
-            &read_state(&state_file).unwrap().ut99.install_path.unwrap(),
+            &state::read(&state_file).unwrap().install_path.unwrap(),
         )
         .unwrap();
         let s = current_status(&state_file, None).unwrap();
@@ -2886,7 +2853,7 @@ mod tests {
             1,
         );
         let (_dir, state_file, _) = installed_with(&mixed);
-        let game = game_dir(&read_state(&state_file).unwrap().ut99.install_path.unwrap());
+        let game = game_dir(&state::read(&state_file).unwrap().install_path.unwrap());
         let settings = installed_settings(&game).unwrap();
         assert_eq!(settings.renderer, None);
         assert!(!settings.renderer_offered);

@@ -36,12 +36,14 @@ pub mod openal_install;
 pub mod pak_install;
 pub mod plugin_install;
 pub mod repair;
+#[cfg(feature = "ut99")]
 pub mod sens;
 pub mod shadow;
 pub mod shortcut;
 pub mod state;
 pub mod stray;
 pub mod swap;
+#[cfg(feature = "ut99")]
 pub mod ut99;
 mod zip_safety;
 
@@ -102,6 +104,7 @@ pub use crate::state::{
 };
 pub use crate::stray::{remove_stray, scan_strays, StrayKind, StrayPlugin, StrayRemoveError};
 pub use crate::swap::{apply_binary_swap, swap_paths, SwapError};
+#[cfg(feature = "ut99")]
 pub use crate::ut99::{BuildOptions, InstalledBuild, Ut99State};
 
 /// (Linux) Apply the default WebKitGTK DMABUF-renderer preference *before* the

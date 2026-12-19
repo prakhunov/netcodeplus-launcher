@@ -45,8 +45,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use super::fetch_verify;
-use super::install::{game_running, read_state, InstallSlot};
-use crate::commands::state_path;
+use super::install::{game_running, InstallSlot};
+use super::state;
 
 /// How long a round waits after one that settled.
 const CALM: Duration = Duration::from_secs(10 * 60);
@@ -162,8 +162,8 @@ pub(super) fn tree_of_game(game: &Path) -> TreeKey {
 
 /// The installed tree now (reads the state file and one file's metadata).
 fn current_tree(app: &AppHandle) -> Tree {
-    let path = state_path(app).ok()?;
-    let root = read_state(&path).ok()?.ut99.install_path?;
+    let path = state::path(app).ok()?;
+    let root = state::read(&path).ok()?.install_path?;
     Some(tree_key(&root, GENERATION.load(Ordering::Acquire)))
 }
 

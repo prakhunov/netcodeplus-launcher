@@ -13,8 +13,8 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use super::content::{tree_of_game, with_index, TreeKey};
-use super::install::{game_running, read_state, start_game};
-use crate::commands::state_path;
+use super::install::{game_running, start_game};
+use super::state;
 
 /// Digests of the trainer's files, kept between calls, for one tree: a
 /// switch, Reinstall or going back starts over.
@@ -122,8 +122,8 @@ fn ready_to_start(
 /// from disk (each hashed once, then only when it changes); no network.
 #[tauri::command]
 pub async fn ut99_aimtrainer_status(app: AppHandle) -> Result<Ut99AimTrainer, String> {
-    let path = state_path(&app)?;
-    let Some(root) = read_state(&path)?.ut99.install_path else {
+    let path = state::path(&app)?;
+    let Some(root) = state::read(&path)?.install_path else {
         return Ok(view_of(&Trainer::Absent, None));
     };
     tauri::async_runtime::spawn_blocking(move || {

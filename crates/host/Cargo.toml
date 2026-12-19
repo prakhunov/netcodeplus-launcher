@@ -12,12 +12,17 @@ description = "Host-system I/O for the NetcodePlus launcher: persistent state fi
 workspace = true
 
 [features]
-# Unreal Tournament (1999) install support. Off by default: it is the only
-# part of this crate that needs the CD image reader, so a build without the
-# UT99 tab does not carry that dependency tree. On Windows it also turns on
+# Unreal Tournament (1999) install support: every UT99 module of this crate
+# (`ut99`, `sens`). Off by default, so a build without the UT99 tab carries
+# none of that code, nor the CD image reader. On Windows it also turns on
 # `windows-sys`'s `Win32_Graphics_Gdi`, for the one display-mode query
 # (`ut99::pc`, `EnumDisplayDevicesW` + `EnumDisplaySettingsW`).
-ut99 = ["dep:hadris-iso", "dep:chrono", "windows-sys/Win32_Graphics_Gdi"]
+ut99 = [
+    "ncp-manifest/ut99",
+    "dep:hadris-iso",
+    "dep:chrono",
+    "windows-sys/Win32_Graphics_Gdi",
+]
 
 [dependencies]
 ncp-planner = { path = "../planner" }

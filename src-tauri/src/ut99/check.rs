@@ -34,8 +34,8 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use super::fetch_verify;
-use super::install::{game_running, read_state, recover_and_sync, write_installed, InstallSlot};
-use crate::commands::state_path;
+use super::install::{game_running, recover_and_sync, write_installed, InstallSlot};
+use super::state;
 
 /// What the tab's "Settings check" shows.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -210,7 +210,7 @@ pub(super) fn reset_practice_session(game: &Path, game_running: impl FnOnce() ->
 
 /// The installed game's root and build tag, when a build is installed.
 fn installed(state_file: &Path) -> Result<Option<(PathBuf, String)>, String> {
-    let ut99 = read_state(state_file)?.ut99;
+    let ut99 = state::read(state_file)?;
     Ok(ut99
         .install_path
         .filter(|root| root.is_dir())
@@ -281,7 +281,7 @@ pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, St
 }
 
 async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
-    let state_file = state_path(app)?;
+    let state_file = state::path(app)?;
     // The install is read under the slot, so the tree written to is the one
     // installed while the slot is held.
     match InstallSlot::claim() {
@@ -402,7 +402,7 @@ fn use_pg_held(
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     game_running: impl FnOnce() -> bool,
 ) -> Result<Ut99SettingsCheck, String> {
-    if let Some(root) = read_state(state_file)?.ut99.install_path {
+    if let Some(root) = state::read(state_file)?.install_path {
         recover_and_sync(state_file, &root)?;
     }
     let (root, tag) = installed(state_file)?.ok_or("UT99 isn't installed")?;
@@ -490,7 +490,7 @@ pub fn ut99_settings_use_pg(
     section: String,
     key: String,
 ) -> Result<Ut99SettingsCheck, String> {
-    let state_file = state_path(&app)?;
+    let state_file = state::path(&app)?;
     let _slot = InstallSlot::claim()?;
     let pick = Pick::One {
         file: &file,
@@ -514,7 +514,7 @@ pub fn ut99_settings_use_pg_all(
     app: AppHandle,
     basis: String,
 ) -> Result<Ut99SettingsCheck, String> {
-    let state_file = state_path(&app)?;
+    let state_file = state::path(&app)?;
     let _slot = InstallSlot::claim()?;
     with_notice(use_pg_held(
         &state_file,
@@ -531,6 +531,7 @@ mod tests {
 
     use ncp_host::ut99::check::Checked;
     use ncp_host::ut99::record::BuildRecord;
+    use ncp_host::ut99::state::STATE_FILE;
     use ncp_manifest::ut99::Arch;
 
     use super::*;
@@ -569,8 +570,8 @@ mod tests {
     }
 
     /// An installed game at `<dir>/root/game` with `user_ini` as its
-    /// `User.ini`, recorded in `<dir>/state.json`. Returns (dir, state
-    /// file, root).
+    /// `User.ini`, recorded in the tab's state file in `<dir>`. Returns
+    /// (dir, state file, root).
     fn installed_game(
         game_ini: &str,
         user_ini: &str,
@@ -597,15 +598,16 @@ mod tests {
             clean_install: false,
         };
         record.save(&game_dir(&root)).unwrap();
-        let state_file = dir.path().join("state.json");
-        let mut state = ncp_host::LauncherState::default();
-        state.ut99.install_path = Some(root.clone());
-        state.ut99.installed_build = Some(ncp_host::InstalledBuild {
-            tag: "v469f-rc7".to_string(),
-            arch: Arch::WindowsAmd64,
-            sha256: Sha256Digest::from_bytes([1; 32]),
-        });
-        ncp_host::state::write(&state_file, &state).unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(ncp_host::InstalledBuild {
+                tag: "v469f-rc7".to_string(),
+                arch: Arch::WindowsAmd64,
+                sha256: Sha256Digest::from_bytes([1; 32]),
+            });
+        })
+        .unwrap();
         (dir, state_file, root)
     }
 
@@ -829,16 +831,18 @@ mod tests {
     #[test]
     fn only_an_installed_build_in_an_existing_folder_is_checked() {
         let dir = tempfile::tempdir().unwrap();
-        let state_file = dir.path().join("state.json");
+        let state_file = dir.path().join(STATE_FILE);
         let write = |path: Option<PathBuf>, tag: Option<&str>| {
-            let mut state = ncp_host::LauncherState::default();
-            state.ut99.install_path = path;
-            state.ut99.installed_build = tag.map(|tag| ncp_host::InstalledBuild {
-                tag: tag.to_string(),
-                arch: Arch::WindowsAmd64,
-                sha256: Sha256Digest::from_bytes([3; 32]),
-            });
-            ncp_host::state::write(&state_file, &state).unwrap();
+            let state = ncp_host::Ut99State {
+                install_path: path,
+                installed_build: tag.map(|tag| ncp_host::InstalledBuild {
+                    tag: tag.to_string(),
+                    arch: Arch::WindowsAmd64,
+                    sha256: Sha256Digest::from_bytes([3; 32]),
+                }),
+                ..ncp_host::Ut99State::default()
+            };
+            ncp_host::ut99::state::write(&state_file, &state).unwrap();
         };
         let root = dir.path().to_path_buf();
         write(Some(root.clone()), None);

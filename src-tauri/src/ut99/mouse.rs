@@ -28,10 +28,8 @@ use ncp_host::ut99::tune;
 use serde::Serialize;
 use tauri::AppHandle;
 
-use super::install::{
-    game_running, read_state, recover_and_sync, update_ut99, InstallSlot, GAME_RUNNING_CHANGE,
-};
-use crate::commands::state_path;
+use super::install::{game_running, recover_and_sync, InstallSlot, GAME_RUNNING_CHANGE};
+use super::state;
 
 /// The DPI the row takes.
 const DPI: RangeInclusive<u32> = 100..=64_000;
@@ -169,7 +167,7 @@ impl Target {
 
 /// The `System` folder of the installed game, when one is installed.
 fn installed_system(state_file: &Path) -> Result<Option<std::path::PathBuf>, String> {
-    let ut99 = read_state(state_file)?.ut99;
+    let ut99 = state::read(state_file)?;
     Ok(ut99
         .install_path
         .filter(|root| ut99.installed_build.is_some() && root.is_dir())
@@ -179,7 +177,7 @@ fn installed_system(state_file: &Path) -> Result<Option<std::path::PathBuf>, Str
 /// The row's state, `User.ini` read now; cm/360 at `dpi` when it is one the
 /// row takes, else at the remembered DPI.
 fn mouse_status(state_file: &Path, dpi: Option<u32>) -> Result<Ut99MouseStatus, String> {
-    let remembered = read_state(state_file)?.ut99.mouse_dpi;
+    let remembered = state::read(state_file)?.mouse_dpi;
     let mut status = Ut99MouseStatus {
         dpi: remembered,
         now: None,
@@ -301,15 +299,14 @@ fn set_mouse(
     game_running: impl FnOnce() -> bool,
 ) -> Result<String, String> {
     let target = target.check()?;
-    let root = read_state(state_file)?
-        .ut99
+    let root = state::read(state_file)?
         .install_path
         .filter(|root| root.is_dir())
         .ok_or(NOT_INSTALLED)?;
     recover_and_sync(state_file, &root)?;
     let system = installed_system(state_file)?.ok_or(NOT_INSTALLED)?;
     if let Some(dpi) = target.dpi() {
-        update_ut99(state_file, |s| s.mouse_dpi = Some(dpi))?;
+        state::update(state_file, |s| s.mouse_dpi = Some(dpi))?;
     }
     let plan = Plan::make(&system, target)?;
     if plan.unchanged() {
@@ -395,7 +392,7 @@ fn preview(state_file: &Path, target: Target) -> Result<Ut99MousePreview, String
 /// [`set_mouse`] with the install slot held, then the row's state.
 fn change(app: &AppHandle, target: Target) -> Result<Ut99MouseChange, String> {
     let slot = InstallSlot::claim()?;
-    let path = state_path(app)?;
+    let path = state::path(app)?;
     let message = set_mouse(&path, target, game_running);
     drop(slot);
     Ok(Ut99MouseChange {
@@ -408,7 +405,7 @@ fn change(app: &AppHandle, target: Target) -> Result<Ut99MouseChange, String> {
 /// DPI), read from the installed `User.ini` now.
 #[tauri::command]
 pub fn ut99_mouse(app: AppHandle, dpi: Option<u32>) -> Result<Ut99MouseStatus, String> {
-    mouse_status(&state_path(&app)?, dpi)
+    mouse_status(&state::path(&app)?, dpi)
 }
 
 /// Set the installed game's `MouseSensitivity` so a full turn takes `cm360`
@@ -447,7 +444,7 @@ pub fn ut99_preview_mouse(
     dpi: u32,
     cm360: f64,
 ) -> Result<Ut99MousePreview, String> {
-    preview(&state_path(&app)?, Target::Cm360 { dpi, cm360 })
+    preview(&state::path(&app)?, Target::Cm360 { dpi, cm360 })
 }
 
 /// What [`ut99_mouse_from_ut4`] would write now, without writing anything.
@@ -459,7 +456,7 @@ pub fn ut99_preview_mouse_from_ut4(
     dpi: Option<u32>,
 ) -> Result<Ut99MousePreview, String> {
     preview(
-        &state_path(&app)?,
+        &state::path(&app)?,
         Target::Ut4 {
             sensitivity,
             fov,
@@ -475,6 +472,7 @@ mod tests {
     use std::path::PathBuf;
 
     use ncp_host::ut99::record::BuildRecord;
+    use ncp_host::ut99::state::STATE_FILE;
     use ncp_manifest::ut99::Arch;
     use ncp_manifest::Sha256Digest;
 
@@ -505,8 +503,8 @@ mod tests {
         .unwrap();
         let ini = system.join("User.ini");
         fs::write(&ini, user_ini).unwrap();
-        let state_file = dir.path().join("state.json");
-        update_ut99(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        state::update(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
         recover_and_sync(&state_file, &root).unwrap();
         (dir, state_file, ini)
     }
@@ -600,7 +598,7 @@ mod tests {
     #[test]
     fn out_of_range_input_is_refused_before_anything_is_read() {
         let dir = tempfile::tempdir().unwrap();
-        let state_file = dir.path().join("state.json");
+        let state_file = dir.path().join(STATE_FILE);
         for target in [
             cm(99, 30.0),
             cm(64_001, 30.0),
@@ -640,7 +638,7 @@ mod tests {
     #[test]
     fn without_an_install_there_is_nothing_to_show() {
         let dir = tempfile::tempdir().unwrap();
-        let state_file = dir.path().join("state.json");
+        let state_file = dir.path().join(STATE_FILE);
         let s = mouse_status(&state_file, Some(800)).unwrap();
         assert_eq!((s.dpi, s.now, s.problem), (None, None, None));
         let err = set_mouse(&state_file, cm(800, 30.0), || false).unwrap_err();
@@ -722,7 +720,7 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), ini);
         }
         let dir = tempfile::tempdir().unwrap();
-        let state_file = dir.path().join("state.json");
+        let state_file = dir.path().join(STATE_FILE);
         let p = preview(&state_file, cm(800, 30.0)).unwrap();
         assert_eq!(p.refused.as_deref(), Some(NOT_INSTALLED));
         assert!(!state_file.exists());

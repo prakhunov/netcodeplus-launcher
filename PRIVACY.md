@@ -22,6 +22,12 @@ you can verify every claim here against the code.
   of `state.json` and out of any OneDrive-synced folder. Your **password is
   never stored** — it is used once to sign in and then discarded; each launch
   mints a short-lived, single-use exchange code for the game.
+- **`ut99-state.json`** (only in builds with the UT99 tab) — a plain-text JSON
+  file next to `state.json`. It holds what the UT99 tab remembers: the UT99
+  install folder, the testing and 32-bit choices, the installed build, the
+  UT99 update bookkeeping (manifest sequence floor) and the mouse DPI you
+  typed. It is **local only**. Earlier test builds kept the same values in
+  `state.json` under `ut99`; the tab copies them over once.
 - **`ut99.log`** (only in builds with the UT99 tab) — a plain-text log next to
   `state.json`, with one older file `ut99.old.log`. It records what the UT99
   tab did and what failed: file names inside your UT99 install, download
@@ -31,7 +37,7 @@ you can verify every claim here against the code.
 
 To clear local data: **Sign out** in the launcher (deletes the refresh token and
 cached account info), **unlink** your ut4stats profile / clear your PUG token in
-the UI, and/or delete `state.json`.
+the UI, and/or delete `state.json` (and `ut99-state.json`).
 
 ## What the launcher connects to, and why
 

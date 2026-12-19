@@ -117,6 +117,7 @@ pub enum Error {
     /// A UT99 manifest names a download that is not `https://`. Integrity
     /// comes from the signed digest either way, but nothing the launcher
     /// fetches for a player is meant to travel in the clear.
+    #[cfg(feature = "ut99")]
     #[error("{what}: download URL {url:?} is not https")]
     InsecureUrl {
         /// Which entry of the manifest the URL belongs to.
@@ -127,6 +128,7 @@ pub enum Error {
 
     /// A UT99 manifest entry names nothing to download: the base game has no
     /// mirror, or a build has no archive for any architecture.
+    #[cfg(feature = "ut99")]
     #[error("{what}: nothing to download")]
     NoArtifact {
         /// Which entry of the manifest is empty.
