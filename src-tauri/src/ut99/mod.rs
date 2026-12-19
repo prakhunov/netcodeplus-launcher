@@ -33,6 +33,7 @@
 //! undo a UT99 one.
 
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use minisign_verify::PublicKey;
@@ -72,6 +73,28 @@ const MANIFEST_URL: &str = "https://launcher.ut.banko.gg/ut99/manifest.json";
 const MANIFEST_MINISIG_URL: &str = "https://launcher.ut.banko.gg/ut99/manifest.json.minisig";
 const MANIFEST_SLH_DSA_URL: &str = "https://launcher.ut.banko.gg/ut99/manifest.json.slhdsa";
 
+/// How long one small metadata request (the manifest, either signature, the
+/// content index) may take, from connecting to the end of its body.
+///
+/// These files are kilobytes; the largest, the SLH-DSA signature, is about
+/// 40 KB, which arrives in a few seconds even at 16 KB/s. A request still
+/// unfinished after this has stalled; without it the client's own limit
+/// (half an hour, sized for the game's downloads) would hold the check that
+/// long. It leaves room for the 15 s connect limit, and the three manifest
+/// requests together stay within a minute. On expiry the request fails like
+/// any other network error.
+pub(super) const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// A client for small metadata requests: each request, body included, ends
+/// after `timeout` (the client's total request timeout also covers reading
+/// the body, not only the headers).
+pub(super) fn metadata_client(timeout: Duration) -> Result<ncp_net::Client, ncp_net::NetError> {
+    ncp_net::Client::with_config(ncp_net::ClientConfig {
+        request_timeout: timeout,
+        ..ncp_net::ClientConfig::default()
+    })
+}
+
 /// The UT99 trust root: both compiled-in keys.
 ///
 /// A key that does not parse is an error, not a panic, so a build without
@@ -108,31 +131,40 @@ pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, Ut99S
 
 /// [`fetch_verify`] against the tab's state file at `path`.
 async fn fetch_verify_at(path: &Path) -> Result<(Ut99Manifest, Ut99State), String> {
+    fetch_verify_from(
+        path,
+        [MANIFEST_URL, MANIFEST_MINISIG_URL, MANIFEST_SLH_DSA_URL],
+        METADATA_TIMEOUT,
+    )
+    .await
+}
+
+/// [`fetch_verify_at`] with the manifest and its two signatures fetched from
+/// `urls` (manifest, minisign, SLH-DSA), each request ending after `timeout`.
+async fn fetch_verify_from(
+    path: &Path,
+    urls: [&str; 3],
+    timeout: Duration,
+) -> Result<(Ut99Manifest, Ut99State), String> {
     // Without valid keys nothing could verify: fail before any network work.
     let keys = trust_root()?;
 
     // Fetch the manifest JSON and its two detached signatures. All are small
     // (the SLH-DSA signature is about 40 KB, far under the 4 MiB cap); the
     // bounded fetch caps the body so a hostile host cannot stream us
-    // gigabytes. The URLs are untrusted — the signatures are the gate.
-    let client = ncp_net::Client::new().map_err(|e| e.to_string())?;
-    let json = ncp_net::fetch_text(&client, MANIFEST_URL, ncp_net::DEFAULT_MAX_MANIFEST_BYTES)
+    // gigabytes, and `timeout` keeps a stalled one from holding the check.
+    // The URLs are untrusted — the signatures are the gate.
+    let [manifest_url, minisig_url, slh_dsa_url] = urls;
+    let client = metadata_client(timeout).map_err(|e| e.to_string())?;
+    let json = ncp_net::fetch_text(&client, manifest_url, ncp_net::DEFAULT_MAX_MANIFEST_BYTES)
         .await
         .map_err(|e| e.to_string())?;
-    let minisig = ncp_net::fetch_text(
-        &client,
-        MANIFEST_MINISIG_URL,
-        ncp_net::DEFAULT_MAX_MANIFEST_BYTES,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let slh_dsa = ncp_net::fetch_text(
-        &client,
-        MANIFEST_SLH_DSA_URL,
-        ncp_net::DEFAULT_MAX_MANIFEST_BYTES,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let minisig = ncp_net::fetch_text(&client, minisig_url, ncp_net::DEFAULT_MAX_MANIFEST_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
+    let slh_dsa = ncp_net::fetch_text(&client, slh_dsa_url, ncp_net::DEFAULT_MAX_MANIFEST_BYTES)
+        .await
+        .map_err(|e| e.to_string())?;
     let signatures = ManifestSignatures { minisig, slh_dsa };
 
     // The current launcher version arms the min-launcher gate.
@@ -899,6 +931,106 @@ mod tests {
         // The pair as published still applies.
         let (m, _) = apply(&path, &keys, &(json, good)).unwrap();
         assert_eq!(m.sequence, 9);
+    }
+
+    #[test]
+    fn a_manifest_request_that_stops_sending_gives_up_at_the_deadline() {
+        let (base, served) = stalled::server();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+        let deadline = Duration::from_millis(300);
+        let state_file = path.clone();
+        let (result, took) = stalled::within(Duration::from_secs(10), move || {
+            let urls = [
+                "manifest.json",
+                "manifest.json.minisig",
+                "manifest.json.slhdsa",
+            ]
+            .map(|name| format!("{base}/{name}"));
+            tauri::async_runtime::block_on(fetch_verify_from(
+                &state_file,
+                [&urls[0], &urls[1], &urls[2]],
+                deadline,
+            ))
+        });
+        let error = result.expect_err("a stalled manifest is an error");
+        println!("after {took:?}: {error}");
+        assert!(took >= deadline, "gave up after {took:?}");
+        // The first request stalled; the check ended there and wrote nothing.
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(!path.exists());
+    }
+}
+
+/// A local HTTP server whose responses stop part way through the body, for
+/// the tests of the metadata deadline.
+#[cfg(test)]
+pub(super) mod stalled {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    /// Answers every request with a 200 whose headers promise 40 body
+    /// bytes, sends the first few and then keeps the connection open without
+    /// sending more. Returns the base URL and the count of requests answered.
+    pub(crate) fn server() -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&served);
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for mut stream in listener.incoming().flatten() {
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                    request.push(byte[0]);
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ =
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"partial");
+                let _ = stream.flush();
+                held.push(stream);
+            }
+        });
+        (base, served)
+    }
+
+    /// `work` started on a thread of its own; the receiver gets its output
+    /// and how long it took.
+    pub(crate) fn started<T: Send + 'static>(
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> mpsc::Receiver<(T, Duration)> {
+        let (done, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let out = work();
+            let _ = done.send((out, start.elapsed()));
+        });
+        result
+    }
+
+    /// `work` on a thread of its own, with how long it took; panics when it
+    /// has not ended after `limit`, so a wait that never ends fails the test
+    /// instead of hanging it.
+    pub(crate) fn within<T: Send + 'static>(
+        limit: Duration,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> (T, Duration) {
+        started(work)
+            .recv_timeout(limit)
+            .expect("the wait did not end in time")
+    }
+
+    /// Waits, at most `limit`, until `served` counts `n` requests.
+    pub(crate) fn until_served(served: &AtomicUsize, n: usize, limit: Duration) {
+        let start = Instant::now();
+        while served.load(Ordering::SeqCst) < n {
+            assert!(start.elapsed() < limit, "the request never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

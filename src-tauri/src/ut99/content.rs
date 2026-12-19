@@ -31,9 +31,11 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
@@ -48,9 +50,8 @@ use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-use super::fetch_verify;
 use super::install::{game_running, InstallSlot};
-use super::state;
+use super::{fetch_verify, metadata_client, state, METADATA_TIMEOUT};
 
 /// How long a round waits after one that settled.
 const CALM: Duration = Duration::from_secs(10 * 60);
@@ -197,6 +198,7 @@ pub(super) fn tree_changed() -> u64 {
     *LAST.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *VIEW.lock().unwrap_or_else(PoisonError::into_inner) = None;
     *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    wake_waits();
     generation
 }
 
@@ -233,6 +235,80 @@ fn round_stopped() -> ContentError {
 #[tauri::command]
 pub fn ut99_content_reset() -> u64 {
     tree_changed()
+}
+
+// ---- waits that end on a stop -------------------------------------------------
+
+/// The wakers of the waits in progress ([`until_stopped`]), each under the id
+/// of its wait. [`tree_changed`] and [`cancel`] wake them all.
+static WAITS: Mutex<Vec<(u64, Waker)>> = Mutex::new(Vec::new());
+
+/// The id of the next wait.
+static WAIT_IDS: AtomicU64 = AtomicU64::new(0);
+
+/// Wake every wait in progress so it looks at its stop again. Called after
+/// the flags it looks at are set.
+fn wake_waits() {
+    let waiting = std::mem::take(&mut *WAITS.lock().unwrap_or_else(PoisonError::into_inner));
+    waiting.into_iter().for_each(|(_, waker)| waker.wake());
+}
+
+/// Takes a wait's waker out of [`WAITS`] when the wait ends, however it ends.
+struct WaitSlot(u64);
+
+impl Drop for WaitSlot {
+    fn drop(&mut self) {
+        WAITS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// `work`'s output, or `None` as soon as `stopped` holds: looked at before
+/// `work` is polled and again whenever [`tree_changed`] or [`cancel`] wakes
+/// the wait, so a request that receives nothing more still ends at once.
+/// `work` is dropped then, which ends its request.
+async fn until_stopped<T>(work: impl Future<Output = T>, stopped: impl Fn() -> bool) -> Option<T> {
+    let slot = WaitSlot(WAIT_IDS.fetch_add(1, Ordering::Relaxed));
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        if stopped() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(done) = work.as_mut().poll(cx) {
+            return Poll::Ready(Some(done));
+        }
+        {
+            let mut waits = WAITS.lock().unwrap_or_else(PoisonError::into_inner);
+            match waits.iter_mut().find(|(id, _)| *id == slot.0) {
+                Some((_, waker)) => waker.clone_from(cx.waker()),
+                None => waits.push((slot.0, cx.waker().clone())),
+            }
+        }
+        // Looked at again once the waker is in place: a stop set before it
+        // was would find nothing to wake.
+        if stopped() {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// `work` of a round on a tree of `generation`: it ends at once, as the
+/// round's stop ([`round_stopped`]), when the launcher closes or the
+/// installed tree changes, even while a request receives nothing.
+async fn in_round<T>(
+    work: impl Future<Output = Result<T, Stop>>,
+    generation: u64,
+) -> Result<T, Stop> {
+    let stopped =
+        || CANCEL.load(Ordering::SeqCst) || GENERATION.load(Ordering::SeqCst) != generation;
+    until_stopped(work, stopped)
+        .await
+        .unwrap_or_else(|| Err(Stop::from_error(&round_stopped())))
 }
 
 /// Folder of the download cache, under the install root's `downloads`.
@@ -449,6 +525,7 @@ async fn content_entry(app: &AppHandle) -> Result<Option<Artifact>, String> {
 pub fn cancel() {
     CANCEL.store(true, Ordering::SeqCst);
     ROUND_STOP.store(true, Ordering::SeqCst);
+    wake_waits();
 }
 
 /// Run what a due tick asks for, unless a round already runs.
@@ -850,7 +927,7 @@ async fn load_index<F, Fut>(
 ) -> Result<ContentIndex, Stop>
 where
     F: FnOnce(String, u64) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
 {
     if let Some(index) = cached_index(tree, &entry.sha256) {
         return Ok(index);
@@ -889,9 +966,19 @@ where
     Ok(index)
 }
 
-/// Fetch the index over the network.
+/// Fetch the index over the network, the request ending after
+/// [`METADATA_TIMEOUT`].
 async fn fetch_index(url: String, limit: u64) -> Result<Vec<u8>, ncp_net::NetError> {
-    let client = ncp_net::Client::new()?;
+    fetch_index_within(url, limit, METADATA_TIMEOUT).await
+}
+
+/// [`fetch_index`], the request ending after `timeout`.
+async fn fetch_index_within(
+    url: String,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, ncp_net::NetError> {
+    let client = metadata_client(timeout)?;
     super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await
 }
 
@@ -944,7 +1031,7 @@ async fn fresh_install_bytes_with<F, Fut>(
 ) -> Option<u64>
 where
     F: FnOnce(String, u64) -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
+    Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
 {
     let Some(entry) = entry else {
         return Some(0);
@@ -1004,10 +1091,20 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
     if switch_pending(&root) {
         return Err(Stop::from_error(&ContentError::SwitchPending));
     }
-    let Some(entry) = content_entry(app).await.map_err(Stop::offline)? else {
+    // Both waits end at once when the launcher closes or the tree changes.
+    let entry = in_round(
+        async { content_entry(app).await.map_err(Stop::offline) },
+        key.generation,
+    )
+    .await?;
+    let Some(entry) = entry else {
         return Ok((Outcome::NoContent, Ut99ContentView::default()));
     };
-    let index = load_index(key, &entry, fetch_index, || current_tree(app)).await?;
+    let index = in_round(
+        load_index(key, &entry, fetch_index, || current_tree(app)),
+        key.generation,
+    )
+    .await?;
     let digest = entry.sha256;
     let client = ncp_net::Client::new().map_err(|e| Stop::offline(e.to_string()))?;
     let app_p = app.clone();
@@ -1160,6 +1257,7 @@ pub fn ut99_content_sync(app: AppHandle) -> Ut99ContentView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ut99::stalled;
 
     fn totals() -> Totals {
         Totals {
@@ -1562,6 +1660,111 @@ mod tests {
         assert!(!authorized(&entry.sha256));
         *MANIFEST.lock().unwrap() = None;
         *INDEX.lock().unwrap() = None;
+    }
+
+    /// Waits, at most a few seconds, until a wait is pending on a stop, or a
+    /// tree change from another test (the install tests make some) already
+    /// ended the round of `generation`.
+    fn until_waiting(generation: u64) {
+        let start = Instant::now();
+        while WAITS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+            && GENERATION.load(Ordering::SeqCst) == generation
+        {
+            assert!(start.elapsed() < Duration::from_secs(10), "nothing waits");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn an_index_request_that_stops_sending_gives_up_at_the_deadline() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tree, entry, _) = tree_with_index(dir.path());
+        *INDEX.lock().unwrap() = None;
+        let (base, served) = stalled::server();
+        let deadline = Duration::from_millis(300);
+        let (result, took) = stalled::within(Duration::from_secs(10), move || {
+            let fetch = |_url: String, limit: u64| {
+                fetch_index_within(format!("{base}/index.json"), limit, deadline)
+            };
+            tauri::async_runtime::block_on(load_index(&tree, &entry, fetch, || Some(tree.clone())))
+        });
+        let Err(stop) = result else {
+            panic!("a stalled index is not used");
+        };
+        println!("after {took:?}: {}", stop.view.line);
+        assert!(took >= deadline, "gave up after {took:?}");
+        assert_eq!(served.load(Ordering::SeqCst), 1);
+        // The plain network failure: tried again soon.
+        assert_eq!(stop.outcome, Outcome::Failed { soon: true });
+        assert!(stop.view.line.starts_with("Couldn't get PG maps: "));
+        assert!(stop.view.line.ends_with(retry_words(true)));
+        assert!(INDEX.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_tree_change_ends_a_stalled_index_request_at_once() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tree, entry, _) = tree_with_index(dir.path());
+        *INDEX.lock().unwrap() = None;
+        let (base, served) = stalled::server();
+        let generation = GENERATION.load(Ordering::SeqCst);
+        let waiting = stalled::started(move || {
+            // A deadline far past the test's limits: only the tree change can
+            // end this wait.
+            let fetch = |_url: String, limit: u64| {
+                fetch_index_within(
+                    format!("{base}/index.json"),
+                    limit,
+                    Duration::from_secs(600),
+                )
+            };
+            let load = load_index(&tree, &entry, fetch, || Some(tree.clone()));
+            tauri::async_runtime::block_on(in_round(load, generation))
+        });
+        stalled::until_served(&served, 1, Duration::from_secs(10));
+        until_waiting(generation);
+        tree_changed();
+        let (result, took) = waiting
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the wait did not end on the tree change");
+        let Err(stop) = result else {
+            panic!("an index for the old tree is not used");
+        };
+        println!("ended after {took:?}: {}", stop.view.line);
+        assert_eq!(stop.outcome, Outcome::Failed { soon: true });
+        assert_eq!(stop.view.line, error_line(&ContentError::TreeChanged));
+        // Nothing of the old tree's wait is left.
+        assert!(WAITS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_closing_launcher_ends_a_wait_that_receives_nothing() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let generation = GENERATION.load(Ordering::SeqCst);
+        let waiting = stalled::started(move || {
+            let nothing = std::future::pending::<Result<(), Stop>>();
+            tauri::async_runtime::block_on(in_round(nothing, generation))
+        });
+        until_waiting(generation);
+        cancel();
+        let ended = waiting.recv_timeout(Duration::from_secs(5));
+        // The flags are the whole test binary's: cleared for the other tests.
+        CANCEL.store(false, Ordering::SeqCst);
+        ROUND_STOP.store(false, Ordering::SeqCst);
+        let (result, _) = ended.expect("the wait did not end on closing");
+        let Err(stop) = result else {
+            panic!("the wait ended without a stop");
+        };
+        // A tree change from another test may have ended it first.
+        assert!(
+            stop.outcome == Outcome::Cancelled || GENERATION.load(Ordering::SeqCst) != generation
+        );
+        assert!(WAITS.lock().unwrap().is_empty());
     }
 
     #[test]
