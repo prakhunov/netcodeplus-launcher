@@ -39,6 +39,8 @@ pub mod policy;
 pub mod read;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_plan;
 pub mod undo;
 
 /// The folder of the game folder that holds the copies made before each

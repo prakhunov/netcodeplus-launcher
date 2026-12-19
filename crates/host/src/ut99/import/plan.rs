@@ -482,6 +482,41 @@ fn layer_texture(value: &str) -> Option<String> {
     Some(text.to_string())
 }
 
+/// The field `name` of an InstaGibPlus crosshair layer
+/// (`(Texture="…",Color=(R=…),bUse=True)`), its quotes taken off; `None`
+/// when the layer has no such field. Commas inside quotes or inside a
+/// nested `( )` don't end a field.
+fn layer_field(value: &str, name: &str) -> Option<String> {
+    let inner = value.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let mut fields = Vec::new();
+    let (mut depth, mut quoted, mut start) = (0i32, false, 0);
+    for (i, c) in inner.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => depth -= 1,
+            ',' if !quoted && depth == 0 => {
+                fields.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(&inner[start..]);
+    fields.iter().find_map(|f| {
+        let (k, v) = f.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| v.trim().trim_matches('"').to_string())
+    })
+}
+
+/// Whether the game reads the config value `value` of a bool as true.
+fn is_true(value: &str) -> bool {
+    let v = value.trim();
+    v.eq_ignore_ascii_case("true") || v == "1"
+}
+
 /// Whether `name` can be a file name the launcher writes.
 fn plain_package_name(name: &str) -> bool {
     !name.is_empty()
@@ -510,6 +545,9 @@ struct Builder<'a> {
     /// Export tables read for this list, by file; `None` for a file that
     /// isn't a readable package.
     exports: RefCell<HashMap<PathBuf, Option<Rc<Vec<package::Export>>>>>,
+    /// Whether this install's file and the other folder's file of a custom
+    /// pack hold the same bytes, by the other folder's file.
+    same_files: RefCell<HashMap<PathBuf, bool>>,
 }
 
 impl Builder<'_> {
@@ -587,9 +625,108 @@ impl Builder<'_> {
             .is_some_and(|exports| exports.iter().any(|e| kind.matches(e, object)))
     }
 
+    /// Whether the files at `ours` and `theirs` hold the same bytes. A file
+    /// that can't be read, or is larger than [`MAX_LOOKUP_BYTES`], is not
+    /// the same.
+    fn same_bytes(&self, ours: &Path, theirs: &Path) -> bool {
+        if let Some(found) = self.same_files.borrow().get(theirs) {
+            return *found;
+        }
+        let read = |p: &Path| {
+            fs::metadata(p)
+                .ok()
+                .filter(|m| m.len() <= MAX_LOOKUP_BYTES)
+                .and_then(|_| fs::read(p).ok())
+        };
+        let same = fs::metadata(ours)
+            .ok()
+            .zip(fs::metadata(theirs).ok())
+            .is_some_and(|(a, b)| a.len() == b.len())
+            && matches!((read(ours), read(theirs)), (Some(a), Some(b)) if a == b);
+        self.same_files
+            .borrow_mut()
+            .insert(theirs.to_path_buf(), same);
+        same
+    }
+
+    /// Whether the value naming `object` in the custom pack `package` would
+    /// draw or play another object here than in the other folder: this
+    /// install's file at `ours` and the other folder's file of that name are
+    /// both a pack the import handles (a `.utx` in `Textures`, a `.uax` in
+    /// `Sounds`), both have the object, and their bytes differ. A pack of
+    /// PG's (a name [`Reserved`] holds, or of [`PRESET_PACKAGES`] while the
+    /// content index isn't verified) is PG's to keep and is never compared;
+    /// nothing outside the picked folder is read.
+    fn other_pack_here(&self, ours: &Path, package: &str, object: &[String], kind: Ref) -> bool {
+        let Some((folder, ext)) = kind.copy_to() else {
+            return false;
+        };
+        let in_place = |p: &Path| {
+            p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                && p.parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|f| f.eq_ignore_ascii_case(folder))
+        };
+        let pg = self.ctx.reserved.map_or_else(
+            || {
+                PRESET_PACKAGES
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(package))
+            },
+            |r| r.has(package),
+        );
+        if pg || !in_place(ours) {
+            return false;
+        }
+        let Some(theirs) = package_file(&self.old.root, package)
+            .and_then(|p| fs::canonicalize(p).ok())
+            .filter(|real| real.starts_with(&self.old.boundary))
+        else {
+            return false;
+        };
+        in_place(&theirs)
+            && self.has_object(&theirs, object, kind)
+            && !self.same_bytes(ours, &theirs)
+    }
+
+    /// The value of the unit's setting `name` after the import: the one in
+    /// `values`, else this install's.
+    fn after(&self, keys: &[Key], values: &[(Key, String, bool)], name: &str) -> Option<String> {
+        values
+            .iter()
+            .find(|(k, _, _)| k.key.eq_ignore_ascii_case(name))
+            .map(|(_, v, _)| v.clone())
+            .or_else(|| {
+                let key = keys.iter().find(|k| k.key.eq_ignore_ascii_case(name))?;
+                self.target.get(key)
+            })
+    }
+
+    /// Whether InstaGibPlus's crosshair factory is on after the import.
+    fn factory_on(&self, keys: &[Key], values: &[(Key, String, bool)]) -> bool {
+        self.after(keys, values, "bUseCrosshairFactory")
+            .is_some_and(|v| is_true(&v))
+    }
+
+    /// Whether InstaGibPlus draws a crosshair layer after the import: a
+    /// layer in use, whether it comes over or stays this install's. Every
+    /// layer in use is drawn: a shape needs no picture, and a picture the
+    /// game can't load is drawn as a white square (`MakeCrosshairLayer`).
+    fn layer_drawn(&self, keys: &[Key], values: &[(Key, String, bool)]) -> bool {
+        keys.iter()
+            .filter(|k| k.key.to_ascii_lowercase().starts_with("crosshairlayers["))
+            .any(|k| {
+                self.after(keys, values, &k.key)
+                    .and_then(|v| layer_field(&v, "bUse"))
+                    .is_some_and(|b| is_true(&b))
+            })
+    }
+
     /// What the setting `key` = `value` needs from a package (see
     /// [`build`]): `Ok(None)` when it names no package, or its object is in
-    /// the package this install has; `Ok(Some(pack))` when the pack is
+    /// the package this install has and the other folder has no custom pack
+    /// of that name with other bytes and the same object
+    /// ([`Self::other_pack_here`]); `Ok(Some(pack))` when the pack is
     /// copied from the other folder, whose file has the object; otherwise
     /// why the value is broken here and stays out.
     fn entry_pack(&self, row: &str, key: &Key, value: &str) -> Result<Option<PackSource>, String> {
@@ -614,16 +751,23 @@ impl Builder<'_> {
             path.file_name()
                 .map_or_else(|| package.clone(), |n| n.to_string_lossy().into_owned())
         };
-        // The game uses this install's file when it has one.
+        // The game uses this install's file when it has one. The launcher
+        // never replaces it, so a custom pack of the same name with other
+        // bytes in the other folder can't bring its object over.
         if let Some(path) = package_file(&self.target.game, &package) {
-            return if self.has_object(&path, &object, kind) {
-                Ok(None)
-            } else {
-                Err(format!(
+            if !self.has_object(&path, &object, kind) {
+                return Err(format!(
                     "this install's file {} has no {what} named {object_name}.",
                     file_of(&path)
-                ))
-            };
+                ));
+            }
+            if self.other_pack_here(&path, &package, &object, kind) {
+                return Err(format!(
+                    "this install's file {} differs from the one in the folder you picked, and the launcher doesn't replace it.",
+                    file_of(&path)
+                ));
+            }
+            return Ok(None);
         }
         let Some(source) = package_file(&self.old.root, &package) else {
             return Err(format!(
@@ -1050,6 +1194,7 @@ impl Builder<'_> {
             }
         }
         let row_id = format!("unit:{id}");
+        let drew_layer = id == policy::IGPLUS_CROSSHAIR_UNIT && self.layer_drawn(keys, &values);
         let (packs, left_out) = self.unit_packages(&row_id, id, &mut values);
         if id == policy::CROSSHAIR_UNIT {
             let value = |name: &str| {
@@ -1081,6 +1226,16 @@ impl Builder<'_> {
                 "{name} is left out: this version of the game doesn't use it."
             ));
         }
+        // With the factory on, InstaGibPlus hides the game's crosshair and
+        // draws only the layers in use: when every such layer was left out,
+        // the import would leave no crosshair at all.
+        if drew_layer && self.factory_on(keys, &values) && !self.layer_drawn(keys, &values) {
+            self.kept.extend(left_out);
+            self.kept.push(format!(
+                "{label} is left out: none of its layers can come over, and without one the game shows no crosshair. This install's crosshair stays as it is."
+            ));
+            return None;
+        }
         if changed.is_empty() {
             // Nothing comes over; what could not is still named.
             self.kept.extend(left_out);
@@ -1089,6 +1244,21 @@ impl Builder<'_> {
         if let Some(note) = fov_note {
             notes.push(note);
         }
+        // A mouse axis bind that also changes a setting PG keeps fixed is
+        // offered unticked, as a single bind is; the unit stays whole.
+        let fixed_binds: Vec<&str> = changed
+            .iter()
+            .filter(|(k, v, _)| k.section == policy::INPUT && policy::bind_names_fixed(v))
+            .map(|(k, _, _)| k.key.as_str())
+            .collect();
+        let note = match fixed_binds.as_slice() {
+            [] => None,
+            [one] => Some(format!("The {one} key changes a setting PG keeps fixed.")),
+            many => Some(format!(
+                "The {} keys change a setting PG keeps fixed.",
+                many.join(" and ")
+            )),
+        };
         let entries = changed
             .into_iter()
             .map(|(k, v, _)| self.entry(k, v.clone()))
@@ -1099,8 +1269,8 @@ impl Builder<'_> {
             label: label.to_string(),
             unit: true,
             entries,
-            ticked: true,
-            note: None,
+            ticked: note.is_none(),
+            note,
             packs: packs.iter().map(|p| p.pack.clone()).collect(),
             left_out,
             lines: Vec::new(),
@@ -1283,6 +1453,7 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
         kept: Vec::new(),
         packs: Vec::new(),
         exports: RefCell::new(HashMap::new()),
+        same_files: RefCell::new(HashMap::new()),
     };
     let mut groups: Vec<GroupView> = Vec::new();
     for group in Group::ALL {
