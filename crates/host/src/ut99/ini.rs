@@ -24,7 +24,10 @@
 //!   the key `Key`, so such a line is never read or changed as `Key`. Keys
 //!   compare with ASCII case ignored, and an index is part of the key:
 //!   `CrosshairLayers[3]` and `CrosshairLayers[13]` are different keys.
-//! - A value that starts and ends with `"` is read without those two quotes.
+//! - A value is read without the spaces and tabs at its end; then a value
+//!   that starts and ends with `"` is read without those two quotes. So
+//!   `Key="-1"` followed by blanks reads as `-1`, while the blanks before a
+//!   value stay and keep its quotes (`Key= "x"` reads as ` "x"`).
 //! - A key may repeat. A list such as `Paths` reads every occurrence; a
 //!   single setting takes the value of the last one.
 //! - A line starting with `;` is a comment.
@@ -261,8 +264,9 @@ impl IniDoc {
     }
 
     /// The value the game uses for `key` in `section`: that of the last
-    /// `key` line across every `section` header, without the quotes around
-    /// it when it has them (see the module docs).
+    /// `key` line across every `section` header, as the game reads it
+    /// (without the blanks at its end, then without the quotes around it
+    /// when it has them; see the module docs).
     #[must_use]
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
         let key = key.trim_ascii();
@@ -273,8 +277,8 @@ impl IniDoc {
     }
 
     /// The values of every `key` line across every `section` header, in file
-    /// order, each without the quotes around it when it has them. This is how
-    /// a repeated key such as `Paths` or `ServerPackages` is read.
+    /// order, each read as [`IniDoc::get`] reads one. This is how a repeated
+    /// key such as `Paths` or `ServerPackages` is read.
     #[must_use]
     pub fn get_all(&self, section: &str, key: &str) -> Vec<&str> {
         let key = key.trim_ascii();
@@ -575,9 +579,11 @@ fn split_entry(line: &str) -> Option<(&str, usize)> {
     (!key.trim_ascii().is_empty()).then_some((key, eq))
 }
 
-/// `value` as the game reads it: without the outer `"` pair when it starts
-/// and ends with one.
+/// `value` as the game reads it: the spaces and tabs at its end off first,
+/// then the outer `"` pair when it starts and ends with one. In the other
+/// order a quoted value with blanks after it would keep its quotes.
 fn as_game_reads(value: &str) -> &str {
+    let value = value.trim_end_matches([' ', '\t']);
     value
         .strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
@@ -951,6 +957,23 @@ mod tests {
             set(bytes, "A", "R", "1"),
             b"[A]\nH=\"Enable\"\nS=\" a \"\nE=\"\"\nL=\"\nP= \"x\"\nM=\"a\"b\"\nR=1\n"
         );
+    }
+
+    #[test]
+    fn blanks_after_a_quoted_value_go_before_its_quotes() {
+        let bytes = b"[A]\r\nB=\"-1\"  \r\nT=\"x\"\t \r\nI=\" a \" \r\nN=2  \r\nK=\"\"\"\"  \r\n";
+        let doc = IniDoc::parse(bytes);
+        assert_eq!(doc.get("A", "B"), Some("-1"));
+        assert_eq!(doc.get("A", "T"), Some("x"));
+        // Blanks inside the quotes are the value's own.
+        assert_eq!(doc.get("A", "I"), Some(" a "));
+        assert_eq!(doc.get("A", "N"), Some("2"));
+        // One pair of quotes comes off, no more.
+        assert_eq!(doc.get("A", "K"), Some("\"\""));
+        assert_eq!(doc.get_all("A", "B"), ["-1"]);
+        // Reading changes no byte: the raw line keeps its quotes and blanks.
+        assert_eq!(doc.entries("A").next(), Some(("B", "\"-1\"  ")));
+        assert_eq!(doc.to_bytes(), bytes);
     }
 
     #[test]
