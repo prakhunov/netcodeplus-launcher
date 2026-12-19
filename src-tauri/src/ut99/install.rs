@@ -2297,16 +2297,36 @@ async fn place_runtime_files(
     }
     let archive = file.path.clone();
     let sha256 = files.sha256;
-    let system = game.join("System");
-    let placed = tauri::async_runtime::spawn_blocking(move || {
-        vcruntime::place_files(&archive, &sha256, &system)
+    let game = game.to_path_buf();
+    tauri::async_runtime::spawn_blocking(move || {
+        // The game can be started by hand during the download.
+        let running = || super::process::game_running_from(&game);
+        place_downloaded_runtime(&archive, &game, running, |system| {
+            vcruntime::place_files(&archive, &sha256, system).map_err(|e| e.to_string())
+        })
     })
-    .await;
-    // Only needed once; should the files go missing again, it is fetched again.
-    let _ = std::fs::remove_file(&file.path);
+    .await
+    .map_err(|e| format!("the runtime files step failed to run: {e}"))?
+}
+
+/// Put the runtime files of the checked zip `archive` into the `System`
+/// folder of the tree at `game` (`place`), unless the game runs from that
+/// install (`running`, asked right before the first write): then nothing is
+/// written and the zip stays for the next Update. Once placing ran, the zip
+/// is deleted: it is only needed once, and fetched again should the files
+/// go missing again.
+fn place_downloaded_runtime(
+    archive: &Path,
+    game: &Path,
+    running: impl FnOnce() -> bool,
+    place: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if running() {
+        return Err(REPAIR_WHILE_OPEN.into());
+    }
+    let placed = place(&game.join("System"));
+    let _ = std::fs::remove_file(archive);
     placed
-        .map_err(|e| format!("the runtime files step failed to run: {e}"))?
-        .map_err(|e| e.to_string())
 }
 
 /// Run the runtime installer without any window of its own and wait for it.
@@ -4987,5 +5007,53 @@ mod tests {
             err,
             "UnrealTournament.ini is missing. To add PG's, click Advanced options, Restore PG settings, UnrealTournament.ini."
         );
+    }
+
+    /// The game is started by hand while the runtime files download: right
+    /// before the first write it is found running from the install, so
+    /// nothing goes into `System`, the closed-game sentence is returned and
+    /// the download stays. Once it is closed, the next Update places them.
+    #[test]
+    fn runtime_files_wait_for_a_game_started_during_their_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let game = game_dir(&root);
+        let system = game.join("System");
+        fs::create_dir_all(&system).unwrap();
+        let archive = abs(&dir, "vc-runtime-000000000000.zip");
+        fs::write(&archive, b"zip").unwrap();
+        let ours = super::super::process::Running {
+            name: "UnrealTournament.exe".into(),
+            exe: Some(system.join("UnrealTournament.exe")),
+        };
+        let running = |procs: &[super::super::process::Running]| {
+            super::super::process::running_in(&root, procs, false)
+        };
+        let place = |system: &Path| {
+            vcruntime::DLLS
+                .iter()
+                .try_for_each(|dll| fs::write(system.join(dll), good_dll()))
+                .map_err(|e| e.to_string())
+        };
+
+        let refused = place_downloaded_runtime(
+            &archive,
+            &game,
+            || running(std::slice::from_ref(&ours)),
+            |_| panic!("wrote into a running game"),
+        );
+        assert_eq!(refused, Err(REPAIR_WHILE_OPEN.to_string()));
+        assert_eq!(fs::read_dir(&system).unwrap().count(), 0);
+        assert!(archive.is_file(), "the download is kept");
+
+        assert_eq!(
+            place_downloaded_runtime(&archive, &game, || running(&[]), place),
+            Ok(())
+        );
+        assert_eq!(
+            runtime_remedy(&game, Arch::WindowsAmd64, Some(RuntimeState::WineBuiltin)),
+            Remedy::Nothing
+        );
+        assert!(!archive.exists(), "the download is deleted once placed");
     }
 }
