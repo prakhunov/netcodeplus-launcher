@@ -679,8 +679,8 @@ impl Builder<'_> {
     ///
     /// - a model left out takes its skin and face with it;
     /// - a pick into a list (`Crosshair`, the hit sound picks) whose slot
-    ///   was left out is left out too, so this install's pick stays and
-    ///   never points at another picture or sound than the player had.
+    ///   was left out is pointed at what this install showed before the
+    ///   import ([`Self::repoint`]).
     ///
     /// Returns the packs to copy and one sentence per entry left out.
     fn unit_packages(
@@ -729,36 +729,178 @@ impl Builder<'_> {
                 !looks
             });
         }
-        let (list, picks, what): (&str, &[&str], &str) = match id {
-            policy::CROSSHAIR_UNIT => ("CrossHairs", &["Crosshair"], "crosshair"),
-            policy::HIT_SOUND_UNIT => (
-                "sHitSound",
-                &[
-                    "SelectedHitSound",
-                    "SelectedTeamHitSound",
-                    "HitSound",
-                    "TeamHitSound",
-                ],
-                "hit sound",
-            ),
-            _ => return (packs, left_out),
+        let (list, count_key, size, picks, what): (&str, Option<&str>, usize, &[&str], &str) =
+            match id {
+                policy::CROSSHAIR_UNIT => (
+                    "CrossHairs",
+                    Some("CrosshairCount"),
+                    20,
+                    &["Crosshair"],
+                    "crosshair",
+                ),
+                policy::HIT_SOUND_UNIT => (
+                    "sHitSound",
+                    None,
+                    16,
+                    &[
+                        "SelectedHitSound",
+                        "SelectedTeamHitSound",
+                        "HitSound",
+                        "TeamHitSound",
+                    ],
+                    "hit sound",
+                ),
+                _ => return (packs, left_out),
+            };
+        let list_spec = ListSpec {
+            list,
+            count_key,
+            size,
+            what,
         };
-        values.retain(|(key, value, _)| {
-            let pick = picks.iter().any(|p| key.key.eq_ignore_ascii_case(p));
-            let slot = format!("{list}[{}]", value.trim()).to_ascii_lowercase();
-            if pick && dropped.contains(&slot) {
-                left_out.push(format!(
-                    "{}: your selected {what} (#{}) couldn't come over, so this install's pick stays.",
-                    key.key,
-                    value.trim()
-                ));
-                return false;
+        for pick in picks {
+            if let Some(line) = self.repoint(values, &dropped, &list_spec, pick) {
+                left_out.push(line);
             }
-            true
-        });
+        }
         (packs, left_out)
     }
 
+    /// When the old pick `pick` points at a slot of the list that was left
+    /// out, point it at what this install showed before the import:
+    ///
+    /// 1. the slot of the list as it will be after the import that holds
+    ///    the value this install's pick showed (its own slot first);
+    /// 2. otherwise the left-out slot itself, which keeps this install's
+    ///    value, when that is not empty;
+    /// 3. otherwise the first slot that is not empty.
+    ///
+    /// Only slots within the list's count are taken. The pick is then this
+    /// install's own (left out of `values`) or the slot found. Returns what
+    /// the player ends up with, for the row; `None` when the pick's slot
+    /// came over.
+    fn repoint(
+        &self,
+        values: &mut Vec<(Key, String, bool)>,
+        dropped: &[String],
+        spec: &ListSpec<'_>,
+        pick: &str,
+    ) -> Option<String> {
+        let at = values
+            .iter()
+            .position(|(k, _, _)| k.key.eq_ignore_ascii_case(pick))?;
+        let old_slot = values[at].1.trim().to_string();
+        let left_out_slot = format!("{}[{old_slot}]", spec.list).to_ascii_lowercase();
+        if !dropped.contains(&left_out_slot) {
+            return None;
+        }
+        let pick_key = values[at].0.clone();
+        let key = |i: usize| Key {
+            file: pick_key.file,
+            section: if spec.list == "CrossHairs" {
+                policy::CHALLENGE_HUD
+            } else {
+                pick_key.section
+            },
+            key: format!("{}[{i}]", spec.list),
+        };
+        // The list as it will be: an imported entry, else this install's.
+        let merged: Vec<Option<String>> = (0..spec.size)
+            .map(|i| {
+                let k = key(i);
+                values
+                    .iter()
+                    .find(|(v, _, _)| v.key.eq_ignore_ascii_case(&k.key))
+                    .map(|(_, v, _)| v.clone())
+                    .or_else(|| self.target.get(&k))
+            })
+            .collect();
+        let count = spec
+            .count_key
+            .and_then(|c| {
+                values
+                    .iter()
+                    .find(|(k, _, _)| k.key.eq_ignore_ascii_case(c))
+                    .map(|(_, v, _)| v.clone())
+                    .or_else(|| {
+                        self.target.get(&Key {
+                            file: SettingsFile::User,
+                            section: policy::CHALLENGE_HUD,
+                            key: c.to_string(),
+                        })
+                    })
+            })
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(spec.size, |c| c.min(spec.size));
+        let usable = |i: usize| {
+            i < count
+                && merged[i]
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("None"))
+        };
+        let now_pick = self.target.get(&pick_key);
+        let now_slot = now_pick
+            .as_deref()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let shown = now_slot.and_then(|i| self.target.get(&key(i)));
+        let found = shown.as_deref().and_then(|shown| {
+            now_slot
+                .into_iter()
+                .chain(0..spec.size)
+                .find(|&i| usable(i) && merged[i].as_deref().is_some_and(|m| same(m, shown)))
+        });
+        let what = spec.what;
+        let (slot, line) = if let Some(i) = found {
+            (
+                i,
+                format!(
+                    "{pick}: your selected {what} couldn't come over, so this install's {what} stays selected."
+                ),
+            )
+        } else if let Some(i) = old_slot.parse::<usize>().ok().filter(|&i| usable(i)) {
+            (
+                i,
+                format!(
+                    "{pick}: your selected {what} couldn't come over, and this install's {what} isn't in your list, so the {what} in that place, {}, is selected.",
+                    merged[i].as_deref().unwrap_or_default().trim()
+                ),
+            )
+        } else if let Some(i) = (0..spec.size).find(|&i| usable(i)) {
+            (
+                i,
+                format!(
+                    "{pick}: your selected {what} couldn't come over, so the first {what} of your list, {}, is selected.",
+                    merged[i].as_deref().unwrap_or_default().trim()
+                ),
+            )
+        } else {
+            values.remove(at);
+            return Some(format!(
+                "{pick}: your selected {what} couldn't come over, so this install's pick stays."
+            ));
+        };
+        if now_slot == Some(slot) {
+            values.remove(at);
+        } else {
+            values[at].1 = slot.to_string();
+        }
+        Some(line)
+    }
+}
+
+/// A list a pick points into ([`Builder::repoint`]).
+struct ListSpec<'a> {
+    /// The list's key without its index (`CrossHairs`).
+    list: &'a str,
+    /// The key that says how many entries count, when there is one.
+    count_key: Option<&'a str>,
+    /// How many slots the list has.
+    size: usize,
+    /// What an entry is, for the row.
+    what: &'a str,
+}
+
+impl Builder<'_> {
     fn entry(&self, key: &Key, yours: String) -> Entry {
         Entry {
             file: key.file.name().to_string(),

@@ -58,7 +58,8 @@ const TARGET_GAME: &str = "[URL]\r\nName=Player\r\n\r\n[Engine.Engine]\r\n\
 const TARGET_IGP: &str = "[ClientSettings]\r\nbUseOldMouseInput=False\r\nbNoSmoothing=True\r\n\
     DesiredNetspeed=100000\r\nbUnlitSkins=True\r\nHitSoundSource=HSSRC_Server\r\nHeadshotSource=HDSRC_Server\r\n\
     bAutoDemo=True\r\nbShowFPS=False\r\nsHitSound[0]=InstaGibPlusAssets_v2.HitSound\r\n\
-    sHitSound[1]=finalzjehitsounds.(All).clack\r\nSelectedHitSound=0\r\nbUseCrosshairFactory=False\r\n\
+    sHitSound[1]=finalzjehitsounds.(All).clack\r\nsHitSound[2]=\r\nsHitSound[3]=\r\n\
+    SelectedHitSound=0\r\nbUseCrosshairFactory=False\r\n\
     CrosshairPreset=0\r\nCrosshairLayers[0]=(Texture=\"\",OffsetX=0,Color=(R=0,G=0,B=0,A=0),bUse=False)\r\n\
     CrosshairLayers[1]=(Texture=\"\",OffsetX=0,Color=(R=0,G=0,B=0,A=0),bUse=False)\r\n\
     HitMarkerColor=(R=255,G=0,B=0,A=255)\r\nServerAdminPasswords[0]=\r\n";
@@ -818,7 +819,8 @@ fn a_crosshair_whose_pack_is_nowhere_is_left_out_and_the_rest_comes_over() {
         Some("Botpack.CHair3")
     );
 
-    // The pick is the crosshair left out: this install's pick stays.
+    // The pick is the crosshair left out, and the crosshair this install
+    // shows (#9) is still in its place: it stays selected.
     let fx = fixture();
     fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&["Cross"], &[])).unwrap();
     fx.write_old(
@@ -828,13 +830,149 @@ fn a_crosshair_whose_pack_is_nowhere_is_left_out_and_the_rest_comes_over() {
     let plan = plan_of(&fx);
     let unit = row(&plan, "unit:crosshairs").unwrap();
     assert!(!unit.entries.iter().any(|e| e.key == "Crosshair"));
-    assert!(
-        unit.left_out[1].starts_with("Crosshair: your selected crosshair (#1) couldn't come over")
+    assert_eq!(
+        unit.left_out[1],
+        "Crosshair: your selected crosshair couldn't come over, so this install's crosshair stays selected."
     );
     import(&fx, &plan, &[]).unwrap();
     assert_eq!(
         user_value(&fx, "Engine.HUD", "Crosshair").as_deref(),
         Some("9")
+    );
+}
+
+/// This install's `Botpack.u` with the stock crosshairs `CHair1` ... `CHair20`.
+fn stock_crosshairs(fx: &Fx) {
+    let names: Vec<String> = (1..=20).map(|i| format!("CHair{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    fs::write(fx.game().join("System/Botpack.u"), pack(&names, &[])).unwrap();
+}
+
+#[test]
+fn a_pick_left_out_follows_this_install_s_crosshair_to_its_new_slot() {
+    let fx = fixture();
+    stock_crosshairs(&fx);
+    fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&["Cross"], &[])).unwrap();
+    // This install shows CHair10 (slot 9). The old list puts its own
+    // crosshair in slot 9 and CHair10 in slot 3, and picks a crosshair
+    // that is nowhere (slot 1).
+    fx.write_old(
+        "User.ini",
+        crosshair_old(
+            1,
+            &[
+                (1, "DewXHair.Cross"),
+                (3, "Botpack.CHair10"),
+                (9, "MyXHair.Cross"),
+            ],
+        ),
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, "unit:crosshairs").unwrap();
+    let pick = unit.entries.iter().find(|e| e.key == "Crosshair").unwrap();
+    assert_eq!((pick.now.as_deref(), pick.yours.as_str()), (Some("9"), "3"));
+    assert!(unit.left_out[1].ends_with("so this install's crosshair stays selected."));
+    import(&fx, &plan, &[]).unwrap();
+    assert_eq!(
+        user_value(&fx, "Engine.HUD", "Crosshair").as_deref(),
+        Some("3")
+    );
+    assert_eq!(
+        user_value(&fx, "Botpack.ChallengeHUD", "CrossHairs[3]").as_deref(),
+        Some("Botpack.CHair10")
+    );
+}
+
+#[test]
+fn a_pick_left_out_goes_to_its_own_slot_when_this_install_s_crosshair_is_gone() {
+    let fx = fixture();
+    stock_crosshairs(&fx);
+    fs::write(fx.old.join("Textures/MyXHair.utx"), pack(&["Cross"], &[])).unwrap();
+    // CHair10 (this install's pick) is replaced and nowhere else; slot 1,
+    // left out, keeps this install's CHair2.
+    fx.write_old(
+        "User.ini",
+        crosshair_old(1, &[(1, "DewXHair.Cross"), (9, "MyXHair.Cross")]),
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, "unit:crosshairs").unwrap();
+    let pick = unit.entries.iter().find(|e| e.key == "Crosshair").unwrap();
+    assert_eq!(pick.yours, "1");
+    assert_eq!(
+        unit.left_out[1],
+        "Crosshair: your selected crosshair couldn't come over, and this install's crosshair isn't in your list, so the crosshair in that place, Botpack.CHair2, is selected."
+    );
+    import(&fx, &plan, &[]).unwrap();
+    assert_eq!(
+        user_value(&fx, "Engine.HUD", "Crosshair").as_deref(),
+        Some("1")
+    );
+    assert_eq!(
+        user_value(&fx, "Botpack.ChallengeHUD", "CrossHairs[1]").as_deref(),
+        Some("Botpack.CHair2")
+    );
+}
+
+#[test]
+fn a_hit_sound_pick_left_out_follows_this_install_s_sound() {
+    let igplus = |fx: &Fx| {
+        super::read::get(
+            &IniDoc::parse(&fx.read("InstaGibPlus.ini")),
+            "ClientSettings",
+            "SelectedHitSound",
+        )
+    };
+    // This install plays InstaGibPlusAssets_v2.HitSound (slot 0); the old
+    // list moves it to slot 2 and picks a sound that is nowhere (slot 1).
+    let fx = fixture();
+    fs::write(
+        fx.game().join("System/InstaGibPlusAssets_v2.u"),
+        pack(&[], &["HitSound"]),
+    )
+    .unwrap();
+    fs::write(fx.old.join("Sounds/MySounds.uax"), pack(&[], &["Ding"])).unwrap();
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nsHitSound[1]=Gone.(All).Bell\r\n\
+         sHitSound[2]=InstaGibPlusAssets_v2.HitSound\r\nSelectedHitSound=1\r\n",
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, "unit:hit_sounds").unwrap();
+    let pick = unit
+        .entries
+        .iter()
+        .find(|e| e.key == "SelectedHitSound")
+        .unwrap();
+    assert_eq!(pick.yours, "2");
+    assert_eq!(
+        unit.left_out[1],
+        "SelectedHitSound: your selected hit sound couldn't come over, so this install's hit sound stays selected."
+    );
+    import(&fx, &plan, &[]).unwrap();
+    assert_eq!(igplus(&fx).as_deref(), Some("2"));
+
+    // Without it in the list: the left-out slot, which keeps this
+    // install's sound there.
+    let fx = fixture();
+    fs::write(fx.old.join("Sounds/MySounds.uax"), pack(&[], &["Ding"])).unwrap();
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nsHitSound[1]=Gone.(All).Bell\r\n\
+         SelectedHitSound=1\r\n",
+    );
+    let plan = plan_of(&fx);
+    assert!(left_out(&plan, "unit:hit_sounds")[1]
+        .ends_with("so the hit sound in that place, finalzjehitsounds.(All).clack, is selected."));
+    import(&fx, &plan, &[]).unwrap();
+    assert_eq!(igplus(&fx).as_deref(), Some("1"));
+    assert_eq!(
+        super::read::get(
+            &IniDoc::parse(&fx.read("InstaGibPlus.ini")),
+            "ClientSettings",
+            "sHitSound[1]"
+        )
+        .as_deref(),
+        Some("finalzjehitsounds.(All).clack")
     );
 }
 
@@ -905,12 +1043,13 @@ fn a_hit_sound_and_a_crosshair_layer_go_entry_by_entry_too() {
     let keys: Vec<&str> = sounds.entries.iter().map(|e| e.key.as_str()).collect();
     assert_eq!(
         keys,
-        ["sHitSound[0]"],
+        ["sHitSound[0]", "SelectedHitSound"],
         "SelectedTeamHitSound=0 is this install's already"
     );
     assert_eq!(sounds.left_out.len(), 2);
     assert!(sounds.left_out[0].starts_with("sHitSound[1] (Gone.(All).Bell): needs Gone"));
-    assert!(sounds.left_out[1].starts_with("SelectedHitSound: your selected hit sound (#1)"));
+    assert!(sounds.left_out[1]
+        .starts_with("SelectedHitSound: your selected hit sound couldn't come over"));
     let layers = row(&plan, "unit:igplus_crosshair").unwrap();
     let keys: Vec<&str> = layers.entries.iter().map(|e| e.key.as_str()).collect();
     assert_eq!(keys, ["bUseCrosshairFactory", "CrosshairLayers[0]"]);
