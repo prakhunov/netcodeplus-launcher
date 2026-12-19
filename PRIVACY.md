@@ -3,7 +3,8 @@
 The UT4 Community Launcher collects **no analytics and no telemetry**, has no
 ads or trackers, and never phones home in the background. It only talks to the
 network when a feature you used needs it (sign in, browse servers, view stats,
-join a PUG, check for updates). This document spells out exactly what is stored
+join a PUG, check for updates). Update checks happen when you open the launcher
+and, in builds with the UT99 tab, when you open that tab. This document spells out exactly what is stored
 on your machine and what is sent where — the launcher is source-available, so
 you can verify every claim here against the code.
 
@@ -30,7 +31,10 @@ you can verify every claim here against the code.
   the last settings import. It is **local only**.
 - **Settings from another UT99** (only in builds with the UT99 tab) — when
   you pick another UT99 folder, the launcher reads its settings files on this
-  computer only and sends nothing. That folder is only read. Before an
+  computer only and uploads nothing. That folder is only read. Your renderer
+  file is recognised by its checksum, worked out on this computer, and the
+  packs your settings need are copied from that folder. The only download is
+  PG's public settings list. Before an
   import, copies of the settings files it changes are kept in your UT99
   install (`game/LauncherImport`), for Undo.
 - **`ut99.log`** (only in builds with the UT99 tab) — a plain-text log next to
@@ -51,7 +55,7 @@ the UI, and/or delete `state.json` (and `ut99-state.json`).
 | Destination | When | What is sent |
 |---|---|---|
 | **GitHub releases** (`github.com`) | On startup, to check for updates | Nothing about you — a plain `GET` of public, signed files (the update manifest + the NetcodePlus plugin download). |
-| **PG's UT99 files** (`launcher.ut.banko.gg`) | Only in builds with the UT99 tab. Without a UT99 install: when you open the tab. With UT99 installed through the tab: when the launcher starts, then about every 10 minutes while it is open (1 minute after a failed try) | Nothing about you — plain `GET`s of public files: the signed UT99 manifest and its signatures, and the maps, server files, mods, settings preset and help text it names. With UT99 installed these are downloaded automatically. Each file is checked against the signed manifest before use. |
+| **PG's UT99 files** (`launcher.ut.banko.gg`) | Only in builds with the UT99 tab, and only for something you did in it: when you open the tab (to show whether an update is available); when you click Check for updates; when you click Install, Update, Switch or Reinstall (these also download PG's maps and files, with progress shown); when the tab checks your settings (on opening it, and after Play, a settings import or a renderer change); when you open Help; when you pick a folder to import settings from; when you click Restore PG settings for a file; and when you click Play while the Visual C++ runtime files next to the game are missing or are not Microsoft's (they are downloaded again). Never on a timer, and never if you do not open the tab | Nothing about you — plain `GET`s of public files: the signed UT99 manifest and its signatures, and the maps, server files, mods, settings preset and help text it names. Each file is checked against the signed manifest before use. |
 | **UT99 game downloads** (`files.oldunreal.net`, `files2.oldunreal.net`, `files3.oldunreal.net`, `archive.org`, `github.com`) | Only when you click Install, Update, Switch or Reinstall in the UT99 tab | Nothing about you — plain `GET`s of the game's CD image and OldUnreal's patch. The CD image must match a digest built into the launcher; the patch must match the signed UT99 manifest. |
 | **Microsoft** (`download.visualstudio.microsoft.com`) | Only if UT99 needs the Visual C++ runtime and your PC does not have it | Nothing about you — a plain `GET` of Microsoft's installer, which must match a digest built into the launcher. |
 | **UT4 master server** (`master-ut4.timiimit.com`) | When you sign in, launch, or open the Servers tab | Your username + password **once** at sign-in (over TLS), then only a rotating refresh token; the server browser list is fetched anonymously (no login). |
@@ -68,10 +72,8 @@ the hosts above; a later signed manifest can name another HTTPS host.
 - No analytics, usage metrics, crash reporting, or telemetry.
 - No advertising or third-party trackers.
 - No background daemon or tray agent, and nothing runs while the launcher is
-  closed. While it is open there are two recurring calls: PUG queue polling
-  (only while you have a PUG token set), and, in builds with the UT99 tab once
-  UT99 is installed through it, the check for new UT99 files about every 10
-  minutes.
+  closed. While it is open the only recurring call is PUG queue polling (only
+  while you have a PUG token set).
 - No selling, sharing, or aggregating of your data — there is no server that
   receives any of it beyond the community services listed above.
 
