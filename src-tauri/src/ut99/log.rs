@@ -299,9 +299,7 @@ fn secret_value(text: &str, after: usize) -> (usize, usize) {
         .find(|q| rest.starts_with(q));
     if let Some(quote) = quote {
         let start = after + quote.len();
-        let end = text[start..]
-            .find(quote)
-            .map_or(text.len(), |n| start + n);
+        let end = text[start..].find(quote).map_or(text.len(), |n| start + n);
         return (start, end);
     }
     let end = rest
@@ -631,7 +629,10 @@ mod tests {
             r#"token="***" next"#
         );
         assert_eq!(mask_secrets("secret='x y',z"), "secret='***',z");
-        assert_eq!(mask_secrets(r#"password="open to the end"#), r#"password="***"#);
+        assert_eq!(
+            mask_secrets(r#"password="open to the end"#),
+            r#"password="***"#
+        );
         assert_eq!(mask_secrets(r#"token="""#), r#"token="""#);
         // An error text with a quoted secret, written as a field value that
         // is quoted itself: its quotes are escaped by the time it is masked.

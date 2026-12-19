@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use chrono::{DateTime, Utc};
 use ncp_host::ut99::content::{
     self, ContentError, ContentIndex, FetchError, Layout, Progress, Totals,
 };
@@ -76,11 +77,26 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// network.
 ///
 /// Kept with the tree it was checked against (its stock names are that
-/// build's) and its digest; used only while that tree is installed.
+/// build's) and its digest; used only while that tree is installed and the
+/// newest verified manifest, unexpired, still names that digest
+/// ([`authorized`]).
 static INDEX: Mutex<Option<(TreeKey, Sha256Digest, ContentIndex)>> = Mutex::new(None);
 
-/// The content entry of the last verified manifest and when it was verified.
-static MANIFEST: Mutex<Option<(Instant, Option<Artifact>)>> = Mutex::new(None);
+/// The content entry of the newest verified manifest.
+static MANIFEST: Mutex<Option<Authority>> = Mutex::new(None);
+
+/// The content entry of a verified manifest, with what bounds its use.
+#[derive(Debug, Clone)]
+struct Authority {
+    /// When it was verified.
+    at: Instant,
+    /// The manifest's sequence: an older manifest never replaces a newer.
+    sequence: u64,
+    /// When the manifest expires; past it nothing is placed on its word.
+    expires_at: DateTime<Utc>,
+    /// The entry; `None` when the manifest names no index.
+    entry: Option<Artifact>,
+}
 
 /// The download bytes of a fresh install's content ([`fresh_install_bytes`])
 /// for the index with this digest. Not tied to a tree: the sizes are the
@@ -310,6 +326,7 @@ fn soon_after(e: &ContentError) -> bool {
         ContentError::NoSpace { .. }
         | ContentError::Io { .. }
         | ContentError::TreeChanged
+        | ContentError::ListChanged
         | ContentError::SwitchPending => true,
         ContentError::IndexTooLarge { .. }
         | ContentError::IndexSizeMismatch { .. }
@@ -343,22 +360,54 @@ fn set_last(tree: &Tree, outcome: Outcome) {
     });
 }
 
-/// Remember the content entry of a manifest just verified, so a round soon
-/// after needs no fetch of its own. Called by [`super::fetch_verify`].
-pub(super) fn note_manifest(content: Option<&Artifact>) {
-    *MANIFEST.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some((Instant::now(), content.cloned()));
+/// Remember the content entry of a manifest just verified (`sequence`,
+/// `expires_at`), so a round soon after needs no fetch of its own. Called by
+/// [`super::fetch_verify`]. An older manifest than the one kept changes
+/// nothing. An index the manifest no longer names is dropped: nothing is
+/// placed from it again, before Play included.
+pub(super) fn note_manifest(content: Option<&Artifact>, sequence: u64, expires_at: DateTime<Utc>) {
+    {
+        let mut kept = MANIFEST.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept.as_ref().is_some_and(|k| k.sequence > sequence) {
+            return;
+        }
+        *kept = Some(Authority {
+            at: Instant::now(),
+            sequence,
+            expires_at,
+            entry: content.cloned(),
+        });
+    }
+    let mut index = INDEX.lock().unwrap_or_else(PoisonError::into_inner);
+    if index
+        .as_ref()
+        .is_some_and(|(_, digest, _)| content.map(|c| c.sha256) != Some(*digest))
+    {
+        *index = None;
+    }
 }
 
-/// The manifest's content entry: the one verified within [`RECENT`], else
-/// fetched and verified now.
+/// Whether the newest verified manifest, not expired, names the index with
+/// `digest`.
+fn authorized(digest: &Sha256Digest) -> bool {
+    MANIFEST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|a| {
+            a.expires_at > Utc::now() && a.entry.as_ref().is_some_and(|e| e.sha256 == *digest)
+        })
+}
+
+/// The manifest's content entry: the one verified within [`RECENT`] (and
+/// not expired), else fetched and verified now.
 async fn content_entry(app: &AppHandle) -> Result<Option<Artifact>, String> {
     let recent = MANIFEST
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-        .filter(|(at, _)| at.elapsed() < RECENT)
-        .map(|(_, entry)| entry.clone());
+        .filter(|a| a.at.elapsed() < RECENT && a.expires_at > Utc::now())
+        .map(|a| a.entry.clone());
     if let Some(entry) = recent {
         return Ok(entry);
     }
@@ -656,16 +705,21 @@ fn may_place(started: &Tree, current: &Tree, running: bool) -> Result<bool, Cont
     Ok(!running)
 }
 
-/// The gate of a round started on `started`: the install slot while the
-/// game is closed, the same tree is installed and no switch is pending,
-/// taken per file so Play never waits on a download. The tree and the
-/// journal are looked at under the slot, which every switch, Reinstall,
-/// going back and recovery also holds.
+/// The gate of a round started on `started` for the index with `digest`:
+/// the install slot while the game is closed, the same tree is installed,
+/// no switch is pending and the newest manifest still names the index
+/// ([`authorized`]), taken per file so Play never waits on a download. The
+/// tree and the journal are looked at under the slot, which every switch,
+/// Reinstall, going back and recovery also holds.
 fn place_gate(
     app: AppHandle,
     started: Tree,
+    digest: Sha256Digest,
 ) -> impl FnMut() -> Result<Option<content::PlaceGuard>, ContentError> {
     move || {
+        if !authorized(&digest) {
+            return Err(ContentError::ListChanged);
+        }
         let Ok(slot) = InstallSlot::claim() else {
             return Ok(None);
         };
@@ -717,7 +771,7 @@ fn cached_index(tree: &TreeKey, digest: &Sha256Digest) -> Option<ContentIndex> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
-        .filter(|(t, d, _)| t == tree && d == digest)
+        .filter(|(t, d, _)| t == tree && d == digest && authorized(d))
         .map(|(_, _, i)| i.clone())
 }
 
@@ -760,6 +814,12 @@ where
     let index =
         content::verify_index(entry, &bytes, &record.files).map_err(|e| Stop::from_error(&e))?;
     let mut cached = INDEX.lock().unwrap_or_else(PoisonError::into_inner);
+    // Kept only for the tree still installed and while the newest manifest
+    // still names this index: a slow fetch must not bring back one a newer
+    // manifest withdrew.
+    if !authorized(&entry.sha256) {
+        return Err(Stop::from_error(&ContentError::ListChanged));
+    }
     if current().as_ref() != Some(tree) {
         return Err(Stop::from_error(&ContentError::TreeChanged));
     }
@@ -904,7 +964,7 @@ async fn round(app: &AppHandle, tree: &Tree) -> Result<(Outcome, Ut99ContentView
                 );
             }
         };
-        let mut gate = place_gate(app_p.clone(), tree_p.clone());
+        let mut gate = place_gate(app_p.clone(), tree_p.clone(), digest);
         with_layout(&root, |layout| {
             content::download(
                 &index,
@@ -963,7 +1023,7 @@ pub(super) fn place_before_play(app: &AppHandle, root: &Path, slot: &InstallSlot
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
-        .filter(|(t, _, _)| Some(t) == tree.as_ref())
+        .filter(|(t, d, _)| Some(t) == tree.as_ref() && authorized(d))
     else {
         return;
     };
@@ -998,7 +1058,7 @@ pub(super) fn with_index<T>(game: &Path, read: impl FnOnce(Option<&ContentIndex>
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .filter(|(t, _, _)| *t == tree)
+            .filter(|(t, d, _)| *t == tree && authorized(d))
             .map(|(_, _, i)| i),
     )
 }
@@ -1334,7 +1394,11 @@ mod tests {
         assert!(cached_index(&tree, &entry.sha256).is_none());
         assert!(cached_index(&replaced, &entry.sha256).is_none());
 
-        // The same fetch without a change is kept, for that tree only.
+        // The same fetch without a change is kept, for that tree only, while
+        // the newest manifest names it.
+        let future = Utc::now() + chrono::Duration::days(30);
+        *MANIFEST.lock().unwrap() = None;
+        note_manifest(Some(&entry), 5, future);
         let quick = |_url: String, _limit: u64| {
             let body = bytes.clone();
             async move { Ok(body) }
@@ -1344,6 +1408,19 @@ mod tests {
         assert!(kept.is_ok());
         assert!(cached_index(&tree, &entry.sha256).is_some());
         assert!(cached_index(&replaced, &entry.sha256).is_none());
+
+        // An older manifest changes nothing; a newer one without the index
+        // drops it.
+        note_manifest(None, 4, future);
+        assert!(cached_index(&tree, &entry.sha256).is_some());
+        note_manifest(None, 6, future);
+        assert!(INDEX.lock().unwrap().is_none());
+        assert!(!authorized(&entry.sha256));
+
+        // An expired manifest authorises nothing.
+        note_manifest(Some(&entry), 7, Utc::now() - chrono::Duration::seconds(1));
+        assert!(!authorized(&entry.sha256));
+        *MANIFEST.lock().unwrap() = None;
         *INDEX.lock().unwrap() = None;
     }
 

@@ -1516,7 +1516,10 @@ mod tests {
             |_, _, _| {},
         )
         .unwrap_err();
-        assert!(matches!(&err, StageError::Changed { path } if *path == fx.image), "{err}");
+        assert!(
+            matches!(&err, StageError::Changed { path } if *path == fx.image),
+            "{err}"
+        );
         assert!(list_files(&fx.dest).unwrap().is_empty());
 
         let patch = PatchArchive {
@@ -1532,7 +1535,10 @@ mod tests {
             |_, _, _| {},
         )
         .unwrap_err();
-        assert!(matches!(&err, StageError::Changed { path } if *path == fx.patch), "{err}");
+        assert!(
+            matches!(&err, StageError::Changed { path } if *path == fx.patch),
+            "{err}"
+        );
         assert!(!fx.dest.with_extension("2").join("System/UCC.exe").exists());
     }
 

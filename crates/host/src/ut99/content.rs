@@ -42,8 +42,8 @@ use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 use zip::CompressionMethod;
 
-use super::preset::{is_device_name, persist_noclobber};
 use super::links;
+use super::preset::{is_device_name, persist_noclobber};
 use crate::fs_util::rename_with_retry;
 
 /// Schema version of [`ContentIndex`] this launcher understands.
@@ -299,6 +299,11 @@ pub enum ContentError {
     /// placed by it; a new round starts for the new folder.
     #[error("the game folder was replaced meanwhile")]
     TreeChanged,
+    /// A newer signed manifest names another index or none, or the one that
+    /// named this index expired: nothing more is placed from it; a new round
+    /// takes what the manifest names now.
+    #[error("PG's maps list changed meanwhile")]
+    ListChanged,
     /// An update or going back of the game was interrupted and is not
     /// finished yet: nothing goes into the game and nothing is taken from the
     /// build kept aside until it is.
@@ -617,11 +622,8 @@ fn base_name(path: &str) -> &str {
 /// Whether `path` names a package by its extension: one of [`FOLDERS`]'
 /// extensions, in any folder.
 fn is_package_path(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, ext)| {
-        FOLDERS
-            .iter()
-            .any(|&(_, e)| ext.eq_ignore_ascii_case(e))
-    })
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| FOLDERS.iter().any(|&(_, e)| ext.eq_ignore_ascii_case(e)))
 }
 
 /// Whether a package of base name `package` brings the text file of base
@@ -884,7 +886,11 @@ fn find_folder(tree: &Path, name: &str) -> Result<Option<PathBuf>, ContentError>
     };
     for entry in entries {
         let entry = entry.map_err(io_error("read folder", tree))?;
-        if !entry.file_name().to_string_lossy().eq_ignore_ascii_case(name) {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(name)
+        {
             continue;
         }
         let path = entry.path();
@@ -2504,8 +2510,8 @@ mod tests {
         // Two entries, then the second respelled to the first's name: the
         // last one holds the right bytes.
         let mut w = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Stored);
+        let opts =
+            zip::write::SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         w.start_file("CTF-Twice.unr", opts).unwrap();
         w.write_all(b"decoy").unwrap();
         w.start_file("CTF-Twicf.unr", opts).unwrap();
