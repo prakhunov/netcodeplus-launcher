@@ -350,6 +350,31 @@ mod tests {
         }
     }
 
+    /// A value in quotes with blanks after it is read as the game reads it
+    /// (blanks off, then the quotes): `LODBias="-1"` followed by two spaces
+    /// is -1, which the rule allows, so no byte of any file changes.
+    #[test]
+    fn a_quoted_allowed_value_with_blanks_after_it_changes_no_byte() {
+        let game = KEPT.replacen("LODBias=0.000000", "LODBias=\"-1\"  ", 1);
+        let igplus = IGPLUS_KEPT.replace("False", "\"False\"\t");
+        let dir = system(&game, Some(&igplus));
+        let files = PlayerFiles::load(dir.path()).unwrap();
+        assert_eq!(fixes(&files), []);
+        assert_eq!(enforce(dir.path()).unwrap(), []);
+        assert_eq!(read(&dir, "UnrealTournament.ini"), game);
+        assert_eq!(read(&dir, "InstaGibPlus.ini"), igplus);
+        // A quoted value that breaks the rule is still replaced.
+        let dir = system(
+            &KEPT.replacen("LODBias=0.000000", "LODBias=\"2\"  ", 1),
+            None,
+        );
+        assert_eq!(
+            summary(&enforce(dir.path()).unwrap()),
+            ["[D3D11Drv.D3D11RenderDevice] LODBias [\"2\"]"]
+        );
+        assert_eq!(read(&dir, "UnrealTournament.ini"), KEPT);
+    }
+
     #[test]
     fn at_most_allows_lower_and_equal_and_replaces_higher_and_non_numbers() {
         for (value, breaks) in [

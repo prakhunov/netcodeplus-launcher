@@ -102,6 +102,7 @@ pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, Ut99S
         verified.0.sequence,
         verified.0.expires_at,
     );
+    check::note_manifest(&verified.0);
     Ok(verified)
 }
 
