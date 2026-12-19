@@ -265,12 +265,16 @@ pub fn read_folder(picked: &Path, install_root: &Path) -> Result<OldFolder, Fold
                 }
             }
         }
+        // A section name may hold any character (`[ProfileÉquipe]`): the
+        // prefix is compared by bytes, never by slicing the text at a byte
+        // that can fall inside a character.
         let is_ut99 = files.iter().any(|f| match f.file {
             SettingsFile::UnrealTournament => true,
-            SettingsFile::User => f
-                .doc
-                .section_names()
-                .any(|s| s.len() >= 8 && s[..8].eq_ignore_ascii_case("Botpack.")),
+            SettingsFile::User => f.doc.section_names().any(|s| {
+                s.as_bytes()
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"Botpack."))
+            }),
             SettingsFile::InstaGibPlus => false,
         }) || unread
             .iter()
