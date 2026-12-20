@@ -6,8 +6,9 @@
 //! - `System/User.ini`, `System/UnrealTournament.ini` and
 //!   `System/InstaGibPlus.ini`, whichever the install has: each a copy with
 //!   every line [`policy::is_left_out_of_export`] names taken out (saved
-//!   passwords, the server admin name and e-mail), every other byte as it
-//!   is (encoding and line ends included);
+//!   passwords, the server admin name and e-mail, and any value that may
+//!   carry a password, such as a key bind that logs in as admin), every
+//!   other byte as it is (encoding and line ends included);
 //! - the crosshair and hit sound packs those settings name, found the way
 //!   the import finds them ([`plan::pack_files`]): `Textures/<name>.utx`,
 //!   `Sounds/<name>.uax`. Packs the install has but no setting names stay
@@ -209,8 +210,11 @@ pub struct Exported {
     /// The zip's files, by their paths in it, in order.
     pub files: Vec<String>,
     /// How many lines were left out of the settings files (saved passwords,
-    /// the server admin name and e-mail).
+    /// the server admin name and e-mail, values that may carry a password).
     pub secrets: usize,
+    /// How many of them are key binds or aliases (`[Engine.Input]`) left out
+    /// for what their value holds.
+    pub binds: usize,
     /// Packs the settings name that were left out because they are larger
     /// than the import copies, by their paths in the game folder.
     pub left_out: Vec<String>,
@@ -223,6 +227,7 @@ type ZipEntry = (String, Vec<u8>);
 struct Collected {
     entries: Vec<ZipEntry>,
     secrets: usize,
+    binds: usize,
     left_out: Vec<String>,
 }
 
@@ -272,6 +277,7 @@ pub(crate) fn export_with(
     Ok(Exported {
         files: entries.into_iter().map(|(name, _)| name).collect(),
         secrets: collected.secrets,
+        binds: collected.binds,
         left_out: collected.left_out,
     })
 }
@@ -314,6 +320,7 @@ fn collect(game: &Path, tally: &mut Tally) -> Result<Collected, ExportError> {
     let mut entries = Vec::new();
     let mut docs: Vec<(SettingsFile, IniDoc)> = Vec::new();
     let mut secrets = 0;
+    let mut binds = 0;
     for file in SettingsFile::ALL {
         let name = file.name();
         let Some(path) = find_in(&system, name).map_err(read_error)? else {
@@ -331,7 +338,16 @@ fn collect(game: &Path, tally: &mut Tally) -> Result<Collected, ExportError> {
                 "This install's {name} is damaged. Restore PG's settings for it first."
             )));
         }
-        let removed = doc.remove_where(policy::is_left_out_of_export);
+        let removed = doc.remove_where(|section, key, value| {
+            let out = policy::is_left_out_of_export(section, key, value);
+            if out
+                && section.trim_ascii().eq_ignore_ascii_case(policy::INPUT)
+                && !policy::is_left_out_of_export(section, key, "")
+            {
+                binds += 1;
+            }
+            out
+        });
         secrets += removed;
         let out = if removed == 0 { bytes } else { doc.to_bytes() };
         tally
@@ -385,6 +401,7 @@ fn collect(game: &Path, tally: &mut Tally) -> Result<Collected, ExportError> {
     Ok(Collected {
         entries,
         secrets,
+        binds,
         left_out,
     })
 }

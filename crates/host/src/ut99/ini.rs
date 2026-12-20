@@ -415,13 +415,14 @@ impl IniDoc {
         hits.len()
     }
 
-    /// Remove every `Key=Value` line for which `drop(section, key)` holds,
-    /// the key as written before the `=` and `section` the name of the
-    /// header above it (empty before the first header). Only those lines
-    /// and their own line ends go; every other byte stays. Returns how many
-    /// there were. An [`IniError::Undecodable`] file has no lines to look
-    /// at, so nothing is removed from it.
-    pub(crate) fn remove_where(&mut self, drop: impl Fn(&str, &str) -> bool) -> usize {
+    /// Remove every `Key=Value` line for which `drop(section, key, value)`
+    /// holds, the key as written before the first `=`, the value as written
+    /// after it, and `section` the name of the header above it (empty before
+    /// the first header). Only those lines and their own line ends go; every
+    /// other byte stays. Returns how many there were. An
+    /// [`IniError::Undecodable`] file has no lines to look at, so nothing is
+    /// removed from it.
+    pub(crate) fn remove_where(&mut self, mut drop: impl FnMut(&str, &str, &str) -> bool) -> usize {
         let mut section = String::new();
         let before = self.lines.len();
         self.lines.retain(|line| {
@@ -429,7 +430,8 @@ impl IniDoc {
                 name.clone_into(&mut section);
                 return true;
             }
-            !split_entry(&line.text).is_some_and(|(key, _)| drop(&section, key))
+            !split_entry(&line.text)
+                .is_some_and(|(key, eq)| drop(&section, key, &line.text[eq + 1..]))
         });
         before - self.lines.len()
     }

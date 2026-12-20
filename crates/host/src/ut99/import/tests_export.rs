@@ -293,7 +293,7 @@ fn without_secret_lines(text: &str) -> Vec<u8> {
         }
         let secret = line
             .split_once('=')
-            .is_some_and(|(k, _)| policy::is_left_out_of_export(&section, k));
+            .is_some_and(|(k, v)| policy::is_left_out_of_export(&section, k, v));
         if !secret {
             out.push_str(&rest[..end + eol]);
         }
@@ -1030,4 +1030,43 @@ fn the_import_refuses_a_zip_over_128_mb_in_all() {
     let (result, empty) = try_unpack(&bytes);
     assert_eq!(result.err(), Some(UnpackError::TooLarge));
     assert!(empty);
+}
+
+// ---- key binds that carry a password -------------------------------------------
+
+#[test]
+fn key_binds_holding_a_password_are_left_out_of_the_export() {
+    let source = fixture();
+    let secrets = [
+        "hunter2bind",
+        "pug123bind",
+        "adm1nbind",
+        "zz9bind",
+        "chatsecretbind",
+    ];
+    let user = format!(
+        "[Engine.Input]\r\nF5=adminlogin {}\r\nF6=open 1.2.3.4:7777?password={}\r\nF7=Admin  Login {}\r\n\
+         Aliases[20]=(Command=\"mutate setpassword {}\",Alias=al)\r\nF8=say gg wp\r\nF9=say my password is {}\r\n\
+         Space=Jump\r\nAliases[0]=(Command=\"Button bFire | Fire\",Alias=Fire)\r\n\r\n\
+         [Botpack.ChallengeHUD]\r\nOpacity=10\r\n",
+        secrets[0], secrets[1], secrets[2], secrets[3], secrets[4]
+    );
+    fs::write(source.system().join("User.ini"), &user).unwrap();
+    let before = tree(&source.root);
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("s.zip");
+    let done = export::export(&source.root, &dest, "1.2.3", Utc::now()).unwrap();
+    assert_eq!(tree(&source.root), before, "the game folder is unchanged");
+    assert_eq!(done.binds, 5);
+
+    let bytes = &entries(&dest)["System/User.ini"];
+    let text = String::from_utf8_lossy(bytes);
+    for secret in secrets {
+        assert!(!text.contains(secret), "{secret}");
+    }
+    assert_eq!(
+        text,
+        "[Engine.Input]\r\nF8=say gg wp\r\nSpace=Jump\r\nAliases[0]=(Command=\"Button bFire | Fire\",Alias=Fire)\r\n\r\n\
+         [Botpack.ChallengeHUD]\r\nOpacity=10\r\n"
+    );
 }
