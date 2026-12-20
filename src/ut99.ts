@@ -447,6 +447,10 @@ async function refreshUt99(): Promise<void> {
   ut99.manifest = manifest;
   ut99.manifestError = error;
   ut99.manifestLoading = false;
+  // The trainer's files are named by PG's index, which this request may
+  // have just loaded: the answer asked above may predate it. Asked again
+  // from disk, after a failed request too.
+  void refreshUt99AimTrainer();
   drawUt99();
 }
 
