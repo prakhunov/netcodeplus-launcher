@@ -9,7 +9,8 @@ export interface PickRow<E> {
   id: string;
   entries: E[];
   // Asked before the row is imported; No writes `no` instead of `entries`.
-  question: { text: string; no: E[] } | null;
+  // `key` names the question as shown and goes back with the answer.
+  question: { key: string; no: E[] } | null;
 }
 
 export interface PickGroup<E> {
@@ -17,8 +18,8 @@ export interface PickGroup<E> {
   rows: PickRow<E>[];
 }
 
-// A row as Import sends it: with its question as shown and the answer, null
-// while unanswered.
+// A row as Import sends it: with its question's key as shown and the
+// answer, null while unanswered.
 export interface Pick<E> {
   id: string;
   entries: E[];
@@ -73,7 +74,7 @@ export function picksOf<E>(
         ? {
             id: r.id,
             entries: rowEntries(r, answers),
-            answer: { question: r.question.text, yes: answers.get(r.id) ?? null },
+            answer: { question: r.question.key, yes: answers.get(r.id) ?? null },
           }
         : { id: r.id, entries: r.entries },
     );

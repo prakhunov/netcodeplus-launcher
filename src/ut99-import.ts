@@ -56,7 +56,7 @@ interface Row {
   lines: string[];
   // Asked before the row is imported (mirrors plan::Question); Yes writes
   // `entries`, No writes `no`.
-  question: { text: string; no_label: string | null; no: Entry[]; no_line: string } | null;
+  question: { text: string; no_label: string | null; no: Entry[]; no_line: string; key: string } | null;
 }
 
 // Mirrors ncp_host::ut99::import::plan::Preview.
@@ -302,8 +302,14 @@ async function refreshChoice(): Promise<void> {
       rows: picksOf(p.groups, imp.ticked, imp.answers),
     });
     if (seq === choiceSeq) imp.choice = c;
-  } catch {
-    if (seq === choiceSeq) imp.choice = null;
+  } catch (err) {
+    // A refusal is never shown as "nothing to import": it is said and logged.
+    if (seq === choiceSeq) {
+      imp.choice = null;
+      const refused = refusal(err);
+      void invoke("ut99_log_error", { command: "ut99_import_choose", error: refused.message }).catch(() => {});
+      showResult("import", `<span class="warn">${escape(refused.message)}</span>`);
+    }
   }
   if (seq === choiceSeq) {
     imp.choosing = false;
