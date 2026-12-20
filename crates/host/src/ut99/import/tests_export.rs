@@ -129,7 +129,15 @@ fn source_install() -> Fx {
         "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nbShowFPS=True\r\n",
     )
     .unwrap();
+    held(&fx);
     fx
+}
+
+/// `fx` after the launcher kept its forced settings, as it does when the
+/// tab opens and before Play.
+fn held(fx: &Fx) {
+    crate::ut99::boundary::testing::guarded_system(&fx.system(), crate::ut99::force::enforce)
+        .unwrap();
 }
 
 /// The list for importing the folder `old` into the install `target`.
@@ -318,7 +326,15 @@ fn secret_files() -> [(&'static str, String); 3] {
         ),
         (
             "InstaGibPlus.ini",
-            format!("[ClientSettings]\r\nbShowFPS=True\r\nServerAdminPasswords[0]={igp}\r\nServerAdminPasswords[1]=\r\n"),
+            format!(
+                "[ClientSettings]\r\nbShowFPS=True\r\nServerAdminPasswords[0]={igp}\r\nServerAdminPasswords[1]=\r\n\
+                 DesiredNetspeed=100000\r\nbEnableLocationOffsetFix=False\r\nFakeCAPInterval=0.000000\r\n\
+                 bBioUseClientSideAnimations=True\r\nbShockBeamUseClientSideAnimations=True\r\n\
+                 bShockProjectileUseClientSideAnimations=True\r\nbPulseUseClientSideAnimations=True\r\n\
+                 bRipperUseClientSideAnimations=True\r\nbFlakUseClientSideAnimations=True\r\n\
+                 bRocketUseClientSideAnimations=True\r\nbSniperUseClientSideAnimations=True\r\n\
+                 bTranslocatorUseClientSideAnimations=True\r\n"
+            ),
         ),
     ]
 }
@@ -1118,6 +1134,7 @@ fn key_binds_holding_a_password_are_left_out_of_the_export() {
         "zz9bind",
         "chatsecretbind",
     ];
+    held(&source);
     let user = format!(
         "[Engine.Input]\r\nF5=adminlogin {}\r\nF6=open 1.2.3.4:7777?password={}\r\nF7=Admin  Login {}\r\n\
          Aliases[20]=(Command=\"mutate setpassword {}\",Alias=al)\r\nF8=say gg wp\r\nF9=say my password is {}\r\n\
@@ -1236,8 +1253,28 @@ fn a_required_setting_off_refuses_the_export_and_is_not_fixed_by_it() {
     let err = refused_export(&source, gate());
     assert_eq!(
         err,
-        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: Direct3D 11: LODBias). Click Check for updates: it sets the settings PG's servers require. Then click Export settings again."
+        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: Direct3D 11: LODBias). With the game closed, click Check for updates: it sets the settings the launcher keeps at PG's value. Then click Export settings again."
     );
+}
+
+/// A setting the launcher keeps at PG's value for low input lag, changed
+/// outside the launcher after the last Play, refuses the export; nothing is
+/// written to the destination or the game folder ([`refused_export`]).
+#[test]
+fn a_low_lag_setting_off_refuses_the_export_and_is_not_fixed_by_it() {
+    let source = source_install();
+    let path = source.system().join("InstaGibPlus.ini");
+    let text = fs::read_to_string(&path).unwrap().replace(
+        "bEnableLocationOffsetFix=False",
+        "bEnableLocationOffsetFix=True",
+    );
+    fs::write(&path, &text).unwrap();
+    let err = refused_export(&source, gate());
+    assert_eq!(
+        err,
+        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: bEnableLocationOffsetFix). With the game closed, click Check for updates: it sets the settings the launcher keeps at PG's value. Then click Export settings again."
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
 }
 
 #[test]

@@ -1,8 +1,10 @@
-//! Settings PG's servers require, kept by the launcher itself.
+//! Settings the launcher keeps at PG's value itself.
 //!
 //! The one exception to "the launcher never changes a player's ini
-//! files by itself": PG's servers refuse other values, so
-//! a game started with them would only be kicked. The rules are compiled into
+//! files by itself". Two kinds: settings PG's servers require (they refuse
+//! other values, so a game started with them would only be kicked), and
+//! PG's settings for low input lag and the same netcode for every player,
+//! which the servers do not check. The rules are compiled into
 //! the launcher ([`RULES`]); nothing downloaded can add one. The preset's
 //! settings index marks the same settings (`"force"`) for display only.
 //!
@@ -16,16 +18,21 @@
 //!   covers the section of every renderer the tab offers
 //!   ([`tune::RENDERERS`]), whichever one the game uses now (a player can
 //!   switch by hand), plus any other `*RenderDevice` section that already has
-//!   the key.
+//!   the key. A setting only one renderer has names that renderer's section
+//!   ([`Sections::Named`]) and touches no other.
 //! - In `InstaGibPlus.ini` only when the file exists: InstaGibPlus creates it
 //!   when the player first joins a server, and the next Play holds it.
+//!   InstaGibPlus saves the keys its build knows and keeps every other line
+//!   of the section as it is, so a key only the other build reads stays in
+//!   the file and does nothing until that build reads it.
 //! - A value that breaks the rule is replaced by PG's; every line of a
 //!   repeated key is then one line with PG's value ([`IniDoc::set`]).
 //!   Values are compared as the settings check does ([`check::same`]);
 //!   `at most` compares numbers, and a value that is not a number breaks it.
 //! - A key the section lacks is added only to the sections a rule names in
-//!   [`Rule::add_to`]: the renderers known to read it. Elsewhere the game's
-//!   own value applies, which PG has not established, so it is left alone.
+//!   [`Rule::add_to`]: where the game is known to read it and its own value
+//!   without the key is not PG's. Elsewhere the game's own value applies,
+//!   which is PG's or not established, so it is left alone.
 //! - A section the file lacks is never created: the game writes it with its
 //!   own values when it first uses it, and the next Play holds those.
 //! - Values that already keep a rule change nothing; a file with nothing to
@@ -77,7 +84,7 @@ pub enum Sections {
     Named(&'static str),
 }
 
-/// One setting PG's servers require.
+/// One setting the launcher keeps at PG's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rule {
     /// The file it is in.
@@ -100,8 +107,40 @@ pub struct Rule {
 /// their section lacks it. Direct3D 9 for now; PG is establishing the rest.
 pub const READS_MAX_LOG_TEXTURE_SIZE: &[&str] = &["D3D9Drv.D3D9RenderDevice"];
 
+/// InstaGibPlus's settings section.
+const IGPLUS: &str = "ClientSettings";
+
+/// `add_to` of an InstaGibPlus rule whose key, when missing, reads as
+/// another value than PG's in at least one InstaGibPlus build PG's servers
+/// run (the build's own default).
+const IGPLUS_ADD: &[&str] = &[IGPLUS];
+
+/// An exact InstaGibPlus rule.
+const fn igplus(
+    key: &'static str,
+    value: &'static str,
+    add_to: &'static [&'static str],
+    sentence: &'static str,
+) -> Rule {
+    Rule {
+        file: SettingsFile::InstaGibPlus,
+        sections: Sections::Named(IGPLUS),
+        key,
+        kind: Kind::Exact,
+        value,
+        add_to,
+        sentence,
+    }
+}
+
+/// What the tab says for the three predicted actions.
+const PREDICTED: &str = "PG keeps InstaGibPlus's instant weapon switch, translocation and disc push on, for low input lag (bPredictedSwitching, bPredictedTranslocation, bPredictedDiscBoost).";
+
+/// What the tab says for the nine weapon animation settings.
+const ANIMATIONS: &str = "PG keeps InstaGibPlus's client-side weapon animations on for every weapon, for low input lag (the nine UseClientSideAnimations settings).";
+
 /// The rules, in the order the tab lists them.
-pub const RULES: [Rule; 3] = [
+pub const RULES: [Rule; 24] = [
     Rule {
         file: SettingsFile::UnrealTournament,
         sections: Sections::Renderers,
@@ -120,16 +159,98 @@ pub const RULES: [Rule; 3] = [
         add_to: READS_MAX_LOG_TEXTURE_SIZE,
         sentence: "Our servers require the texture size limit at 8 (MaxLogTextureSize).",
     },
+    // Without the key Direct3D 9 uses False (`D3D9Drv/Src/D3D9.cpp`,
+    // `SC_AddBoolConfigParam(… UseTripleBuffering …, 0)`), PG's value.
     Rule {
-        file: SettingsFile::InstaGibPlus,
-        sections: Sections::Named("ClientSettings"),
-        key: "bUseOldMouseInput",
+        file: SettingsFile::UnrealTournament,
+        sections: Sections::Named("D3D9Drv.D3D9RenderDevice"),
+        key: "UseTripleBuffering",
         kind: Kind::Exact,
         value: "False",
         add_to: &[],
-        sentence:
-            "Our servers don't allow InstaGibPlus's old rounded mouse input (bUseOldMouseInput).",
+        sentence: "PG keeps triple buffering off in Direct3D 9, for low input lag (UseTripleBuffering).",
     },
+    // Without the key ICBIND uses False and writes it
+    // (`ICBINDx11Drv/Src/UnConfig.cpp`, `AddBoolProp`), PG's value.
+    Rule {
+        file: SettingsFile::UnrealTournament,
+        sections: Sections::Named("ICBINDx11Drv.ICBINDx11RenderDevice"),
+        key: "DisableFreeGSync",
+        kind: Kind::Exact,
+        value: "False",
+        add_to: &[],
+        sentence: "PG lets ICBIND skip the wait for the screen in a window, for low input lag (DisableFreeGSync).",
+    },
+    igplus(
+        "bUseOldMouseInput",
+        "False",
+        &[],
+        "Our servers don't allow InstaGibPlus's old rounded mouse input (bUseOldMouseInput).",
+    ),
+    igplus(
+        "DesiredNetspeed",
+        "100000",
+        IGPLUS_ADD,
+        "PG keeps InstaGibPlus's netspeed at 100000 (DesiredNetspeed).",
+    ),
+    igplus(
+        "bEnableLocationOffsetFix",
+        "False",
+        IGPLUS_ADD,
+        "PG keeps InstaGibPlus's fix for old game versions off: in this one it shows other players late (bEnableLocationOffsetFix).",
+    ),
+    igplus(
+        "FakeCAPInterval",
+        "0.000000",
+        IGPLUS_ADD,
+        "PG keeps InstaGibPlus confirming your movement as often as it can (FakeCAPInterval).",
+    ),
+    igplus(
+        "bCameraCorrectionSmoothing",
+        "False",
+        &[],
+        "PG keeps InstaGibPlus's view easing after a server correction off (bCameraCorrectionSmoothing).",
+    ),
+    igplus(
+        "bSmoothLiftJump",
+        "True",
+        &[],
+        "PG keeps InstaGibPlus's smooth jumps off lifts on (bSmoothLiftJump).",
+    ),
+    igplus("bPredictedSwitching", "True", &[], PREDICTED),
+    igplus("bPredictedTranslocation", "True", &[], PREDICTED),
+    igplus("bPredictedDiscBoost", "True", &[], PREDICTED),
+    igplus(
+        "bSmoothDiscCorrections",
+        "True",
+        &[],
+        "PG keeps InstaGibPlus's smooth translocator disc corrections on (bSmoothDiscCorrections).",
+    ),
+    igplus("bBioUseClientSideAnimations", "True", IGPLUS_ADD, ANIMATIONS),
+    igplus("bShockBeamUseClientSideAnimations", "True", IGPLUS_ADD, ANIMATIONS),
+    igplus(
+        "bShockProjectileUseClientSideAnimations",
+        "True",
+        IGPLUS_ADD,
+        ANIMATIONS,
+    ),
+    igplus("bPulseUseClientSideAnimations", "True", IGPLUS_ADD, ANIMATIONS),
+    igplus("bRipperUseClientSideAnimations", "True", IGPLUS_ADD, ANIMATIONS),
+    igplus("bFlakUseClientSideAnimations", "True", IGPLUS_ADD, ANIMATIONS),
+    igplus("bRocketUseClientSideAnimations", "True", IGPLUS_ADD, ANIMATIONS),
+    igplus("bSniperUseClientSideAnimations", "True", IGPLUS_ADD, ANIMATIONS),
+    igplus(
+        "bTranslocatorUseClientSideAnimations",
+        "True",
+        IGPLUS_ADD,
+        ANIMATIONS,
+    ),
+    igplus(
+        "bPredictiveShockCombos",
+        "True",
+        &[],
+        "PG keeps InstaGibPlus's instant shock combos on, for low input lag (bPredictiveShockCombos).",
+    ),
 ];
 
 /// Whether a built-in rule holds the setting `key` of `section` in `file`.
@@ -300,7 +421,16 @@ mod tests {
         [D3D9Drv.D3D9RenderDevice]\r\nLODBias=0.000000\r\nMaxLogTextureSize=8\r\n\r\n\
         [XOpenGLDrv.XOpenGLRenderDevice]\r\nLODBias=0.000000\r\n";
 
-    const IGPLUS_KEPT: &str = "[ClientSettings]\r\nbUseOldMouseInput=False\r\n";
+    /// Every InstaGibPlus rule kept, as the preset writes the keys.
+    const IGPLUS_KEPT: &str = "[ClientSettings]\r\nbUseOldMouseInput=False\r\n\
+        DesiredNetspeed=100000\r\nbEnableLocationOffsetFix=False\r\nFakeCAPInterval=0.000000\r\n\
+        bCameraCorrectionSmoothing=False\r\nbSmoothLiftJump=True\r\nbPredictedSwitching=True\r\n\
+        bPredictedTranslocation=True\r\nbPredictedDiscBoost=True\r\nbSmoothDiscCorrections=True\r\n\
+        bBioUseClientSideAnimations=True\r\nbShockBeamUseClientSideAnimations=True\r\n\
+        bShockProjectileUseClientSideAnimations=True\r\nbPulseUseClientSideAnimations=True\r\n\
+        bRipperUseClientSideAnimations=True\r\nbFlakUseClientSideAnimations=True\r\n\
+        bRocketUseClientSideAnimations=True\r\nbSniperUseClientSideAnimations=True\r\n\
+        bTranslocatorUseClientSideAnimations=True\r\nbPredictiveShockCombos=True\r\n";
 
     /// A damaged file a rule covers is refused before anything is written,
     /// whichever one it is, and keeps its bytes; a damaged file no rule
@@ -419,7 +549,10 @@ mod tests {
             );
         let dir = system(
             &game,
-            Some("[ClientSettings]\r\nbUseOldMouseInput=True\r\nFoo=1\r\n"),
+            Some(&format!(
+                "{}Foo=1\r\n",
+                IGPLUS_KEPT.replace("bUseOldMouseInput=False", "bUseOldMouseInput=True")
+            )),
         );
         let fixes = enforce_in(dir.path()).unwrap();
         assert_eq!(
@@ -433,7 +566,7 @@ mod tests {
         assert_eq!(read(&dir, "UnrealTournament.ini"), KEPT);
         assert_eq!(
             read(&dir, "InstaGibPlus.ini"),
-            "[ClientSettings]\r\nbUseOldMouseInput=False\r\nFoo=1\r\n"
+            format!("{IGPLUS_KEPT}Foo=1\r\n")
         );
         // Nothing left to do: the next run writes nothing.
         assert_eq!(enforce_in(dir.path()).unwrap(), []);
@@ -476,11 +609,19 @@ mod tests {
             "[D3D11Drv.D3D11RenderDevice]\r\nLODBias=0.000000\r\n",
             "[D3D11Drv.D3D11RenderDevice]\r\n",
         );
-        let dir = system(&game, Some("[ClientSettings]\r\nFoo=1\r\n"));
+        // The keys the rules add when missing are there; bUseOldMouseInput
+        // and bPredictiveShockCombos are not.
+        let igplus = format!(
+            "{}Foo=1\r\n",
+            IGPLUS_KEPT
+                .replace("bUseOldMouseInput=False\r\n", "")
+                .replace("bPredictiveShockCombos=True\r\n", "")
+        );
+        let dir = system(&game, Some(&igplus));
         let fixes = enforce_in(dir.path()).unwrap();
         // D3D9 gets MaxLogTextureSize; D3D11's missing LODBias (at most, no
         // known default), the other renderers' MaxLogTextureSize and IG+'s
-        // missing bUseOldMouseInput stay as they are.
+        // missing keys whose missing value is PG's stay as they are.
         assert_eq!(
             summary(&fixes),
             ["[D3D9Drv.D3D9RenderDevice] MaxLogTextureSize []"]
@@ -489,10 +630,7 @@ mod tests {
         assert!(after
             .contains("[D3D9Drv.D3D9RenderDevice]\r\nLODBias=0.000000\r\nMaxLogTextureSize=8\r\n"));
         assert!(after.contains("[D3D11Drv.D3D11RenderDevice]\r\n\r\n"));
-        assert_eq!(
-            read(&dir, "InstaGibPlus.ini"),
-            "[ClientSettings]\r\nFoo=1\r\n"
-        );
+        assert_eq!(read(&dir, "InstaGibPlus.ini"), igplus);
         // A D3D9 section the file lacks is not created for it.
         let dir = system(
             &KEPT.replace(
@@ -535,10 +673,208 @@ mod tests {
     fn a_repeated_key_becomes_one_line_with_pg_s_value() {
         let dir = system(
             KEPT,
-            Some("[ClientSettings]\r\nbUseOldMouseInput=False\r\nbUseOldMouseInput=True\r\n"),
+            Some(&IGPLUS_KEPT.replace(
+                "bUseOldMouseInput=False\r\n",
+                "bUseOldMouseInput=False\r\nbUseOldMouseInput=True\r\n",
+            )),
         );
         assert_eq!(enforce_in(dir.path()).unwrap().len(), 1);
         assert_eq!(read(&dir, "InstaGibPlus.ini"), IGPLUS_KEPT);
+    }
+
+    /// KEPT with Direct3D 9's and ICBIND's own rules kept.
+    fn kept_with_one_renderer_keys() -> String {
+        format!(
+            "{}\r\n[ICBINDx11Drv.ICBINDx11RenderDevice]\r\nDisableFreeGSync=False\r\n",
+            KEPT.replace(
+                "MaxLogTextureSize=8\r\n",
+                "MaxLogTextureSize=8\r\nUseTripleBuffering=False\r\n"
+            )
+        )
+    }
+
+    /// `line` (`Key=Value`) with a value that breaks its rule.
+    fn broken(line: &str) -> String {
+        let (key, value) = line.split_once('=').unwrap();
+        let wrong = match value {
+            "True" => "False",
+            "False" => "True",
+            "100000" => "20000",
+            "0.000000" => "0.100000",
+            other => panic!("{other}"),
+        };
+        format!("{key}={wrong}")
+    }
+
+    /// Each rule added on 2026-12-20, alone off in files where every other
+    /// rule is kept: that value is set, nothing else changes, and the next
+    /// run writes nothing.
+    #[test]
+    fn each_low_lag_rule_sets_a_wrong_value_and_leaves_right_ones() {
+        let game = kept_with_one_renderer_keys();
+        let keys: Vec<&str> = RULES[2..]
+            .iter()
+            .map(|r| r.key)
+            .filter(|k| *k != "bUseOldMouseInput")
+            .collect();
+        assert_eq!(keys.len(), 21);
+        for key in keys {
+            let line = |text: &str| {
+                text.split("\r\n")
+                    .find(|l| l.starts_with(&format!("{key}=")))
+                    .unwrap()
+                    .to_string()
+            };
+            let (game_in, igplus_in) = if game.contains(&format!("{key}=")) {
+                let right = line(&game);
+                (
+                    game.replace(&right, &broken(&right)),
+                    IGPLUS_KEPT.to_string(),
+                )
+            } else {
+                let right = line(IGPLUS_KEPT);
+                (game.clone(), IGPLUS_KEPT.replace(&right, &broken(&right)))
+            };
+            let dir = system(&game_in, Some(&igplus_in));
+            let fixes = enforce_in(dir.path()).unwrap();
+            assert_eq!(fixes.len(), 1, "{key}: {:?}", summary(&fixes));
+            assert_eq!(fixes[0].rule.key, key);
+            assert_eq!(read(&dir, "UnrealTournament.ini"), game, "{key}");
+            assert_eq!(read(&dir, "InstaGibPlus.ini"), IGPLUS_KEPT, "{key}");
+            assert_eq!(enforce_in(dir.path()).unwrap(), [], "{key}");
+        }
+    }
+
+    /// `UseTripleBuffering` and `DisableFreeGSync` are held in Direct3D 9's
+    /// and ICBIND's section only; a section without the key does not get it
+    /// (False, PG's value, is what both renderers use without it).
+    #[test]
+    fn the_one_renderer_rules_touch_no_other_section() {
+        let game = format!(
+            "{}\r\n[ICBINDx11Drv.ICBINDx11RenderDevice]\r\nUseVSync=False\r\n\r\n\
+             [D3DDrv.D3DRenderDevice]\r\nUseTripleBuffering=True\r\n\r\n\
+             [GlideDrv.GlideRenderDevice]\r\nDisableFreeGSync=True\r\n",
+            KEPT.replace(
+                "[D3D11Drv.D3D11RenderDevice]\r\nLODBias=0.000000\r\n",
+                "[D3D11Drv.D3D11RenderDevice]\r\nLODBias=0.000000\r\nUseTripleBuffering=True\r\n\
+                 DisableFreeGSync=True\r\n",
+            )
+        );
+        let dir = system(&game, None);
+        assert_eq!(enforce_in(dir.path()).unwrap(), []);
+        assert_eq!(read(&dir, "UnrealTournament.ini"), game);
+    }
+
+    /// A file the older InstaGibPlus build wrote (its keys, its defaults)
+    /// and one the newer build wrote, with a player's own changes: each ends
+    /// with exactly these keys. A key whose missing value is not PG's in
+    /// some build is added; one only the newer build reads, whose default is
+    /// PG's, is not.
+    #[test]
+    fn instagibplus_files_of_each_build_end_with_the_expected_keys() {
+        const ANIMS: [&str; 9] = [
+            "Bio",
+            "ShockBeam",
+            "ShockProjectile",
+            "Pulse",
+            "Ripper",
+            "Flak",
+            "Rocket",
+            "Sniper",
+            "Translocator",
+        ];
+        let anims = |v: &str| -> String {
+            ANIMS
+                .iter()
+                .map(|w| format!("b{w}UseClientSideAnimations={v}\r\n"))
+                .collect()
+        };
+        let older = format!(
+            "[ClientSettings]\r\nbEnableLocationOffsetFix=True\r\nbNoSmoothing=True\r\n\
+             FakeCAPInterval=0.100000\r\nbUseOldMouseInput=False\r\nDesiredNetspeed=25000\r\n\
+             {}bShowFPS=True\r\n",
+            anims("False")
+        );
+        let older_after = format!(
+            "[ClientSettings]\r\nbEnableLocationOffsetFix=False\r\nbNoSmoothing=True\r\n\
+             FakeCAPInterval=0.000000\r\nbUseOldMouseInput=False\r\nDesiredNetspeed=100000\r\n\
+             {}bShowFPS=True\r\n",
+            anims("True")
+        );
+        let newer = format!(
+            "[ClientSettings]\r\nbEnableLocationOffsetFix=False\r\nbUseOldMouseInput=False\r\n\
+             DesiredNetspeed=50000\r\nbCameraCorrectionSmoothing=True\r\nbSmoothLiftJump=True\r\n\
+             bPredictedSwitching=False\r\nbPredictedTranslocation=True\r\n\
+             bPredictedDiscBoost=True\r\nbSmoothDiscCorrections=True\r\n{}\
+             bPredictiveShockCombos=True\r\nbShowFPS=True\r\n",
+            anims("True")
+        );
+        let newer_after = format!(
+            "[ClientSettings]\r\nbEnableLocationOffsetFix=False\r\nbUseOldMouseInput=False\r\n\
+             DesiredNetspeed=100000\r\nbCameraCorrectionSmoothing=False\r\nbSmoothLiftJump=True\r\n\
+             bPredictedSwitching=True\r\nbPredictedTranslocation=True\r\n\
+             bPredictedDiscBoost=True\r\nbSmoothDiscCorrections=True\r\n{}\
+             bPredictiveShockCombos=True\r\nbShowFPS=True\r\nFakeCAPInterval=0.000000\r\n",
+            anims("True")
+        );
+        for (before, after) in [(older, older_after), (newer, newer_after)] {
+            let dir = system(KEPT, Some(&before));
+            enforce_in(dir.path()).unwrap();
+            assert_eq!(read(&dir, "InstaGibPlus.ini"), after);
+            assert_eq!(read(&dir, "UnrealTournament.ini"), KEPT);
+        }
+    }
+
+    /// Every InstaGibPlus rule names a client setting of a build PG's
+    /// servers run.
+    #[test]
+    fn every_instagibplus_rule_names_a_known_setting() {
+        for rule in RULES
+            .iter()
+            .filter(|r| r.file == SettingsFile::InstaGibPlus)
+        {
+            assert!(
+                crate::ut99::import::igplus::SETTINGS
+                    .iter()
+                    .any(|s| s.key == rule.key && s.len == 1),
+                "{}",
+                rule.key
+            );
+        }
+    }
+
+    /// An InstaGibPlus rule adds its key when missing exactly when some
+    /// build PG's servers run uses another value than PG's without it (the
+    /// build's default in FragMath's settings list). Run with
+    /// `FRAGMATH_PRESET_DIR=<fragmath>/launcher/ut99/preset cargo test -p
+    /// ncp-host --features ut99 add_to_follows -- --ignored`.
+    #[test]
+    #[ignore = "reads the InstaGibPlus settings list of a FragMath checkout"]
+    fn add_to_follows_each_build_s_own_value() {
+        let dir = PathBuf::from(std::env::var("FRAGMATH_PRESET_DIR").expect("FRAGMATH_PRESET_DIR"));
+        let list = fs::read_to_string(dir.join("igplus-client-settings.txt")).unwrap();
+        for rule in RULES
+            .iter()
+            .filter(|r| r.file == SettingsFile::InstaGibPlus)
+        {
+            let defaults: Vec<&str> = list
+                .lines()
+                .filter(|l| !l.starts_with('#') && !l.starts_with("build "))
+                .filter_map(|l| l.splitn(3, ' ').nth(2))
+                .filter_map(|kv| kv.split_once('='))
+                .filter(|(k, _)| *k == rule.key)
+                .map(|(_, v)| v)
+                .collect();
+            assert!(!defaults.is_empty(), "{} is not in the list", rule.key);
+            let differs = defaults.iter().any(|d| !check::same(d, rule.value));
+            assert_eq!(
+                rule.add_to.iter().any(|s| s.eq_ignore_ascii_case(IGPLUS)),
+                differs,
+                "{}: defaults {defaults:?}, PG's {}",
+                rule.key,
+                rule.value
+            );
+        }
     }
 
     #[test]

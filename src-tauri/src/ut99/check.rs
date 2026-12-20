@@ -1,4 +1,4 @@
-//! The UT99 tab's "Settings check" and the settings PG's servers require.
+//! The UT99 tab's "Settings check" and the settings the launcher keeps at PG's value.
 //!
 //! - The check ([`ncp_host::ut99::check`]): which of the settings PG checks
 //!   (vertical sync, how the mouse is read) differ in the installed game's
@@ -56,7 +56,7 @@ pub struct Ut99SettingsCheck {
     /// Why nothing was checked, for the player; `None` when the check ran.
     pub unavailable: Option<String>,
     /// What the launcher set since the tab last asked, to keep the settings
-    /// PG's servers require; `None` when it set nothing.
+    /// it keeps at PG's value; `None` when it set nothing.
     pub enforced: Option<Ut99Enforced>,
     /// What the flags were worked out for and what they are: the installed
     /// tree, its build and the index ([`basis`]), and every flag as shown
@@ -69,7 +69,7 @@ pub struct Ut99SettingsCheck {
     pub note: Option<String>,
 }
 
-/// What the launcher set to keep the settings PG's servers require.
+/// What the launcher set to keep the settings it keeps at PG's value.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Ut99Enforced {
     /// How many settings it set.
@@ -310,7 +310,7 @@ fn damaged_text(file: &str, stops: &str) -> String {
     )
 }
 
-/// Keep the settings PG's servers require in the game in use
+/// Keep the settings the launcher keeps at PG's value in the game in use
 /// ([`force::enforce`]), read and written inside the boundary (`inside`):
 /// the root proved the launcher's and the game closed at the entry, and the
 /// game looked for again right before a file is replaced. A damaged file the
@@ -348,7 +348,7 @@ pub(super) fn enforce_installed(inside: &Closed<'_>, when: &'static str) -> Resu
             );
             return Err(damaged_text(
                 file,
-                "the launcher can't keep the settings PG's servers require and the game won't start",
+                "the launcher can't set the settings it keeps at PG's value, and the game won't start",
             ));
         }
         Err(TuneError::Refused(Refused::GameRunning)) => {
@@ -1626,11 +1626,22 @@ mod tests {
         let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
         let game = GAME.replace("LODBias=0.000000", "LODBias=2.0")
             + "\r\n[VulkanDrv.VulkanRenderDevice]\r\nLODBias=1\r\n";
-        let (_dir, _state_file, root) = installed_game(
-            &game,
-            USER,
-            Some("[ClientSettings]\r\nbUseOldMouseInput=True\r\n"),
-        );
+        // Every key a rule adds when missing is there; netspeed is off.
+        let igplus_kept: String = std::iter::once("[ClientSettings]\r\n".to_string())
+            .chain(
+                force::RULES
+                    .iter()
+                    .filter(|r| {
+                        r.file == ncp_host::ut99::preset::SettingsFile::InstaGibPlus
+                            && (!r.add_to.is_empty() || r.key == "bUseOldMouseInput")
+                    })
+                    .map(|r| format!("{}={}\r\n", r.key, r.value)),
+            )
+            .collect();
+        let igplus = igplus_kept
+            .replace("bUseOldMouseInput=False", "bUseOldMouseInput=True")
+            .replace("DesiredNetspeed=100000", "DesiredNetspeed=20000");
+        let (_dir, _state_file, root) = installed_game(&game, USER, Some(&igplus));
         let here = game_dir(&root);
         take_notice(None);
         // With the game running: nothing.
@@ -1645,14 +1656,21 @@ mod tests {
         assert_eq!(ut.matches("LODBias=0.000000").count(), 2);
         assert_eq!(
             fs::read_to_string(system.join("InstaGibPlus.ini")).unwrap(),
-            "[ClientSettings]\r\nbUseOldMouseInput=False\r\n"
+            igplus_kept
         );
         let shown = with_notice(Some(&here), Ok(shown(&root, &index("bNoMouseSmoothing"))))
             .unwrap()
             .enforced
             .unwrap();
-        assert_eq!(shown.count, 3);
-        assert_eq!(shown.reasons.len(), 2);
+        assert_eq!(shown.count, 4);
+        assert_eq!(
+            shown.reasons,
+            [
+                "Our servers don't allow a blurred texture setting (LODBias above 0).",
+                "Our servers don't allow InstaGibPlus's old rounded mouse input (bUseOldMouseInput).",
+                "PG keeps InstaGibPlus's netspeed at 100000 (DesiredNetspeed).",
+            ]
+        );
         assert_eq!(take_notice(Some(&here)), None);
     }
 
