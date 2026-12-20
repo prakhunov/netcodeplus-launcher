@@ -14,6 +14,10 @@
 //! - [`apply`]: writing exactly the rows the player saw, after keeping a
 //!   copy of every file it touches.
 //! - [`undo`]: putting those copies back.
+//! - [`export`]: this install's settings files (saved passwords left out)
+//!   and the packs they name, saved into one `.zip` file.
+//! - [`unpack`]: such a file checked and unpacked into a folder of the
+//!   launcher's own, which the import then reads like a picked folder.
 //!
 //! Every write happens in the launcher's own install only
 //! ([`crate::ut99::owner::installed`] first), with the game closed and the
@@ -33,6 +37,7 @@ use crate::ut99::boundary::Closed;
 
 pub mod apply;
 mod dest;
+pub mod export;
 pub mod latest;
 pub mod look;
 pub mod package;
@@ -46,8 +51,11 @@ mod tests;
 #[cfg(test)]
 mod tests_apply;
 #[cfg(test)]
+mod tests_export;
+#[cfg(test)]
 mod tests_plan;
 pub mod undo;
+pub mod unpack;
 
 /// The folder of the game folder that holds the copies made before each
 /// import. The game reads its settings only from `System`, so it never

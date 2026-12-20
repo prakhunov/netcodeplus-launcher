@@ -119,6 +119,11 @@ pub fn as_game_reads(value: &str) -> &str {
 pub struct OldFolder {
     /// The folder the player picked.
     pub picked: PathBuf,
+    /// What the list and the import's record call it: the folder as picked,
+    /// or, for a folder unpacked from an export file
+    /// ([`super::export::MARKER`] at its top), the folder's own name, which
+    /// is the export file's name ([`super::unpack`]).
+    pub source: String,
     /// The folder the files were found in (`System` or `System64` of
     /// `root`).
     pub system: PathBuf,
@@ -284,6 +289,7 @@ pub fn read_folder(picked: &Path, install_root: &Path) -> Result<OldFolder, Fold
         }
         return Ok(OldFolder {
             picked: picked.to_path_buf(),
+            source: source_name(picked),
             system: dir,
             root: picked.to_path_buf(),
             boundary: picked_real,
@@ -299,6 +305,18 @@ pub fn read_folder(picked: &Path, install_root: &Path) -> Result<OldFolder, Fold
         Err(FolderError::LinuxInstall)
     } else {
         Err(FolderError::NoSettings)
+    }
+}
+
+/// What the list calls the folder `picked` ([`OldFolder::source`]). The
+/// marker only says how the folder is laid out; it proves nothing about
+/// where the files came from.
+fn source_name(picked: &Path) -> String {
+    let marked = crate::ut99::links::kind(&picked.join(super::export::MARKER))
+        .is_ok_and(|k| k == crate::ut99::links::Kind::File);
+    match picked.file_name() {
+        Some(name) if marked => name.to_string_lossy().into_owned(),
+        _ => picked.display().to_string(),
     }
 }
 

@@ -388,7 +388,7 @@ pub fn apply_with(
     for (pack, _, _) in &packs {
         dest::checked(&game, &pack.folder)?;
     }
-    let source = old.picked.display().to_string();
+    let source = old.source.clone();
     door.enter(|inside| {
         let (folder, dir) = new_snapshot(inside, &game, stamp)?;
         let mut record = Record {

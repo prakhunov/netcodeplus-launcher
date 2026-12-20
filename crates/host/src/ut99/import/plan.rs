@@ -494,6 +494,52 @@ fn package_file(root: &Path, name: &str) -> Option<PathBuf> {
     })
 }
 
+/// The crosshair and hit sound pack files under the game folder `root` that
+/// the settings of the import list name, as `value_of` gives their values:
+/// for each value of [`policy::list`] that names a package, the file the
+/// import's own lookup ([`package_file`]) finds for it, kept only when it is
+/// a pack the import copies (a `.utx` in `Textures`, a `.uax` in `Sounds`)
+/// with a plain name. The same detection a folder import makes; what a pack
+/// holds is not judged. Links come back unfollowed: the caller's reader
+/// refuses them.
+pub(crate) fn pack_files(root: &Path, value_of: impl Fn(&Key) -> Option<String>) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for item in policy::list() {
+        let keys = match item.kind {
+            Kind::Single(key) => vec![key],
+            Kind::Unit { keys, .. } => keys,
+        };
+        for key in keys {
+            let Some(value) = value_of(&key) else {
+                continue;
+            };
+            let Some((package, _, kind)) = names_package(&key, &value) else {
+                continue;
+            };
+            let Some((folder, ext)) = kind.copy_to() else {
+                continue;
+            };
+            if !plain_package_name(&package) {
+                continue;
+            }
+            let Some(path) = package_file(root, &package) else {
+                continue;
+            };
+            let in_place = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|f| f.eq_ignore_ascii_case(folder));
+            if in_place && !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
 /// The largest installed package whose table is read to look an object up
 /// (`Botpack.u` is about 7 MB).
 const MAX_LOOKUP_BYTES: u64 = 128 * 1024 * 1024;
@@ -622,7 +668,7 @@ enum Crosshair {
 }
 
 /// Whether `name` can be a file name the launcher writes.
-fn plain_package_name(name: &str) -> bool {
+pub(crate) fn plain_package_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 60
         && name
@@ -1895,7 +1941,7 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
     let packs = b.packs;
     Plan {
         preview: Preview {
-            source: old.picked.display().to_string(),
+            source: old.source.clone(),
             found: old
                 .files
                 .iter()
