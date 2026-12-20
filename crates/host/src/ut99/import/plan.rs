@@ -223,15 +223,14 @@ pub struct Row {
 pub struct Question {
     /// The question, in plain sentences; sent back with the answer.
     pub text: String,
-    /// What the No choice says.
-    pub no_label: String,
+    /// What the No choice says; `None` when there is no No (PG's crosshair
+    /// can't be selected here).
+    pub no_label: Option<String>,
     /// What No writes instead of the row's entries.
     pub no: Vec<Entry>,
-    /// The sentence the result shows after No.
+    /// The sentence the result shows after No; without a No, when the
+    /// answer isn't Yes (both crosshairs then stay as they are).
     pub no_line: String,
-    /// No selects PG's crosshair, so the crosshair list and pick from the
-    /// other folder can't come over with it.
-    pub no_sets_crosshair: bool,
 }
 
 /// A group of the list.
@@ -1005,20 +1004,14 @@ impl Builder<'_> {
     }
 
     /// The question about the InstaGibPlus crosshair with `text`, and what
-    /// No writes: the factory switched off, and PG's crosshair selected
-    /// (the crosshair list and pick of PG's settings index) when this
-    /// install has its picture. Only what differs from this install is
-    /// written.
+    /// No writes: the factory switched off and PG's crosshair selected (the
+    /// crosshair list and pick of PG's settings index); only what differs
+    /// from this install is written. No is offered only when PG's settings
+    /// index has that crosshair and this install has its picture; without
+    /// it, an answer other than Yes leaves both crosshairs of this install
+    /// as they are, and the sentence says why.
     fn question(&self, keys: &[Key], text: String) -> Question {
         let mut no = Vec::new();
-        if let Some(k) = keys
-            .iter()
-            .find(|k| k.key.eq_ignore_ascii_case("bUseCrosshairFactory"))
-        {
-            if self.target.get(k).is_some_and(|v| is_true(&v)) {
-                no.push(self.entry(k, "False".into()));
-            }
-        }
         let list: Vec<Key> = policy::list()
             .into_iter()
             .find_map(|item| match item.kind {
@@ -1043,33 +1036,38 @@ impl Builder<'_> {
             })
             .and_then(|k| pg(k).map(|v| (k, v)));
         let loads = shown.as_ref().is_some_and(|(k, v)| self.loads_here(k, v));
-        if loads {
-            no.extend(list.iter().filter_map(|k| {
-                let v = pg(k)?;
-                (!self.target.get(k).is_some_and(|n| same(&n, &v))).then(|| self.entry(k, v))
-            }));
+        if !loads {
+            let why = if shown.is_some() {
+                "PG's crosshair isn't in this install; click Update to put PG's files back, then import again."
+            } else {
+                "the launcher doesn't have PG's settings list yet; click Check for updates, then import again."
+            };
+            return Question {
+                text,
+                no_label: None,
+                no,
+                no_line: format!("Your crosshair stays as it is because {why}"),
+            };
         }
-        let off = "The InstaGibPlus crosshair is switched off, so the game shows";
-        let (no_label, no_line) = match (&shown, loads) {
-            (_, true) => ("No, use PG's crosshair", format!("{off} PG's crosshair.")),
-            (Some((_, v)), false) => (
-                "No, use the game's own crosshair",
-                format!(
-                    "{off} its own crosshair. PG's crosshair picture {} isn't in this install, so your crosshair pick stays as it is.",
-                    v.trim()
-                ),
-            ),
-            (None, false) => (
-                "No, use the game's own crosshair",
-                format!("{off} its own crosshair."),
-            ),
-        };
+        if let Some(k) = keys
+            .iter()
+            .find(|k| k.key.eq_ignore_ascii_case("bUseCrosshairFactory"))
+        {
+            if self.target.get(k).is_some_and(|v| is_true(&v)) {
+                no.push(self.entry(k, "False".into()));
+            }
+        }
+        no.extend(list.iter().filter_map(|k| {
+            let v = pg(k)?;
+            (!self.target.get(k).is_some_and(|n| same(&n, &v))).then(|| self.entry(k, v))
+        }));
         Question {
             text,
-            no_label: no_label.into(),
+            no_label: Some("No, use PG's crosshair".into()),
             no,
-            no_line,
-            no_sets_crosshair: loads,
+            no_line:
+                "The InstaGibPlus crosshair is switched off, so the game shows PG's crosshair."
+                    .into(),
         }
     }
 

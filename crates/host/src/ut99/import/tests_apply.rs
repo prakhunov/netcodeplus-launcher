@@ -994,7 +994,7 @@ fn no_switches_the_factory_off_selects_pg_s_crosshair_and_undo_brings_it_all_bac
     let plan = fx.plan();
     let igplus = row_of(&plan, IGPLUS_ROW);
     let q = igplus.question.as_ref().unwrap();
-    assert_eq!(q.no_label, "No, use PG's crosshair");
+    assert_eq!(q.no_label.as_deref(), Some("No, use PG's crosshair"));
     let user_before = fx.read("User.ini").unwrap();
     let igplus_before = fx.read("InstaGibPlus.ini").unwrap();
     // The crosshair pick from the other folder is sent too: No wins.
@@ -1035,33 +1035,74 @@ fn no_switches_the_factory_off_selects_pg_s_crosshair_and_undo_brings_it_all_bac
     assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), igplus_before);
 }
 
-#[test]
-fn no_without_pg_s_crosshair_pack_leaves_the_crosshair_pick_alone() {
-    let fx = crosshair_fx();
-    fs::remove_file(fx.game().join("Textures/ZaxXHair.utx")).unwrap();
+const NO_PG_PACK: &str = "Your crosshair stays as it is because PG's crosshair isn't in this install; click Update to put PG's files back, then import again.";
+const NO_PG_LIST: &str = "Your crosshair stays as it is because the launcher doesn't have PG's settings list yet; click Check for updates, then import again.";
+
+/// With PG's crosshair not possible here (`unavailable`), declining the
+/// question keeps both crosshair settings of this install byte for byte,
+/// even with the other folder's own crosshair pick sent too, and says why
+/// in `sentence`; No can't be sent, and Yes still imports.
+fn declining_keeps_this_install_s_crosshairs(unavailable: impl Fn(&mut Fx), sentence: &str) {
+    let mut fx = crosshair_fx();
+    unavailable(&mut fx);
     let plan = fx.plan();
     let igplus = row_of(&plan, IGPLUS_ROW);
-    let q = igplus.question.as_ref().unwrap();
-    assert_eq!(q.no_label, "No, use the game's own crosshair");
-    let applied = import_picks(
+    let user = fx.read("User.ini").unwrap();
+    let own = fx.read("InstaGibPlus.ini").unwrap();
+    // No isn't offered: sending it is a list that changed.
+    assert_eq!(
+        import_picks(&fx, &plan, &[answered(igplus, Some(false))]).unwrap_err(),
+        ImportError::Changed
+    );
+    // Declined, with the crosshair pick and another setting sent too.
+    let mut picks = vec![
+        answered(igplus, None),
+        answered(row_of(&plan, CROSSHAIR_ROW), None),
+    ];
+    picks.extend(
+        plan.preview
+            .rows()
+            .filter(|r| r.id.starts_with("UnrealTournament.ini"))
+            .map(|r| answered(r, None)),
+    );
+    assert!(picks.len() > 2);
+    let applied = import_picks(&fx, &plan, &picks).unwrap();
+    assert_eq!(applied.lines, [sentence]);
+    assert_eq!(fx.read("User.ini").unwrap(), user);
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), own);
+
+    // Yes still imports the crosshair.
+    let mut fx = crosshair_fx();
+    unavailable(&mut fx);
+    let plan = fx.plan();
+    import_picks(
         &fx,
         &plan,
-        &[
-            answered(igplus, Some(false)),
-            answered(row_of(&plan, CROSSHAIR_ROW), None),
-        ],
+        &[answered(row_of(&plan, IGPLUS_ROW), Some(true))],
     )
     .unwrap();
     assert_eq!(
-        applied.lines,
-        ["The InstaGibPlus crosshair is switched off, so the game shows its own crosshair. PG's crosshair picture ZaxXHair.LGCross12 isn't in this install, so your crosshair pick stays as it is."]
+        String::from_utf8(fx.read("InstaGibPlus.ini").unwrap()).unwrap(),
+        own_igplus().replace(
+            &format!("CrosshairLayers[1]={OFF_LAYER}"),
+            &format!("CrosshairLayers[1]={SHAPE_LAYER}")
+        )
     );
-    // The crosshair pick from the other folder still comes over.
-    assert_eq!(
-        String::from_utf8(fx.read("User.ini").unwrap()).unwrap(),
-        OWN_USER
-            .replace("Crosshair=3", "Crosshair=1")
-            .replace("CrosshairCount=12", "CrosshairCount=15")
+}
+
+#[test]
+fn without_pg_s_crosshair_pack_declining_keeps_this_install_s_crosshairs() {
+    declining_keeps_this_install_s_crosshairs(
+        |fx| fs::remove_file(fx.game().join("Textures/ZaxXHair.utx")).unwrap(),
+        NO_PG_PACK,
+    );
+}
+
+#[test]
+fn without_pg_s_crosshair_settings_declining_keeps_this_install_s_crosshairs() {
+    declining_keeps_this_install_s_crosshairs(
+        |fx| fx.index.known.retain(|k| k.key != "Crosshair"),
+        NO_PG_LIST,
     );
 }
 

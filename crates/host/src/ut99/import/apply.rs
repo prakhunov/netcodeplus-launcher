@@ -6,8 +6,9 @@
 //! both values the player was shown. A row with a question
 //! ([`plan::Question`]) is compared with the question as shown and with what
 //! the answer writes: Yes the row's settings, No the question's own (then
-//! the crosshair list and pick row isn't written when No selects PG's
-//! crosshair); without an answer the row writes nothing. Any difference
+//! the crosshair list and pick row isn't written: No selects PG's
+//! crosshair). Without an answer the row writes nothing; where the list
+//! offers no No, that keeps the crosshair list and pick too. Any difference
 //! refuses, before anything is written. So does a folder it would write
 //! into that is a link or a file ([`super::dest`]). Then, with the game
 //! checked closed once more:
@@ -234,6 +235,8 @@ pub fn apply_with(
     let mut lines: Vec<String> = Vec::new();
     let mut unanswered = false;
     let mut pg_crosshair = false;
+    // Without a No, an answer other than Yes keeps both crosshairs: why.
+    let mut declined: Option<String> = None;
     for pick in picks {
         if !seen.insert(pick.id.as_str()) {
             return Err(ImportError::Changed);
@@ -252,6 +255,10 @@ pub fn apply_with(
             &row.question,
             pick.answer.as_ref().and_then(|a| a.yes),
         ) {
+            (Some(q), None) if q.no_label.is_none() => {
+                declined = Some(q.no_line.clone());
+                continue;
+            }
             (Some(_), None) => {
                 unanswered = true;
                 lines.push(format!(
@@ -261,8 +268,12 @@ pub fn apply_with(
                 continue;
             }
             (Some(q), Some(false)) => {
+                // No is answered only where the list offers it.
+                if q.no_label.is_none() {
+                    return Err(ImportError::Changed);
+                }
                 lines.push(q.no_line.clone());
-                pg_crosshair |= q.no_sets_crosshair;
+                pg_crosshair = true;
                 (&q.no, true)
             }
             (None | Some(_), _) => (&row.entries, false),
@@ -285,6 +296,11 @@ pub fn apply_with(
                 row.label
             ));
         }
+    }
+    // Declined: the crosshair list and pick stay this install's too.
+    if let Some(line) = &declined {
+        chosen.retain(|(r, _, _)| r.id != crosshairs);
+        lines.push(line.clone());
     }
     let mut groups: Vec<(Group, usize, usize)> = Vec::new();
     for (row, entries, _) in &chosen {
@@ -342,10 +358,10 @@ pub fn apply_with(
         })
         .collect();
     if edits.is_empty() && packs.is_empty() {
-        return Err(if unanswered {
-            ImportError::Unanswered
-        } else {
-            ImportError::Nothing
+        return Err(match (unanswered, declined) {
+            (true, _) => ImportError::Unanswered,
+            (false, Some(line)) => ImportError::Kept(line),
+            (false, None) => ImportError::Nothing,
         });
     }
     let touched: Vec<SettingsFile> = SettingsFile::ALL
