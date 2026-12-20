@@ -19,7 +19,6 @@
 //! ([`crate::ut99::owner::installed`] first), with the game closed and the
 //! install slot held by the caller.
 
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -180,7 +179,8 @@ impl Record {
     ///
     /// [`ImportError::NoImport`] when there is none or it can't be read.
     pub fn load(dir: &Path) -> Result<Self, ImportError> {
-        let bytes = fs::read(dir.join(RECORD_FILE)).map_err(|_| ImportError::NoImport)?;
+        let bytes = crate::ut99::ini::read_game_file(&dir.join(RECORD_FILE))
+            .map_err(|_| ImportError::NoImport)?;
         let record: Self = serde_json::from_slice(&bytes).map_err(|_| ImportError::NoImport)?;
         if record.schema != RECORD_SCHEMA {
             return Err(ImportError::NoImport);

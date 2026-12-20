@@ -14,7 +14,6 @@
 //! without it, and going back to an older game brings back that game's
 //! own.
 
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -64,7 +63,8 @@ pub(crate) fn point(
 #[must_use]
 pub fn folder(game: &Path) -> Option<String> {
     let snapshots = find_in(game, SNAPSHOTS).ok().flatten()?;
-    let bytes = fs::read(snapshots.join(LATEST_FILE)).ok()?;
+    crate::ut99::links::plain_below(game, &snapshots).ok()?;
+    let bytes = crate::ut99::ini::read_game_file(&snapshots.join(LATEST_FILE)).ok()?;
     let latest: Latest = serde_json::from_slice(&bytes).ok()?;
     (latest.schema == LATEST_SCHEMA && snapshot_dir(game, &latest.folder).is_some())
         .then_some(latest.folder)

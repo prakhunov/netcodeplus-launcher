@@ -864,6 +864,89 @@ fn an_import_stops_when_system_turns_into_a_link_after_the_first_file() {
     assert_eq!(latest(&fx.root).unwrap().record.state, State::Writing);
 }
 
+/// The status of the latest import does not read settings files through a
+/// `System` that is a link: they count as not there (so the files read as
+/// changed since), instead of the outside copies being read as this
+/// install's.
+#[cfg(unix)]
+#[test]
+fn the_import_status_reads_nothing_through_a_linked_system_folder() {
+    let fx = fixture();
+    fx.import(&fx.plan()).unwrap();
+    assert!(!latest(&fx.root).unwrap().changed_since);
+    let other = fx.elsewhere("OtherUT");
+    fs::rename(fx.system(), other.join("System")).unwrap();
+    link(&other.join("System"), &fx.system());
+    let shown = latest(&fx.root).unwrap();
+    assert!(shown.changed_since, "nothing read through the link");
+    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    assert!(is_link_refusal(&err), "{err:?}");
+}
+
+/// A junction at `at` to the folder `target`, made without any privilege.
+#[cfg(windows)]
+fn junction(at: &Path, target: &Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(at)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink /J: {made:?}");
+}
+
+/// `System` is a junction to a folder outside the install holding the
+/// imported settings files: Undo refuses it as a link, and nothing under
+/// that folder changes or is copied into the install.
+#[cfg(windows)]
+#[test]
+fn undo_refuses_a_system_folder_that_is_a_junction() {
+    let fx = fixture();
+    fx.import(&fx.plan()).unwrap();
+    let outside = fx.dir.path().join("OtherUT");
+    fs::rename(fx.system(), &outside).unwrap();
+    junction(&fx.system(), &outside);
+    let before = files_in(&outside);
+    let shown = latest(&fx.root).unwrap();
+    assert!(shown.changed_since, "nothing read through the junction");
+    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    assert!(
+        matches!(&err, ImportError::Io(m) if m.contains("link or junction")),
+        "{err:?}"
+    );
+    assert_eq!(files_in(&outside), before, "nothing changed outside");
+}
+
+/// A settings file the import created, replaced by a file link to a file
+/// outside: Undo stops at the link with its sentence. File links need a
+/// privilege on Windows; without it the case is skipped.
+#[cfg(windows)]
+#[test]
+fn undo_stops_at_a_settings_file_that_is_a_file_link_where_links_can_be_made() {
+    let fx = fixture();
+    fs::remove_file(fx.system().join("InstaGibPlus.ini")).unwrap();
+    fx.import(&fx.plan()).unwrap();
+    let outside = fx.dir.path().join("private-InstaGibPlus.ini");
+    fs::write(&outside, b"private settings").unwrap();
+    let at = fx.system().join("InstaGibPlus.ini");
+    fs::remove_file(&at).unwrap();
+    if std::os::windows::fs::symlink_file(&outside, &at).is_err() {
+        return;
+    }
+    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "InstaGibPlus.ini in the game's System folder is a link to a file somewhere else, \
+             so nothing was undone. Put the file itself there in place of the link, then click \
+             Undo the import again."
+                .into()
+        )
+    );
+    assert!(fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&outside).unwrap(), b"private settings");
+}
+
 // ---- the InstaGibPlus crosshair question ---------------------------------------------
 
 const OFF_LAYER: &str = "(Texture=\"\",OffsetX=0,Color=(R=0,G=0,B=0,A=0),bUse=False)";
@@ -1197,85 +1280,61 @@ fn an_answer_counts_only_for_the_question_it_was_given_to() {
     assert_eq!(fx.system_bytes(), before);
 }
 
-/// The status of the latest import does not read settings files through a
-/// `System` that is a link: they count as not there (so the files read as
-/// changed since), instead of the outside copies being read as this
-/// install's.
+/// Every reader of the import's own files in the game folder stops at a
+/// file that is a link, before reading what it points to: this install's
+/// settings file (the plan), the latest import's pointer, an import's
+/// record and the copy Undo puts back. A readable outside file would be
+/// taken for the install's own; an unreadable one would fail another way.
 #[cfg(unix)]
 #[test]
-fn the_import_status_reads_nothing_through_a_linked_system_folder() {
+fn the_imports_readers_of_game_files_refuse_a_link_before_reading_it() {
+    use std::os::unix::fs::PermissionsExt;
     let fx = fixture();
     fx.import(&fx.plan()).unwrap();
-    assert!(!latest(&fx.root).unwrap().changed_since);
-    let other = fx.elsewhere("OtherUT");
-    fs::rename(fx.system(), other.join("System")).unwrap();
-    link(&other.join("System"), &fx.system());
     let shown = latest(&fx.root).unwrap();
-    assert!(shown.changed_since, "nothing read through the link");
-    let err = fx.undo_latest("20261218-150000").unwrap_err();
-    assert!(is_link_refusal(&err), "{err:?}");
-}
+    let snapshot = fx.game().join(SNAPSHOTS).join(&shown.folder);
+    let outside = fx.elsewhere("Outside");
+    let relink = |at: &Path, mode: u32, as_name: &str| {
+        let to = outside.join(as_name);
+        fs::rename(at, &to).unwrap();
+        fs::set_permissions(&to, fs::Permissions::from_mode(mode)).unwrap();
+        link(&to, at);
+        to
+    };
 
-/// A junction at `at` to the folder `target`, made without any privilege.
-#[cfg(windows)]
-fn junction(at: &Path, target: &Path) {
-    let made = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .arg(at)
-        .arg(target)
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "mklink /J: {made:?}");
-}
-
-/// `System` is a junction to a folder outside the install holding the
-/// imported settings files: Undo refuses it as a link, and nothing under
-/// that folder changes or is copied into the install.
-#[cfg(windows)]
-#[test]
-fn undo_refuses_a_system_folder_that_is_a_junction() {
-    let fx = fixture();
-    fx.import(&fx.plan()).unwrap();
-    let outside = fx.dir.path().join("OtherUT");
-    fs::rename(fx.system(), &outside).unwrap();
-    junction(&fx.system(), &outside);
-    let before = files_in(&outside);
-    let shown = latest(&fx.root).unwrap();
-    assert!(shown.changed_since, "nothing read through the junction");
-    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    // The copy Undo puts back, unreadable outside.
+    let copy = relink(&snapshot.join("User.ini"), 0o000, "copy-User.ini");
+    let undone = fx.undo_latest("20261218-150000");
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = undone.unwrap_err();
     assert!(
-        matches!(&err, ImportError::Io(m) if m.contains("link or junction")),
+        matches!(&err, ImportError::Io(m) if m.contains("User.ini in the game's")
+            && m.contains("is a link to a file somewhere else")),
         "{err:?}"
     );
-    assert_eq!(files_in(&outside), before, "nothing changed outside");
-}
 
-/// A settings file the import created, replaced by a file link to a file
-/// outside: Undo stops at the link with its sentence. File links need a
-/// privilege on Windows; without it the case is skipped.
-#[cfg(windows)]
-#[test]
-fn undo_stops_at_a_settings_file_that_is_a_file_link_where_links_can_be_made() {
-    let fx = fixture();
-    fs::remove_file(fx.system().join("InstaGibPlus.ini")).unwrap();
-    fx.import(&fx.plan()).unwrap();
-    let outside = fx.dir.path().join("private-InstaGibPlus.ini");
-    fs::write(&outside, b"private settings").unwrap();
-    let at = fx.system().join("InstaGibPlus.ini");
-    fs::remove_file(&at).unwrap();
-    if std::os::windows::fs::symlink_file(&outside, &at).is_err() {
-        return;
-    }
-    let err = fx.undo_latest("20261218-150000").unwrap_err();
-    assert_eq!(
-        err,
-        ImportError::Io(
-            "InstaGibPlus.ini in the game's System folder is a link to a file somewhere else, \
-             so nothing was undone. Put the file itself there in place of the link, then click \
-             Undo the import again."
-                .into()
-        )
+    // This install's settings file, unreadable outside.
+    let user = relink(&fx.system().join("User.ini"), 0o000, "User.ini");
+    let target = Target::load(&fx.game());
+    fs::set_permissions(&user, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = target.unwrap_err();
+    assert!(
+        err.contains("User.ini in the game's System folder is a link to a file somewhere else."),
+        "{err}"
     );
-    assert!(fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
-    assert_eq!(fs::read(&outside).unwrap(), b"private settings");
+
+    // The import's record and the latest pointer, readable outside: not
+    // taken for this install's.
+    relink(&snapshot.join(super::RECORD_FILE), 0o644, "import.json");
+    assert!(Record::load(&snapshot).is_err(), "the record is not read");
+    relink(
+        &fx.game().join(SNAPSHOTS).join(super::latest::LATEST_FILE),
+        0o644,
+        "latest.json",
+    );
+    assert_eq!(
+        super::latest::folder(&fx.game()),
+        None,
+        "the pointer is not read"
+    );
 }
