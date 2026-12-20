@@ -712,7 +712,8 @@ const RENDERER_DATA: [&str; 2] = ["DescFlags", "Description"];
 
 /// The keys of the old active renderer's section passed over: those this
 /// build's settings don't have, and those whose value can't be read where
-/// the look doesn't use it. The renderer's own data is left out.
+/// the look doesn't use it. The renderer's own data is left out, and so is
+/// a key the look's formulas read: its value is converted, not passed over.
 fn passed_over(look: &Look, old: &OldFolder, index: &Index) -> Vec<String> {
     let section = look.renderer.section();
     let unknown = old
@@ -720,6 +721,7 @@ fn passed_over(look: &Look, old: &OldFolder, index: &Index) -> Vec<String> {
         .into_iter()
         .flat_map(|f| f.doc.entries(section).map(|(k, _)| k.trim().to_string()))
         .filter(|key| !RENDERER_DATA.iter().any(|k| k.eq_ignore_ascii_case(key)))
+        .filter(|key| !look.used.contains(&key.to_ascii_lowercase()))
         .filter(|key| {
             !index.known.iter().any(|k| {
                 k.file == SettingsFile::UnrealTournament
@@ -835,16 +837,17 @@ fn known_builds<T>(f: impl FnOnce(&[Build]) -> T) -> T {
 }
 
 /// The file's look and this install's ([`here_look`]) in every renderer the
-/// launcher offers. The file's active renderer is `look`; another one is read
-/// with the build the file's marker names for it, else with the formulas
-/// the look writes for (469f RC7: the build an export file is made from),
-/// on `platform`, the active renderer's.
+/// launcher offers, with whether both were read from the same inputs
+/// ([`same_inputs`]). The file's active renderer is `look`; another one is
+/// read with the build the file's marker names for it, else with the
+/// formulas the look writes for (469f RC7: the build an export file is made
+/// from), on `platform`, the active renderer's.
 fn both_looks(
     look: &Look,
     old: &OldFolder,
     here: &OldFile,
     platform: Platform,
-) -> Vec<(Look, Look)> {
+) -> Vec<(Look, Look, bool)> {
     let Some(file) = old.file(SettingsFile::UnrealTournament) else {
         return Vec::new();
     };
@@ -860,29 +863,61 @@ fn both_looks(
                             .map_or((Profile::Rc7, platform), |b| (b.profile, b.platform));
                     source::read_export(file, r, profile, platform)
                 };
-                (theirs, here_look(here, r))
+                let mine = here_look(here, r);
+                let same = same_inputs(&file.doc, &here.doc, r, &theirs, &mine);
+                (theirs, mine, same)
             })
             .collect()
     })
 }
 
+/// Whether the looks `theirs` (from `theirs_doc`) and `mine` (from
+/// `mine_doc`) of `renderer` were read with the same formulas from the same
+/// text: the same profile and client section, the same lines in the
+/// renderer's section, and the same client `Brightness` and
+/// `StartupFullscreen`. A unit neither can read then reads the same way in
+/// both, whatever it is.
+fn same_inputs(
+    theirs_doc: &IniDoc,
+    mine_doc: &IniDoc,
+    renderer: Renderer,
+    theirs: &Look,
+    mine: &Look,
+) -> bool {
+    let lines = |doc: &IniDoc| -> Vec<(String, String)> {
+        doc.entries(renderer.section())
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+            .collect()
+    };
+    theirs.profile == mine.profile
+        && theirs.client.eq_ignore_ascii_case(&mine.client)
+        && lines(theirs_doc) == lines(mine_doc)
+        && ["Brightness", "StartupFullscreen"].iter().all(|k| {
+            super::read::get(theirs_doc, &theirs.client, k)
+                .map(|v| v.trim().to_string())
+                == super::read::get(mine_doc, &mine.client, k).map(|v| v.trim().to_string())
+        })
+}
+
 /// Whether the unit `id` reads the same in the file and in this install in
 /// every renderer of `pairs` ([`both_looks`]): this install already has
-/// that picture, so there is nothing to carry over.
-fn unchanged(id: &str, pairs: &[(Look, Look)]) -> bool {
-    fn same_unit<T: PartialEq>(theirs: &Unit<T>, mine: &Unit<T>) -> bool {
+/// that picture, so there is nothing to carry over. A unit neither side can
+/// read counts as the same only where both were read from the same inputs.
+fn unchanged(id: &str, pairs: &[(Look, Look, bool)]) -> bool {
+    fn same_unit<T: PartialEq>(theirs: &Unit<T>, mine: &Unit<T>, inputs: bool) -> bool {
         match (theirs, mine) {
             (Unit::Read(a), Unit::Read(b)) => a == b,
             (Unit::Absent, Unit::Absent) => true,
+            (Unit::Unreadable, Unit::Unreadable) => inputs,
             _ => false,
         }
     }
-    let agree = |(theirs, mine): &(Look, Look)| match id {
-        TONE => same_unit(&theirs.tone, &mine.tone),
-        LIGHT => same_unit(&theirs.light, &mine.light),
-        AA => same_unit(&theirs.aa, &mine.aa),
-        FILTER => same_unit(&theirs.filter, &mine.filter),
-        BLOOM => same_unit(&theirs.bloom, &mine.bloom),
+    let agree = |(theirs, mine, inputs): &(Look, Look, bool)| match id {
+        TONE => same_unit(&theirs.tone, &mine.tone, *inputs),
+        LIGHT => same_unit(&theirs.light, &mine.light, *inputs),
+        AA => same_unit(&theirs.aa, &mine.aa, *inputs),
+        FILTER => same_unit(&theirs.filter, &mine.filter, *inputs),
+        BLOOM => same_unit(&theirs.bloom, &mine.bloom, *inputs),
         _ => false,
     };
     !pairs.is_empty() && pairs.iter().all(agree)

@@ -263,4 +263,8 @@ pub struct Look {
     /// Keys of an export file passed over: their value can't be read and the
     /// formula doesn't use them.
     pub skipped: Vec<&'static str>,
+    /// Keys of the renderer's section its formulas read (lower case),
+    /// whether the file has them or not: what the conversion rests on, so
+    /// never passed over.
+    pub used: Vec<String>,
 }

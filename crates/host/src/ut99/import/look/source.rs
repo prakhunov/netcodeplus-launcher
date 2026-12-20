@@ -25,6 +25,8 @@ struct Section<'a> {
     strict: bool,
     /// The keys passed over because their value couldn't be read.
     skipped: &'a RefCell<Vec<&'static str>>,
+    /// The keys a formula reads (lower case), outside [`Self::unused`].
+    used: &'a RefCell<Vec<String>>,
 }
 
 /// A value that is there but not one the setting takes.
@@ -35,6 +37,7 @@ type Got<T> = Result<Option<T>, Bad>;
 
 impl Section<'_> {
     fn raw(&self, key: &str) -> Option<String> {
+        self.used.borrow_mut().push(key.to_ascii_lowercase());
         self.file.get(self.name, key).map(|v| v.trim().to_string())
     }
 
@@ -85,7 +88,11 @@ impl Section<'_> {
         check: impl Fn(&Self, &str) -> Got<T>,
     ) -> Result<(), Bad> {
         for key in keys {
-            if check(self, key).is_err() {
+            // A key read here is one the formula doesn't use.
+            let mark = self.used.borrow().len();
+            let bad = check(self, key).is_err();
+            self.used.borrow_mut().truncate(mark);
+            if bad {
                 if self.strict {
                     return Err(Bad);
                 }
@@ -157,11 +164,13 @@ fn read_with(
     strict: bool,
 ) -> Look {
     let skipped = RefCell::new(Vec::new());
+    let used = RefCell::new(Vec::new());
     let s = Section {
         file,
         name: renderer.section(),
         strict,
         skipped: &skipped,
+        used: &used,
     };
     let client = client_section(file, platform);
     let tone = unit(tone(file, &s, &client, renderer, profile));
@@ -182,6 +191,7 @@ fn read_with(
         bloom,
         client,
         skipped: skipped.into_inner(),
+        used: used.into_inner(),
     }
 }
 
@@ -261,11 +271,14 @@ fn tone(
     renderer: Renderer,
     profile: Profile,
 ) -> Result<Tone, Bad> {
+    // Only the renderer's own section's keys count as used.
+    let elsewhere = RefCell::new(Vec::new());
     let client = Section {
         file,
         name: client,
         strict: s.strict,
         skipped: s.skipped,
+        used: &elsewhere,
     };
     let b = needed(client.number("Brightness"))?;
     let w = w_of(b);
