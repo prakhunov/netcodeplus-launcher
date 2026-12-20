@@ -1036,6 +1036,23 @@ fn is_earlier_copy(path: &Path, file: &ContentFile) -> Result<bool, ContentError
 /// licence) is never missing beside the others.
 type UpdateSet = Vec<usize>;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many surveys ran on this thread.
+    static SURVEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests count the surveys here ([`SURVEYS`]).
+#[cfg(test)]
+fn count_survey() {
+    SURVEYS.with(|n| n.set(n.get() + 1));
+}
+
+/// Nothing happens outside tests.
+#[cfg(not(test))]
+#[inline]
+fn count_survey() {}
+
 /// Where every file of `index` stands, in index order, and the mods' sets.
 ///
 /// A mod goes in all or nothing: when one of its own files is in the game
@@ -1046,6 +1063,7 @@ fn survey(
     index: &ContentIndex,
     layout: Layout<'_>,
 ) -> Result<(Vec<Standing>, Vec<UpdateSet>), ContentError> {
+    count_survey();
     let mut game = Listing::default();
     let mut previous = Listing::default();
     let mut out = Vec::with_capacity(index.files.len());
@@ -1730,6 +1748,13 @@ pub fn place(
         });
     }
     let (mut standings, sets) = survey(index, layout)?;
+    // Nothing here to place: this survey is the answer, not a second one.
+    if !standings.iter().any(|s| matches!(s, Standing::Ready(_))) {
+        return Ok(Placed {
+            totals: Totals::from_survey(index, &standings),
+            ..Placed::default()
+        });
+    }
     // Each file placed frees its zip; on one drive only the growth counts,
     // plus the largest zip that is still there while its file is written.
     let ready = || {
@@ -7293,5 +7318,42 @@ mod tests {
         assert_eq!(fs::read(s.game().join("Maps/CTF-A.unr")).unwrap(), a.plain);
         assert_eq!(fs::read(&kept_at).unwrap(), b"mine");
         assert_eq!(fs::read(s.game().join("Maps/CTF-B.unr")).unwrap(), b"mine");
+    }
+
+    /// Play's place with nothing here to place surveys the game once; after
+    /// a file goes in, the totals come from a fresh survey and count it.
+    #[test]
+    fn a_place_with_nothing_ready_surveys_once_and_a_placement_gets_fresh_totals() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Once.unr", 80);
+        let index = index_of(&[&map]);
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            list_current: &listed,
+        };
+        let never = AtomicBool::new(false);
+        // The game ran during the download: the zip waits in the cache.
+        let mut host = FakeHost::serving(&[&map]);
+        download(&index, layout, &mut host, &never, &mut |_| {}, &shut).unwrap();
+        let enter = |w: &mut Work<'_>| open(&game, w);
+
+        SURVEYS.with(|n| n.set(0));
+        let p = place(&index, layout, &enter, &never).unwrap();
+        assert_eq!(p.placed, ["Maps/CTF-Once.unr"]);
+        assert_eq!(p.totals.files_in_game, 1, "{:?}", p.totals);
+        assert_eq!(p.totals.files_ready, 0);
+        assert_eq!(SURVEYS.with(std::cell::Cell::get), 2);
+
+        SURVEYS.with(|n| n.set(0));
+        let p = place(&index, layout, &enter, &never).unwrap();
+        assert!(p.placed.is_empty());
+        assert_eq!(p.totals.files_in_game, 1);
+        assert_eq!(SURVEYS.with(std::cell::Cell::get), 1, "one survey");
     }
 }
