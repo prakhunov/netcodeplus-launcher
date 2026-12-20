@@ -2155,6 +2155,10 @@ struct RepairJob {
     files: Vec<usize>,
     /// Among them, the files of the player's: moved into the kept folder.
     personal: Vec<usize>,
+    /// Every file of the mod, also the ones the game holds with PG's bytes
+    /// already: those are not fetched, but must still hold them when the
+    /// release goes in.
+    members: Vec<usize>,
     /// Why the mod can't be repaired now (a file of it is a link, or
     /// another file of the player's that was not asked for).
     blocked: Option<&'static str>,
@@ -2194,6 +2198,7 @@ fn repair_jobs(
                 None => jobs.push(RepairJob {
                     files: vec![i],
                     personal: vec![i],
+                    members: vec![i],
                     blocked: None,
                 }),
                 Some(g) if mods.insert(g) => {
@@ -2208,6 +2213,7 @@ fn repair_jobs(
                         _ => None,
                     });
                     jobs.push(RepairJob {
+                        members: own.clone(),
                         personal: own
                             .iter()
                             .copied()
@@ -2577,6 +2583,23 @@ fn repair_mod(
             } else if let Some(slot) = slot_of(layout.game, file, &s.target)? {
                 slots.push(slot);
             } else {
+                out.fail(
+                    index,
+                    &job.personal,
+                    "another file of its mod changed since Verify",
+                );
+                return Ok(());
+            }
+        }
+        // The files of the mod not fetched must still be PG's: one changed
+        // meanwhile stops the release, nothing moved.
+        for &k in job.members.iter().filter(|k| !job.files.contains(k)) {
+            let file = &index.files[k];
+            let still = match find_file(layout.game, &file.path)? {
+                Some(path) => !is_link(&path)? && holds(&path, file)?,
+                None => false,
+            };
+            if !still {
                 out.fail(
                     index,
                     &job.personal,
@@ -7196,6 +7219,52 @@ mod tests {
         assert_release(&s, &new);
         assert_eq!(fs::read(&kept_at).unwrap(), b"my moves");
         assert_eq!(trainer(&index, &s), Trainer::Ready);
+    }
+
+    /// A trainer file that already held PG's bytes is not fetched; edited
+    /// by the player while the other files are fetched, the release does
+    /// not go in around it: nothing moves, the edit stays.
+    #[test]
+    fn a_matching_trainer_file_edited_during_the_fetch_stops_the_release() {
+        struct EditsFirst<'a> {
+            inner: FakeHost,
+            edit: &'a Path,
+        }
+        impl Fetch for EditsFirst<'_> {
+            fn fetch(
+                &mut self,
+                url: &str,
+                size: u64,
+                part: &Path,
+                on_bytes: &mut dyn FnMut(u64),
+            ) -> Result<(), FetchError> {
+                fs::write(self.edit, b"my new moves").unwrap();
+                self.inner.fetch(url, size, part, on_bytes)
+            }
+        }
+        let s = Setup::new();
+        let new = trainer_release("v1.4.0", 60);
+        let index = trainer_index(&new);
+        install(&s, &new);
+        let u = s.game().join("System/AimTrainer.u");
+        fs::write(&u, b"my own trainer").unwrap();
+        fs::remove_file(s.game().join("Maps/DM-AimRange.unr")).unwrap();
+        let moves_ini = s.game().join("System/AimTrainerMoves.ini");
+        let refs: Vec<&Item> = new.iter().collect();
+        let mut fetch = EditsFirst {
+            inner: FakeHost::serving(&refs),
+            edit: &moves_ini,
+        };
+        let never = AtomicBool::new(false);
+        let (out, end, moves) =
+            repair_with(&s, &index, &mut fetch, &["System/AimTrainer.u"], &never);
+        end.unwrap();
+        assert!(out.replaced.is_empty(), "{out:?}");
+        assert_eq!(out.failed.len(), 1, "{out:?}");
+        assert_eq!(moves, 0);
+        assert_eq!(fs::read(&u).unwrap(), b"my own trainer");
+        assert_eq!(fs::read(&moves_ini).unwrap(), b"my new moves");
+        assert!(!s.game().join("Maps/DM-AimRange.unr").exists());
     }
 
     /// Every file of the new release is downloaded before anything moves:
