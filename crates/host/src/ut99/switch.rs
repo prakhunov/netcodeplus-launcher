@@ -91,7 +91,7 @@ use crate::ut99::boundary::{Closed, Refused};
 use crate::ut99::commit;
 use crate::ut99::links;
 use crate::ut99::no_replace;
-use crate::ut99::record::{is_rewritten, BuildRecord, RECORD_FILE};
+use crate::ut99::record::{is_launcher_marker, is_rewritten, BuildRecord, RECORD_FILE};
 use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 
@@ -1881,7 +1881,7 @@ fn plan(
     let mut kept = KeptFolders::new(kept_dir(root), &stem);
     let mut plan = Plan::default();
     for file in walk(current)?.files {
-        if file.key.eq_ignore_ascii_case(RECORD_FILE) || file.key == SENTINEL {
+        if is_launcher_marker(&file.key) {
             continue;
         }
         // Only demos and screenshots: any other file is not even looked at,
@@ -5358,6 +5358,89 @@ mod tests {
             read(&staging_dir(root).join(FRESH_ONLY)),
             format!("v469f:{FRESH_ONLY}")
         );
+    }
+
+    /// PG's content and the runtime files, as the launcher puts them into
+    /// the game: a map, a package, a runtime DLL.
+    const PLACED: [(&str, &str); 3] = [
+        ("Maps/CTF-PG.unr", "PG's map"),
+        ("System/PGPack.u", "PG's package"),
+        ("System/vcruntime140.dll", "the runtime"),
+    ];
+
+    /// A clean reinstall with its preset files noted, then PG's content and
+    /// the runtime files placed into it and noted as they went in.
+    fn reinstalled_with_placed(root: &Path) {
+        reinstall_staged(root);
+        mark_placed(&staging_dir(root), &["System/User.ini", FRESH_ONLY]);
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        for (path, bytes) in PLACED {
+            put(&game_dir(root), path, bytes);
+        }
+        crate::ut99::boundary::testing::guarded(root, |inside| {
+            BuildRecord::note_placed_now(inside, &PLACED.map(|(path, _)| path.to_string()));
+        });
+    }
+
+    /// [`reinstalled_with_placed`], then played on: one of PG's maps edited
+    /// and `User.ini` changed.
+    fn reinstalled_with_placed_and_edited(root: &Path) {
+        reinstalled_with_placed(root);
+        put(
+            &game_dir(root),
+            PLACED[0].0,
+            "the map as the player edited it",
+        );
+        put(
+            &game_dir(root),
+            "System/User.ini",
+            "changed after the reinstall",
+        );
+    }
+
+    /// Nothing the launcher placed into the clean tree is set aside while it
+    /// is as placed: no kept folder, and it all stays with that tree.
+    #[test]
+    fn going_back_leaves_untouched_content_and_runtime_files_with_their_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstalled_with_placed(root);
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        assert_eq!(summary.set_aside, None);
+        assert!(summary.kept.is_empty());
+        assert!(!kept_dir(root).exists());
+        for (path, bytes) in PLACED {
+            assert_eq!(read(&staging_dir(root).join(path)), bytes, "{path}");
+        }
+    }
+
+    /// A PG map the player edited and a changed ini are theirs: exactly
+    /// those two are set aside, the rest the launcher placed stays.
+    #[test]
+    fn going_back_sets_aside_an_edited_pg_map_and_a_changed_ini_only() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstalled_with_placed_and_edited(root);
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        let folder = kept_dir(root).join("v469f-clean-reinstall-1");
+        let mut kept: Vec<_> = summary.kept.iter().map(|k| k.original.clone()).collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [PathBuf::from(PLACED[0].0), PathBuf::from("System/User.ini")]
+        );
+        assert_eq!(
+            read(&folder.join(PLACED[0].0)),
+            "the map as the player edited it"
+        );
+        for (path, bytes) in &PLACED[1..] {
+            assert_eq!(read(&staging_dir(root).join(path)), *bytes, "{path}");
+        }
+    }
+
+    #[test]
+    fn going_back_with_placed_files_killed_at_any_step_is_put_in_order() {
+        kill_clean_at_every_step(reinstalled_with_placed_and_edited, Operation::Revert);
     }
 
     /// After going back from a played clean reinstall, deleting its tree

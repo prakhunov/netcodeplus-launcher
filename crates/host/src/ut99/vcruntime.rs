@@ -367,6 +367,13 @@ pub fn stage_files(
 /// [`RuntimeFilesError::Io`]: `System` became a link, or a move failed and
 /// the old set is back.
 pub fn commit_files(inside: &Closed<'_>, staged: StagedRuntime) -> Result<(), RuntimeFilesError> {
+    // The names as they go in, for the game's record afterwards.
+    let names: Vec<String> = staged
+        .files
+        .iter()
+        .filter_map(|(_, target)| target.file_name())
+        .map(|name| format!("System/{}", name.to_string_lossy()))
+        .collect();
     // Each place made by the guard, `System` looked at again right before
     // the moves.
     let set = staged
@@ -388,7 +395,11 @@ pub fn commit_files(inside: &Closed<'_>, staged: StagedRuntime) -> Result<(), Ru
             path: staged.system.clone(),
             source: e.error,
         }
-    })
+    })?;
+    // Noted by the bytes that went in: a copy still exactly so is the
+    // launcher's, not something the player made.
+    super::record::BuildRecord::note_placed_now(inside, &names);
+    Ok(())
 }
 
 fn stage_files_with(
@@ -857,6 +868,45 @@ mod tests {
     fn place(archive: &Path, sha: &Sha256Digest, system: &Path) -> Result<(), RuntimeFilesError> {
         let hex = sha.to_string();
         place_files_with(archive, sha, system, &[hex.as_str()])
+    }
+
+    /// The runtime files placed are noted in the game's record by the bytes
+    /// that went in; one the player replaced afterwards no longer matches.
+    #[test]
+    fn placed_runtime_files_are_noted_in_the_games_record() {
+        let dir = TempDir::new().unwrap();
+        let game = dir.path().join("game");
+        let system = game.join("System");
+        fs::create_dir_all(&system).unwrap();
+        crate::ut99::record::BuildRecord {
+            tag: "v469f".into(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([1; 32]),
+            files: Default::default(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: true,
+            settings_from: None,
+            placed: Default::default(),
+        }
+        .save(&game)
+        .unwrap();
+        let (zip, sha) = runtime_zip(dir.path(), &standard(&good()));
+        place(&zip, &sha, &system).unwrap();
+        let record = crate::ut99::record::BuildRecord::load(&game).unwrap();
+        for dll in DLLS {
+            assert!(
+                record
+                    .placed_as_is(&game, &format!("System/{dll}"))
+                    .unwrap(),
+                "{dll}"
+            );
+        }
+        fs::write(system.join(DLLS[0]), b"another copy").unwrap();
+        assert!(!record
+            .placed_as_is(&game, &format!("System/{}", DLLS[0]))
+            .unwrap());
     }
 
     /// A move of the set failing leaves the copies there as they were, and
