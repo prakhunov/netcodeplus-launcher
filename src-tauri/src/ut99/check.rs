@@ -23,6 +23,7 @@
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -67,6 +68,19 @@ pub struct Ut99SettingsCheck {
     /// A short note for the player about a "Use PG's value" that wrote
     /// nothing.
     pub note: Option<String>,
+    /// When the files this answer was worked out from began to be read:
+    /// every check takes a higher one than any check before it. The tab
+    /// never shows an answer older than the one it shows.
+    pub revision: u64,
+}
+
+/// What the tab's check without the network gives: the check, `None` when
+/// the session holds no settings list (the tab keeps its last answer), and
+/// what the launcher set to keep the required settings, which needs no list.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Ut99LocalCheck {
+    pub check: Option<Ut99SettingsCheck>,
+    pub enforced: Option<Ut99Enforced>,
 }
 
 /// What the launcher set to keep the settings it keeps at PG's value.
@@ -79,6 +93,11 @@ pub struct Ut99Enforced {
 }
 
 impl Ut99SettingsCheck {
+    /// This answer, stamped with the revision taken when its read began.
+    fn at(self, revision: u64) -> Self {
+        Self { revision, ..self }
+    }
+
     fn unavailable(why: impl Into<String>) -> Self {
         Self {
             flags: Vec::new(),
@@ -86,6 +105,7 @@ impl Ut99SettingsCheck {
             enforced: None,
             basis: None,
             note: None,
+            revision: 0,
         }
     }
 }
@@ -238,6 +258,14 @@ pub(super) fn note_manifest(manifest: &Ut99Manifest) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .note(manifest);
+}
+
+/// The revision of the last check begun ([`Ut99SettingsCheck::revision`]).
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// A revision higher than that of every check begun before.
+fn next_revision() -> u64 {
+    REVISION.fetch_add(1, AtomicOrdering::SeqCst) + 1
 }
 
 /// What the launcher set to keep the required settings and the tab has not
@@ -471,6 +499,7 @@ fn check_now(root: &Path, index: &Index, about: String) -> Result<Ut99SettingsCh
         enforced: None,
         basis: Some(basis),
         note: None,
+        revision: 0,
     })
 }
 
@@ -545,15 +574,19 @@ where
     F: FnOnce(String, u64) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, String>>,
 {
-    let Some((root, tag)) = installed(state_file)? else {
-        return Ok(Ut99SettingsCheck::unavailable("UT99 isn't installed."));
-    };
-    let Some((digest, index)) = index_from(cache, manifest, &tag, fetch).await? else {
-        return Ok(Ut99SettingsCheck::unavailable(
+    let revision = next_revision();
+    let checked = async {
+        let Some((root, tag)) = installed(state_file)? else {
+            return Ok(Ut99SettingsCheck::unavailable("UT99 isn't installed."));
+        };
+        let Some((digest, index)) = index_from(cache, manifest, &tag, fetch).await? else {
+            return Ok(Ut99SettingsCheck::unavailable(
             "PG's settings list for your game version isn't out yet, so your settings weren't checked.",
         ));
+        };
+        check_now(&root, &index, basis(&root, &tag, &digest))
     };
-    check_now(&root, &index, basis(&root, &tag, &digest))
+    checked.await.map(|c| c.at(revision))
 }
 
 /// [`settings_check`] without any network, for the tab's refresh when
@@ -562,12 +595,23 @@ where
 /// installed build ([`session_index`]). `None` when it holds none: the tab
 /// keeps the last answer until the next check.
 #[tauri::command]
-pub fn ut99_settings_check_local(app: AppHandle) -> Result<Option<Ut99SettingsCheck>, String> {
+pub fn ut99_settings_check_local(app: AppHandle) -> Result<Ut99LocalCheck, String> {
     let state_file = state::path(&app)?;
-    let game = installed_game(&state_file);
-    settings_check_local(&state_file, session_index)?
-        .map(|checked| with_notice(game.as_deref(), Ok(checked)))
-        .transpose()
+    let checked = settings_check_local(&state_file, session_index)?;
+    Ok(local_answer(
+        installed_game(&state_file).as_deref(),
+        checked,
+    ))
+}
+
+/// The local answer for the game installed in `game`, with `checked`: the
+/// notice of what the launcher set comes with it also when the session
+/// holds no settings list.
+fn local_answer(game: Option<&Path>, checked: Option<Ut99SettingsCheck>) -> Ut99LocalCheck {
+    Ut99LocalCheck {
+        check: checked,
+        enforced: take_notice(game),
+    }
 }
 
 /// [`ut99_settings_check_local`] with the tab's state file at `state_file`
@@ -576,16 +620,17 @@ pub(super) fn settings_check_local(
     state_file: &Path,
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
 ) -> Result<Option<Ut99SettingsCheck>, String> {
+    let revision = next_revision();
     enforce_now(state_file);
     let Some((root, tag)) = installed(state_file)? else {
-        return Ok(Some(Ut99SettingsCheck::unavailable(
-            "UT99 isn't installed.",
-        )));
+        return Ok(Some(
+            Ut99SettingsCheck::unavailable("UT99 isn't installed.").at(revision),
+        ));
     };
     let Some((digest, index)) = index_for(&tag) else {
         return Ok(None);
     };
-    check_now(&root, &index, basis(&root, &tag, &digest)).map(Some)
+    check_now(&root, &index, basis(&root, &tag, &digest)).map(|c| Some(c.at(revision)))
 }
 
 /// The settings index the signed manifest names for the build `tag`, with
@@ -731,13 +776,29 @@ enum Pick<'a> {
 /// check with [`INSTALL_CHANGED`] or [`SETTINGS_CHANGED`]. Otherwise the
 /// listed settings are written with the game closed (a key the file lacks
 /// is added to its section, a section it lacks too) and each write logged;
-/// the answer is the check after it.
+/// the answer is the check after it. A write that is refused or stops part
+/// way (a file another program holds) answers with the check of what the
+/// files hold then, the error as its note. Every answer carries a revision
+/// taken before anything is read ([`Ut99SettingsCheck::revision`]).
 fn use_pg_held(
     state_file: &Path,
     asked: &str,
     pick: &Pick<'_>,
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     game_running: impl Fn(&Path) -> bool,
+) -> Result<Ut99SettingsCheck, String> {
+    let revision = next_revision();
+    let write = |edits: &[Edit<'_>]| write_installed(state_file, edits, &game_running);
+    use_pg_files(state_file, asked, pick, index_for, write).map(|c| c.at(revision))
+}
+
+/// [`use_pg_held`] without the revision, the settings written by `write`.
+fn use_pg_files(
+    state_file: &Path,
+    asked: &str,
+    pick: &Pick<'_>,
+    index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
+    write: impl FnOnce(&[Edit<'_>]) -> Result<(), String>,
 ) -> Result<Ut99SettingsCheck, String> {
     let (root, _) = installed_root(state_file)?;
     let tag = state::read(state_file)?
@@ -797,7 +858,19 @@ fn use_pg_held(
             value: s.value.to_string(),
         })
         .collect();
-    write_installed(state_file, &edits, game_running)?;
+    // A write that failed may have changed some files before it stopped (a
+    // file another program holds): the answer is the check of what the
+    // files hold now, with the error.
+    if let Err(e) = write(&edits) {
+        tracing::warn!(error = %e, "settings check: PG's values not all set");
+        return match check_now(&root, &index, about) {
+            Ok(now) => Ok(Ut99SettingsCheck {
+                note: Some(e),
+                ..now
+            }),
+            Err(_) => Err(e),
+        };
+    }
     for s in &settings {
         let old = before
             .doc(s.file)
@@ -1602,10 +1675,15 @@ mod tests {
     fn use_pg_writes_nothing_while_the_game_runs() {
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = two_flags();
-        let asked = shown(&root, &index).basis.unwrap();
-        let err =
-            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| true).unwrap_err();
-        assert_eq!(err, super::super::install::GAME_RUNNING_CHANGE);
+        let before = shown(&root, &index);
+        let asked = before.basis.clone().unwrap();
+        let after =
+            use_pg_held(&state_file, &asked, &Pick::All, session(&index), |_| true).unwrap();
+        assert_eq!(
+            after.note.as_deref(),
+            Some(super::super::install::GAME_RUNNING_CHANGE)
+        );
+        assert_eq!(after.flags, before.flags);
         assert_eq!(user_ini(&root), USER);
     }
 
@@ -1854,5 +1932,107 @@ mod tests {
             installed(&state_file).unwrap(),
             Some((root, "v469f-rc7".to_string()))
         );
+    }
+
+    /// The launcher kept a required setting with the session holding no
+    /// settings list (a cold start offline): the notice still comes with
+    /// the local answer, which keeps the last check on screen.
+    #[test]
+    fn a_cold_offline_correction_is_shown_without_a_list() {
+        let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
+        let game = GAME.replace("LODBias=0.000000", "LODBias=2.0");
+        let (_dir, _state_file, root) = installed_game(&game, USER, None);
+        let here = game_dir(&root);
+        take_notice(None);
+        enforce_at(&here, false).unwrap();
+        let answer = local_answer(Some(&here), None);
+        assert_eq!(answer.check, None);
+        assert_eq!(
+            answer.enforced.map(|e| e.reasons),
+            Some(vec![
+                "Our servers don't allow a blurred texture setting (LODBias above 0).".to_string()
+            ])
+        );
+        assert_eq!(take_notice(Some(&here)), None);
+    }
+
+    /// [`two_flags`] in `User.ini` and D3D11's vertical sync in
+    /// `UnrealTournament.ini`, written in that order.
+    fn vsync_too() -> Index {
+        let mut index = two_flags();
+        index.checked.push(Checked {
+            file: SettingsFile::UnrealTournament,
+            section: "D3D11Drv.D3D11RenderDevice".into(),
+            key: "UseVSync".into(),
+            value: "False".into(),
+            comment: vec![],
+            game_default: None,
+        });
+        index
+    }
+
+    /// A check whose answer is late (it ran beside the longer survey of PG's
+    /// files) began before a "Use PG's value" that fixed vertical sync: the
+    /// write's answer is newer, so the late one never replaces it.
+    #[test]
+    fn a_check_that_began_before_a_fix_is_older_than_the_fix() {
+        // The local check keeps the required settings under the install slot.
+        let _turn = super::super::install::slot_turn();
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = vsync_too();
+        let late = settings_check_local(&state_file, session(&index))
+            .unwrap()
+            .unwrap();
+        assert_eq!(late.flags.len(), 3);
+        let pick = Pick::One {
+            file: "UnrealTournament.ini",
+            section: "D3D11Drv.D3D11RenderDevice",
+            key: "UseVSync",
+        };
+        let asked = late.basis.clone().unwrap();
+        let fixed = use_pg_held(&state_file, &asked, &pick, session(&index), |_| false).unwrap();
+        assert_eq!(fixed.flags.len(), 2);
+        assert!(fixed.revision > late.revision);
+        let again = settings_check_local(&state_file, session(&index))
+            .unwrap()
+            .unwrap();
+        assert!(again.revision > fixed.revision);
+        assert!(shown(&root, &index).flags.len() == 2);
+    }
+
+    /// "Use PG's value for all" whose second file can't be written (on
+    /// Windows, a file the game or another program holds): the answer
+    /// keeps the error and lists what is left, so the settings already
+    /// written are not shown as still to change.
+    #[test]
+    fn a_partial_use_pg_for_all_lists_what_is_left_and_keeps_the_error() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = vsync_too();
+        let asked = shown(&root, &index).basis.unwrap();
+        let locked = "UnrealTournament.ini is in use by another program.";
+        // Writes User.ini, then stops at the second file.
+        let write = |edits: &[Edit<'_>]| {
+            let first: Vec<Edit<'_>> = edits
+                .iter()
+                .filter(|e| e.file == SettingsFile::User)
+                .cloned()
+                .collect();
+            assert!(first.len() < edits.len());
+            write_installed(&state_file, &first, |_| false)?;
+            Err(locked.to_string())
+        };
+        let after = use_pg_files(&state_file, &asked, &Pick::All, session(&index), write).unwrap();
+        assert_eq!(after.note.as_deref(), Some(locked));
+        let left: Vec<&str> = after
+            .flags
+            .iter()
+            .map(|f| match f {
+                Flag::Differs { key, .. } | Flag::NotSet { key, .. } => key.as_str(),
+                Flag::Renderer { .. } => "renderer",
+            })
+            .collect();
+        assert_eq!(left, ["UseVSync"]);
+        // The fresh list can be used as it is.
+        assert_eq!(after.basis, shown(&root, &index).basis);
     }
 }
