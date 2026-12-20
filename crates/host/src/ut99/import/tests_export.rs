@@ -82,7 +82,10 @@ const ENGINE_D3D11: &str = "GameRenderDevice=D3D11Drv.D3D11RenderDevice\r\nWindo
 
 /// `UnrealTournament.ini` of `fx` with one renderer named by all three
 /// renderer lines, as a game the tab set up has it (the export's check
-/// wants one renderer the tab offers).
+/// wants one renderer the tab offers), and every setting the export checks
+/// in the renderer sections it has: Direct3D 11's and OpenGL's, as PG's
+/// preset writes them (a setting missing with no known value refuses the
+/// export).
 fn one_renderer(fx: &Fx) {
     let path = fx.system().join("UnrealTournament.ini");
     let text = fs::read_to_string(&path).unwrap();
@@ -95,6 +98,16 @@ fn one_renderer(fx: &Fx) {
         format!("[Engine.Engine]\r\n{ENGINE_D3D11}\r\n{text}")
     };
     fs::write(&path, text).unwrap();
+    for (section, key, value) in [
+        ("D3D11Drv.D3D11RenderDevice", "LODBias", "0.000000"),
+        ("D3D11Drv.D3D11RenderDevice", "MaxLogTextureSize", "8"),
+        ("D3D11Drv.D3D11RenderDevice", "UseVSync", "False"),
+        ("OpenGLDrv.OpenGLRenderDevice", "LODBias", "0.000000"),
+        ("OpenGLDrv.OpenGLRenderDevice", "MaxLogTextureSize", "8"),
+        ("OpenGLDrv.OpenGLRenderDevice", "SwapInterval", "0"),
+    ] {
+        set_game(fx, section, key, value);
+    }
 }
 
 /// An install whose settings use a crosshair pack and a hit sound pack of
@@ -375,7 +388,27 @@ fn saved_passwords_are_left_out_of_the_export_and_nothing_else_changes() {
     }
     let before = tree(&source.root);
     let out = tempfile::tempdir().unwrap();
-    let zip_path = export_to(&source, out.path(), "s.zip");
+    // Its files have no renderer section: the settings checked are known
+    // to read as PG's without their keys.
+    let known: Vec<crate::ut99::check::Checked> = PG_CHECKED
+        .iter()
+        .map(|c| crate::ut99::check::Checked {
+            game_default: Some(c.value.clone()),
+            ..c.clone()
+        })
+        .collect();
+    let zip_path = out.path().join("s.zip");
+    export::export(
+        &source.root,
+        &zip_path,
+        "1.2.3",
+        Utc::now(),
+        export::Gate {
+            checked: &known,
+            client: crate::ut99::check::Client::Linux,
+        },
+    )
+    .unwrap();
     assert_eq!(tree(&source.root), before, "the game folder is unchanged");
 
     let files = entries(&zip_path);
@@ -1187,6 +1220,71 @@ fn refused_export(fx: &Fx, gate: export::Gate<'_>) -> String {
     );
     assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
     err.to_string()
+}
+
+fn remove_game(fx: &Fx, section: &str, key: &str) {
+    let path = fx.system().join("UnrealTournament.ini");
+    let mut doc = crate::ut99::ini::IniDoc::parse(&fs::read(&path).unwrap());
+    doc.remove_where(|s, k, _| s.eq_ignore_ascii_case(section) && k.eq_ignore_ascii_case(key));
+    fs::write(&path, doc.to_bytes()).unwrap();
+}
+
+#[test]
+fn a_setting_whose_value_can_t_be_told_refuses_the_export() {
+    // Present: passes.
+    let source = source_install();
+    export::ready(&source.root, gate()).unwrap();
+
+    // Missing, and PG's settings list knows the game reads PG's value
+    // without it: passes.
+    remove_game(&source, "D3D11Drv.D3D11RenderDevice", "UseVSync");
+    let known: Vec<crate::ut99::check::Checked> = PG_CHECKED
+        .iter()
+        .map(|c| crate::ut99::check::Checked {
+            game_default: Some(c.value.clone()),
+            ..c.clone()
+        })
+        .collect();
+    let known_gate = export::Gate {
+        checked: &known,
+        client: crate::ut99::check::Client::Linux,
+    };
+    export::ready(&source.root, known_gate).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    export::export(
+        &source.root,
+        &out.path().join("s.zip"),
+        "1.2.3",
+        Utc::now(),
+        known_gate,
+    )
+    .unwrap();
+
+    // Missing, and the list doesn't say what the game uses without it:
+    // named, refused, nothing written.
+    let err = refused_export(&source, gate());
+    assert_eq!(
+        err,
+        "Your settings can't be fully checked, so they can't be exported: 1 setting PG checks is missing from your files, and PG's settings list doesn't say what the game uses without it (Direct3D 11: UseVSync). Restore PG settings under Advanced options puts PG's file back with it, and your old file is kept as a dated copy. Then click Export settings again."
+    );
+    assert_eq!(
+        export::ready(&source.root, gate()).unwrap_err().to_string(),
+        err
+    );
+
+    // A forced setting a renderer's section lacks, where the launcher
+    // doesn't add it: refused the same way.
+    let source = source_install();
+    remove_game(&source, "OpenGLDrv.OpenGLRenderDevice", "MaxLogTextureSize");
+    assert!(refused_export(&source, gate()).contains("(OpenGL: MaxLogTextureSize)"));
+
+    // No User.ini: refused, not exported without it.
+    let source = source_install();
+    fs::remove_file(source.system().join("User.ini")).unwrap();
+    assert_eq!(
+        refused_export(&source, gate()),
+        "This install has no User.ini, so your settings can't be checked or exported. Start the game once and close it, so the game writes it, then click Export settings again."
+    );
 }
 
 #[test]
