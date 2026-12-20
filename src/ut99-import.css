@@ -35,6 +35,11 @@
   flex: 0 0 auto;
 }
 
+/* Export settings sits under the import's own row. */
+.ut99-import-export {
+  margin-top: 12px;
+}
+
 /* Undo stands apart from the card's other buttons: the launcher's warning
    orange as border and tint, the text in the theme's own colour so it reads
    in the light and the dark theme. */

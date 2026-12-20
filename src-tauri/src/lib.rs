@@ -201,6 +201,7 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             if ut99_enabled() {
                 ut99::log::init(app.handle());
+                ut99::import::sweep_unpacked(app.handle());
             }
             Ok(())
         })
@@ -272,6 +273,12 @@ pub fn run() {
             ut99::import::ut99_import_undo,
             #[cfg(feature = "ut99")]
             ut99::import::ut99_import_open_source,
+            #[cfg(feature = "ut99")]
+            ut99::import::ut99_import_unpack,
+            #[cfg(feature = "ut99")]
+            ut99::import::ut99_import_discard,
+            #[cfg(feature = "ut99")]
+            ut99::import::ut99_settings_export,
             #[cfg(feature = "ut99")]
             ut99::check::ut99_settings_check_local,
             #[cfg(feature = "ut99")]

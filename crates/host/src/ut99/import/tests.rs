@@ -104,18 +104,18 @@ const OLD_USER_436: &str = "[Engine.Input]\r\nMouseX=Axis aMouseX Speed=1.0\r\n\
     [Engine.PlayerPawn]\r\nMouseSensitivity=2.000000\r\nDesiredFOV=101.000000\r\nDefaultFOV=101.000000\r\n\
     bInvertMouse=False\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=16\r\n";
 
-struct Fx {
-    _dir: tempfile::TempDir,
-    root: PathBuf,
-    old: PathBuf,
+pub(super) struct Fx {
+    pub(super) _dir: tempfile::TempDir,
+    pub(super) root: PathBuf,
+    pub(super) old: PathBuf,
 }
 
 impl Fx {
-    fn game(&self) -> PathBuf {
+    pub(super) fn game(&self) -> PathBuf {
         game_dir(&self.root)
     }
 
-    fn system(&self) -> PathBuf {
+    pub(super) fn system(&self) -> PathBuf {
         self.game().join("System")
     }
 
@@ -134,7 +134,7 @@ impl Fx {
 
 /// An install the launcher made, with PG-shaped settings files, and an
 /// empty other folder.
-fn fixture() -> Fx {
+pub(super) fn fixture() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("UnrealTournament99");
     let game = game_dir(&root);
@@ -183,7 +183,7 @@ fn fixture() -> Fx {
 
 /// The settings index of this install's build: every key of its files,
 /// with the checked and forced marks the preset has.
-fn index_of(fx: &Fx) -> Index {
+pub(super) fn index_of(fx: &Fx) -> Index {
     let mut index = Index::default();
     for file in SettingsFile::ALL {
         let Ok(bytes) = fs::read(fx.system().join(file.name())) else {
@@ -746,7 +746,7 @@ fn nothing_on_the_never_list_is_offered() {
 
 /// A pack defining the textures `textures` (no group) and the sounds
 /// `sounds` (in group `(All)`).
-fn pack(textures: &[&str], sounds: &[&str]) -> Vec<u8> {
+pub(super) fn pack(textures: &[&str], sounds: &[&str]) -> Vec<u8> {
     let mut exports: Vec<(i64, i32, &str)> = vec![(-5, 0, "(All)")];
     exports.extend(textures.iter().map(|t| (-3, 0, *t)));
     exports.extend(sounds.iter().map(|s| (-4, 1, *s)));
@@ -2225,7 +2225,7 @@ fn a_build_that_can_t_be_told_skips_only_the_look() {
                 .preview
                 .kept
                 .iter()
-                .any(|k| k == look::Skip::Ambiguous.sentence()));
+                .any(|k| k == look::Skip::Ambiguous.sentence(super::read::Source::Folder)));
             assert!(plan.preview.rows().count() > 0, "the other rows stay");
             assert!(plan
                 .preview

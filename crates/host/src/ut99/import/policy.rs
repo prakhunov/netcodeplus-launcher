@@ -898,6 +898,44 @@ pub fn is_secret(key: &str) -> bool {
     lower.contains("password") || lower.contains("secret") || lower == "clientkey"
 }
 
+/// Lists of typed commands and addresses the game remembers, as (section,
+/// key without its index): the console's history (`open <server>?password=…`,
+/// `adminlogin …`) and the Open Location window's (`<server>?password=…`).
+/// Each counts as saved passwords as a whole.
+const TYPED_HISTORY: [(&str, &str); 2] = [
+    ("UWindow.UWindowConsoleClientWindow", "History["),
+    ("UBrowser.UBrowserOpenCW", "OpenHistory["),
+];
+
+/// Whether the line `key` of `section` holds a saved password or another
+/// secret: never brought over by an import, and left out of an export.
+/// The one test both use.
+#[must_use]
+pub fn is_secret_entry(section: &str, key: &str) -> bool {
+    let section = section.trim_ascii();
+    let key = key.trim_ascii();
+    is_secret(key)
+        || (section.eq_ignore_ascii_case(PLAYER_PAWN) && key.eq_ignore_ascii_case("ngSecretSet"))
+        || TYPED_HISTORY.iter().any(|(s, prefix)| {
+            section.eq_ignore_ascii_case(s)
+                && key
+                    .get(..prefix.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        })
+}
+
+/// Whether the line `key` of `section` is left out of an export: a saved
+/// password ([`is_secret_entry`]), or the server admin name and e-mail a
+/// listen server shows (`AdminName`, `AdminEmail`): personal data in a file
+/// players pass around. The import never brings either over.
+#[must_use]
+pub fn is_left_out_of_export(section: &str, key: &str) -> bool {
+    let key = key.trim_ascii();
+    is_secret_entry(section, key)
+        || key.eq_ignore_ascii_case("AdminName")
+        || key.eq_ignore_ascii_case("AdminEmail")
+}
+
 /// Why the setting `key` of `section` in `file` is never brought over;
 /// `None` for a setting this list does not name (which comes over only when
 /// [`list`] names it).
@@ -912,9 +950,7 @@ pub fn never(file: SettingsFile, section: &str, key: &str) -> Option<Never> {
             .find(|r| r.file == file && r.key.eq_ignore_ascii_case(key.trim_ascii()));
         return Some(Never::Forced(rule.map_or("", |r| r.sentence)));
     }
-    if is_secret(key)
-        || (section.eq_ignore_ascii_case(PLAYER_PAWN) && key.eq_ignore_ascii_case("ngSecretSet"))
-    {
+    if is_secret_entry(section, key) {
         return Some(Never::Secret);
     }
     if CHECKED.iter().any(same) {

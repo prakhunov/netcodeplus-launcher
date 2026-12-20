@@ -494,6 +494,52 @@ fn package_file(root: &Path, name: &str) -> Option<PathBuf> {
     })
 }
 
+/// The crosshair and hit sound pack files under the game folder `root` that
+/// the settings of the import list name, as `value_of` gives their values:
+/// for each value of [`policy::list`] that names a package, the file the
+/// import's own lookup ([`package_file`]) finds for it, kept only when it is
+/// a pack the import copies (a `.utx` in `Textures`, a `.uax` in `Sounds`)
+/// with a plain name. The same detection a folder import makes; what a pack
+/// holds is not judged. Links come back unfollowed: the caller's reader
+/// refuses them.
+pub(crate) fn pack_files(root: &Path, value_of: impl Fn(&Key) -> Option<String>) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for item in policy::list() {
+        let keys = match item.kind {
+            Kind::Single(key) => vec![key],
+            Kind::Unit { keys, .. } => keys,
+        };
+        for key in keys {
+            let Some(value) = value_of(&key) else {
+                continue;
+            };
+            let Some((package, _, kind)) = names_package(&key, &value) else {
+                continue;
+            };
+            let Some((folder, ext)) = kind.copy_to() else {
+                continue;
+            };
+            if !plain_package_name(&package) {
+                continue;
+            }
+            let Some(path) = package_file(root, &package) else {
+                continue;
+            };
+            let in_place = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|f| f.eq_ignore_ascii_case(folder));
+            if in_place && !found.contains(&path) {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
 /// The largest installed package whose table is read to look an object up
 /// (`Botpack.u` is about 7 MB).
 const MAX_LOOKUP_BYTES: u64 = 128 * 1024 * 1024;
@@ -622,7 +668,7 @@ enum Crosshair {
 }
 
 /// Whether `name` can be a file name the launcher writes.
-fn plain_package_name(name: &str) -> bool {
+pub(crate) fn plain_package_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 60
         && name
@@ -912,22 +958,20 @@ impl Builder<'_> {
                 self.old_value(key).map(|(v, _)| v)
             })
             .collect();
+        let picked = self.old.from.picked();
         let nothing = || {
             let in_use = source.iter().flatten().any(|v| layer_in_use(v));
-            if old_on
-                && in_use
-                && !shows(&source, Layout::Next)
-                && !shows(&source, Layout::Newnet)
+            if old_on && in_use && !shows(&source, Layout::Next) && !shows(&source, Layout::Newnet)
             {
-                "in the folder you picked its layers in use have no width or height, so it shows no crosshair there either."
+                format!("in {picked} its layers in use have no width or height, so it shows no crosshair there either.")
             } else if drew {
                 "none of its layers can come over, and without one the game shows no crosshair."
+                    .to_string()
             } else if old_on {
-                "in the folder you picked it is switched on with no layer in use, and with that the game shows no crosshair."
+                format!("in {picked} it is switched on with no layer in use, and with that the game shows no crosshair.")
             } else {
-                "its layers from the folder you picked leave no layer in use, and with that the game shows no crosshair."
+                format!("its layers from {picked} leave no layer in use, and with that the game shows no crosshair.")
             }
-            .to_string()
         };
         let after = self.layers_after(keys, values);
         if !old_on {
@@ -981,13 +1025,14 @@ impl Builder<'_> {
             }
         }
         let mut text: Vec<String> = Vec::new();
+        let picked = self.old.from.picked();
         match pictures.as_slice() {
             [] => {}
             [one] => text.push(format!(
-                "Your crosshair uses the picture {one}, which isn't in the folder you picked."
+                "Your crosshair uses the picture {one}, which isn't in {picked}."
             )),
             [first @ .., last] => text.push(format!(
-                "Your crosshair uses the pictures {} and {last}, which aren't in the folder you picked.",
+                "Your crosshair uses the pictures {} and {last}, which aren't in {picked}.",
                 first.join(", ")
             )),
         }
@@ -1109,6 +1154,7 @@ impl Builder<'_> {
         // The game uses this install's file when it has one. The launcher
         // never replaces it, so a custom pack of the same name with other
         // bytes in the other folder can't bring its object over.
+        let picked = self.old.from.picked();
         if let Some(path) = package_file(&self.target.game, &package) {
             if crate::ut99::links::kind(&path).is_ok_and(|k| k == crate::ut99::links::Kind::Link) {
                 return Err(link_refusal(&path).to_string());
@@ -1121,7 +1167,7 @@ impl Builder<'_> {
             }
             if self.other_pack_here(&path, &package, &object, kind) {
                 return Err(format!(
-                    "this install's file {} differs from the one in the folder you picked, and the launcher doesn't replace it.",
+                    "this install's file {} differs from the one in {picked}, and the launcher doesn't replace it.",
                     file_of(&path)
                 ));
             }
@@ -1129,7 +1175,7 @@ impl Builder<'_> {
         }
         let Some(source) = package_file(&self.old.root, &package) else {
             return Err(format!(
-                "its file {package} is in neither this install nor the folder you picked."
+                "its file {package} is in neither this install nor {picked}."
             ));
         };
         let name = file_of(&source);
@@ -1139,17 +1185,17 @@ impl Builder<'_> {
             .filter(|real| real.starts_with(&self.old.boundary))
         else {
             return Err(format!(
-                "its file {name} leads outside the folder you picked, so it isn't copied."
+                "its file {name} leads outside {picked}, so it isn't copied."
             ));
         };
         if !self.has_object(&source, &object, kind) {
             return Err(format!(
-                "the file {name} in the folder you picked has no {what} named {object_name}."
+                "the file {name} in {picked} has no {what} named {object_name}."
             ));
         }
         let Some((folder, ext)) = kind.copy_to() else {
             return Err(format!(
-                "its file {name} is only in the folder you picked, and the launcher doesn't copy models, voices or skins."
+                "its file {name} is only in {picked}, and the launcher doesn't copy models, voices or skins."
             ));
         };
         let Some(reserved) = self.ctx.reserved else {
@@ -1895,13 +1941,17 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
     let packs = b.packs;
     Plan {
         preview: Preview {
-            source: old.picked.display().to_string(),
+            source: old.source.clone(),
             found: old
                 .files
                 .iter()
                 .map(|f| f.file.name().to_string())
                 .collect(),
-            unread: old.unread.iter().map(|(f, why)| why.sentence(*f)).collect(),
+            unread: old
+                .unread
+                .iter()
+                .map(|(f, why)| why.sentence(*f, old.from))
+                .collect(),
             digest: look::digest(&old.digest, &prepared.token),
             groups,
             kept,

@@ -11,6 +11,11 @@
 //! [`builds::BUILDS`] (made from ACE's file list). The binary is only
 //! hashed; nothing of it is run or copied. Each unit is one row of the
 //! import list, written with the rest of the import and undone with it.
+//!
+//! An export file carries no binary. Its marker names the build of each
+//! renderer instead, as the export identified it in the launcher's install
+//! ([`install_builds`]); only a name of the same table counts
+//! ([`recorded`]).
 
 pub mod builds;
 mod md5;
@@ -34,7 +39,7 @@ use self::tone::D3d9Gamma;
 use self::write::Out;
 use super::plan::{Entry, Row, Target};
 use super::policy::{Group, Key};
-use super::read::{find_in, hex, OldFolder};
+use super::read::{find_in, hex, OldFolder, Source};
 use crate::ut99::check::{same, Index};
 use crate::ut99::preset::SettingsFile;
 
@@ -56,14 +61,17 @@ pub enum Skip {
 }
 
 impl Skip {
-    /// What the tab says.
+    /// What the tab says, for settings read as `from`.
     #[must_use]
-    pub const fn sentence(&self) -> &'static str {
-        match self {
-            Self::OldRenderer => "We can't bring the picture settings over from this install: it uses an older renderer this launcher doesn't offer.",
-            Self::NoBinary => "We can't bring the picture settings over from this install: the folder you picked has its settings but not its renderer.",
-            Self::Unknown => "We can't bring the picture settings over from this install: its renderer isn't one we know.",
-            Self::Ambiguous => "We can't tell which game build these settings belong to, so the picture settings stay as they are.",
+    pub const fn sentence(&self, from: Source) -> &'static str {
+        match (self, from) {
+            (Self::OldRenderer, Source::Folder) => "We can't bring the picture settings over from this install: it uses an older renderer this launcher doesn't offer.",
+            (Self::OldRenderer, Source::Export) => "We can't bring the picture settings over from this file: it uses an older renderer this launcher doesn't offer.",
+            (Self::NoBinary, Source::Folder) => "We can't bring the picture settings over from this install: the folder you picked has its settings but not its renderer.",
+            (Self::NoBinary, Source::Export) => "We can't bring the picture settings over from this file: it doesn't say which known renderer build its settings belong to.",
+            (Self::Unknown, Source::Folder) => "We can't bring the picture settings over from this install: its renderer isn't one we know.",
+            (Self::Unknown, Source::Export) => "We can't bring the picture settings over from this file: its renderer isn't one we know.",
+            (Self::Ambiguous, _) => "We can't tell which game build these settings belong to, so the picture settings stay as they are.",
         }
     }
 }
@@ -204,6 +212,8 @@ fn one_profile(found: &[Candidate], strict: bool) -> Result<Build, Skip> {
 /// - Only when there is none there, the `System` and `System64` folders of
 ///   the UT99 folder: all their known files must use the same formulas
 ///   (files there the table doesn't know are passed over).
+/// - Only when there is none in either and `old` is an export file, the
+///   build its marker names ([`recorded`]).
 ///
 /// Nothing outside the folder the player picked is read: a link that leads
 /// out of it counts as a file that can't be read.
@@ -213,26 +223,112 @@ fn identify(
     table: &[Build],
     token: &mut String,
 ) -> Result<Build, Skip> {
-    let beside = candidates(&old.system, renderer, &old.boundary, table, token);
+    match identify_in(
+        (&old.system, &old.root, &old.boundary),
+        renderer,
+        table,
+        token,
+    ) {
+        Err(Skip::NoBinary) if old.from == Source::Export => {
+            recorded(&old.renderers, renderer, table, token)
+        }
+        found => found,
+    }
+}
+
+/// [`identify`] from the files of a game folder: `system` holds the
+/// settings files, `root` is the UT99 folder, nothing outside `boundary`
+/// is read. [`Skip::NoBinary`] when the renderer has no file there.
+fn identify_in(
+    (system, root, boundary): (&Path, &Path, &Path),
+    renderer: Renderer,
+    table: &[Build],
+    token: &mut String,
+) -> Result<Build, Skip> {
+    let beside = candidates(system, renderer, boundary, table, token);
     if !beside.is_empty() {
         return one_profile(&beside, true);
     }
-    let system = resolved(&old.system);
+    let system = resolved(system);
     let mut others = Vec::new();
     for name in ["System", "System64"] {
-        let Ok(Some(dir)) = find_in(&old.root, name) else {
+        let Ok(Some(dir)) = find_in(root, name) else {
             continue;
         };
         let real = resolved(&dir);
-        if !real.is_dir() || !real.starts_with(&old.boundary) || real == system {
+        if !real.is_dir() || !real.starts_with(boundary) || real == system {
             continue;
         }
-        others.extend(candidates(&dir, renderer, &old.boundary, table, token));
+        others.extend(candidates(&dir, renderer, boundary, table, token));
     }
     if others.is_empty() {
         return Err(Skip::NoBinary);
     }
     one_profile(&others, false)
+}
+
+/// The build an export file's marker names for `renderer` in `named`
+/// (renderer package, ACE's name of the build): only a build of `table` for
+/// that renderer counts; any other name, or none, is [`Skip::NoBinary`].
+///
+/// The marker is not authenticated: a wrong name can only make the launcher
+/// read that file's picture settings with the formulas of another known
+/// build. The player sees every value in the list before Import, a unit
+/// writing a setting PG checks or requires stays out ([`list`]), and
+/// nothing else follows from the build: no file is read, copied or loaded
+/// because of it and no path is made from it.
+fn recorded(
+    named: &[(String, String)],
+    renderer: Renderer,
+    table: &[Build],
+    token: &mut String,
+) -> Result<Build, Skip> {
+    let ident = named
+        .iter()
+        .find(|(package, _)| package.eq_ignore_ascii_case(renderer.package()))
+        .map(|(_, ident)| ident.as_str());
+    token.push_str(&format!(
+        "marker|{}|{}\n",
+        renderer.package(),
+        ident.unwrap_or_default()
+    ));
+    ident
+        .and_then(|ident| {
+            table
+                .iter()
+                .find(|b| b.renderer == renderer && b.ident == ident)
+        })
+        .copied()
+        .ok_or(Skip::NoBinary)
+}
+
+/// For each renderer, the build its files in the launcher's game folder
+/// `game` are, found as for a picked folder ([`identify`]), as (renderer
+/// package, ACE's name of the build); only builds the table knows. What an
+/// export's marker records. Reads the game folder only.
+#[must_use]
+pub fn install_builds(game: &Path) -> Vec<(String, String)> {
+    #[cfg(test)]
+    if let Some(table) = TEST_BUILDS.with_borrow(Clone::clone) {
+        return install_builds_with(game, &table);
+    }
+    install_builds_with(game, builds::BUILDS)
+}
+
+fn install_builds_with(game: &Path, table: &[Build]) -> Vec<(String, String)> {
+    let system = find_in(game, "System")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| game.join("System"));
+    let boundary = resolved(game);
+    Renderer::ALL
+        .iter()
+        .filter_map(|r| {
+            identify_in((&system, game, &boundary), *r, table, &mut String::new())
+                .ok()
+                .map(|b| (r.package().to_string(), b.ident.to_string()))
+        })
+        .collect()
 }
 
 /// Read the look of `old` (see the module docs), with the builds of
@@ -393,7 +489,7 @@ pub fn list(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index
     let look = match &prepared.outcome {
         None => return listed,
         Some(Err(skip)) => {
-            listed.kept.push(skip.sentence().to_string());
+            listed.kept.push(skip.sentence(old.from).to_string());
             return listed;
         }
         Some(Ok(look)) => look,
@@ -414,7 +510,8 @@ pub fn list(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index
             Unit::Absent => continue,
             Unit::Unreadable => {
                 listed.kept.push(format!(
-                    "{label} stays as it is here: the launcher can't read it from the folder you picked."
+                    "{label} stays as it is here: the launcher can't read it from {}.",
+                    old.from.picked()
                 ));
                 continue;
             }
@@ -464,8 +561,9 @@ pub fn list(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index
     }
     if !listed.rows.is_empty() {
         listed.note = Some(format!(
-            "These come from the {} settings in the folder you picked and are set for every renderer here. The renderer you play with stays the same.",
-            look.renderer.name()
+            "These come from the {} settings in {} and are set for every renderer here. The renderer you play with stays the same.",
+            look.renderer.name(),
+            old.from.picked()
         ));
     }
     listed

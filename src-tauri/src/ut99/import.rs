@@ -28,7 +28,7 @@ use ncp_host::ut99::check::Index;
 use ncp_host::ut99::import::apply::{self, Applied, Pick, Request};
 use ncp_host::ut99::import::plan::{self, Context, Preview, Reserved, Target};
 use ncp_host::ut99::import::undo::{self, Undone};
-use ncp_host::ut99::import::{latest, read, ImportError, State, SNAPSHOTS};
+use ncp_host::ut99::import::{export, latest, read, unpack, ImportError, State, SNAPSHOTS};
 use ncp_host::ut99::owner;
 use ncp_host::ut99::switch::game_dir;
 use ncp_manifest::Sha256Digest;
@@ -430,6 +430,169 @@ pub fn ut99_import_open_source(app: AppHandle) -> Result<(), String> {
         .ok_or("That folder isn't there to open.")?;
     app.opener()
         .open_path(path.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+/// What the tab says when Export settings is clicked while the game runs:
+/// the game keeps its settings in memory and saves them when it closes.
+const EXPORT_GAME_RUNNING: &str = "Close Unreal Tournament first. It saves your settings when it closes, so the file would miss your latest changes.";
+
+/// The folder the export file of the shown list was unpacked into; removed
+/// when that list is closed or replaced.
+static UNPACKED: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The launcher's own folder for unpacked export files, in its cache
+/// folder: never the game folder, never beside the file.
+fn unpack_base(app: &AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    app.path()
+        .app_cache_dir()
+        .map(|dir| dir.join("ut99-import-unpacked"))
+        .map_err(|e| e.to_string())
+}
+
+/// Remove the folder of the last export file unpacked, if any.
+fn discard_unpacked(base: &Path) {
+    let folder = UNPACKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(folder) = folder {
+        if let Err(e) = unpack::discard(base, &folder) {
+            tracing::warn!(error = %e, folder = %folder.display(), "settings import: unpacked export not removed");
+        }
+    }
+}
+
+/// Remove the unpacked export files a run before this one left behind.
+/// Only folders carrying the launcher's mark are removed.
+pub(crate) fn sweep_unpacked(app: &AppHandle) {
+    match unpack_base(app).and_then(|base| unpack::sweep(&base).map_err(|e| e.to_string())) {
+        Ok(0) => {}
+        Ok(n) => tracing::info!(
+            folders = n,
+            "settings import: leftover unpacked exports removed"
+        ),
+        Err(e) => {
+            tracing::warn!(error = %e, "settings import: leftover unpacked exports not removed")
+        }
+    }
+}
+
+/// What Export settings wrote.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ut99Exported {
+    /// The file's name.
+    pub name: String,
+    /// How many crosshair and hit sound packs went in.
+    pub packs: usize,
+    /// Packs the settings name that were left out because they are larger
+    /// than the import copies, by their paths in the game folder.
+    pub left_out: Vec<String>,
+}
+
+/// Export with the slot held: the install proved the launcher's and the
+/// game closed, then the host's export.
+fn export_held(
+    state_file: &Path,
+    dest: &Path,
+    game_running: impl FnOnce(&Path) -> bool,
+) -> Result<export::Exported, String> {
+    let (root, _) = installed_tree(state_file)?;
+    if game_running(&root) {
+        return Err(EXPORT_GAME_RUNNING.into());
+    }
+    export::export(&root, dest, env!("CARGO_PKG_VERSION"), Utc::now()).map_err(|e| e.to_string())
+}
+
+/// Save this install's settings files (saved passwords left out) and the
+/// crosshair and hit sound packs they name into the .zip file `path`, which
+/// the save dialog chose (it asked before replacing a file there). Reads
+/// the game folder only.
+#[tauri::command]
+pub async fn ut99_settings_export(app: AppHandle, path: String) -> Result<Ut99Exported, String> {
+    let state_file = state::path(&app)?;
+    let slot = InstallSlot::claim()?;
+    if game_running_at(&state_file) {
+        return Err(EXPORT_GAME_RUNNING.into());
+    }
+    let dest = PathBuf::from(path);
+    let file = state_file.clone();
+    let to = dest.clone();
+    let done =
+        tauri::async_runtime::spawn_blocking(move || export_held(&file, &to, game_running_in))
+            .await
+            .map_err(|e| format!("the export failed to run: {e}"))?;
+    drop(slot);
+    let done =
+        done.inspect_err(|e| tracing::warn!(error = %e, "settings export: refused or failed"))?;
+    let packs = done
+        .files
+        .iter()
+        .filter(|f| f.starts_with("Textures/") || f.starts_with("Sounds/"))
+        .count();
+    tracing::info!(
+        file = %dest.display(),
+        files = ?done.files,
+        secrets_left_out = done.secrets,
+        "settings export: done"
+    );
+    Ok(Ut99Exported {
+        name: dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        packs,
+        left_out: done.left_out,
+    })
+}
+
+/// An export file unpacked for the import list.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ut99Unpacked {
+    /// The folder to read and import from, as for a picked folder.
+    pub folder: String,
+    /// The export file's name, as the list shows it.
+    pub name: String,
+}
+
+/// Check the export file `path` and unpack it into a fresh folder of the
+/// launcher's own, replacing the one of the list shown before. The tab then
+/// reads that folder with [`ut99_import_scan`] and imports from it as from
+/// a picked folder. Nothing from the file is run or loaded by the launcher.
+#[tauri::command]
+pub async fn ut99_import_unpack(app: AppHandle, path: String) -> Result<Ut99Unpacked, String> {
+    let base = unpack_base(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        discard_unpacked(&base);
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let zip = PathBuf::from(&path);
+        let folder = unpack::unpack(&zip, &base).map_err(|e| {
+            tracing::warn!(error = %e, file = %zip.display(), "settings import: export file refused");
+            e.to_string()
+        })?;
+        tracing::info!(file = %zip.display(), folder = %folder.display(), "settings import: export file unpacked");
+        *UNPACKED.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder.clone());
+        Ok(Ut99Unpacked {
+            name: folder
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            folder: folder.display().to_string(),
+        })
+    })
+    .await
+    .map_err(|e| format!("reading the file failed to run: {e}"))?
+}
+
+/// Remove the unpacked export file of the list that was closed.
+#[tauri::command]
+pub async fn ut99_import_discard(app: AppHandle) -> Result<(), String> {
+    let base = unpack_base(&app)?;
+    tauri::async_runtime::spawn_blocking(move || discard_unpacked(&base))
+        .await
         .map_err(|e| e.to_string())
 }
 
@@ -1117,5 +1280,18 @@ mod tests {
             MOVED
         );
         assert_eq!(user(&fx), after);
+    }
+
+    #[test]
+    fn export_waits_for_the_game_to_close_and_writes_outside_the_install() {
+        let fx = fixture();
+        let dest = fx.dir.path().join("settings.zip");
+        let err = export_held(&fx.state, &dest, |_| true).unwrap_err();
+        assert_eq!(err, EXPORT_GAME_RUNNING);
+        assert!(!dest.exists());
+
+        let done = export_held(&fx.state, &dest, |_| false).unwrap();
+        assert_eq!(done.files, [export::MARKER, "System/User.ini"]);
+        assert!(dest.is_file());
     }
 }

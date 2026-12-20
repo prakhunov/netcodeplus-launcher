@@ -229,7 +229,7 @@ pub fn begin_staging(root: &Path) -> io::Result<()> {
 
 /// A fresh random nonce: 128 bits from std's `RandomState`, whose hash keys
 /// come from the system's random source, mixed with the time.
-fn nonce() -> String {
+pub(crate) fn nonce() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     let now = std::time::SystemTime::now()
