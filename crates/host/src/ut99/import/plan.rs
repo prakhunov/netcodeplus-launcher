@@ -880,16 +880,19 @@ impl Builder<'_> {
     }
 
     /// Whether the picture `value` names is missing in the folder the
-    /// player picked too, so the old install couldn't load it either: its
-    /// file is in neither this install nor that folder, or that folder's
-    /// file has no picture of that name.
+    /// player picked too, so the old install couldn't load it either: this
+    /// install has no such picture (no file of that name, or one without
+    /// it), and that folder has no file of that name or one without that
+    /// picture. A picture that folder has but this install can't take
+    /// (its own file of that name lacks it) is not missing there.
     fn missing_there(&self, key: &Key, value: &str) -> bool {
         let Some((package, object, kind)) = names_package(key, value) else {
             return false;
         };
         if !plain_package_name(&package)
             || object.is_empty()
-            || package_file(&self.target.game, &package).is_some()
+            || package_file(&self.target.game, &package)
+                .is_some_and(|p| self.has_object(&p, &object, kind))
         {
             return false;
         }
@@ -975,11 +978,21 @@ impl Builder<'_> {
         };
         let after = self.layers_after(keys, values);
         if !old_on {
-            return if self.factory_on(keys, values) && !shows(&after, Layout::Next) {
-                Crosshair::Keep(nothing())
-            } else {
-                Crosshair::Import
-            };
+            if !self.factory_on(keys, values) {
+                return Crosshair::Import;
+            }
+            if !shows(&after, Layout::Next) {
+                return Crosshair::Keep(nothing());
+            }
+            // The factory stays this install's: its layers must not stop
+            // showing on a server where they show now.
+            let here = self.layers_after(keys, &[]);
+            if !shows(&after, Layout::Newnet) && shows(&here, Layout::Newnet) {
+                return Crosshair::Keep(format!(
+                    "with its layers from {picked} it wouldn't show on ictf-all and cup servers, because that game version draws only the first ten layers."
+                ));
+            }
+            return Crosshair::Import;
         }
         let (next, newnet) = (shows(&after, Layout::Next), shows(&after, Layout::Newnet));
         if next && newnet && missing.is_empty() {
