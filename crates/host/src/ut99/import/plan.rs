@@ -213,6 +213,25 @@ pub struct Row {
     /// Lines under the row: for the picture rows, each renderer that can't
     /// draw it exactly.
     pub lines: Vec<String>,
+    /// A question the player answers before the row is imported; `None`
+    /// when there is none. Yes writes `entries`.
+    pub question: Option<Question>,
+}
+
+/// What the tab asks before a row is imported, and what No writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Question {
+    /// The question, in plain sentences; sent back with the answer.
+    pub text: String,
+    /// What the No choice says.
+    pub no_label: String,
+    /// What No writes instead of the row's entries.
+    pub no: Vec<Entry>,
+    /// The sentence the result shows after No.
+    pub no_line: String,
+    /// No selects PG's crosshair, so the crosshair list and pick from the
+    /// other folder can't come over with it.
+    pub no_sets_crosshair: bool,
 }
 
 /// A group of the list.
@@ -521,6 +540,83 @@ fn is_true(value: &str) -> bool {
     v.eq_ignore_ascii_case("true") || v == "1"
 }
 
+/// The two InstaGibPlus builds PG's servers run, by how they read the
+/// crosshair layers: the next-netcode build reads 32 layers and draws
+/// shapes; the newnet build (ictf-all and the iCTF cup) reads only the
+/// first ten and draws every layer as a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Next,
+    Newnet,
+}
+
+impl Layout {
+    /// How many layers the build reads.
+    fn layers(self) -> usize {
+        match self {
+            Self::Next => 32,
+            Self::Newnet => 10,
+        }
+    }
+}
+
+/// A number field of a crosshair layer. A field the line leaves out reads
+/// as 0: the layers have no default values.
+fn layer_number(value: &str, name: &str) -> f64 {
+    layer_field(value, name)
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// Whether a crosshair layer is in use (`bUse`).
+fn layer_in_use(value: &str) -> bool {
+    layer_field(value, "bUse").is_some_and(|b| is_true(&b))
+}
+
+/// Whether the crosshair layer `value` draws something in `layout`: it is in
+/// use and has a size. A picture is drawn ScaleX by ScaleY times its own
+/// size; a shape (next-netcode only) is ScaleX by ScaleY pixels, rounded, so
+/// below half a pixel it has no row. A picture the game can't load changes
+/// neither.
+fn layer_draws(value: &str, layout: Layout) -> bool {
+    let (x, y) = (layer_number(value, "ScaleX"), layer_number(value, "ScaleY"));
+    let shape = layout == Layout::Next && layer_number(value, "Shape") != 0.0;
+    let size = |s: f64| if shape { s >= 0.5 } else { s > 0.0 };
+    layer_in_use(value) && size(x) && size(y)
+}
+
+/// Whether any of `layers` (by slot) draws something in `layout`.
+fn shows(layers: &[Option<String>], layout: Layout) -> bool {
+    layers
+        .iter()
+        .take(layout.layers())
+        .flatten()
+        .any(|v| layer_draws(v, layout))
+}
+
+/// The slot of a crosshair layer key (`CrosshairLayers[3]` is 3).
+fn layer_slot(key: &Key) -> Option<usize> {
+    let lower = key.key.to_ascii_lowercase();
+    lower
+        .strip_prefix("crosshairlayers[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+/// What happens to the InstaGibPlus crosshair unit
+/// ([`Builder::igplus_crosshair`]).
+enum Crosshair {
+    /// It comes over as the values say.
+    Import,
+    /// It comes over as the values say if the player says Yes to this
+    /// question.
+    Ask(String),
+    /// It stays this install's, for this reason.
+    Keep(String),
+}
+
 /// Whether `name` can be a file name the launcher writes.
 fn plain_package_name(name: &str) -> bool {
     !name.is_empty()
@@ -712,10 +808,8 @@ impl Builder<'_> {
             .is_some_and(|v| is_true(&v))
     }
 
-    /// Whether InstaGibPlus draws a crosshair layer after the import: a
-    /// layer in use, whether it comes over or stays this install's. Every
-    /// layer in use is drawn: a shape needs no picture, and a picture the
-    /// game can't load is drawn as a white square (`MakeCrosshairLayer`).
+    /// Whether a crosshair layer is in use after the import, whether it
+    /// comes over or stays this install's.
     fn layer_drawn(&self, keys: &[Key], values: &[(Key, String, bool)]) -> bool {
         keys.iter()
             .filter(|k| k.key.to_ascii_lowercase().starts_with("crosshairlayers["))
@@ -724,6 +818,259 @@ impl Builder<'_> {
                     .and_then(|v| layer_field(&v, "bUse"))
                     .is_some_and(|b| is_true(&b))
             })
+    }
+
+    /// The crosshair layers after the import, by slot: the one in
+    /// `values`, else this install's.
+    fn layers_after(&self, keys: &[Key], values: &[(Key, String, bool)]) -> Vec<Option<String>> {
+        (0..Layout::Next.layers())
+            .map(|i| self.after(keys, values, &format!("CrosshairLayers[{i}]")))
+            .collect()
+    }
+
+    /// Whether the picture `value` names is missing in the folder the
+    /// player picked too, so the old install couldn't load it either: its
+    /// file is in neither this install nor that folder, or that folder's
+    /// file has no picture of that name.
+    fn missing_there(&self, key: &Key, value: &str) -> bool {
+        let Some((package, object, kind)) = names_package(key, value) else {
+            return false;
+        };
+        if !plain_package_name(&package)
+            || object.is_empty()
+            || package_file(&self.target.game, &package).is_some()
+        {
+            return false;
+        }
+        package_file(&self.old.root, &package).is_none_or(|p| {
+            fs::canonicalize(p)
+                .ok()
+                .filter(|real| real.starts_with(&self.old.boundary))
+                .is_some_and(|real| !self.has_object(&real, &object, kind))
+        })
+    }
+
+    /// Whether the value `value` of `key` names a picture this install has.
+    fn loads_here(&self, key: &Key, value: &str) -> bool {
+        names_package(key, value).is_some_and(|(package, object, kind)| {
+            !object.is_empty()
+                && package_file(&self.target.game, &package)
+                    .is_some_and(|p| self.has_object(&p, &object, kind))
+        })
+    }
+
+    /// What happens to the InstaGibPlus crosshair unit once the entries
+    /// broken here are out of `values` (`before`: the values before that;
+    /// `drew`: a layer was in use after the import before that).
+    ///
+    /// - Switched off in the folder the player picked: its layers aren't in
+    ///   use there and come over as they can. Only when this install's
+    ///   factory stays on (that folder doesn't set it) and nothing would be
+    ///   drawn does this install's crosshair stay.
+    /// - Switched on there: the layers after the import must draw something
+    ///   on both builds ([`Layout`]), and no layer in use may have lost its
+    ///   picture because that folder lacks it too. Otherwise, when the old
+    ///   install had the same problem, the player is asked; Yes also leaves
+    ///   out the layers in use that draw nothing. When the launcher can't
+    ///   bring what made it show there, or Yes would draw nothing at all,
+    ///   this install's crosshair stays.
+    fn igplus_crosshair(
+        &self,
+        keys: &[Key],
+        before: &[(Key, String, bool)],
+        values: &mut Vec<(Key, String, bool)>,
+        left_out: &mut Vec<String>,
+        drew: bool,
+    ) -> Crosshair {
+        let old_on = keys
+            .iter()
+            .find(|k| k.key.eq_ignore_ascii_case("bUseCrosshairFactory"))
+            .and_then(|k| self.old_value(k))
+            .is_some_and(|(v, _)| is_true(&v));
+        // Layers in use whose picture the other folder lacks as well.
+        let missing: Vec<(usize, String)> = before
+            .iter()
+            .filter(|(k, v, _)| {
+                layer_in_use(v)
+                    && !values.iter().any(|(kept, _, _)| kept.key == k.key)
+                    && self.missing_there(k, v)
+            })
+            .filter_map(|(k, v, _)| Some((layer_slot(k)?, layer_texture(v)?)))
+            .collect();
+        // The old install's layers, less those whose picture it lacked.
+        let source: Vec<Option<String>> = (0..Layout::Next.layers())
+            .map(|i| {
+                let key = keys.iter().find(|k| layer_slot(k) == Some(i))?;
+                if missing.iter().any(|(m, _)| *m == i) {
+                    return None;
+                }
+                self.old_value(key).map(|(v, _)| v)
+            })
+            .collect();
+        let nothing = || {
+            let in_use = source.iter().flatten().any(|v| layer_in_use(v));
+            if old_on
+                && in_use
+                && !shows(&source, Layout::Next)
+                && !shows(&source, Layout::Newnet)
+            {
+                "in the folder you picked its layers in use have no width or height, so it shows no crosshair there either."
+            } else if drew {
+                "none of its layers can come over, and without one the game shows no crosshair."
+            } else if old_on {
+                "in the folder you picked it is switched on with no layer in use, and with that the game shows no crosshair."
+            } else {
+                "its layers from the folder you picked leave no layer in use, and with that the game shows no crosshair."
+            }
+            .to_string()
+        };
+        let after = self.layers_after(keys, values);
+        if !old_on {
+            return if self.factory_on(keys, values) && !shows(&after, Layout::Next) {
+                Crosshair::Keep(nothing())
+            } else {
+                Crosshair::Import
+            };
+        }
+        let (next, newnet) = (shows(&after, Layout::Next), shows(&after, Layout::Newnet));
+        if next && newnet && missing.is_empty() {
+            return Crosshair::Import;
+        }
+        // It showed there with layers that can't come over: the old
+        // install didn't have this problem.
+        if (!next && shows(&source, Layout::Next)) || (!newnet && shows(&source, Layout::Newnet)) {
+            return Crosshair::Keep(if next {
+                "on ictf-all and cup servers it wouldn't show, because the layers it needs there can't come over.".to_string()
+            } else {
+                nothing()
+            });
+        }
+        // Yes leaves out the layers in use that draw nothing.
+        let mut yes = values.clone();
+        let mut yes_out = Vec::new();
+        yes.retain(|(k, v, _)| {
+            let empty = layer_slot(k).is_some()
+                && layer_in_use(v)
+                && !layer_draws(v, Layout::Next)
+                && !layer_draws(v, Layout::Newnet)
+                && !self.target.get(k).is_some_and(|n| same(&n, v));
+            if empty {
+                yes_out.push(format!(
+                    "{} is left out: it has no width or height, so it draws nothing.",
+                    player_name(k)
+                ));
+            }
+            !empty
+        });
+        let after = self.layers_after(keys, &yes);
+        let (next, newnet) = (shows(&after, Layout::Next), shows(&after, Layout::Newnet));
+        if !next && !newnet {
+            return Crosshair::Keep(nothing());
+        }
+        *values = yes;
+        left_out.extend(yes_out);
+        let mut pictures: Vec<&str> = Vec::new();
+        for (_, p) in &missing {
+            if !pictures.iter().any(|q| q.eq_ignore_ascii_case(p)) {
+                pictures.push(p);
+            }
+        }
+        let mut text: Vec<String> = Vec::new();
+        match pictures.as_slice() {
+            [] => {}
+            [one] => text.push(format!(
+                "Your crosshair uses the picture {one}, which isn't in the folder you picked."
+            )),
+            [first @ .., last] => text.push(format!(
+                "Your crosshair uses the pictures {} and {last}, which aren't in the folder you picked.",
+                first.join(", ")
+            )),
+        }
+        if !newnet {
+            text.push("On ictf-all and cup servers this crosshair won't show, because that game version draws only the first ten layers.".into());
+        }
+        if !next {
+            text.push("On the other PG servers this crosshair won't show, because its shapes are smaller than one pixel.".into());
+        }
+        text.push("Your old install had the same problem.".into());
+        text.push(
+            match pictures.len() {
+                0 => "Import the crosshair anyway?",
+                1 => "Import the crosshair without it?",
+                _ => "Import the crosshair without them?",
+            }
+            .into(),
+        );
+        Crosshair::Ask(text.join(" "))
+    }
+
+    /// The question about the InstaGibPlus crosshair with `text`, and what
+    /// No writes: the factory switched off, and PG's crosshair selected
+    /// (the crosshair list and pick of PG's settings index) when this
+    /// install has its picture. Only what differs from this install is
+    /// written.
+    fn question(&self, keys: &[Key], text: String) -> Question {
+        let mut no = Vec::new();
+        if let Some(k) = keys
+            .iter()
+            .find(|k| k.key.eq_ignore_ascii_case("bUseCrosshairFactory"))
+        {
+            if self.target.get(k).is_some_and(|v| is_true(&v)) {
+                no.push(self.entry(k, "False".into()));
+            }
+        }
+        let list: Vec<Key> = policy::list()
+            .into_iter()
+            .find_map(|item| match item.kind {
+                Kind::Unit { id, keys, .. } if id == policy::CROSSHAIR_UNIT => Some(keys),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let pg = |k: &Key| {
+            self.ctx
+                .index
+                .known(k.file, k.section, &k.key)
+                .map(|known| known.value.clone())
+        };
+        let shown = list
+            .iter()
+            .find(|k| k.key.eq_ignore_ascii_case("Crosshair"))
+            .and_then(pg)
+            .and_then(|n| n.trim().parse::<usize>().ok())
+            .and_then(|n| {
+                list.iter()
+                    .find(|k| k.key.eq_ignore_ascii_case(&format!("CrossHairs[{n}]")))
+            })
+            .and_then(|k| pg(k).map(|v| (k, v)));
+        let loads = shown.as_ref().is_some_and(|(k, v)| self.loads_here(k, v));
+        if loads {
+            no.extend(list.iter().filter_map(|k| {
+                let v = pg(k)?;
+                (!self.target.get(k).is_some_and(|n| same(&n, &v))).then(|| self.entry(k, v))
+            }));
+        }
+        let off = "The InstaGibPlus crosshair is switched off, so the game shows";
+        let (no_label, no_line) = match (&shown, loads) {
+            (_, true) => ("No, use PG's crosshair", format!("{off} PG's crosshair.")),
+            (Some((_, v)), false) => (
+                "No, use the game's own crosshair",
+                format!(
+                    "{off} its own crosshair. PG's crosshair picture {} isn't in this install, so your crosshair pick stays as it is.",
+                    v.trim()
+                ),
+            ),
+            (None, false) => (
+                "No, use the game's own crosshair",
+                format!("{off} its own crosshair."),
+            ),
+        };
+        Question {
+            text,
+            no_label: no_label.into(),
+            no,
+            no_line,
+            no_sets_crosshair: loads,
+        }
     }
 
     /// What the setting `key` = `value` needs from a package (see
@@ -1128,6 +1475,7 @@ impl Builder<'_> {
             packs: packs.iter().map(|p| p.pack.clone()).collect(),
             left_out: Vec::new(),
             lines: Vec::new(),
+            question: None,
         };
         self.packs.extend(packs);
         Some(row)
@@ -1199,7 +1547,12 @@ impl Builder<'_> {
         }
         let row_id = format!("unit:{id}");
         let drew_layer = id == policy::IGPLUS_CROSSHAIR_UNIT && self.layer_drawn(keys, &values);
-        let (packs, left_out) = self.unit_packages(&row_id, id, &mut values);
+        let before = if id == policy::IGPLUS_CROSSHAIR_UNIT {
+            values.clone()
+        } else {
+            Vec::new()
+        };
+        let (mut packs, mut left_out) = self.unit_packages(&row_id, id, &mut values);
         if id == policy::CROSSHAIR_UNIT {
             let value = |name: &str| {
                 values
@@ -1221,42 +1574,50 @@ impl Builder<'_> {
                 }
             }
         }
-        let changed: Vec<&(Key, String, bool)> = values
-            .iter()
-            .filter(|(k, v, _)| !self.target.get(k).is_some_and(|n| same(&n, v)))
-            .collect();
         for name in unread {
             self.kept.push(format!(
                 "{name} is left out: this version of the game doesn't use it."
             ));
         }
         // With the factory on, InstaGibPlus hides the game's crosshair and
-        // draws only the layers in use: a result with no such layer shows no
-        // crosshair at all, whether layers were left out or the other
-        // folder's setup has none in use.
+        // draws only its layers in use that have a size.
+        let mut question = None;
         if id == policy::IGPLUS_CROSSHAIR_UNIT
-            && (drew_layer || !changed.is_empty())
-            && self.factory_on(keys, &values)
-            && !self.layer_drawn(keys, &values)
+            && (drew_layer
+                || values
+                    .iter()
+                    .any(|(k, v, _)| !self.target.get(k).is_some_and(|n| same(&n, v))))
         {
-            let old_on = keys
-                .iter()
-                .find(|k| k.key.eq_ignore_ascii_case("bUseCrosshairFactory"))
-                .and_then(|k| self.old_value(k))
-                .is_some_and(|(v, _)| is_true(&v));
-            let why = if drew_layer {
-                "none of its layers can come over, and without one the game shows no crosshair."
-            } else if old_on {
-                "in the folder you picked it is switched on with no layer in use, and with that the game shows no crosshair."
-            } else {
-                "its layers from the folder you picked leave no layer in use, and with that the game shows no crosshair."
-            };
-            self.kept.extend(left_out);
-            self.kept.push(format!(
-                "{label} is left out: {why} This install's crosshair stays as it is."
-            ));
-            return None;
+            match self.igplus_crosshair(keys, &before, &mut values, &mut left_out, drew_layer) {
+                Crosshair::Import => {}
+                Crosshair::Ask(text) => {
+                    // A pack only a left-out layer named isn't copied.
+                    packs.retain(|p| {
+                        values.iter().any(|(k, v, _)| {
+                            names_package(k, v).is_some_and(|(name, _, _)| {
+                                p.pack
+                                    .name
+                                    .split('.')
+                                    .next()
+                                    .is_some_and(|stem| stem.eq_ignore_ascii_case(&name))
+                            })
+                        })
+                    });
+                    question = Some(self.question(keys, text));
+                }
+                Crosshair::Keep(why) => {
+                    self.kept.extend(left_out);
+                    self.kept.push(format!(
+                        "{label} is left out: {why} This install's crosshair stays as it is."
+                    ));
+                    return None;
+                }
+            }
         }
+        let changed: Vec<&(Key, String, bool)> = values
+            .iter()
+            .filter(|(k, v, _)| !self.target.get(k).is_some_and(|n| same(&n, v)))
+            .collect();
         if changed.is_empty() {
             // Nothing comes over; what could not is still named.
             self.kept.extend(left_out);
@@ -1295,6 +1656,7 @@ impl Builder<'_> {
             packs: packs.iter().map(|p| p.pack.clone()).collect(),
             left_out,
             lines: Vec::new(),
+            question,
         };
         self.packs.extend(packs);
         Some(row)

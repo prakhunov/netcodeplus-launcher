@@ -1613,6 +1613,28 @@ fn direct3d_9_before_469e_always_uses_the_ramp() {
 }
 
 #[test]
+fn direct3d_9_before_469e_ignores_a_shader_gamma_value_it_has_no_use_for() {
+    // An older build left a value the 469e names don't have; before 469e
+    // the key does nothing, so the brightness still comes over.
+    let lines = "UseFragmentProgram=True\r\nUseShaderGamma=True\r\nBrightness=10\r\n";
+    let read = |profile| {
+        super::source::read(
+            &old_file(&ini(D3D9, 0.5, lines)),
+            D3D9,
+            profile,
+            Platform::Windows,
+        )
+        .tone
+    };
+    let Unit::Read(t) = read(Profile::D3d9Pre469e) else {
+        panic!("the brightness is read")
+    };
+    assert!((t.add - 10.0 / 255.0).abs() < 1e-12);
+    // 469e reads the key, and that value isn't one of its names.
+    assert_eq!(read(Profile::Rc7), Unit::Unreadable);
+}
+
+#[test]
 fn numbers_the_game_s_types_can_t_hold_are_not_read() {
     // FLOAT: beyond a 32-bit float.
     assert_eq!(
