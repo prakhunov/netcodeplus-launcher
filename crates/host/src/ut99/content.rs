@@ -46,6 +46,7 @@ use super::boundary::{Closed, Dest};
 use super::commit::{self, NotReplaced};
 use super::links;
 use super::preset::is_device_name;
+use super::record::{BuildRecord, FileHash};
 
 /// Schema version of [`ContentIndex`] this launcher understands.
 pub const INDEX_SCHEMA_VERSION: u32 = 1;
@@ -2077,13 +2078,29 @@ fn place_one(
         };
         let dest = dest_in(inside, &target)?;
         match commit::place_new(inside, tmp, &dest) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                BuildRecord::note_placed(inside, &[placed_as(file)]);
+                Ok(())
+            }
             // Something got there first (under this spelling): it stays.
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
             Err(e) => Err(io_error("place file", &target)(e)),
         }
     })?;
     Ok(entered.then_some(Ok(())))
+}
+
+/// `file` as the launcher places it, for the game's record
+/// ([`BuildRecord::note_placed`]): its index path, size and digest, which
+/// the file was checked against right before it went in.
+fn placed_as(file: &ContentFile) -> (String, FileHash) {
+    (
+        file.path.clone(),
+        FileHash {
+            size_bytes: file.size_bytes,
+            sha256: file.sha256,
+        },
+    )
 }
 
 // ---- repair ----------------------------------------------------------------
@@ -2426,6 +2443,7 @@ fn repair_one(
             // Gone meanwhile: nothing of the player's to keep.
             match commit::place_new(inside, tmp, &dest) {
                 Ok(()) => {
+                    BuildRecord::note_placed(inside, &[placed_as(file)]);
                     remove_zip(&zip);
                     out.replaced.push(file.path.clone());
                 }
@@ -2456,6 +2474,7 @@ fn repair_one(
         );
         match placed {
             Ok(()) => {
+                BuildRecord::note_placed(inside, &[placed_as(file)]);
                 remove_zip(&zip);
                 out.replaced.push(file.path.clone());
                 out.kept
@@ -3144,6 +3163,9 @@ fn place_set(
         for aside in moved.iter().filter_map(|m| m.aside.as_deref()) {
             remove_own(aside);
         }
+        // Noted in the record as placed, by the index's digests.
+        let noted: Vec<_> = set.iter().map(|&i| placed_as(&index.files[i])).collect();
+        BuildRecord::note_placed(inside, &noted);
         outcome = Some(true);
         Ok(())
     })?;
@@ -5151,6 +5173,58 @@ mod tests {
             version: Some("v1.3.0".into()),
         });
         index
+    }
+
+    /// Every file a round puts in, a map on its own and the trainer's
+    /// release as a set, is noted in the game's record with the digest it
+    /// was checked against, so a clean tree gone back from can tell it from
+    /// the player's; one the player changed afterwards no longer matches.
+    #[test]
+    fn every_file_placed_is_noted_in_the_games_record() {
+        let s = Setup::new();
+        crate::ut99::record::BuildRecord {
+            tag: "v469f".into(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([1; 32]),
+            files: Default::default(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: true,
+            settings_from: None,
+            placed: Default::default(),
+        }
+        .save(&s.game())
+        .unwrap();
+        // The record, whose file stands for the tree, is never rewritten.
+        let record_bytes = fs::read(s.game().join(crate::ut99::record::RECORD_FILE)).unwrap();
+        let map = item("Maps/CTF-Placed.unr", 90);
+        let mut items = trainer_items();
+        items.push(map);
+        let index = trainer_index(&items);
+        let refs: Vec<&Item> = items.iter().collect();
+        let (_, p) = sync(&s, &index, &mut FakeHost::serving(&refs));
+        assert!(p.failed.is_empty(), "{:?}", p.failed);
+        assert_eq!(
+            fs::read(s.game().join(crate::ut99::record::RECORD_FILE)).unwrap(),
+            record_bytes
+        );
+        let record = BuildRecord::load(&s.game()).unwrap();
+        assert_eq!(
+            crate::ut99::record::noted_in(&s.game()).len(),
+            index.files.len()
+        );
+        for file in &index.files {
+            assert!(
+                record.placed_as_is(&s.game(), &file.path).unwrap(),
+                "{}",
+                file.path
+            );
+        }
+        fs::write(s.game().join("Maps/CTF-Placed.unr"), b"edited").unwrap();
+        assert!(!record
+            .placed_as_is(&s.game(), "Maps/CTF-Placed.unr")
+            .unwrap());
     }
 
     #[test]

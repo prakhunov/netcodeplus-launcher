@@ -22,15 +22,22 @@ use crate::fs_util::annotate;
 /// Name of the record file at the root of a built tree.
 pub const RECORD_FILE: &str = "launcher-build.json";
 
+/// Name of the file at the root of the game in use in which the launcher
+/// notes what it placed there after the build ([`BuildRecord::note_placed`]).
+/// Apart from [`RECORD_FILE`] so that a note never changes the record,
+/// whose file stands for the tree on disk.
+pub const PLACED_FILE: &str = "launcher-placed.json";
+
 /// The files the launcher itself writes at the root of a tree it builds,
-/// which are about the tree and not part of the game: the record and the
+/// which are about the tree and not part of the game: the record, the
 /// staging sentinel ([`super::switch::SENTINEL`], a random nonce written
-/// before the build starts, so it differs on every build). A tree's
-/// [`BuildRecord::files`] may list the sentinel (the switch reads `files`
-/// for what the build owns), but no marker is ever in
-/// [`BuildRecord::hashes`], in PG's published file list, or in what Verify
-/// reports. Compared without regard to ASCII case.
-pub const LAUNCHER_MARKERS: [&str; 2] = [RECORD_FILE, super::switch::SENTINEL];
+/// before the build starts, so it differs on every build) and the notes of
+/// what it placed ([`PLACED_FILE`]). A tree's [`BuildRecord::files`] may
+/// list the sentinel (the switch reads `files` for what the build owns),
+/// but no marker is ever in [`BuildRecord::hashes`], in PG's published file
+/// list, or in what Verify reports, and none is ever the player's. Compared
+/// without regard to ASCII case.
+pub const LAUNCHER_MARKERS: [&str; 3] = [RECORD_FILE, super::switch::SENTINEL, PLACED_FILE];
 
 /// Whether `relative` (a `/`-separated path from a tree's root) is one of
 /// [`LAUNCHER_MARKERS`].
@@ -106,13 +113,16 @@ pub struct BuildRecord {
     /// (see [`Self::settings_origin`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_from: Option<SettingsFrom>,
-    /// The files the settings preset ([`Self::preset`]) placed in this tree,
-    /// by `/`-separated path, with the size and SHA-256 of their bytes as
-    /// placed (the preset's, then this PC's edits). Not the build's: they
-    /// are the player's to change. Going back from a clean tree leaves one
-    /// still exactly so in that tree instead of setting it aside
-    /// ([`Self::placed_as_is`]). Empty for a tree without a preset and for
-    /// one recorded before this was.
+    /// The files the settings preset ([`Self::preset`]) placed in this tree
+    /// when it was built, by `/`-separated path, with the size and SHA-256
+    /// of their bytes as placed (the preset's, then this PC's edits). What
+    /// the launcher places into the game in use later (PG's content, the
+    /// runtime files) is noted the same way in [`PLACED_FILE`] beside the
+    /// record ([`Self::note_placed`]), never here, so the record stays as
+    /// built. Not the build's: they are the player's to change. Going back
+    /// from a clean tree leaves one still exactly so in that tree instead
+    /// of setting it aside ([`Self::placed_as_is`]). Empty for a tree
+    /// without a preset and for one recorded before this was.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placed: BTreeMap<String, FileHash>,
 }
@@ -182,20 +192,23 @@ impl BuildRecord {
     }
 
     /// Whether the file at `relative` in the tree at `tree` (whose record
-    /// this is) is one the settings preset placed ([`Self::placed`]) and its
-    /// bytes are still exactly as placed. `false` for any other file, and
-    /// for every file of a record without [`Self::placed`].
+    /// this is) is one the launcher placed besides the build and its bytes
+    /// are still exactly as placed: as noted after the build
+    /// ([`PLACED_FILE`], the newer note) or, for the settings preset, as
+    /// recorded when the tree was built ([`Self::placed`]). `false` for any
+    /// other file, and for every file of a tree with neither.
     ///
     /// # Errors
     ///
     /// A placed file that can't be read.
     pub fn placed_as_is(&self, tree: &Path, relative: &str) -> io::Result<bool> {
-        let Some(recorded) = self
-            .placed
-            .iter()
-            .find(|(p, _)| p.eq_ignore_ascii_case(relative))
-            .map(|(_, h)| *h)
-        else {
+        let find = |placed: &BTreeMap<String, FileHash>| {
+            placed
+                .iter()
+                .find(|(p, _)| p.eq_ignore_ascii_case(relative))
+                .map(|(_, h)| *h)
+        };
+        let Some(recorded) = find(&noted_in(tree)).or_else(|| find(&self.placed)) else {
             return Ok(false);
         };
         Self::as_recorded(&tree.join(relative), recorded)
@@ -248,6 +261,88 @@ impl BuildRecord {
         let path = tree.join(RECORD_FILE);
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         std::fs::write(&path, json).map_err(|e| annotate(e, "write build record", &path))
+    }
+
+    /// Note that the launcher just put the files `placed` (`/`-separated
+    /// paths, with the size and digest of the bytes it put there) into the
+    /// game in use: PG's content and the runtime files. Kept in
+    /// [`PLACED_FILE`] beside the record, not in it, so the record (whose
+    /// file stands for the tree) never changes. A note for a path noted
+    /// before replaces it. The notes are written whole to a temporary file
+    /// in the install folder and moved over the old ones in one step,
+    /// inside the boundary. A failure is logged, not returned: the files
+    /// are in either way, and one the launcher could not note is only the
+    /// player's to a later switch, which sets it aside, never loses it.
+    pub fn note_placed(inside: &super::boundary::Closed<'_>, placed: &[(String, FileHash)]) {
+        if placed.is_empty() {
+            return;
+        }
+        if let Err(e) = Self::write_placed(inside, placed) {
+            tracing::warn!(error = %e, "couldn't note the files the launcher placed");
+        }
+    }
+
+    /// [`Self::note_placed`] for files just put in, hashed now, right after
+    /// they went in.
+    pub fn note_placed_now(inside: &super::boundary::Closed<'_>, relatives: &[String]) {
+        let game = inside.game();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let hashed: io::Result<Vec<(String, FileHash)>> = relatives
+            .iter()
+            .map(|relative| {
+                let path = relative.split('/').fold(game.clone(), |p, c| p.join(c));
+                super::tree::hash_file(&path, &mut buffer, &mut |_| {})
+                    .map(|hash| (relative.clone(), hash))
+                    .map_err(|e| annotate(e, "read", &path))
+            })
+            .collect();
+        match hashed {
+            Ok(hashed) => Self::note_placed(inside, &hashed),
+            Err(e) => tracing::warn!(error = %e, "couldn't note the files the launcher placed"),
+        }
+    }
+
+    fn write_placed(
+        inside: &super::boundary::Closed<'_>,
+        placed: &[(String, FileHash)],
+    ) -> io::Result<()> {
+        let game = inside.game();
+        // Only into a tree the launcher built: one without its record has
+        // nothing for the notes to be about.
+        Self::load(&game)?;
+        let mut noted = noted_in(&game);
+        for (path, hash) in placed {
+            noted.retain(|p, _| !p.eq_ignore_ascii_case(path));
+            noted.insert(path.clone(), *hash);
+        }
+        let json = serde_json::to_vec_pretty(&noted).map_err(io::Error::other)?;
+        let dest = inside.file(PLACED_FILE)?;
+        let at = dest.path().to_path_buf();
+        let mut tmp = tempfile::NamedTempFile::new_in(inside.root())
+            .map_err(|e| annotate(e, "write notes", &at))?;
+        io::Write::write_all(&mut tmp, &json).map_err(|e| annotate(e, "write notes", &at))?;
+        let tmp = super::commit::finish(tmp).map_err(|e| annotate(e, "write notes", &at))?;
+        super::commit::replace_atomic(inside, tmp, &dest)
+            .map_err(|e| annotate(e, "write notes", &at))
+    }
+}
+
+/// The notes of what the launcher placed in the tree at `tree` after it was
+/// built ([`PLACED_FILE`]); none when there are none. Notes that can't be
+/// read count as none: their files are then the player's, set aside, never
+/// lost.
+pub(crate) fn noted_in(tree: &Path) -> BTreeMap<String, FileHash> {
+    let path = tree.join(PLACED_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            tracing::warn!(path = %path.display(), error = %e, "the launcher's notes can't be read");
+            BTreeMap::new()
+        }),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "the launcher's notes can't be read");
+            BTreeMap::new()
+        }
     }
 }
 
