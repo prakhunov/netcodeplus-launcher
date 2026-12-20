@@ -32,9 +32,9 @@ use super::read::{self, find_in};
 use super::{dest, latest};
 use super::{write_file, Fingerprint, ImportError, Record, State};
 use crate::ut99::boundary::Door;
-use crate::ut99::owner;
 use crate::ut99::preset::{write_backup, SettingsFile};
 use crate::ut99::switch::game_dir;
+use crate::ut99::{links, owner};
 
 /// The refusal when the files or the latest import changed after the
 /// player was asked.
@@ -74,13 +74,27 @@ fn system_of(root: &Path) -> PathBuf {
         .unwrap_or_else(|| game.join("System"))
 }
 
-/// The current bytes of `name` in `system`, when there is such a file.
+/// The current bytes of `name` in `system`, when there is such a file. A
+/// link or junction under that name is refused before anything reads what
+/// it points to.
 fn current(system: &Path, name: &str) -> Result<Option<(PathBuf, Vec<u8>)>, ImportError> {
     let Some(path) = find_in(system, name).map_err(|e| ImportError::io(&e))? else {
         return Ok(None);
     };
+    not_linked(&path, name)?;
     let bytes = fs::read(&path).map_err(|e| ImportError::io(&e))?;
     Ok(Some((path, bytes)))
+}
+
+/// Refuse the settings file `name` at `path` when it is a link or junction,
+/// looked at without following it.
+fn not_linked(path: &Path, name: &str) -> Result<(), ImportError> {
+    if links::kind(path).map_err(|e| ImportError::io(&e))? == links::Kind::Link {
+        return Err(ImportError::Io(format!(
+            "{name} in the game's System folder is a link to a file somewhere else, so nothing was undone. Put the file itself there in place of the link, then click Undo the import again."
+        )));
+    }
+    Ok(())
 }
 
 /// What an answer to "Undo?" rests on: the import's folder and state, and
@@ -270,6 +284,9 @@ pub(crate) fn undo_with(
             before_file(kind.name());
             if let Some((path, _)) = &now {
                 plain()?;
+                // The file itself is looked at again right before it is
+                // copied: a link is refused, nothing read through it.
+                not_linked(path, kind.name()).map_err(|e| stop(e.to_string()))?;
                 let backup = write_backup(inside, path, &system, kind, stamp)
                     .map_err(|e| stop(e.to_string()))?;
                 done.backups.push(
@@ -292,6 +309,7 @@ pub(crate) fn undo_with(
                 }
                 // Created by the import: its bytes are in the backup just made.
                 (None, Some((path, _))) => {
+                    not_linked(&path, kind.name()).map_err(|e| stop(e.to_string()))?;
                     let made = inside.file_at(&path).map_err(|e| stop(e.to_string()))?;
                     fs::remove_file(made.path()).map_err(|e| stop(e.to_string()))?;
                 }

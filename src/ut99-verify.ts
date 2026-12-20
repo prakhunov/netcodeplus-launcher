@@ -15,7 +15,7 @@ import { invoke } from "./ut99-log";
 // Mirrors src-tauri ut99::verify::Ut99Verify.
 interface Ut99Verify {
   game: { checked: number; against_list: boolean; missing: string[]; changed: string[]; note: string | null };
-  pg: { missing: string[]; differ: string[]; note: string | null };
+  pg: { missing: string[]; differ: string[]; linked: string[]; note: string | null };
   runtime: { missing: string[] };
   repair: string | null;
 }
@@ -146,16 +146,21 @@ function gameLine(r: Ut99Verify): string {
 }
 
 function pgLine(r: Ut99Verify): string {
-  const { missing, differ, note } = r.pg;
+  const { missing, differ, linked, note } = r.pg;
   if (note) return `<div class="warn"><b>PG's maps and files</b>: ${escape(note)}</div>`;
-  if (missing.length + differ.length === 0) return `<div class="ok">✓ <b>PG's maps and files</b>: all in place.</div>`;
+  if (missing.length + differ.length + linked.length === 0)
+    return `<div class="ok">✓ <b>PG's maps and files</b>: all in place.</div>`;
   const parts = [
     missing.length ? `${plural(missing.length, "file is", "files are")} missing` : "",
     differ.length ? `${plural(differ.length, "file has", "files have")} PG's name but other content` : "",
+    linked.length
+      ? `${plural(linked.length, "file wasn't checked because it is a link", "files weren't checked because they are links")} to a file somewhere else (Repair leaves ${linked.length === 1 ? "it" : "them"} as ${linked.length === 1 ? "it is" : "they are"})`
+      : "",
   ].filter(Boolean);
   return `<div class="warn"><b>PG's maps and files</b>: ${parts.join(", ")}.${listHtml("pg", [
     ["missing", missing],
     ["differs from PG's", differ],
+    ["is a link, not checked", linked],
   ])}</div>`;
 }
 

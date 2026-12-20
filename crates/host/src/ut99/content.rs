@@ -896,6 +896,9 @@ enum Standing {
     /// because another of its files is the player's: never fetched nor
     /// placed while that is so.
     Held,
+    /// A link or junction under the file's name: neither it nor what it
+    /// points to is read, replaced or moved.
+    Linked,
 }
 
 /// A folder of a tree, read once: its path as spelled on disk and the files
@@ -981,16 +984,39 @@ fn find_folder(tree: &Path, name: &str) -> Result<Option<PathBuf>, ContentError>
     Ok(None)
 }
 
+/// Why a file is not read: its name is a link or junction.
+const LINKED: &str = "it is a link or junction, which the launcher does not read through";
+
+/// Whether `path` is a link or junction, looked at without following it
+/// ([`links::kind`]).
+fn is_link(path: &Path) -> Result<bool, ContentError> {
+    links::kind(path)
+        .map(|kind| kind == links::Kind::Link)
+        .map_err(io_error("read", path))
+}
+
+/// Open `path` for reading; a link or junction is refused before anything
+/// opens or reads what it points to.
+fn open_plain(path: &Path) -> Result<File, ContentError> {
+    if is_link(path)? {
+        return Err(io_error("read", path)(io::Error::other(LINKED)));
+    }
+    File::open(path).map_err(io_error("open", path))
+}
+
 fn sha256_of(path: &Path) -> Result<Sha256Digest, ContentError> {
-    let mut file = File::open(path).map_err(io_error("open", path))?;
+    let mut file = open_plain(path)?;
     let mut hasher = Sha256::new();
     io::copy(&mut file, &mut hasher).map_err(io_error("read", path))?;
     Ok(Sha256Digest::from_bytes(hasher.finalize().into()))
 }
 
-/// Whether the file at `path` is `file` (size, then digest).
+/// Whether the file at `path` is `file` (size, then digest). Its size is
+/// looked at without following a link.
 fn holds(path: &Path, file: &ContentFile) -> Result<bool, ContentError> {
-    let len = fs::metadata(path).map_err(io_error("read", path))?.len();
+    let len = fs::symlink_metadata(path)
+        .map_err(io_error("read", path))?
+        .len();
     Ok(len == file.size_bytes && sha256_of(path)? == file.sha256)
 }
 
@@ -1022,6 +1048,8 @@ fn survey(
     let mut earlier = Vec::with_capacity(index.files.len());
     for file in &index.files {
         let (standing, old) = match game.file(layout.game, &file.path)? {
+            // Looked at before anything reads it: never followed.
+            Some(path) if is_link(&path)? => (Standing::Linked, false),
             Some(path) if holds(&path, file)? => (Standing::InGame, false),
             // PG's own old copy: fetched and replaced like a missing file.
             Some(path) if is_earlier_copy(&path, file)? => {
@@ -1038,11 +1066,14 @@ fn survey(
         let own: Vec<usize> = (0..index.files.len())
             .filter(|&i| matches!(index.files[i].groups.as_slice(), [g] if *g == group.id))
             .collect();
-        if own.iter().any(|&i| out[i] == Standing::Other) {
+        if own
+            .iter()
+            .any(|&i| matches!(out[i], Standing::Other | Standing::Linked))
+        {
             for &i in &own {
                 if earlier[i] {
                     out[i] = Standing::Other;
-                } else if out[i] != Standing::InGame && out[i] != Standing::Other {
+                } else if matches!(out[i], Standing::Ready(_) | Standing::Missing) {
                     out[i] = Standing::Held;
                 }
             }
@@ -1072,7 +1103,9 @@ fn not_in_game(
     }
     Ok(match layout.previous {
         Some(tree) => match previous.file(tree, &file.path)? {
-            Some(path) if holds(&path, file)? => Standing::Ready(Source::Previous(path)),
+            Some(path) if !is_link(&path)? && holds(&path, file)? => {
+                Standing::Ready(Source::Previous(path))
+            }
             _ => Standing::Missing,
         },
         None => Standing::Missing,
@@ -1104,6 +1137,9 @@ pub struct Totals {
     /// not have under another's either: still to download, here and waiting
     /// to be placed, or held back with the rest of their mod.
     pub absent: Vec<String>,
+    /// Paths where the game has a link or junction: not checked, nothing
+    /// read through it, and left as it is.
+    pub linked: Vec<String>,
     /// Download bytes of the whole index.
     pub bytes_total: u64,
     /// Download bytes of the files the game has or that are here.
@@ -1145,6 +1181,10 @@ impl Totals {
                 Standing::Held => {
                     t.bytes_done += file.download.size_bytes;
                     t.absent.push(file.path.clone());
+                }
+                Standing::Linked => {
+                    t.bytes_done += file.download.size_bytes;
+                    t.linked.push(file.path.clone());
                 }
             }
         }
@@ -1470,7 +1510,11 @@ fn check_piled(
                 }
             }
             Standing::Missing if pending.contains(&i) => plain += file.size_bytes,
-            Standing::Missing | Standing::InGame | Standing::Other | Standing::Held => {}
+            Standing::Missing
+            | Standing::InGame
+            | Standing::Other
+            | Standing::Held
+            | Standing::Linked => {}
         }
     }
     let game = if layout.shared_drive {
@@ -2017,6 +2061,9 @@ pub struct Replaced {
     /// Index paths whose file of the player's could not be put back after
     /// PG's copy failed to go in, with where that file is now.
     pub stranded: Vec<(String, PathBuf)>,
+    /// Index paths asked for that are a link or junction in the game: the
+    /// link and what it points to are left as they are.
+    pub linked: Vec<String>,
 }
 
 #[cfg(test)]
@@ -2084,15 +2131,16 @@ pub fn replace_differing(
         .map_err(io_error("use folder", layout.cache))?;
     fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
     let (standings, _) = survey(index, layout)?;
-    let targets: Vec<&ContentFile> = index
-        .files
-        .iter()
-        .zip(&standings)
-        .filter(|(f, s)| {
-            **s == Standing::Other && paths.iter().any(|p| p.eq_ignore_ascii_case(&f.path))
-        })
-        .map(|(f, _)| f)
-        .collect();
+    let asked = |f: &ContentFile| paths.iter().any(|p| p.eq_ignore_ascii_case(&f.path));
+    let mut out = Replaced::default();
+    let mut targets: Vec<&ContentFile> = Vec::new();
+    for (file, standing) in index.files.iter().zip(&standings) {
+        match standing {
+            Standing::Other if asked(file) => targets.push(file),
+            Standing::Linked if asked(file) => out.linked.push(file.path.clone()),
+            _ => {}
+        }
+    }
     let mut progress = Progress {
         files_done: 0,
         files_total: targets.len(),
@@ -2100,7 +2148,7 @@ pub fn replace_differing(
         bytes_total: targets.iter().map(|f| f.download.size_bytes).sum(),
     };
     on_progress(&progress);
-    let mut out = Replaced::default();
+
     for file in targets {
         if cancel.load(Ordering::Relaxed) {
             return Err(ContentError::Cancelled);
@@ -2149,8 +2197,16 @@ pub fn replace_differing(
             let Some(Staged { tmp, target }) = staged.take() else {
                 return Ok(());
             };
+            let existing = find_file(layout.game, &file.path)?;
+            if let Some(path) = &existing {
+                if is_link(path)? {
+                    // Became a link since: neither it nor its target is touched.
+                    out.linked.push(file.path.clone());
+                    return Ok(());
+                }
+            }
             let dest = dest_in(inside, &target)?;
-            let Some(existing) = find_file(layout.game, &file.path)? else {
+            let Some(existing) = existing else {
                 // Gone meanwhile: nothing of the player's to keep.
                 match commit::place_new(inside, tmp, &dest) {
                     Ok(()) => {
@@ -2294,6 +2350,10 @@ fn slot_of(game: &Path, file: &ContentFile, free: &Path) -> Result<Option<Slot>,
     let Some(path) = find_file(game, &file.path)? else {
         return Ok(Some(Slot::Free(free.to_path_buf())));
     };
+    // A link there is the player's: never read through.
+    if is_link(&path)? {
+        return Ok(None);
+    }
     let digest = sha256_of(&path)?;
     Ok(if digest == file.sha256 {
         Some(Slot::Done)
@@ -2721,7 +2781,7 @@ fn copy_limited(
     file: &ContentFile,
     to: &mut NamedTempFile,
 ) -> Result<Result<(), String>, ContentError> {
-    let from = File::open(source).map_err(io_error("open", source))?;
+    let from = open_plain(source)?;
     copy_capped(from, file, to)
 }
 
@@ -6462,5 +6522,150 @@ mod tests {
         let err = download(&index, layout, &mut host, &never, &mut |_| {}, &enter).unwrap_err();
         assert!(err.to_string().contains("link"), "{err}");
         assert!(!outside.join("CTF-Link.unr").exists(), "nothing outside");
+    }
+
+    // ---- linked files ----
+
+    /// Where PG's files stand in `s`, the previous build included when it
+    /// is there.
+    #[cfg(unix)]
+    fn totals_of(s: &Setup, index: &ContentIndex) -> Result<Totals, ContentError> {
+        let (game, old, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        totals(
+            index,
+            Layout {
+                game: &game,
+                previous: old.is_dir().then_some(old.as_path()),
+                cache: &cache,
+                free_space: &plenty,
+                shared_drive: false,
+                list_current: &listed,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A map whose name in the game is a link to a file outside the install
+    /// with PG's exact bytes is not counted as in the game: it is reported
+    /// as a link, and is never opened. The outside file is made unreadable
+    /// to prove it: a read would fail the whole survey.
+    #[cfg(unix)]
+    #[test]
+    fn a_map_linked_to_pgs_bytes_outside_is_reported_as_a_link_and_never_read() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Linked.unr", 50);
+        let index = index_of(&[&map]);
+        let outside = s.root.join("outside.unr");
+        fs::write(&outside, &map.plain).unwrap();
+        let at = s.game().join("Maps/CTF-Linked.unr");
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+
+        let t = totals_of(&s, &index).unwrap();
+        assert_eq!(t.linked, ["Maps/CTF-Linked.unr"]);
+        assert_eq!(t.files_in_game, 0, "not installed");
+        assert!(t.other.is_empty() && t.absent.is_empty(), "{t:?}");
+
+        set_mode(&outside, 0o000);
+        let t = totals_of(&s, &index);
+        // A round neither fetches nor places anything for it.
+        let mut host = FakeHost::serving(&[&map]);
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            list_current: &listed,
+        };
+        let never = AtomicBool::new(false);
+        let d = download(&index, layout, &mut host, &never, &mut |_| {}, &|w: &mut Work<'_>| {
+            open(&game, w)
+        });
+        set_mode(&outside, 0o644);
+        assert_eq!(t.unwrap().linked, ["Maps/CTF-Linked.unr"]);
+        let d = d.unwrap();
+        assert!(d.fetched.is_empty() && d.placed.is_empty(), "{d:?}");
+        assert!(host.requests.borrow().is_empty());
+        assert!(fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&at).unwrap(), outside);
+        assert_eq!(fs::read(&outside).unwrap(), map.plain);
+    }
+
+    /// A link whose target is not there is a link too, not a missing file
+    /// nor an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_is_reported_as_a_link() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Dangling.unr", 51);
+        let index = index_of(&[&map]);
+        let at = s.game().join("Maps/CTF-Dangling.unr");
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(s.root.join("nowhere.unr"), &at).unwrap();
+        let t = totals_of(&s, &index).unwrap();
+        assert_eq!(t.linked, ["Maps/CTF-Dangling.unr"]);
+        assert!(t.absent.is_empty() && t.other.is_empty(), "{t:?}");
+        assert!(fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
+        assert!(!s.root.join("nowhere.unr").exists());
+    }
+
+    /// A file of the previous build that is a link to PG's bytes outside is
+    /// not copied from: the map is downloaded instead, and the outside file
+    /// (unreadable) is never opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_of_the_previous_build_is_not_copied_from() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Prev.unr", 52);
+        let index = index_of(&[&map]);
+        let outside = s.root.join("outside.unr");
+        fs::write(&outside, &map.plain).unwrap();
+        fs::create_dir_all(s.root.join("game.old/Maps")).unwrap();
+        std::os::unix::fs::symlink(&outside, s.root.join("game.old/Maps/CTF-Prev.unr")).unwrap();
+        set_mode(&outside, 0o000);
+        let t = totals_of(&s, &index);
+        let mut host = FakeHost::serving(&[&map]);
+        let (d, p) = sync(&s, &index, &mut host);
+        set_mode(&outside, 0o644);
+        assert_eq!(t.unwrap().files_missing, 1, "not ready from the previous build");
+        assert_eq!(d.fetched, ["Maps/CTF-Prev.unr"]);
+        assert_eq!(p.placed, ["Maps/CTF-Prev.unr"]);
+        assert_eq!(fs::read(s.game().join("Maps/CTF-Prev.unr")).unwrap(), map.plain);
+    }
+
+    /// Repair asked for a path that is a link leaves the link and its target
+    /// as they are and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_repair_leaves_a_linked_file_and_its_target_alone() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Repair.unr", 53);
+        let index = index_of(&[&map]);
+        let outside = s.root.join("outside.unr");
+        fs::write(&outside, b"the player's map elsewhere").unwrap();
+        let at = s.game().join("Maps/CTF-Repair.unr");
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        set_mode(&outside, 0o000);
+        let mut host = FakeHost::serving(&[&map]);
+        let (out, moves) = repair(&s, &index, &mut host, &["Maps/CTF-Repair.unr"], false);
+        set_mode(&outside, 0o644);
+        let out = out.unwrap();
+        assert_eq!(out.linked, ["Maps/CTF-Repair.unr"]);
+        assert!(out.replaced.is_empty() && out.failed.is_empty(), "{out:?}");
+        assert_eq!(moves, 0);
+        assert!(host.requests.borrow().is_empty());
+        assert_eq!(fs::read_link(&at).unwrap(), outside);
+        assert_eq!(fs::read(&outside).unwrap(), b"the player's map elsewhere");
+        assert!(!s.root.join("kept").exists());
     }
 }

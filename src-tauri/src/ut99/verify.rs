@@ -92,6 +92,9 @@ pub struct Ut99PgFiles {
     pub missing: Vec<String>,
     /// Files under a PG name with other bytes.
     pub differ: Vec<String>,
+    /// PG's names that are a link or junction in the game: not checked,
+    /// nothing read through them, and Repair leaves them as they are.
+    pub linked: Vec<String>,
     /// One sentence when they could not be checked, or `None`.
     pub note: Option<String>,
 }
@@ -267,6 +270,7 @@ fn pg_files(totals: &Totals) -> Ut99PgFiles {
             .map(|p| tree::windows_path(p))
             .collect(),
         differ: totals.other.iter().map(|p| tree::windows_path(p)).collect(),
+        linked: totals.linked.iter().map(|p| tree::windows_path(p)).collect(),
         note: None,
     }
 }
@@ -565,6 +569,7 @@ mod tests {
         let totals = Totals {
             other: vec!["Maps/CTF-Mine.unr".into()],
             absent: vec!["System/PGPack.u".into()],
+            linked: vec!["Maps/CTF-Linked.unr".into()],
             ..Totals::default()
         };
         assert_eq!(
@@ -572,6 +577,7 @@ mod tests {
             Ut99PgFiles {
                 missing: vec!["System\\PGPack.u".into()],
                 differ: vec!["Maps\\CTF-Mine.unr".into()],
+                linked: vec!["Maps\\CTF-Linked.unr".into()],
                 note: None,
             }
         );

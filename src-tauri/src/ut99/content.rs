@@ -970,6 +970,12 @@ fn repair_note(r: &content::Replaced) -> Option<String> {
             if paths.len() == 1 { "file" } else { "files" }
         ));
     }
+    for path in &r.linked {
+        parts.push(format!(
+            "Repair left {} as it is: it is a link to a file somewhere else.",
+            path.replace('/', "\\")
+        ));
+    }
     for (path, at) in &r.stranded {
         parts.push(format!(
             "Your copy of {} couldn't go back after PG's copy failed to go in; it is in {}.",

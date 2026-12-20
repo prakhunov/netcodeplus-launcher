@@ -407,6 +407,51 @@ fn undo_refuses_a_link_put_in_after_the_import() {
     assert_eq!(after, before);
 }
 
+/// A settings file the import created is replaced by a link to a file
+/// outside the install before Undo. That file can't be read (no
+/// permission), so a read through the link would fail with another error:
+/// Undo stops at the link before reading it, and the link, the outside file
+/// and the settings files stay as they were, with no dated copy.
+#[cfg(unix)]
+#[test]
+fn undo_stops_at_a_created_settings_file_replaced_by_a_link_before_reading_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    fs::remove_file(fx.system().join("InstaGibPlus.ini")).unwrap();
+    fx.import(&fx.plan()).unwrap();
+    let created = fx.read("InstaGibPlus.ini").unwrap();
+    let outside = fx.elsewhere("Private").join("InstaGibPlus.ini");
+    fs::write(&outside, b"private settings").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::remove_file(fx.system().join("InstaGibPlus.ini")).unwrap();
+    link(&outside, &fx.system().join("InstaGibPlus.ini"));
+    let before = fx.system_bytes();
+
+    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    let after = fx.system_bytes();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "InstaGibPlus.ini in the game's System folder is a link to a file somewhere else, \
+             so nothing was undone. Put the file itself there in place of the link, then click \
+             Undo the import again."
+                .into()
+        )
+    );
+    let still = fs::symlink_metadata(fx.system().join("InstaGibPlus.ini")).unwrap();
+    assert!(still.file_type().is_symlink(), "the link is still there");
+    assert_eq!(
+        fs::read_link(fx.system().join("InstaGibPlus.ini")).unwrap(),
+        outside
+    );
+    assert_eq!(fs::read(&outside).unwrap(), b"private settings");
+    assert_eq!(after, before, "nothing written, no dated copy");
+    assert_ne!(created, b"private settings");
+    let shown = latest(&fx.root).unwrap();
+    assert_eq!(shown.record.state, State::Done);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_read_only_other_folder_still_imports() {
