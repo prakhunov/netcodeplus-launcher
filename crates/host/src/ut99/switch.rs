@@ -1550,13 +1550,19 @@ fn displaced_is_ours(root: &Path) -> Result<bool, SwitchError> {
 }
 
 /// Create [`DISPLACED`] under `root` as the launcher's: the note
-/// ([`displaced_mark`]) first, then the folder with its [`sentinel`] holding
-/// the same nonce, each on disk before the next step. A folder already there
-/// is used only when it is the launcher's ([`displaced_is_ours`]). One the
-/// note vouches for only because it is empty (a stop between making it and
-/// writing its sentinel) gets its sentinel first: once files go into it,
-/// nothing else could show it is the launcher's.
+/// ([`displaced_mark`]) first, then the folder, then its [`sentinel`]
+/// holding the same nonce ([`mark_displaced`]), each on disk before the next
+/// step. A folder already there is used only when it is the launcher's
+/// ([`displaced_is_ours`]). One the note vouches for only because it is
+/// empty (a stop between making it and marking it) gets its sentinel first:
+/// once files go into it, nothing else could show it is the launcher's.
 fn begin_displaced(root: &Path) -> io::Result<()> {
+    begin_displaced_with(root, &|_| Ok(()))
+}
+
+/// [`begin_displaced`], with `cut` asked at each step so tests can stop it
+/// there.
+fn begin_displaced_with(root: &Path, cut: &dyn Fn(&str) -> io::Result<()>) -> io::Result<()> {
     let dir = root.join(DISPLACED);
     match displaced_is_ours(root) {
         Ok(true) => {
@@ -1569,7 +1575,7 @@ fn begin_displaced(root: &Path) -> io::Result<()> {
                 .next()
                 .is_none();
             return match want {
-                Some(nonce) if empty => write_nonce(&sentinel(&dir), &nonce),
+                Some(nonce) if empty => mark_displaced(root, &dir, &nonce, cut),
                 _ => Err(annotate(
                     io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -1586,7 +1592,32 @@ fn begin_displaced(root: &Path) -> io::Result<()> {
     let nonce = nonce();
     write_nonce(&displaced_mark(root), &nonce)?;
     fs::create_dir(&dir).map_err(|e| annotate(e, "create folder", &dir))?;
-    write_nonce(&sentinel(&dir), &nonce)
+    cut("made")?;
+    mark_displaced(root, &dir, &nonce, cut)
+}
+
+/// Give the empty folder at `dir` its [`sentinel`] holding `nonce`: written
+/// whole into a temporary file in `root` and flushed, then moved in without
+/// replacing anything. A stop at any point leaves the folder empty or with
+/// its whole sentinel, never with a part of one that proves nothing.
+fn mark_displaced(
+    root: &Path,
+    dir: &Path,
+    nonce: &str,
+    cut: &dyn Fn(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let target = sentinel(dir);
+    let mut tmp = tempfile::Builder::new()
+        .prefix(DISPLACED_MARK)
+        .suffix(".tmp")
+        .tempfile_in(root)
+        .map_err(|e| annotate(e, "write mark", &target))?;
+    cut("marking")?;
+    tmp.write_all(nonce.as_bytes())
+        .map_err(|e| annotate(e, "write mark", &target))?;
+    let tmp = commit::finish(tmp).map_err(|e| annotate(e, "write mark", &target))?;
+    commit::persist_new(tmp, &target).map_err(|e| annotate(e, "write mark", &target))?;
+    sync_dir(dir)
 }
 
 /// Close an operation that is done: remove its journal, and only then delete
@@ -3424,6 +3455,44 @@ mod tests {
             read(&root.join(DISPLACED).join("notes.txt")),
             "the player's own file"
         );
+    }
+
+    /// Making the folder for displaced copies stopped at any point, its
+    /// sentinel half written included, never leaves a folder with something
+    /// in it and no proof it is the launcher's: a later switch clears or
+    /// uses it and goes through. One a stop leaves empty, then used, too.
+    #[test]
+    fn the_displaced_folder_interrupted_while_it_is_marked_blocks_no_later_switch() {
+        let stop_at = |step: &'static str| {
+            move |at: &str| {
+                if at == step {
+                    Err(io::Error::other("killed"))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        for steps in [&["made"][..], &["marking"], &["made", "marking"]] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            edited_with_stock_staged(root);
+            let dir = root.join(DISPLACED);
+            for step in steps {
+                begin_displaced_with(root, &stop_at(step)).unwrap_err();
+            }
+            let empty = fs::read_dir(&dir).unwrap().next().is_none();
+            let proven = read_nonce(&sentinel(&dir)) == read_nonce(&displaced_mark(root));
+            assert!(empty || proven, "{steps:?}: {:?}", names(&dir));
+            crate::ut99::boundary::testing::guarded(root, switch)
+                .unwrap_or_else(|e| panic!("{steps:?}: {e}"));
+            assert_eq!(
+                read(&game_dir(root).join(UNREALED)),
+                format!("v469e:{UNREALED}{GAME_LOG}"),
+                "{steps:?}"
+            );
+            assert!(!dir.exists(), "{steps:?}");
+            assert!(!displaced_mark(root).exists(), "{steps:?}");
+        }
     }
 
     #[test]
