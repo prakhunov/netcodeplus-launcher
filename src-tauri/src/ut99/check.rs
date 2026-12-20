@@ -464,20 +464,6 @@ fn check_now(root: &Path, index: &Index, about: String) -> Result<Ut99SettingsCh
     })
 }
 
-/// Keep the required settings (when no install, update or Play is running
-/// and the game is closed), then compare the installed game's ini files with
-/// the settings PG checks.
-///
-/// Fetches and verifies the manifest like every other UT99 command, takes
-/// the settings index of the installed build's tag, then reads the three ini
-/// files from the game's `System` folder.
-#[tauri::command]
-pub async fn ut99_settings_check(app: AppHandle) -> Result<Ut99SettingsCheck, String> {
-    let checked = settings_check(&app).await;
-    let game = state::path(&app).ok().and_then(|f| installed_game(&f));
-    with_notice(game.as_deref(), checked)
-}
-
 /// Keep the required settings in the installed game for the settings check,
 /// once it is put in order and proved the launcher's ([`installed_root`]);
 /// a game the launcher did not build is not written. The caller holds the
@@ -520,13 +506,39 @@ fn enforce_now(state_file: &Path) {
     }
 }
 
-async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
-    let state_file = state::path(app)?;
-    enforce_now(&state_file);
-    let Some((root, tag)) = installed(&state_file)? else {
+/// Keep the required settings (when no install, update or Play is running
+/// and the game is closed), then compare the installed game's ini files with
+/// the settings PG checks, for the tab's refresh.
+///
+/// `manifest` is the one the refresh has just verified
+/// ([`super::ut99_manifest_status`]): it names the settings index of the
+/// installed build's tag, which is the one this session read or is
+/// downloaded now. No second manifest request.
+pub(super) async fn settings_check(
+    state_file: &Path,
+    manifest: &Ut99Manifest,
+) -> Result<Ut99SettingsCheck, String> {
+    enforce_now(state_file);
+    let checked = check_against(&INDEX, state_file, manifest, fetch_list).await;
+    with_notice(installed_game(state_file).as_deref(), checked)
+}
+
+/// [`settings_check`] after the required settings are kept, with the
+/// session's `cache` and `fetch` to download a URL with a byte limit.
+async fn check_against<F, Fut>(
+    cache: &Mutex<IndexCache>,
+    state_file: &Path,
+    manifest: &Ut99Manifest,
+    fetch: F,
+) -> Result<Ut99SettingsCheck, String>
+where
+    F: FnOnce(String, u64) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, String>>,
+{
+    let Some((root, tag)) = installed(state_file)? else {
         return Ok(Ut99SettingsCheck::unavailable("UT99 isn't installed."));
     };
-    let Some((digest, index)) = index_for_build(app, &tag).await? else {
+    let Some((digest, index)) = index_from(cache, manifest, &tag, fetch).await? else {
         return Ok(Ut99SettingsCheck::unavailable(
             "PG's settings list for your game version isn't out yet, so your settings weren't checked.",
         ));
@@ -534,7 +546,7 @@ async fn settings_check(app: &AppHandle) -> Result<Ut99SettingsCheck, String> {
     check_now(&root, &index, basis(&root, &tag, &digest))
 }
 
-/// [`ut99_settings_check`] without any network, for the tab's refresh when
+/// [`settings_check`] without any network, for the tab's refresh when
 /// the game closes: the required settings are kept, and the ini files are
 /// compared with the settings list this session already holds for the
 /// installed build ([`session_index`]). `None` when it holds none: the tab
@@ -582,18 +594,19 @@ pub(super) async fn index_for_build(
     tag: &str,
 ) -> Result<Option<(Sha256Digest, Arc<Index>)>, String> {
     let (manifest, _) = fetch_verify(app).await?;
-    index_from(&INDEX, &manifest, tag, |url, limit| async move {
-        let client =
-            super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-        match super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await {
-            Ok(bytes) => Ok(bytes),
-            Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
-                Err(IndexError::TooLarge { max: limit }.to_string())
-            }
-            Err(e) => Err(super::metadata_error(e)),
+    index_from(&INDEX, &manifest, tag, fetch_list).await
+}
+
+/// Download the settings index at `url`, at most `limit` bytes.
+async fn fetch_list(url: String, limit: u64) -> Result<Vec<u8>, String> {
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
+    match super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await {
+        Ok(bytes) => Ok(bytes),
+        Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
+            Err(IndexError::TooLarge { max: limit }.to_string())
         }
-    })
-    .await
+        Err(e) => Err(super::metadata_error(e)),
+    }
 }
 
 /// [`index_for_build`] with the verified `manifest`, the session's `cache`
@@ -1256,6 +1269,53 @@ mod tests {
             }
         }
         *INDEX.lock().unwrap_or_else(PoisonError::into_inner) = IndexCache::new();
+    }
+
+    /// The tab's refresh checks the settings against the manifest it has
+    /// just verified: no manifest request of its own. The list is
+    /// downloaded once; the next refresh reads it from the session.
+    #[test]
+    fn the_settings_check_uses_the_refresh_manifest_and_reads_the_list_once() {
+        let (dir, state_file, _root) = installed_game(GAME, USER, None);
+        let p = Sha256Digest::from_bytes([3; 32]);
+        let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
+        let m = manifest(5, Some(&entry), Some(p));
+        let cache = Mutex::new(IndexCache::new());
+        let calls = AtomicUsize::new(0);
+        let network = crate::ut99::net_count::now();
+        let check = || {
+            tauri::async_runtime::block_on(check_against(
+                &cache,
+                &state_file,
+                &m,
+                serve(&bytes, &calls),
+            ))
+            .unwrap()
+        };
+        let differs = |c: &Ut99SettingsCheck| {
+            c.flags
+                .iter()
+                .map(|f| match f {
+                    Flag::Differs { key, .. } | Flag::NotSet { key, .. } => key.clone(),
+                    Flag::Renderer { .. } => "renderer".to_string(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = check();
+        assert_eq!(differs(&first), ["bNoMouseSmoothing"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let again = check();
+        assert_eq!(again.flags, first.flags);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the list was downloaded again"
+        );
+        assert_eq!(
+            crate::ut99::net_count::now(),
+            network,
+            "a request of its own on the way"
+        );
     }
 
     /// An installed game at `<dir>/root/game` with `user_ini` as its

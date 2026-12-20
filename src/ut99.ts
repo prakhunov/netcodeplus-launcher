@@ -14,12 +14,14 @@ import { initUt99Help } from "./ut99-help";
 import { aimTrainerHtml, initUt99AimTrainer, refreshUt99AimTrainer, resetUt99AimTrainer } from "./ut99-aimtrainer";
 import {
   initUt99SettingsCheck,
-  refreshUt99SettingsCheck,
   refreshUt99SettingsCheckLocal,
   resetUt99SettingsCheck,
   setUt99SettingsCheckLocked,
   settingsCheckHtml,
+  showUt99SettingsCheck,
+  type Ut99SettingsCheck,
 } from "./ut99-check";
+import { escape, size } from "./ut99-format";
 import { importHtml, initUt99Import, resetUt99Import, type Ut99LastImport } from "./ut99-import";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse, resetUt99Mouse } from "./ut99-sens";
 import { initUt99Scale } from "./ut99-scale";
@@ -129,6 +131,10 @@ interface Ut99ManifestStatus {
   // folder spells them (at most 20; `differ_more` counts the rest).
   files: { files: number; bytes: number; differ: string[]; differ_more: number } | null;
   files_error: string | null;
+  // The settings check of the installed game, made against this same
+  // manifest; null with none installed or when it failed (settings_error).
+  settings_check: Ut99SettingsCheck | null;
+  settings_error: string | null;
 }
 
 // OldUnreal's own installers show this notice and this link before they
@@ -194,21 +200,6 @@ let gamePoll: number | null = null;
 // When the last Launching began.
 let launchedAt = 0;
 
-function escape(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-// Same units as the UT4 download bars: GB for the big files, MB below that.
-function size(bytes: number): string {
-  if (bytes < 1e6) return bytes < 1000 ? `${bytes} B` : `${(bytes / 1000).toFixed(1)} KB`;
-  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
-}
-
 function archLabel(arch: Ut99Arch): string {
   return arch === "windows-amd64" ? "64-bit" : "32-bit";
 }
@@ -233,11 +224,11 @@ export async function initUt99(): Promise<void> {
   initUt99AimTrainer({ starting: startLaunching, failed: stopLaunching });
   initUt99SettingsCheck();
   // After an Import or Undo: the tab's status, then the settings check and
-  // the mouse card read the files again.
+  // the mouse card read the files again, without the network.
   initUt99Import((status) => {
     keepRecovered(status as Ut99Status);
     resetUt99SettingsCheck();
-    void refreshUt99SettingsCheck();
+    void refreshUt99SettingsCheckLocal();
     void refreshUt99Mouse();
     drawUt99();
   });
@@ -428,7 +419,6 @@ async function refreshUt99(): Promise<void> {
     keepRecovered(s);
     void refreshUt99Mouse();
     void refreshUt99AimTrainer();
-    if (s.installed) void refreshUt99SettingsCheck();
     // A game started outside the launcher shows as Playing too.
     if (s.game_running) followGame();
   } catch (err) {
@@ -447,6 +437,14 @@ async function refreshUt99(): Promise<void> {
   ut99.manifest = manifest;
   ut99.manifestError = error;
   ut99.manifestLoading = false;
+  // The trainer's files are named by PG's index, which this request may
+  // have just loaded: the answer asked above may predate it. Asked again
+  // from disk, after a failed request too.
+  void refreshUt99AimTrainer();
+  // The settings were checked against this same manifest; when that could
+  // not be done, from the list this session holds.
+  if (ut99.status?.installed)
+    void showUt99SettingsCheck(manifest?.settings_check ?? null, manifest?.settings_error ?? error);
   drawUt99();
 }
 
@@ -490,6 +488,13 @@ function isSwitch(): boolean {
   return !ut99.manifest?.newer;
 }
 
+// Update moves the installed game to the 32-bit build, which needs no
+// Visual C++ runtime: neither the system's nor files next to the game.
+function to32bit(): boolean {
+  const m = ut99.manifest;
+  return !!m?.selected && !m.up_to_date && m.selected.arch === "windows-x86";
+}
+
 // The one answer of the check: the game build, PG's files and the runtime
 // files. "Up to date" only when all three are; otherwise what Update brings,
 // in plain words, with the Update button. Files that differ from PG's are
@@ -514,7 +519,9 @@ function updateHtml(s: Ut99Status): { available: boolean; html: string } {
     parts.push(m.files.bytes > 0 ? `${files}, ${size(m.files.bytes)}` : files);
   }
   if (m?.files_error) problems.push(m.files_error);
-  if (s.runtime_files_missing) parts.push("the Visual C++ runtime files");
+  // A switch to the 32-bit build needs no Visual C++ files: Update doesn't
+  // bring them then.
+  if (s.runtime_files_missing && !to32bit()) parts.push("the Visual C++ runtime files");
   const differ = m?.files?.differ ?? [];
   const more = m?.files?.differ_more ?? 0;
   const n = differ.length + more;
@@ -670,23 +677,33 @@ function drawUt99(): void {
           s.kept_files === 1 ? "it was" : "they were"
         } moved to the <code>kept</code> folder.</div>`
       : "";
-  const runtime = s.vc_runtime_missing
+  // The 64-bit build needs Visual C++; the 32-bit one does not. When Update
+  // switches to 32-bit, it is the main action and installing the runtime is
+  // offered beside the requirement instead.
+  const switch32 = to32bit();
+  // Everything that only works with the game closed is shown off meanwhile.
+  const busy = s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting;
+  const off = busy || gameOpen() ? " disabled" : "";
+  const runtime = s.vc_runtime_missing && switch32
+    ? `<div class="ut99-blocker">The 64-bit build needs Microsoft Visual C++ 14.44 or newer. The 32-bit build doesn't: click Update to switch to it.
+        <button type="button" class="link-btn" data-ut99="vcruntime"${off}>Install runtime</button></div>`
+    : s.vc_runtime_missing
     ? `<div class="ut99-blocker">UT99 needs Microsoft Visual C++ 14.44 or newer.</div>`
+    : s.runtime_files_missing && switch32
+    ? `<div class="ut99-blocker">The 64-bit build is missing its Visual C++ files. The 32-bit build doesn't need them: click Update to switch to it.</div>`
     : s.runtime_files_missing
     ? `<div class="ut99-blocker">Update to restore the missing Visual C++ files.</div>`
     : "";
   const blocked = s.vc_runtime_missing || s.runtime_files_missing;
   const open = gameOpen();
   const play = ut99.launching ? "Launching…" : s.game_running ? "Playing" : "Play";
-  // Everything that only works with the game closed is shown off meanwhile.
-  const busy = s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting;
   setUt99SettingsCheckLocked(open);
-  const title = ut99.launching ? "Launching…" : open ? "Game running" : blocked ? "Setup required"
+  const title = ut99.launching ? "Launching…" : open ? "Game running" : blocked && !switch32 ? "Setup required"
     : update.available ? "Update available" : "Ready to play";
-  const action = s.vc_runtime_missing
-    ? `<button type="button" class="ut99-primary" data-ut99="vcruntime"${busy || open ? " disabled" : ""}>Install runtime</button>`
+  const action = s.vc_runtime_missing && !switch32
+    ? `<button type="button" class="ut99-primary" data-ut99="vcruntime"${off}>Install runtime</button>`
     : update.available
-    ? `<button type="button" class="ut99-primary" data-ut99="update"${busy || open ? " disabled" : ""}>Update</button>` : "";
+    ? `<button type="button" class="ut99-primary" data-ut99="update"${off}>Update</button>` : "";
   panel.innerHTML = `
     ${noticesHtml(s, busy || open)}
     <div class="ut99-card ut99-overview">
@@ -1097,6 +1114,7 @@ async function setUt99Options(): Promise<void> {
   await refreshUt99();
 }
 
+// The answer is the whole status: drawn as it is, nothing is asked again.
 async function setUt99Priority(on: boolean): Promise<void> {
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_set_high_priority", { on }));
@@ -1104,7 +1122,7 @@ async function setUt99Priority(on: boolean): Promise<void> {
   } catch (err) {
     ut99.optionFeedback = { group: "performance", html: `<span class="warn">${escape(String(err))}</span>` };
   }
-  await refreshUt99();
+  drawUt99();
 }
 
 // Writes one setting into the installed game's UnrealTournament.ini. The
@@ -1136,8 +1154,9 @@ async function changeUt99Setting(command: string, args: Record<string, unknown>)
   if (overtaken) await refreshUt99();
   else {
     drawUt99();
-    // The renderer picks which renderer's settings are checked.
-    void refreshUt99SettingsCheck();
+    // The renderer picks which renderer's settings are checked; the list
+    // this session holds has them all.
+    void refreshUt99SettingsCheckLocal();
   }
   return written;
 }

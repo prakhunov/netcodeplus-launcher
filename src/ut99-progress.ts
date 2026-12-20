@@ -22,6 +22,7 @@
 // - content: PG's maps and files, last; 0/0 first, then bytes of the whole
 //   index. Files already here count at once (a jump, not network).
 
+import { escape, size } from "./ut99-format";
 import "./ut99-progress.css";
 
 // Mirrors src-tauri ut99::install::Progress.
@@ -43,6 +44,8 @@ interface Operation {
   unit: Unit;
   // Its bytes come from the network: speed and time left may be shown.
   network: boolean;
+  // Its place in STAGES; -1 for a phase this file does not know.
+  stage: number;
 }
 
 // The measure of one download, for its speed and time left.
@@ -96,21 +99,6 @@ let meter: Meter | null = null;
 let reached = 0;
 let timer: number | null = null;
 
-function escape(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-// Same units as the rest of the tab: GB for the big files, MB below that.
-function size(bytes: number): string {
-  if (bytes < 1e6) return bytes < 1000 ? `${bytes} B` : `${(bytes / 1000).toFixed(1)} KB`;
-  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
-}
-
 function speedText(bps: number): string {
   if (bps >= 1e9) return `${(bps / 1e9).toFixed(2)} GB/s`;
   if (bps >= 1e6) return `${(bps / 1e6).toFixed(bps >= 1e8 ? 0 : 1)} MB/s`;
@@ -127,78 +115,51 @@ function etaText(seconds: number): string {
   return m === 0 || m === 60 ? `about ${m === 60 ? h + 1 : h} h left` : `about ${h} h ${m} min left`;
 }
 
+// What the phase is: its label, its measure and its stage.
 function operation(p: Ut99Progress | null): Operation {
-  const bytes = (label: string, network = false): Operation => ({ label, unit: "bytes", network });
-  if (!p) return { label: "Starting", unit: "none", network: false };
+  const bytes = (stage: number, label: string, network = false): Operation => ({ label, unit: "bytes", network, stage });
+  const none = (stage: number, label: string): Operation => ({ label, unit: "none", network: false, stage });
+  if (!p) return none(0, "Starting");
   switch (p.phase) {
     case "download_image":
-      return bytes("Downloading the game", true);
+      return bytes(0, "Downloading the game", true);
     case "verify_image":
-      return bytes("Checking the game download");
+      return bytes(0, "Checking the game download");
     case "download_patch":
-      return bytes("Downloading the patch", true);
+      return bytes(0, "Downloading the patch", true);
     case "verify_patch":
-      return bytes("Checking the patch");
+      return bytes(0, "Checking the patch");
     case "download_preset":
-      return bytes("Downloading settings", true);
+      return bytes(0, "Downloading settings", true);
     case "verify_preset":
-      return bytes("Checking settings");
+      return bytes(0, "Checking settings");
     case "copy_image":
-      return bytes("Copying the game files");
+      return bytes(1, "Copying the game files");
     case "unpack_patch":
-      return bytes("Unpacking the patch");
+      return bytes(1, "Unpacking the patch");
     case "decompress_maps":
-      return { label: "Unpacking the maps", unit: "maps", network: false };
+      return { label: "Unpacking the maps", unit: "maps", network: false, stage: 1 };
     case "hash_files":
-      return bytes("Checking the new game files");
+      return bytes(1, "Checking the new game files");
     case "preset":
-      return { label: "Writing settings", unit: "none", network: false };
+      return none(1, "Writing settings");
     case "switch":
-      return { label: "Putting the game in place", unit: "none", network: false };
-    case "runtime":
+      return none(2, "Putting the game in place");
+    case "runtime": {
+      // Before the point of no return it prepares this PC for building the
+      // game; after it, it is part of installing.
+      const stage = p.cancellable ? 1 : 2;
       // Sent with no total once the download is done and the installer runs.
       return p.total > 0
-        ? bytes("Downloading the Visual C++ runtime", true)
-        : {
-            label: "Installing the Visual C++ runtime… Windows will ask for permission once.",
-            unit: "none",
-            network: false,
-          };
+        ? bytes(stage, "Downloading the Visual C++ runtime", true)
+        : none(stage, "Installing the Visual C++ runtime… Windows will ask for permission once.");
+    }
     case "runtime_files":
-      return bytes("Downloading the Visual C++ runtime files", true);
+      return bytes(2, "Downloading the Visual C++ runtime files", true);
     case "content":
-      return bytes("Downloading PG maps and add-ons", true);
+      return bytes(3, "Downloading PG maps and add-ons", true);
     default:
-      return { label: "Working", unit: "none", network: false };
-  }
-}
-
-// The stage a phase belongs to; -1 for one this file does not know.
-function stageOf(p: Ut99Progress | null): number {
-  if (!p) return 0;
-  switch (p.phase) {
-    case "download_image":
-    case "verify_image":
-    case "download_patch":
-    case "verify_patch":
-    case "download_preset":
-    case "verify_preset":
-      return 0;
-    case "copy_image":
-    case "unpack_patch":
-    case "decompress_maps":
-    case "hash_files":
-    case "preset":
-      return 1;
-    case "runtime":
-      return p.cancellable ? 1 : 2;
-    case "runtime_files":
-    case "switch":
-      return 2;
-    case "content":
-      return 3;
-    default:
-      return -1;
+      return none(-1, "Working");
   }
 }
 
@@ -285,9 +246,8 @@ function feed(m: Meter, done: number, now: number): void {
 // Keeps the meter in step with `p`: a new one for another download, another
 // total or fewer bytes than before; none outside downloads.
 function track(p: Ut99Progress, now: number): void {
-  const stage = stageOf(p);
-  if (stage > reached) reached = stage;
   const op = operation(p);
+  if (op.stage > reached) reached = op.stage;
   if (!op.network || p.total <= 0 || p.done >= p.total) {
     meter = null;
     return;
@@ -334,7 +294,7 @@ function stagesHtml(active: number): string {
 }
 
 function currentStage(p: Ut99Progress | null): number {
-  return Math.max(reached, stageOf(p), 0);
+  return Math.max(reached, operation(p).stage, 0);
 }
 
 function barAttrs(p: Ut99Progress | null, op: Operation, label: string): string {

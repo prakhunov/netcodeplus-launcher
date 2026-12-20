@@ -8,6 +8,7 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use ncp_host::ut99::aimtrainer::{self, DigestCache, Trainer, START};
+use ncp_host::ut99::content::ContentFile;
 use ncp_host::ut99::owner;
 use ncp_host::ut99::switch::game_dir;
 use serde::Serialize;
@@ -55,6 +56,15 @@ fn trainer_state(game: &Path) -> (Trainer, Option<String>) {
     let found = with_index(game, |index| {
         index.map(|i| (aimtrainer::group_files(i), aimtrainer::version(i)))
     });
+    state_with(game, found)
+}
+
+/// [`trainer_state`] with `found`, the trainer's files and release as the
+/// index loaded for this tree names them; `None` before one is loaded.
+fn state_with(
+    game: &Path,
+    found: Option<(Vec<ContentFile>, Option<String>)>,
+) -> (Trainer, Option<String>) {
     let Some((files, version)) = found else {
         return (Trainer::Absent, None);
     };
@@ -226,5 +236,48 @@ mod tests {
         assert_eq!(differs.line, DIFFERS);
         let absent = view_of(&Trainer::Absent, Some("v1.4.0"));
         assert!(!absent.ready && absent.line.is_empty() && absent.version.is_none());
+    }
+
+    /// A cold launcher: the tab asks about the trainer before the manifest
+    /// request has loaded PG's index, so the first answer says nothing is
+    /// there. The second ask, from disk once the index is loaded, finds the
+    /// installed trainer.
+    #[test]
+    fn the_trainer_shows_once_the_index_arrives_after_the_first_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        let files: Vec<ContentFile> = aimtrainer::FILES
+            .iter()
+            .map(|rel| {
+                let path = game.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let body = format!("bytes of {rel}");
+                std::fs::write(&path, &body).unwrap();
+                let sha256 =
+                    tauri::async_runtime::block_on(ncp_net::hash_file(&path, |_, _| {})).unwrap();
+                ContentFile {
+                    path: (*rel).into(),
+                    guid: None,
+                    sha256,
+                    size_bytes: body.len() as u64,
+                    download: ncp_manifest::ut99::Artifact {
+                        url: "https://launcher.test/aimtrainer.zip".into(),
+                        sha256,
+                        size_bytes: 1,
+                    },
+                    groups: vec![aimtrainer::GROUP.into()],
+                    needed_by: vec!["mod:aimtrainer".into()],
+                    replaces: vec![],
+                }
+            })
+            .collect();
+        let (first, _) = state_with(&game, None);
+        assert_eq!(first, Trainer::Absent);
+        assert!(!view_of(&first, None).ready);
+        let (again, version) = state_with(&game, Some((files, Some("v1.4.0".into()))));
+        assert_eq!(again, Trainer::Ready);
+        let shown = view_of(&again, version.as_deref());
+        assert!(shown.ready);
+        assert_eq!(shown.version.as_deref(), Some("v1.4.0"));
     }
 }
