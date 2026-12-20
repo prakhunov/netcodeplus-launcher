@@ -258,6 +258,7 @@ fn picks(plan: &Plan, ids: &[&str]) -> Vec<Pick> {
         .map(|r| Pick {
             id: r.id.clone(),
             entries: r.entries.clone(),
+            answer: None,
         })
         .collect()
 }
@@ -1036,7 +1037,7 @@ fn a_hit_sound_and_a_crosshair_layer_go_entry_by_entry_too() {
         "InstaGibPlus.ini",
         "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\nsHitSound[1]=Gone.(All).Bell\r\n\
          SelectedHitSound=1\r\nSelectedTeamHitSound=0\r\nbUseCrosshairFactory=True\r\n\
-         CrosshairLayers[0]=(Texture=\"MyXHair.Dot\",bUse=True)\r\nCrosshairLayers[1]=(Texture=\"Gone.Ring\",bUse=True)\r\n",
+         CrosshairLayers[0]=(Texture=\"MyXHair.Dot\",ScaleX=1,ScaleY=1,bUse=True)\r\nCrosshairLayers[1]=(Texture=\"Gone.Ring\",bUse=True)\r\n",
     );
     let plan = plan_of(&fx);
     let sounds = row(&plan, "unit:hit_sounds").unwrap();
@@ -1573,6 +1574,7 @@ fn a_stale_list_is_refused_and_nothing_is_written() {
     let unknown = vec![Pick {
         id: "UnrealTournament.ini|D3D11Drv.D3D11RenderDevice|LODBias".into(),
         entries: vec![],
+        answer: None,
     }];
     assert_eq!(request(&unknown).unwrap_err(), ImportError::Changed);
     assert_eq!(request(&[]).unwrap_err(), ImportError::Nothing);

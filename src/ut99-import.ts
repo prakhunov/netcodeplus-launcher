@@ -15,7 +15,7 @@
 
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 
-import { groupBox, picksOf, setGroup } from "./ut99-import-pick";
+import { groupBox, picksOf, rowEntries, setGroup } from "./ut99-import-pick";
 import { invoke } from "./ut99-log";
 import { refreshUt99Mouse } from "./ut99-sens";
 import "./ut99-import.css";
@@ -48,6 +48,9 @@ interface Row {
   // Lines under the row: for the picture rows, each renderer that can't
   // draw it exactly.
   lines: string[];
+  // Asked before the row is imported (mirrors plan::Question); Yes writes
+  // `entries`, No writes `no`.
+  question: { text: string; no_label: string; no: Entry[]; no_line: string; no_sets_crosshair: boolean } | null;
 }
 
 // Mirrors ncp_host::ut99::import::plan::Preview.
@@ -85,12 +88,18 @@ export interface ImportStatus {
 interface Done<S> {
   status: S;
   settings: number;
+  // What an answer did and what was left out.
+  lines: string[];
 }
 
 interface Undone<S> {
   status: S;
   backups: string[];
 }
+
+// How Import's refusal for a list that changed since it was shown starts
+// (ncp_host::ut99::import::ImportError::Changed).
+const LIST_CHANGED = "Your settings changed since this list was made.";
 
 
 const imp = {
@@ -106,6 +115,8 @@ const imp = {
   preview: null as Preview | null,
   // Ids of the ticked rows.
   ticked: new Set<string>(),
+  // The answers to the rows' questions, by row id: true for Yes.
+  answers: new Map<string, boolean>(),
   // Groups whose rows are shown.
   open: new Set<string>(),
   keptOpen: false,
@@ -191,10 +202,10 @@ const CLIENT_SECTIONS = ["windrv.windowsclient", "sdldrv.sdlclient"];
 // the launcher runs on.
 const OWN_CLIENT = navigator.userAgent.includes("Windows") ? "windrv.windowsclient" : "sdldrv.sdlclient";
 
-// The sub-rows a row shows: the picture rows show the game's brightness
-// once.
+// The sub-rows a row shows: what it writes with the answer given to its
+// question; the picture rows show the game's brightness once.
 function shownEntries(r: Row): Entry[] {
-  if (r.group !== "picture") return r.entries;
+  if (r.group !== "picture") return rowEntries(r, imp.answers);
   const clients = r.entries.filter((e) => CLIENT_SECTIONS.includes(e.section.toLowerCase()));
   const keep = clients.find((e) => e.section.toLowerCase() === OWN_CLIENT) ?? clients[0];
   return r.entries.filter((e) => !clients.includes(e) || e === keep);
@@ -234,19 +245,37 @@ function afterCell(e: Entry | undefined, bind: boolean, on: boolean): string {
   return `<span class="ut99-import-after${changed ? " ut99-import-changed" : ""}">${shown(e?.yours ?? "", bind)}</span>`;
 }
 
+// A row's question, with Yes and No; neither is chosen to start with.
+function questionHtml(r: Row, disabled: string): string {
+  const q = r.question;
+  if (!q) return "";
+  const answer = imp.answers.get(r.id);
+  const radio = (yes: boolean, label: string): string =>
+    `<label><input type="radio" name="ut99-import-q-${escape(r.id)}" data-ut99-import-answer="${escape(r.id)}" value="${
+      yes ? "yes" : "no"
+    }"${answer === yes ? " checked" : ""}${disabled} /> ${escape(label)}</label>`;
+  return `<div class="ut99-import-question" role="group"><div class="warn">${escape(q.text)}</div>
+    <div class="ut99-row">${radio(true, "Yes")}${radio(false, q.no_label)}</div></div>`;
+}
+
 function rowHtml(r: Row, disabled: string): string {
   const bind = r.group === "key_binds";
   const on = imp.ticked.has(r.id);
+  // No writes the question's own settings, without the row's packs.
+  const no = r.question !== null && imp.answers.get(r.id) === false;
   const box = `<input type="checkbox" data-ut99-import-row="${escape(r.id)}"${on ? " checked" : ""}${disabled} />`;
-  const packs = r.packs.length
-    ? `<div class="src">Also copied: ${r.packs
-        .map((p) => `${escape(p.name)} (${Math.max(1, Math.round(p.bytes / 1024))} KB) from your ${escape(p.folder)} folder`)
-        .join(", ")}.</div>`
-    : "";
-  // The row's note, then each of its settings that is skipped, with why.
+  const packs =
+    r.packs.length && !no
+      ? `<div class="src">Also copied: ${r.packs
+          .map((p) => `${escape(p.name)} (${Math.max(1, Math.round(p.bytes / 1024))} KB) from your ${escape(p.folder)} folder`)
+          .join(", ")}.</div>`
+      : "";
+  // The row's note, its question, then each of its settings that is
+  // skipped, with why.
   const note =
     (r.note ? `<div class="warn">${escape(r.note)}</div>` : "") +
-    r.left_out.map((n) => `<div class="ut99-import-skip">${escape(n)}</div>`).join("") +
+    questionHtml(r, disabled) +
+    (no ? "" : r.left_out.map((n) => `<div class="ut99-import-skip">${escape(n)}</div>`).join("")) +
     r.lines.map((l) => `<div class="src">${escape(l)}</div>`).join("");
   const cls = `ut99-import-row${r.unit ? " ut99-import-unit" : ""}${on ? "" : " ut99-import-off"}`;
   if (!r.unit) {
@@ -277,7 +306,8 @@ function groupHtml(g: Preview["groups"][number], dis: string): string {
   // (drawn mixed by markMixed), with the count beside it.
   const mark = box.state === "all" ? " checked" : box.state === "some" ? ` data-ut99-import-mixed aria-checked="mixed"` : "";
   const check = `<input type="checkbox" data-ut99-import-group="${escape(g.group)}" aria-label="${escape(g.label)}"${mark}${dis} />`;
-  const summary = g.group === "mouse" ? mouseSummary(g.rows) : changes(g.rows.reduce((n, r) => n + r.entries.length, 0));
+  const summary =
+    g.group === "mouse" ? mouseSummary(g.rows) : changes(g.rows.reduce((n, r) => n + rowEntries(r, imp.answers).length, 0));
   const isOpen = imp.open.has(g.group);
   const id = `ut99-import-g-${escape(g.group)}`;
   const body = isOpen
@@ -341,8 +371,8 @@ function previewHtml(p: Preview): string {
     ? `<div class="ut99-row ut99-import-demos"><span class="src">Your demos and screenshots stay in the folder you picked.</span>
         <button type="button" class="link-btn" data-ut99-import="source">Open the folder</button></div>`
     : "";
-  const total = rows(p).reduce((sum, r) => sum + r.entries.length, 0);
-  const n = picksOf(p.groups, imp.ticked).reduce((sum, r) => sum + r.entries.length, 0);
+  const total = rows(p).reduce((sum, r) => sum + rowEntries(r, imp.answers).length, 0);
+  const n = picksOf(p.groups, imp.ticked, imp.answers).reduce((sum, r) => sum + r.entries.length, 0);
   const footer = p.groups.length
     ? `<div class="ut99-import-footrow">
         <div><strong class="ut99-import-total">${n} of ${settings(total)} selected</strong>
@@ -533,7 +563,9 @@ async function scan(dir: string): Promise<void> {
     imp.path = dir;
     imp.preview = p;
     imp.ticked = new Set(rows(p).filter((r) => r.ticked).map((r) => r.id));
-    imp.open = new Set();
+    imp.answers = new Map();
+    // A group with a question starts open, so the question is seen.
+    imp.open = new Set(p.groups.filter((g) => g.rows.some((r) => r.question)).map((g) => g.group));
     imp.keptOpen = false;
   } catch (err) {
     if (seq !== readSeq) return;
@@ -558,9 +590,10 @@ function closeList(): void {
 async function apply(): Promise<void> {
   const p = imp.preview;
   if (!p || !imp.path || imp.busy || imp.scanning) return;
-  const picks = picksOf(p.groups, imp.ticked);
+  const picks = picksOf(p.groups, imp.ticked, imp.answers);
   if (picks.length === 0) return;
   const before = imp.last?.folder ?? null;
+  let relist = false;
   imp.busy = true;
   imp.message = "";
   redraw();
@@ -571,20 +604,31 @@ async function apply(): Promise<void> {
       rows: picks,
     });
     imp.preview = null;
-    imp.message = `<span class="ok">✓ Imported ${settings(done.settings)}. Start the game to try them. To go back to your settings from before, click <strong>Undo the import</strong>.</span>`;
+    imp.message = `<span class="ok">✓ Imported ${settings(done.settings)}. Start the game to try them. To go back to your settings from before, click <strong>Undo the import</strong>.</span>${done.lines
+      .map((l) => `<div class="src">${escape(l)}</div>`)
+      .join("")}`;
     imp.last = done.status.last_import;
     imp.busy = false;
     onChanged(done.status);
   } catch (err) {
-    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    const text = String(err);
+    imp.message = `<span class="warn">${escape(text)}</span>`;
     // An import that stopped after it changed a settings file is the
     // latest now: the list is out of date and Undo is offered.
     const now = await refreshStatus();
     if (now !== undefined && (now?.folder ?? null) !== before) imp.preview = null;
+    else if (text.startsWith(LIST_CHANGED)) relist = true;
     // User.ini may have changed before it stopped, as after a whole import.
     void refreshUt99Mouse();
   } finally {
     imp.busy = false;
+  }
+  // The list changed since it was shown (a question may be new or gone):
+  // it is read again, with the reason kept above it.
+  if (relist && imp.path) {
+    const message = imp.message;
+    await scan(imp.path);
+    if (imp.message === "") imp.message = message;
   }
   redraw();
 }
@@ -695,7 +739,14 @@ export function initUt99Import(changed: (status: unknown) => void): void {
   });
   view?.addEventListener("change", (ev) => {
     const t = ev.target as HTMLInputElement | null;
-    if (!t || t.type !== "checkbox") return;
+    if (!t) return;
+    const answered = t.dataset.ut99ImportAnswer;
+    if (t.type === "radio" && answered !== undefined) {
+      imp.answers.set(answered, t.value === "yes");
+      redraw();
+      return;
+    }
+    if (t.type !== "checkbox") return;
     const row = t.dataset.ut99ImportRow;
     const group = t.dataset.ut99ImportGroup;
     if (row !== undefined) {
