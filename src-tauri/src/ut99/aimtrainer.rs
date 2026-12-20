@@ -29,6 +29,9 @@ const GAME_RUNNING: &str =
 const DIFFERS: &str =
     "Your aim trainer files differ from PG's, so the button is off. Remove them from the game folder and PG's copy comes back.";
 
+/// The line and the refusal when a trainer file in the game is a link.
+const LINKED: &str = "An aim trainer file in the game folder is a link to a file somewhere else, so the button is off. Put the file itself there in place of the link.";
+
 /// The refusal when the files are not (or no longer) all there.
 const NOT_READY: &str = "The aim trainer isn't in your game yet. It comes with PG's maps.";
 
@@ -98,6 +101,7 @@ fn view_of(state: &Trainer, current: Option<&str>) -> Ut99AimTrainer {
         ),
         Trainer::Absent => view(false, None, String::new(), false),
         Trainer::Differs => view(false, None, DIFFERS.into(), true),
+        Trainer::Linked => view(false, None, LINKED.into(), true),
     }
 }
 
@@ -116,6 +120,7 @@ fn ready_to_start(
         Trainer::Absent => Err(NOT_READY.into()),
         Trainer::Updating => Err(UPDATING.into()),
         Trainer::Differs => Err(DIFFERS.into()),
+        Trainer::Linked => Err(LINKED.into()),
     }
 }
 

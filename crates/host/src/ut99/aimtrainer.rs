@@ -18,6 +18,7 @@ use ncp_manifest::Sha256Digest;
 use sha2::{Digest, Sha256};
 
 use super::content::{find_file, ContentError, ContentFile, ContentIndex, Earlier};
+use super::links;
 
 /// The index group of the trainer's files.
 pub const GROUP: &str = "aimtrainer";
@@ -51,6 +52,9 @@ pub enum Trainer {
     /// A file is in the game with bytes PG never published there; it is
     /// never replaced, nor is any other trainer file.
     Differs,
+    /// A file's name in the game is a link or junction: neither it nor what
+    /// it points to is read, and the trainer is not started.
+    Linked,
 }
 
 /// Digests of files already read, so a redraw does not read them again: a
@@ -135,6 +139,10 @@ pub fn state(
             path: path.clone(),
             source: e,
         };
+        // Looked at without following it, before anything reads it.
+        if links::kind(&path).map_err(read)? == links::Kind::Link {
+            return Ok(Trainer::Linked);
+        }
         let meta = fs::metadata(&path).map_err(read)?;
         if meta.len() != file.size_bytes && file.replaces.is_empty() {
             return Ok(Trainer::Differs);
@@ -248,6 +256,32 @@ mod tests {
             state(&entries(&all), lower.path(), &mut cache).unwrap(),
             Trainer::Ready
         );
+    }
+
+    /// A trainer file linked to PG's exact bytes outside the game is not
+    /// read through: the trainer is not started, and the outside file (made
+    /// unreadable) is never opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_trainer_file_linked_to_pgs_bytes_outside_is_not_read_and_not_ready() {
+        use std::os::unix::fs::PermissionsExt;
+        let all = files();
+        let game = game_with(&all);
+        let elsewhere = TempDir::new().unwrap();
+        let outside = elsewhere.path().join("AimTrainer.u");
+        let at = game.path().join("System/AimTrainer.u");
+        fs::rename(&at, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        let mut cache = DigestCache::default();
+        assert_eq!(
+            state(&entries(&all), game.path(), &mut cache).unwrap(),
+            Trainer::Linked
+        );
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = state(&entries(&all), game.path(), &mut DigestCache::default());
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(unreadable.unwrap(), Trainer::Linked);
+        assert_eq!(fs::read_link(&at).unwrap(), outside);
     }
 
     #[test]
