@@ -1687,13 +1687,15 @@ fn plan(
         if file.key.eq_ignore_ascii_case(RECORD_FILE) || file.key == SENTINEL {
             continue;
         }
+        // Only demos and screenshots: any other file is not even looked at,
+        // so a build file that can't be read stops nothing.
+        if scope == Scope::DemosAndScreenshots && !is_demo_or_screenshot(&file.key) {
+            continue;
+        }
         if let Some(record) = record {
             if record.owns_as_built(current, &file.key)? {
                 continue;
             }
-        }
-        if scope == Scope::DemosAndScreenshots && !is_demo_or_screenshot(&file.key) {
-            continue;
         }
         if is_anti_cheat(&file.key) {
             plan.anti_cheat_dropped += 1;
@@ -5087,6 +5089,25 @@ mod tests {
             read(&staging_dir(root).join("System/User.ini")),
             "v469f:System/User.ini"
         );
+    }
+
+    /// Taking the demos and screenshots out of a previous build before it
+    /// is deleted reads none of its other files: a recorded settings file
+    /// that can't be read does not stop it.
+    #[cfg(unix)]
+    #[test]
+    fn deleting_the_previous_build_reads_only_its_demos_and_screenshots() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        installed(root);
+        build_hashed(&old_dir(root), "v469d", OLD_OWNED, &[]);
+        put(&old_dir(root), "Demos/old.dem", "demo on v469d");
+        let unreadable = old_dir(root).join(UNREALED);
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        discard_old_with(root, move_entry).unwrap();
+        assert!(!old_dir(root).exists());
+        assert_eq!(read(&game_dir(root).join("Demos/old.dem")), "demo on v469d");
     }
 
     #[test]
