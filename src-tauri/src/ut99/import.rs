@@ -486,6 +486,9 @@ pub struct Ut99Exported {
     pub name: String,
     /// How many crosshair and hit sound packs went in.
     pub packs: usize,
+    /// Packs the settings name that were left out because they are larger
+    /// than the import copies, by their paths in the game folder.
+    pub left_out: Vec<String>,
 }
 
 /// Export with the slot held: the install proved the launcher's and the
@@ -540,6 +543,7 @@ pub async fn ut99_settings_export(app: AppHandle, path: String) -> Result<Ut99Ex
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
         packs,
+        left_out: done.left_out,
     })
 }
 

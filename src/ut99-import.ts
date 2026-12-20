@@ -106,6 +106,8 @@ interface Undone<S> {
 interface Exported {
   name: string;
   packs: number;
+  // Packs left out because they are larger than the import copies.
+  left_out: string[];
 }
 
 // Mirrors src-tauri ut99::import::Ut99Unpacked.
@@ -737,7 +739,14 @@ async function exportSettings(): Promise<void> {
     const r = await invoke<Exported>("ut99_settings_export", { path: dest });
     const packs =
       r.packs === 0 ? "" : r.packs === 1 ? " It also holds 1 crosshair or hit sound file." : ` It also holds ${r.packs} crosshair and hit sound files.`;
-    imp.message = `<span class="ok">✓ Saved your settings to <code>${escape(r.name)}</code>. Saved passwords were left out.${packs}</span>`;
+    const n = r.left_out.length;
+    const left =
+      n === 0
+        ? ""
+        : `<div class="warn">${n === 1 ? "1 crosshair or hit sound file was" : `${n} crosshair and hit sound files were`} left out because ${
+            n === 1 ? "it is" : "they are"
+          } larger than 16 MB, and an import never copies files that large: ${list(r.left_out.map((f) => `<code>${escape(f)}</code>`))}.</div>`;
+    imp.message = `<span class="ok">✓ Saved your settings to <code>${escape(r.name)}</code>. Saved passwords were left out.${packs}</span>${left}`;
   } catch (err) {
     imp.message = `<span class="warn">${escape(String(err))}</span>`;
   } finally {
