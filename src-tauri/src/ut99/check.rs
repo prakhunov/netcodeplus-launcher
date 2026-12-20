@@ -1430,6 +1430,7 @@ mod tests {
             preset: None,
             clean_install: false,
             settings_from: None,
+            placed: Default::default(),
         };
         record.save(&game_dir(&root)).unwrap();
         let state_file = dir.path().join(STATE_FILE);
@@ -1922,6 +1923,7 @@ mod tests {
             preset: None,
             clean_install: false,
             settings_from: None,
+            placed: Default::default(),
         }
         .save(&game_dir(&root))
         .unwrap();

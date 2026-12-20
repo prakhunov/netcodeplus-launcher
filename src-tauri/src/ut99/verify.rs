@@ -856,6 +856,7 @@ mod tests {
             sha256: Sha256Digest::from_bytes([3; 32]),
             set_aside_at: None,
             note: None,
+            tree: Some("tree".into()),
         }
     }
 
@@ -1035,6 +1036,7 @@ mod tests {
             preset: None,
             clean_install: false,
             settings_from: None,
+            placed: Default::default(),
         }
     }
 

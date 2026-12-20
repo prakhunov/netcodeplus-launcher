@@ -106,6 +106,15 @@ pub struct BuildRecord {
     /// (see [`Self::settings_origin`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_from: Option<SettingsFrom>,
+    /// The files the settings preset ([`Self::preset`]) placed in this tree,
+    /// by `/`-separated path, with the size and SHA-256 of their bytes as
+    /// placed (the preset's, then this PC's edits). Not the build's: they
+    /// are the player's to change. Going back from a clean tree leaves one
+    /// still exactly so in that tree instead of setting it aside
+    /// ([`Self::placed_as_is`]). Empty for a tree without a preset and for
+    /// one recorded before this was.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub placed: BTreeMap<String, FileHash>,
 }
 
 /// The size and digest of one file of a built tree.
@@ -169,15 +178,40 @@ impl BuildRecord {
             return Ok(true);
         };
         let path = tree.join(relative);
-        let len = fs::symlink_metadata(&path)
-            .map_err(|e| annotate(e, "read", &path))?
+        Self::as_recorded(&path, recorded)
+    }
+
+    /// Whether the file at `relative` in the tree at `tree` (whose record
+    /// this is) is one the settings preset placed ([`Self::placed`]) and its
+    /// bytes are still exactly as placed. `false` for any other file, and
+    /// for every file of a record without [`Self::placed`].
+    ///
+    /// # Errors
+    ///
+    /// A placed file that can't be read.
+    pub fn placed_as_is(&self, tree: &Path, relative: &str) -> io::Result<bool> {
+        let Some(recorded) = self
+            .placed
+            .iter()
+            .find(|(p, _)| p.eq_ignore_ascii_case(relative))
+            .map(|(_, h)| *h)
+        else {
+            return Ok(false);
+        };
+        Self::as_recorded(&tree.join(relative), recorded)
+    }
+
+    /// Whether the file at `path` has the size and digest `recorded`.
+    fn as_recorded(path: &Path, recorded: FileHash) -> io::Result<bool> {
+        let len = fs::symlink_metadata(path)
+            .map_err(|e| annotate(e, "read", path))?
             .len();
         if len != recorded.size_bytes {
             return Ok(false);
         }
         let mut buffer = vec![0u8; 64 * 1024];
-        let hash = super::tree::hash_file(&path, &mut buffer, &mut |_| {})
-            .map_err(|e| annotate(e, "read", &path))?;
+        let hash = super::tree::hash_file(path, &mut buffer, &mut |_| {})
+            .map_err(|e| annotate(e, "read", path))?;
         Ok(hash == recorded)
     }
 
@@ -249,6 +283,7 @@ mod tests {
             settings_from: Some(SettingsFrom {
                 preset: Some(Sha256Digest::from_bytes([5; 32])),
             }),
+            placed: Default::default(),
         }
     }
 

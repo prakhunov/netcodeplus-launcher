@@ -612,6 +612,7 @@ mod tests {
             preset: None,
             clean_install: false,
             settings_from: None,
+            placed: Default::default(),
         }
     }
 

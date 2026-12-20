@@ -228,6 +228,7 @@ fn fixture() -> Fx {
         preset: None,
         clean_install: false,
         settings_from: None,
+        placed: Default::default(),
     }
     .save(&game)
     .unwrap();

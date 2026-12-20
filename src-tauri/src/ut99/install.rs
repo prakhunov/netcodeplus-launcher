@@ -337,6 +337,10 @@ pub struct Ut99Status {
     /// status never counts the folder: the tab says it once, as the result
     /// of that click, not for as long as the files sit there.
     pub kept_moved: u64,
+    /// Set only by going back from a clean reinstall that had files of the
+    /// player's other than demos and screenshots: the folder they were moved
+    /// to, relative to the install folder (`kept/<tag>-clean-reinstall-<n>`).
+    pub set_aside: Option<String>,
     /// The installed build is the 64-bit one and this PC lacks the Visual C++
     /// runtime it needs (or has an old one), so it cannot start until
     /// [`ut99_install_vc_runtime`] has run. Always `false` off Windows, and
@@ -894,9 +898,10 @@ fn check_space(free: Option<u64>, needed: u64, doing: &str) -> Result<(), String
 }
 
 /// One plain sentence for what [`recover`] did, or `None` when it did nothing.
-/// `clean` is whether the tree in use now is a Reinstall's clean tree
-/// ([`BuildRecord::clean_install`]), into which a finished switch carried
-/// only the player's demos and screenshots.
+/// `clean` is whether a Reinstall's clean tree ([`BuildRecord::clean_install`])
+/// took part: for a finished switch the tree in use now, into which only the
+/// player's demos and screenshots were carried; for a finished going back
+/// the tree left, whose other files of the player's were moved into `kept`.
 fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
     let text = match recovery {
         Recovery::Nothing => return None,
@@ -905,6 +910,9 @@ fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
         }
         Recovery::Finished(Operation::Switch) => {
             "An update that was interrupted has been finished. Your files were carried over to the new build; any that clashed with it are in the kept folder."
+        }
+        Recovery::Finished(Operation::Revert) if clean => {
+            "Going back to the previous build was interrupted and has now been finished. Your settings, maps and other files from the clean reinstall are in the kept folder in your install folder, and its demos and screenshots are in the game. Click Open folder to find them."
         }
         Recovery::Finished(Operation::Revert) => {
             "Going back to the previous build was interrupted and has now been finished."
@@ -996,6 +1004,7 @@ fn build_status(
         busy,
         can_revert,
         kept_moved: 0,
+        set_aside: None,
         vc_runtime_missing: state.installed_build.is_some() && vc_runtime == Remedy::Installer,
         runtime_files_missing: state.installed_build.is_some() && vc_runtime == Remedy::GameFiles,
         runtime_note: None,
@@ -1204,7 +1213,12 @@ fn recover_and_sync_with(
             }
         })?;
     }
-    let clean = live.is_some_and(|live| live.clean_install);
+    let clean = match recovery {
+        Recovery::Finished(Operation::Revert) => {
+            BuildRecord::load(&staging_dir(root)).is_ok_and(|left| left.clean_install)
+        }
+        _ => live.is_some_and(|live| live.clean_install),
+    };
     Ok(recovery_sentence(recovery, clean))
 }
 
@@ -1746,7 +1760,7 @@ pub fn ut99_cancel() -> bool {
 pub async fn ut99_install(
     app: AppHandle,
     path: Option<String>,
-    offer: Option<Ut99Offer>,
+    offer: OfferArg,
 ) -> Result<Ut99Status, String> {
     install(app, path, false, offer).await
 }
@@ -1760,12 +1774,14 @@ pub async fn ut99_install(
 /// deletes it. Emits `ut99-progress` events. `offer` as for
 /// [`ut99_install`].
 #[tauri::command]
-pub async fn ut99_reinstall(
-    app: AppHandle,
-    offer: Option<Ut99Offer>,
-) -> Result<Ut99Status, String> {
+pub async fn ut99_reinstall(app: AppHandle, offer: OfferArg) -> Result<Ut99Status, String> {
     install(app, None, true, offer).await
 }
+
+/// What Install, Update and Clean reinstall take as the tab's offer: always
+/// a build or files only. When the tab can't tell which, it shows Check for
+/// updates instead of the button.
+pub(super) type OfferArg = Ut99Offer;
 
 /// What the tab offered when Install, Update or Clean reinstall was
 /// clicked.
@@ -1801,15 +1817,14 @@ fn would_do(manifest: &Ut99Manifest, state: &Ut99State, files_only: bool) -> Opt
     })
 }
 
-/// Whether what was `offered` is still what an install would do. Nothing
-/// offered (an older tab) binds nothing.
+/// Whether what was `offered` is still what an install would do.
 fn offer_holds(
-    offered: Option<&Ut99Offer>,
+    offered: &Ut99Offer,
     manifest: &Ut99Manifest,
     state: &Ut99State,
     files_only: bool,
 ) -> bool {
-    offered.is_none_or(|offered| would_do(manifest, state, files_only).as_ref() == Some(offered))
+    would_do(manifest, state, files_only).as_ref() == Some(offered)
 }
 
 /// The status of an install that did nothing because the offer changed,
@@ -1975,6 +1990,11 @@ fn previous_build_ours(root: &Path, reinstall: bool) -> Result<(), String> {
 const PREVIOUS_CHANGED: &str =
     "Your previous build changed, so Repair didn't replace it. Nothing was changed.";
 
+/// What an Update or Repair that would replace the previous build says when
+/// its folder can't be identified. Delete previous build does not need to
+/// identify it, so it is the way out.
+pub(super) const PREVIOUS_UNIDENTIFIED: &str = "The launcher can't identify the folder of your previous build (game.old), so it won't replace it. Nothing was changed. Click Delete previous build under Advanced options, then try again.";
+
 /// The previous build in `root` a switch would replace and the player has
 /// not agreed to replace (`agreed`, as they were shown it): `None` when
 /// there is none, or it is exactly the one agreed to. Only reads.
@@ -1985,7 +2005,20 @@ pub(super) fn unagreed_previous(
     previous_build_ours(root, false)?;
     let found = previous_build_now(root)
         .map_err(|e| format!("couldn't check the previous build: {e}. Nothing was changed."))?;
-    Ok(found.filter(|found| agreed != Some(found)))
+    judge_previous(found, agreed)
+}
+
+/// [`unagreed_previous`] once the previous build there (`found`) is read:
+/// one whose folder can't be identified is refused outright, since asking
+/// the player again could never match it.
+fn judge_previous(
+    found: Option<PreviousBuild>,
+    agreed: Option<&PreviousBuild>,
+) -> Result<Option<PreviousBuild>, String> {
+    if found.as_ref().is_some_and(|found| found.tree.is_none()) {
+        return Err(PREVIOUS_UNIDENTIFIED.to_string());
+    }
+    Ok(found.filter(|found| !agreed.is_some_and(|agreed| found.is_the_one(agreed))))
 }
 
 /// The build step of an install in `root`, on a thread of its own: put a
@@ -2041,6 +2074,7 @@ fn build_and_switch(
     .map_err(|e| match e {
         SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
         SwitchError::NotAgreed { .. } => PREVIOUS_CHANGED.to_string(),
+        SwitchError::Unidentified { .. } => PREVIOUS_UNIDENTIFIED.to_string(),
         other => other.to_string(),
     })?;
     super::content::tree_changed();
@@ -2265,7 +2299,7 @@ async fn install(
     app: AppHandle,
     path: Option<String>,
     reinstall: bool,
-    offer: Option<Ut99Offer>,
+    offer: Ut99Offer,
 ) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
@@ -2273,7 +2307,7 @@ async fn install(
     let kept = KeptBefore::count(&state_file);
     let (manifest, state) = fetch_verify(&app).await?;
     let files_only = !reinstall && repair_only(&state, &manifest);
-    if !offer_holds(offer.as_ref(), &manifest, &state, files_only) {
+    if !offer_holds(&offer, &manifest, &state, files_only) {
         drop(installing);
         drop(slot);
         return offer_changed(&state_file, &manifest).await;
@@ -2316,7 +2350,7 @@ async fn install(
     // Putting an interrupted switch in order may have changed the build in
     // use or the boxes: what was offered must still be what is done.
     let files_only = !reinstall && repair_only(&state, &manifest);
-    if !offer_holds(offer.as_ref(), &manifest, &state, files_only) {
+    if !offer_holds(&offer, &manifest, &state, files_only) {
         drop(installing);
         drop(slot);
         return offer_changed(&state_file, &manifest).await;
@@ -3471,12 +3505,13 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
         return Err(REVERT_WHILE_OPEN.into());
     }
     recover_owned(&root, || game_running_in(&root))?;
-    boundary::with_closed_owned_game(&root, &slot, &game_running_in, Ownership::Root, revert)
-        .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
-        .map_err(|e| match e {
-            SwitchError::GameRunning => REVERT_WHILE_OPEN.to_string(),
-            other => other.to_string(),
-        })?;
+    let summary =
+        boundary::with_closed_owned_game(&root, &slot, &game_running_in, Ownership::Root, revert)
+            .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
+            .map_err(|e| match e {
+                SwitchError::GameRunning => REVERT_WHILE_OPEN.to_string(),
+                other => other.to_string(),
+            })?;
     super::content::tree_changed();
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     state::update(&path, |s| went_back_to(s, &record))?;
@@ -3485,6 +3520,13 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     drop(slot);
     let mut status = current_status(&path, None)?;
     status.kept_moved = kept.moved(&path);
+    status.set_aside = summary.set_aside.map(|folder| {
+        folder
+            .strip_prefix(&root)
+            .unwrap_or(&folder)
+            .display()
+            .to_string()
+    });
     Ok(status)
 }
 
@@ -4356,6 +4398,7 @@ mod tests {
             preset: None,
             clean_install: false,
             settings_from: None,
+            placed: Default::default(),
         }
     }
 
@@ -6422,6 +6465,7 @@ mod tests {
             sha256: Sha256Digest::from_bytes([3; 32]),
             set_aside_at: None,
             note: None,
+            tree: Some("tree".into()),
         };
         let both = repair_questions(
             amd64,
@@ -6526,6 +6570,165 @@ mod tests {
         }
     }
 
+    /// Install A, Clean reinstall B, play on B (a unique bind, a mod, a
+    /// demo, a screenshot), Restore previous build: A is back with its own
+    /// settings, B's demo and screenshot with it, and B's other files in one
+    /// folder of `kept`. A rebuild that fails, one that is cancelled and one
+    /// that switches in all leave them there byte for byte.
+    #[test]
+    fn files_made_on_a_clean_reinstall_outlive_restore_and_every_rebuild_after() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let game = game_dir(&root);
+        staged(&game, &GAME_FILES);
+        fs::write(game.join("System/User.ini"), b"[binds] A").unwrap();
+        let slot = crate::ut99::boundary_tests::Slot;
+        let clean = |staging: &Path| {
+            let mut clean = staged(staging, &GAME_FILES);
+            clean.clean_install = true;
+            clean.save(staging).map_err(|e| e.to_string())?;
+            Ok(clean)
+        };
+        build_and_switch(&root, true, MayReplace::Any, &slot, || false, clean, |_| {}).unwrap();
+        let theirs: [(&str, &[u8]); 2] = [
+            ("System/User.ini", b"[binds] F5=unique-bind"),
+            ("System/MyMod.u", b"unique-mod"),
+        ];
+        let recorded: [(&str, &[u8]); 2] = [
+            ("Demos/on-b.dem", b"unique-demo"),
+            ("System/Screenshots/Shot00001.png", b"unique-shot"),
+        ];
+        for (path, bytes) in theirs.iter().chain(&recorded) {
+            fs::create_dir_all(game.join(path).parent().unwrap()).unwrap();
+            fs::write(game.join(path), bytes).unwrap();
+        }
+
+        let summary = boundary::with_closed_owned_game(
+            &root,
+            &slot,
+            &|_: &Path| false,
+            Ownership::Root,
+            revert,
+        )
+        .unwrap()
+        .unwrap();
+        let folder = summary.set_aside.unwrap();
+        assert_eq!(folder, kept_dir(&root).join("v469f-rc7-clean-reinstall-1"));
+        let check = |context: &str| {
+            for (path, bytes) in theirs {
+                assert_eq!(
+                    fs::read(folder.join(path)).unwrap(),
+                    bytes,
+                    "{context}: {path}"
+                );
+            }
+            for (path, bytes) in recorded {
+                assert_eq!(
+                    fs::read(game.join(path)).unwrap(),
+                    bytes,
+                    "{context}: {path}"
+                );
+            }
+            assert_eq!(
+                fs::read(game.join("System/User.ini")).unwrap(),
+                b"[binds] A",
+                "{context}"
+            );
+        };
+        check("restored");
+
+        let failed = build_and_switch(
+            &root,
+            false,
+            MayReplace::Any,
+            &slot,
+            || false,
+            |staging| {
+                staged(staging, &GAME_FILES[..1]);
+                Err("the build failed".to_string())
+            },
+            |_| {},
+        );
+        assert_eq!(failed.unwrap_err(), "the build failed");
+        check("a rebuild that failed");
+
+        let cancelled = build_and_switch(
+            &root,
+            false,
+            MayReplace::Any,
+            &slot,
+            || false,
+            |staging| {
+                let record = staged(staging, &GAME_FILES);
+                CANCEL.store(true, Ordering::Relaxed);
+                Ok(record)
+            },
+            |_| {},
+        );
+        assert_eq!(cancelled.unwrap_err(), "cancelled");
+        CANCEL.store(false, Ordering::Relaxed);
+        check("a rebuild that was cancelled");
+
+        build_and_switch(
+            &root,
+            false,
+            MayReplace::Any,
+            &slot,
+            || false,
+            |staging| Ok(staged(staging, &GAME_FILES)),
+            |_| {},
+        )
+        .unwrap();
+        check("a rebuild that switched in");
+    }
+
+    /// The previous build as Repair and an agreed Update read it: one whose
+    /// folder can't be identified is a refusal with what to do, never a
+    /// question (which no answer could settle); a readable one that differs
+    /// from what was shown is asked about again.
+    #[test]
+    fn an_unidentified_previous_build_is_refused_and_a_different_one_asked_about() {
+        let shown = PreviousBuild {
+            tag: "v469f-rc7".into(),
+            arch: Arch::WindowsAmd64,
+            sha256: digest(2),
+            set_aside_at: Some(1),
+            note: Some("1 nonce".into()),
+            tree: Some("1:2:3".into()),
+        };
+        let unidentified = PreviousBuild {
+            tree: None,
+            ..shown.clone()
+        };
+        for agreed in [None, Some(&shown), Some(&unidentified)] {
+            assert_eq!(
+                judge_previous(Some(unidentified.clone()), agreed),
+                Err(PREVIOUS_UNIDENTIFIED.to_string())
+            );
+        }
+        let other = PreviousBuild {
+            tree: Some("1:9:3".into()),
+            ..shown.clone()
+        };
+        assert_eq!(
+            judge_previous(Some(other.clone()), Some(&shown)),
+            Ok(Some(other))
+        );
+        assert_eq!(judge_previous(Some(shown.clone()), Some(&shown)), Ok(None));
+        assert_eq!(judge_previous(None, None), Ok(None));
+    }
+
+    /// Install, Update and Clean reinstall take only a concrete offer, a
+    /// build or files only: a click without one, which let an Update shown
+    /// for files switch builds after a failed check, is not a request they
+    /// accept.
+    #[test]
+    fn an_install_without_an_offer_is_not_a_request() {
+        assert!(serde_json::from_value::<OfferArg>(serde_json::Value::Null).is_err());
+        assert!(serde_json::from_str::<OfferArg>(r#"{"kind":"files"}"#).is_ok());
+    }
+
     /// What the tab offered binds the click: a files-only Update that would
     /// now switch builds, another build, architecture or archive is refused
     /// for a fresh offer; a refresh of the manifest that changes none of
@@ -6539,33 +6742,33 @@ mod tests {
             arch: Arch::WindowsAmd64,
             sha256: digest(1),
         };
-        assert!(offer_holds(Some(&rc7), &m, &state, false));
-        assert!(offer_holds(Some(&Ut99Offer::Files), &m, &state, true));
-        assert!(offer_holds(None, &m, &state, false));
-
-        // A metadata refresh: later sequence and expiry, same build.
+        assert!(offer_holds(&rc7, &m, &state, false));
+        assert!(offer_holds(&Ut99Offer::Files, &m, &state, true));
+        // A metadata refresh (later sequence and expiry, same build) changes
+        // neither offer, a files-only retry included.
         let mut refreshed = m.clone();
         refreshed.sequence = 2;
         refreshed.expires_at += chrono::Duration::days(30);
-        assert!(offer_holds(Some(&rc7), &refreshed, &state, false));
+        assert!(offer_holds(&rc7, &refreshed, &state, false));
+        assert!(offer_holds(&Ut99Offer::Files, &refreshed, &state, true));
 
         // A new patch appeared: files only became a switch, and the build
         // offered is not the one selected.
         let mut newer = m.clone();
         newer.stable.tag = "v469f-rc8".into();
         newer.stable.windows_amd64.as_mut().unwrap().sha256 = digest(5);
-        assert!(!offer_holds(Some(&Ut99Offer::Files), &newer, &state, false));
-        assert!(!offer_holds(Some(&rc7), &newer, &state, false));
+        assert!(!offer_holds(&Ut99Offer::Files, &newer, &state, false));
+        assert!(!offer_holds(&rc7, &newer, &state, false));
         // The same release re-issued with another archive.
         let mut reissued = m.clone();
         reissued.stable.windows_amd64.as_mut().unwrap().sha256 = digest(6);
-        assert!(!offer_holds(Some(&rc7), &reissued, &state, false));
+        assert!(!offer_holds(&rc7, &reissued, &state, false));
         // Only the 32-bit build left for this PC.
         let mut x86 = m.clone();
         x86.stable.windows_x86 = x86.stable.windows_amd64.take();
-        assert!(!offer_holds(Some(&rc7), &x86, &state, false));
+        assert!(!offer_holds(&rc7, &x86, &state, false));
         // A build was offered, but only files would be put back now.
-        assert!(!offer_holds(Some(&rc7), &m, &state, true));
+        assert!(!offer_holds(&rc7, &m, &state, true));
     }
 
     /// A Repair of the game's files stops at its start, before the

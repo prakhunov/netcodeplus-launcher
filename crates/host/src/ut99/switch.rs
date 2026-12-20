@@ -71,8 +71,11 @@
 //! A reinstall switches in a clean tree (its record says
 //! [`BuildRecord::clean_install`]): of the player's files only the demos and
 //! screenshots are carried into it, so the tree moved aside keeps every other
-//! file of the player's, and going back from the clean tree carries only its
-//! demos and screenshots out of it. The journal and recovery are the same.
+//! file of the player's. Going back from the clean tree carries its demos and
+//! screenshots out of it and moves every other file of the player's in it
+//! into a folder of [`kept_dir`] of its own (`<tag>-clean-reinstall-<n>`), so
+//! the tree gone back to is as it was and the clean tree left at `game.new`
+//! holds only its build. The journal and recovery are the same.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -378,6 +381,11 @@ pub struct PreviousBuild {
     pub set_aside_at: Option<u64>,
     /// The whole note, new for every tree set aside; `None` as above.
     pub note: Option<String>,
+    /// The identity of the folder itself ([`tree_identity`]): a folder put
+    /// in its place, even one of the same build with the note left as it
+    /// was, has another. `None` when the file system can't tell.
+    #[serde(default)]
+    pub tree: Option<String>,
 }
 
 impl PreviousBuild {
@@ -395,8 +403,89 @@ impl PreviousBuild {
             sha256: record.sha256,
             set_aside_at,
             note,
+            tree: readable_identity(&old_dir(root)),
         }
     }
+
+    /// Whether this previous build, as found now, is the one `shown` to the
+    /// player. A folder whose identity can't be read is never the one shown:
+    /// the player is asked again rather than a tree replaced unproven.
+    #[must_use]
+    pub fn is_the_one(&self, shown: &PreviousBuild) -> bool {
+        self.tree.is_some() && self == shown
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: every folder's identity reads as unreadable.
+    static UNREADABLE_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`tree_identity`], which tests can make unreadable.
+fn readable_identity(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    if UNREADABLE_IDENTITY.with(std::cell::Cell::get) {
+        return None;
+    }
+    tree_identity(path)
+}
+
+/// What tells the folder at `path` from any other: on Unix its device and
+/// inode, with when it was created. Renaming keeps it; a folder made in its
+/// place, or a copy, gets another. `None` when it can't be read.
+#[cfg(not(windows))]
+fn tree_identity(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let created = meta
+        .created()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|at| at.as_nanos().to_string());
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            created.unwrap_or_default()
+        ))
+    };
+    created
+}
+
+/// What tells the folder at `path` from any other on Windows: its volume's
+/// serial number and its file ID, with its creation time, read from a
+/// handle to the folder itself (a reparse point is opened as itself, not
+/// followed). The creation time alone is no identity: NTFS carries it over
+/// to a name deleted and made again soon after, and tools can set it.
+/// `None` when it can't be read.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn tree_identity(path: &Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+    let folder = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // SAFETY: all-zero bytes are a valid value of this plain C struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for as long as `folder` lives, and `info`
+    // is a valid place for the call to write its answer.
+    if unsafe { GetFileInformationByHandle(folder.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    Some(format!("{}:{id}:{created}", info.dwVolumeSerialNumber))
 }
 
 /// The previous build at [`old_dir`] now, `None` when there is none. Only
@@ -435,7 +524,14 @@ fn agreed(
         return Ok(());
     };
     let found = PreviousBuild::of(root, record);
-    if agreed == Some(&found) {
+    // A folder that can't be told from another is never replaced, and
+    // asking again would not help: the player has to clear it first.
+    if found.tree.is_none() {
+        return Err(SwitchError::Unidentified {
+            path: old_dir(root),
+        });
+    }
+    if agreed.is_some_and(|agreed| found.is_the_one(agreed)) {
         Ok(())
     } else {
         Err(SwitchError::NotAgreed {
@@ -561,6 +657,12 @@ pub struct SwitchSummary {
     /// Where each of the player's files that could not be carried was kept,
     /// in [`kept_dir`].
     pub kept: Vec<KeptFile>,
+    /// Going back from a clean reinstall: the folder in [`kept_dir`] the
+    /// player's files from it (everything but its build's, its demos and
+    /// its screenshots) were moved to, or [`kept_dir`] itself when they
+    /// needed more than one folder. `None` otherwise, or when there were
+    /// none.
+    pub set_aside: Option<PathBuf>,
     /// Anti-cheat files left in the old tree; the server sends them again for
     /// the new build.
     pub anti_cheat_dropped: usize,
@@ -746,6 +848,15 @@ pub enum SwitchError {
         /// The previous build there now.
         found: Box<PreviousBuild>,
     },
+    /// The folder of the previous build at `game.old` can't be identified
+    /// ([`PreviousBuild::tree`]), so a switch that may replace only the one
+    /// the player agreed to won't replace it. Asking again can't help.
+    /// Nothing was changed; [`discard_old`] still deletes it.
+    #[error("the launcher can't identify the folder {}, so it won't replace it (nothing was changed)", .path.display())]
+    Unidentified {
+        /// The folder.
+        path: PathBuf,
+    },
 }
 
 /// Move the freshly built tree at [`staging_dir`] into place at
@@ -832,10 +943,12 @@ pub fn switch_replacing(
 /// Going back from a tree whose record says [`BuildRecord::clean_install`]
 /// carries only its demos and screenshots, the inverse of the switch that
 /// brought it in: the tree gone back to is as it was before the reinstall
-/// plus those, and the clean tree is kept at `game.new` with everything else.
-/// The new build is kept at `game.new`, so a later [`switch`] can try it again
-/// without rebuilding it. With no `game` at all, `game.old` is renamed into
-/// place.
+/// plus those. Every other file of the player's in the clean tree is moved
+/// into a folder of [`kept_dir`] of its own, named in
+/// [`SwitchSummary::set_aside`], so the clean tree at `game.new` holds only
+/// its build. The new build is kept at `game.new`, so a later [`switch`] can
+/// try it again without rebuilding it. With no `game` at all, `game.old` is
+/// renamed into place.
 ///
 /// # Errors
 ///
@@ -1331,6 +1444,7 @@ where
                 carried: 0,
                 left_behind: 0,
                 kept: Vec::new(),
+                set_aside: None,
                 anti_cheat_dropped: 0,
                 old_tag: None,
                 new_tag: new_record.tag,
@@ -1377,16 +1491,15 @@ where
     if leftover {
         salvage(root, outgoing, Some(game), &mut rename, still)?;
     }
-    // A clean tree gets only the player's demos and screenshots, on its way
-    // in or out; the plan goes into the journal like any other.
-    let clean = match operation {
-        Operation::Switch => new_record.clean_install,
-        Operation::Revert => old_record.clean_install,
-    };
-    let scope = if clean {
-        Scope::DemosAndScreenshots
-    } else {
-        Scope::Everything
+    // A clean tree gets only the player's demos and screenshots on its way
+    // in. On its way out the rest of what the player made on it is set
+    // aside in `kept`, so the tree left at `game.new` holds only its build
+    // and the tree gone back to stays as it was. The plan goes into the
+    // journal like any other.
+    let scope = match operation {
+        Operation::Switch if new_record.clean_install => Scope::DemosAndScreenshots,
+        Operation::Revert if old_record.clean_install => Scope::SetAside,
+        Operation::Switch | Operation::Revert => Scope::Everything,
     };
     let plan = plan(root, game, Some(&old_record), Some(incoming), scope)
         .map_err(SwitchError::NotStarted)?;
@@ -1430,6 +1543,26 @@ where
             // moved aside, which has its record.
             remove_mark(&staging_mark(root));
             let kept_root = kept_dir(root);
+            // Where the clean tree's files went: its one folder, or the kept
+            // folder when names that differ only in case needed more.
+            let set_aside = (scope == Scope::SetAside)
+                .then(|| {
+                    let folders: HashSet<_> = plan
+                        .moves
+                        .iter()
+                        .filter(|planned| planned.kept)
+                        .filter_map(|planned| planned.to.components().next())
+                        .collect();
+                    match folders.len() {
+                        0 => None,
+                        1 => folders
+                            .into_iter()
+                            .next()
+                            .map(|folder| kept_root.join(folder)),
+                        _ => Some(kept_root.clone()),
+                    }
+                })
+                .flatten();
             let kept: Vec<KeptFile> = plan
                 .moves
                 .into_iter()
@@ -1443,6 +1576,7 @@ where
                 carried: plan.carried,
                 left_behind: kept.len(),
                 kept,
+                set_aside,
                 anti_cheat_dropped: plan.anti_cheat_dropped,
                 old_tag: Some(old_record.tag),
                 new_tag: new_record.tag,
@@ -1550,13 +1684,19 @@ fn displaced_is_ours(root: &Path) -> Result<bool, SwitchError> {
 }
 
 /// Create [`DISPLACED`] under `root` as the launcher's: the note
-/// ([`displaced_mark`]) first, then the folder with its [`sentinel`] holding
-/// the same nonce, each on disk before the next step. A folder already there
-/// is used only when it is the launcher's ([`displaced_is_ours`]). One the
-/// note vouches for only because it is empty (a stop between making it and
-/// writing its sentinel) gets its sentinel first: once files go into it,
-/// nothing else could show it is the launcher's.
+/// ([`displaced_mark`]) first, then the folder, then its [`sentinel`]
+/// holding the same nonce ([`mark_displaced`]), each on disk before the next
+/// step. A folder already there is used only when it is the launcher's
+/// ([`displaced_is_ours`]). One the note vouches for only because it is
+/// empty (a stop between making it and marking it) gets its sentinel first:
+/// once files go into it, nothing else could show it is the launcher's.
 fn begin_displaced(root: &Path) -> io::Result<()> {
+    begin_displaced_with(root, &|_| Ok(()))
+}
+
+/// [`begin_displaced`], with `cut` asked at each step so tests can stop it
+/// there.
+fn begin_displaced_with(root: &Path, cut: &dyn Fn(&str) -> io::Result<()>) -> io::Result<()> {
     let dir = root.join(DISPLACED);
     match displaced_is_ours(root) {
         Ok(true) => {
@@ -1569,7 +1709,7 @@ fn begin_displaced(root: &Path) -> io::Result<()> {
                 .next()
                 .is_none();
             return match want {
-                Some(nonce) if empty => write_nonce(&sentinel(&dir), &nonce),
+                Some(nonce) if empty => mark_displaced(root, &dir, &nonce, cut),
                 _ => Err(annotate(
                     io::Error::new(
                         io::ErrorKind::AlreadyExists,
@@ -1586,7 +1726,32 @@ fn begin_displaced(root: &Path) -> io::Result<()> {
     let nonce = nonce();
     write_nonce(&displaced_mark(root), &nonce)?;
     fs::create_dir(&dir).map_err(|e| annotate(e, "create folder", &dir))?;
-    write_nonce(&sentinel(&dir), &nonce)
+    cut("made")?;
+    mark_displaced(root, &dir, &nonce, cut)
+}
+
+/// Give the empty folder at `dir` its [`sentinel`] holding `nonce`: written
+/// whole into a temporary file in `root` and flushed, then moved in without
+/// replacing anything. A stop at any point leaves the folder empty or with
+/// its whole sentinel, never with a part of one that proves nothing.
+fn mark_displaced(
+    root: &Path,
+    dir: &Path,
+    nonce: &str,
+    cut: &dyn Fn(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let target = sentinel(dir);
+    let mut tmp = tempfile::Builder::new()
+        .prefix(DISPLACED_MARK)
+        .suffix(".tmp")
+        .tempfile_in(root)
+        .map_err(|e| annotate(e, "write mark", &target))?;
+    cut("marking")?;
+    tmp.write_all(nonce.as_bytes())
+        .map_err(|e| annotate(e, "write mark", &target))?;
+    let tmp = commit::finish(tmp).map_err(|e| annotate(e, "write mark", &target))?;
+    commit::persist_new(tmp, &target).map_err(|e| annotate(e, "write mark", &target))?;
+    sync_dir(dir)
 }
 
 /// Close an operation that is done: remove its journal, and only then delete
@@ -1665,14 +1830,21 @@ enum Scope {
     Everything,
     /// Only the demos and screenshots (see [`is_demo_or_screenshot`]).
     DemosAndScreenshots,
+    /// The demos and screenshots carried; every other file of the player's
+    /// kept in a folder of [`kept_dir`] of its own, named after the tree
+    /// (`<tag>-clean-reinstall-<n>`), whatever the incoming tree has. A
+    /// settings file still exactly as the preset placed it
+    /// ([`BuildRecord::placed_as_is`]) is the launcher's and stays.
+    SetAside,
 }
 
 /// Work out which of the player's files in the tree at `current` go into the
 /// tree at `incoming`, and where. The player's files are the ones `record`
 /// does not own (all of them without a record), but the record itself and,
-/// for [`Scope::Everything`], the anti-cheat's. The ones that can't go to
-/// their own path, and all of them when there is no `incoming`, are kept in
-/// [`kept_dir`] under `root`.
+/// but for [`Scope::DemosAndScreenshots`], the anti-cheat's. The ones that
+/// can't go to their own path, all of them when there is no `incoming`, and
+/// those [`Scope::SetAside`] does not carry are kept in [`kept_dir`] under
+/// `root`.
 fn plan(
     root: &Path,
     current: &Path,
@@ -1702,7 +1874,11 @@ fn plan(
         .map(|d| (fold(&d.key), d.path))
         .collect();
     let tag = record.map_or("", |record| record.tag.as_str());
-    let mut kept = KeptFolders::new(kept_dir(root), tag);
+    let stem = match scope {
+        Scope::SetAside => format!("{tag}-clean-reinstall"),
+        Scope::Everything | Scope::DemosAndScreenshots => tag.to_string(),
+    };
+    let mut kept = KeptFolders::new(kept_dir(root), &stem);
     let mut plan = Plan::default();
     for file in walk(current)?.files {
         if file.key.eq_ignore_ascii_case(RECORD_FILE) || file.key == SENTINEL {
@@ -1717,17 +1893,28 @@ fn plan(
             if record.owns_as_built(current, &file.key)? {
                 continue;
             }
+            // Set aside only what the player made: a settings file still
+            // exactly as the launcher placed it stays with its build.
+            if scope == Scope::SetAside
+                && !is_demo_or_screenshot(&file.key)
+                && record.placed_as_is(current, &file.key)?
+            {
+                continue;
+            }
         }
         if is_anti_cheat(&file.key) {
             plan.anti_cheat_dropped += 1;
             continue;
         }
+        // Whether the file may go into the incoming tree at all.
+        let carried = scope != Scope::SetAside || is_demo_or_screenshot(&file.key);
         let mut displacing = None;
         // The player's copy of a rewritten file wins over the incoming
         // build's own copy as built, which is the launcher's, not the
         // player's: that one gives way. A copy the player changed there too
         // stays, and this one is kept aside as any other.
-        if let (Some(theirs), Some(tree), Some(new_record)) = (
+        if let (true, Some(theirs), Some(tree), Some(new_record)) = (
+            carried,
             new_rewritten.get(&fold(&file.key)),
             incoming,
             new_record.as_ref(),
@@ -1737,7 +1924,7 @@ fn plan(
                 displacing = Some(theirs.path.clone());
             }
         }
-        let to = if has_incoming {
+        let to = if has_incoming && carried {
             destination(&file.path, &mut new_files, &mut new_dirs)
         } else {
             None
@@ -2870,6 +3057,7 @@ mod tests {
             preset: None,
             clean_install: false,
             settings_from: None,
+            placed: Default::default(),
         }
         .save(tree)
         .unwrap();
@@ -3426,6 +3614,44 @@ mod tests {
         );
     }
 
+    /// Making the folder for displaced copies stopped at any point, its
+    /// sentinel half written included, never leaves a folder with something
+    /// in it and no proof it is the launcher's: a later switch clears or
+    /// uses it and goes through. One a stop leaves empty, then used, too.
+    #[test]
+    fn the_displaced_folder_interrupted_while_it_is_marked_blocks_no_later_switch() {
+        let stop_at = |step: &'static str| {
+            move |at: &str| {
+                if at == step {
+                    Err(io::Error::other("killed"))
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        for steps in [&["made"][..], &["marking"], &["made", "marking"]] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            edited_with_stock_staged(root);
+            let dir = root.join(DISPLACED);
+            for step in steps {
+                begin_displaced_with(root, &stop_at(step)).unwrap_err();
+            }
+            let empty = fs::read_dir(&dir).unwrap().next().is_none();
+            let proven = read_nonce(&sentinel(&dir)) == read_nonce(&displaced_mark(root));
+            assert!(empty || proven, "{steps:?}: {:?}", names(&dir));
+            crate::ut99::boundary::testing::guarded(root, switch)
+                .unwrap_or_else(|e| panic!("{steps:?}: {e}"));
+            assert_eq!(
+                read(&game_dir(root).join(UNREALED)),
+                format!("v469e:{UNREALED}{GAME_LOG}"),
+                "{steps:?}"
+            );
+            assert!(!dir.exists(), "{steps:?}");
+            assert!(!displaced_mark(root).exists(), "{steps:?}");
+        }
+    }
+
     #[test]
     fn an_unchanged_unrealed_ini_stays_with_its_build() {
         let root = tempfile::tempdir().unwrap();
@@ -3471,6 +3697,7 @@ mod tests {
                 carried: PLAYER.len(),
                 left_behind: 0,
                 kept: Vec::new(),
+                set_aside: None,
                 anti_cheat_dropped: 0,
                 old_tag: Some("v469e".to_string()),
                 new_tag: "v469f".to_string(),
@@ -3531,6 +3758,124 @@ mod tests {
         crate::ut99::boundary::testing::guarded(root, |inside| {
             switch_replacing(inside, MayReplace::Only(agreed))
         })
+    }
+
+    /// A previous build whose folder identity can't be read is never the
+    /// one agreed to, even when everything else matches what was shown.
+    #[test]
+    fn a_previous_build_without_a_readable_identity_is_never_the_one_agreed_to() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let shown = previous_build_now(root).unwrap().unwrap();
+        assert!(shown.tree.is_some());
+        assert!(shown.is_the_one(&shown));
+        let unreadable = PreviousBuild {
+            tree: None,
+            ..shown.clone()
+        };
+        assert!(!unreadable.is_the_one(&unreadable));
+        assert!(!unreadable.is_the_one(&shown));
+    }
+
+    /// A previous build whose folder can't be identified is refused, not
+    /// asked about again: nothing moves, whatever was agreed. One whose
+    /// identity reads, but is another, is asked about again.
+    #[test]
+    fn a_previous_build_that_cant_be_identified_is_refused_not_asked_again() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let shown = previous_build_now(root).unwrap().unwrap();
+        let before = snapshot(root);
+        UNREADABLE_IDENTITY.with(|on| on.set(true));
+        let unreadable = previous_build_now(root).unwrap().unwrap();
+        for agreed in [None, Some(&shown), Some(&unreadable)] {
+            let err = switch_only(root, agreed).unwrap_err();
+            assert!(
+                matches!(&err, SwitchError::Unidentified { path } if path == &old_dir(root)),
+                "{err}"
+            );
+            assert_eq!(snapshot(root), before);
+            assert!(!journal_path(root).exists());
+        }
+        // Delete previous build still gets the player out.
+        let deleted = crate::ut99::boundary::testing::guarded(root, discard_old);
+        UNREADABLE_IDENTITY.with(|on| on.set(false));
+        deleted.unwrap();
+        assert!(!old_dir(root).exists());
+
+        // Readable but another tree: asked again.
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let other = PreviousBuild {
+            tree: Some("another folder".into()),
+            ..previous_build_now(root).unwrap().unwrap()
+        };
+        let err = switch_only(root, Some(&other)).unwrap_err();
+        assert!(matches!(err, SwitchError::NotAgreed { .. }), "{err}");
+    }
+
+    /// On Windows a folder made under the same name and given the same
+    /// creation time is another tree: its file ID differs.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_put_in_place_with_the_same_creation_time_is_another_tree() {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("game.old");
+        fs::create_dir(&tree).unwrap();
+        let first = tree_identity(&tree).unwrap();
+        let created = fs::metadata(&tree).unwrap().created().unwrap();
+        // Kept, so its file ID can't be handed out again.
+        fs::rename(&tree, root.path().join("agreed")).unwrap();
+        fs::create_dir(&tree).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&tree)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(created))
+            .unwrap();
+        assert_eq!(fs::metadata(&tree).unwrap().created().unwrap(), created);
+        assert_ne!(tree_identity(&tree).unwrap(), first);
+    }
+
+    /// The previous build the player agreed to replace, swapped for another
+    /// tree of the same release, architecture and archive with the note left
+    /// as it was: that tree is not the one agreed to, and nothing moves.
+    #[test]
+    fn a_previous_build_swapped_for_an_identical_release_is_not_the_one_agreed_to() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let shown = previous_build_now(root).unwrap().unwrap();
+        // The agreed tree is moved out (kept, so nothing of it is reused)
+        // and a tree of the same build, with a file of its own, put there.
+        let aside = tempfile::tempdir().unwrap();
+        fs::rename(old_dir(root), aside.path().join("agreed")).unwrap();
+        build(&old_dir(root), "v469e", OLD_OWNED, &[]);
+        put(
+            &old_dir(root),
+            "Maps/OnlyHere.unr",
+            "only in the other tree",
+        );
+        let replacement = previous_build_now(root).unwrap().unwrap();
+        assert_eq!(
+            (&replacement.tag, replacement.arch, replacement.sha256),
+            (&shown.tag, shown.arch, shown.sha256)
+        );
+        assert_eq!(replacement.note, shown.note);
+        let before = snapshot(root);
+        let err = switch_only(root, Some(&shown)).unwrap_err();
+        assert!(matches!(err, SwitchError::NotAgreed { .. }), "{err}");
+        assert_eq!(snapshot(root), before);
+        assert!(!journal_path(root).exists());
+        // The tree there now, as shown again, is replaced.
+        switch_only(root, Some(&replacement)).unwrap();
+        assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469g");
     }
 
     #[test]
@@ -4901,7 +5246,9 @@ mod tests {
         );
         let played = snapshot(&game_dir(root));
         let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
-        assert_eq!((summary.carried, summary.left_behind), (1, 0));
+        // The screenshot is carried; the clean tree's other files of the
+        // player's (its settings, the map, the file only it had) are kept.
+        assert_eq!((summary.carried, summary.left_behind), (1, 3));
         // The old tree is back exactly as it was, its screenshot too: its own
         // User.ini, no other file of the clean tree's.
         assert_eq!(snapshot(&game_dir(root)), old_tree);
@@ -4911,12 +5258,144 @@ mod tests {
         );
         assert!(!game_dir(root).join("Maps/NewOnly.unr").exists());
         assert!(!game_dir(root).join(FRESH_ONLY).exists());
-        // The clean tree waits at game.new as it was left, but for the
-        // screenshot.
-        let mut played_without_shot = played;
-        played_without_shot.remove(&key(&shot));
-        assert_eq!(snapshot(&staging_dir(root)), played_without_shot);
+        // Everything of the player's in the clean tree is in one folder of
+        // `kept` named after it, as it was; the tree at game.new holds only
+        // its build, so deleting it later loses nothing of theirs.
+        let folder = kept_dir(root).join("v469f-clean-reinstall-1");
+        assert_eq!(summary.set_aside.as_deref(), Some(folder.as_path()));
+        let mut kept_files = played;
+        kept_files.remove(&key(&shot));
+        for (path, bytes) in &kept_files {
+            let Some(bytes) = bytes else { continue };
+            let in_build = staging_dir(root).join(path);
+            let in_kept = folder.join(path);
+            match (in_build.is_file(), in_kept.is_file()) {
+                (true, false) => assert_eq!(&fs::read(&in_build).unwrap(), bytes, "{path}"),
+                (false, true) => assert_eq!(&fs::read(&in_kept).unwrap(), bytes, "{path}"),
+                other => panic!("{path}: {other:?}"),
+            }
+        }
+        assert_eq!(
+            read(&folder.join("System/User.ini")),
+            "changed after the reinstall"
+        );
+        assert!(folder.join("Maps/NewOnly.unr").is_file());
+        assert!(folder.join(FRESH_ONLY).is_file());
+        assert_moved_aside_holds_only_its_build(root, Operation::Revert);
+    }
+
+    /// Record `files` of the clean tree at `tree` as placed by the settings
+    /// preset, by their bytes now.
+    fn mark_placed(tree: &Path, files: &[&str]) {
+        let mut record = BuildRecord::load(tree).unwrap();
+        let mut buffer = vec![0u8; 4096];
+        for file in files {
+            let hash =
+                crate::ut99::tree::hash_file(&tree.join(file), &mut buffer, &mut |_| {}).unwrap();
+            record.placed.insert((*file).to_string(), hash);
+        }
+        record.save(tree).unwrap();
+    }
+
+    /// A clean reinstall whose preset files are recorded as placed, gone
+    /// back from untouched: nothing of it is set aside, so there is no kept
+    /// folder and nothing to say; its files stay with its build at game.new.
+    #[test]
+    fn going_back_from_an_untouched_reinstall_sets_nothing_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstall_staged(root);
+        mark_placed(&staging_dir(root), &["System/User.ini", FRESH_ONLY]);
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        assert_eq!(summary.set_aside, None);
+        assert!(summary.kept.is_empty());
         assert!(!kept_dir(root).exists());
+        assert_eq!(
+            read(&staging_dir(root).join("System/User.ini")),
+            "v469f:System/User.ini"
+        );
+        assert!(staging_dir(root).join(FRESH_ONLY).is_file());
+    }
+
+    /// Among untouched preset files, one changed and one map added: only
+    /// those two are set aside; the untouched one stays with its build.
+    #[test]
+    fn going_back_from_a_reinstall_sets_aside_only_what_the_player_changed_or_added() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstall_staged(root);
+        mark_placed(&staging_dir(root), &["System/User.ini", FRESH_ONLY]);
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        put(
+            &game_dir(root),
+            "System/User.ini",
+            "changed after the reinstall",
+        );
+        put(
+            &game_dir(root),
+            "Maps/NewOnly.unr",
+            "downloaded after the reinstall",
+        );
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        let folder = kept_dir(root).join("v469f-clean-reinstall-1");
+        assert_eq!(summary.set_aside.as_deref(), Some(folder.as_path()));
+        let mut kept: Vec<_> = summary.kept.iter().map(|k| k.original.clone()).collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                PathBuf::from("Maps/NewOnly.unr"),
+                PathBuf::from("System/User.ini")
+            ]
+        );
+        assert_eq!(
+            read(&folder.join("System/User.ini")),
+            "changed after the reinstall"
+        );
+        assert!(!folder.join(FRESH_ONLY).exists());
+        assert_eq!(
+            read(&staging_dir(root).join(FRESH_ONLY)),
+            format!("v469f:{FRESH_ONLY}")
+        );
+    }
+
+    /// After going back from a played clean reinstall, deleting its tree
+    /// (what a rebuild does first), a rebuild that stops part-way and is
+    /// cleared, and a switch to another build all leave the player's files
+    /// from it as going back put them, byte for byte: its demos and
+    /// screenshots in the game, the rest in its folder in `kept`.
+    #[test]
+    fn files_from_a_reinstall_gone_back_from_outlive_the_rebuilds_after() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstalled(root);
+        put(&game_dir(root), "System/TheirMod.u", "their mod");
+        let recorded = demo_and_screenshot("v469f", 7);
+        put_files(&game_dir(root), &recorded);
+        let theirs = [
+            ("System/User.ini", "changed after the reinstall"),
+            ("Maps/NewOnly.unr", "downloaded after the reinstall"),
+            ("System/TheirMod.u", "their mod"),
+        ];
+        let folder = kept_dir(root).join("v469f-clean-reinstall-1");
+        let check = |context: &str| {
+            for (path, content) in theirs {
+                assert_eq!(read(&folder.join(path)), content, "{context}: {path}");
+            }
+            assert_in_game_once(root, &recorded, context);
+        };
+        crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        check("gone back");
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
+        check("its tree deleted");
+        begin_staging(root).unwrap();
+        put(&staging_dir(root), "System/Core.dll", "half built");
+        crate::ut99::boundary::testing::guarded(root, discard_staged).unwrap();
+        check("a rebuild that stopped cleared");
+        build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        check("switched to another build");
     }
 
     #[test]
@@ -4982,7 +5461,11 @@ mod tests {
             let journal = Journal::load(&journal_path(root.path())).unwrap().unwrap();
             assert!(!journal.moves.is_empty());
             for planned in &journal.moves {
-                assert!(is_demo_or_screenshot(&planned.from), "{}", planned.from);
+                assert!(
+                    is_demo_or_screenshot(&planned.from) || planned.kept,
+                    "{}",
+                    planned.from
+                );
             }
             journal.moves.len()
         };
@@ -5170,25 +5653,28 @@ mod tests {
         put(&game_dir(root), &newer.0, &newer.1);
 
         let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        let folder = kept_dir(root).join("v469f-clean-reinstall-1");
         assert_eq!(
             summary.kept,
-            [KeptFile {
-                original: PathBuf::from(same_name),
-                kept_at: kept_dir(root).join("v469f-1").join(same_name),
-            }]
+            ["System/Fresh.ini", same_name, "System/User.ini"].map(|file| KeptFile {
+                original: PathBuf::from(file),
+                kept_at: folder.join(file),
+            })
         );
         let in_game = [on_old, on_clean, vec![players_screenshot(), older]].concat();
         assert_in_game_once(root, &in_game, "went back");
         assert_kept_once(root, &[newer], true, "went back");
-        // Every other file of the clean tree's stays in it.
+        // The clean tree's other files of the player's are kept beside it;
+        // the tree gone back to keeps its own.
         assert_eq!(
             read(&game_dir(root).join("System/User.ini")),
             "v469e:System/User.ini"
         );
         assert_eq!(
-            read(&staging_dir(root).join("System/User.ini")),
+            read(&folder.join("System/User.ini")),
             "v469f:System/User.ini"
         );
+        assert_moved_aside_holds_only_its_build(root, Operation::Revert);
     }
 
     /// Taking the demos and screenshots out of a previous build before it
