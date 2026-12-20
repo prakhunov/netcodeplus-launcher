@@ -602,25 +602,18 @@ fn steps_up(path: &Path) -> bool {
     text_parts(path).iter().any(|part| part == "..")
 }
 
-/// Refuse a folder a fresh install must not go into: a network share or a
-/// device path, a relative path, a whole drive, a path inside a UT4
-/// install, a file, or a folder that already holds anything other than
-/// what an earlier unfinished attempt left there.
-///
-/// Such leftovers ([`is_own_leftover`]) count only in a root the launcher
-/// made, one whose `downloads` holds [`MARKER`]. Each must be a folder
-/// itself, not a link to one. In any other folder they are the player's, and
-/// the folder is refused untouched.
-fn check_fresh_root(root: &Path) -> Result<(), String> {
+/// Refuse a path the launcher never installs into or takes over, whatever
+/// is there, judged from the path alone before the disk is looked at: a
+/// network share or a device path, a path that steps up to a parent folder
+/// (it names another folder than it reads), a whole drive (never the
+/// launcher's to manage, empty or not), a relative path.
+fn check_path_shape(root: &Path) -> Result<(), String> {
     if is_share_or_device(root) {
         return Err(
             "pick a folder on a drive of this PC for UT99, not a network share or a device path"
                 .into(),
         );
     }
-    // Before anything on disk is looked at: a path that steps up names
-    // another folder than it reads, and a drive is never the launcher's to
-    // manage, empty or not.
     if steps_up(root) {
         return Err("pick a full folder path for UT99 (like C:\\UnrealTournament99)".into());
     }
@@ -632,6 +625,20 @@ fn check_fresh_root(root: &Path) -> Result<(), String> {
     if !root.is_absolute() {
         return Err("pick a full folder path for UT99 (like C:\\UnrealTournament99)".into());
     }
+    Ok(())
+}
+
+/// Refuse a folder a fresh install must not go into: a path of a shape the
+/// launcher never uses ([`check_path_shape`]), a path inside a UT4
+/// install, a file, or a folder that already holds anything other than
+/// what an earlier unfinished attempt left there.
+///
+/// Such leftovers ([`is_own_leftover`]) count only in a root the launcher
+/// made, one whose `downloads` holds [`MARKER`]. Each must be a folder
+/// itself, not a link to one. In any other folder they are the player's, and
+/// the folder is refused untouched.
+fn check_fresh_root(root: &Path) -> Result<(), String> {
+    check_path_shape(root)?;
     if ncp_host::check_install(root, PathBuf::new()).is_some() {
         return Err(
             "that folder is inside your UT4 install — pick a separate folder for UT99".into(),
@@ -1951,6 +1958,12 @@ fn settle_root(
         recorded = Some(owner::check(root));
     }
 
+    // A picked path is judged by its shape before anything looks at what is
+    // there: a folder with a launcher-built game in it is taken over, and a
+    // drive, a share or a path that steps up must never be.
+    if let Some(picked) = &picked {
+        check_path_shape(picked)?;
+    }
     let choice = choose_root(
         recorded_root.as_deref().zip(recorded.as_ref()),
         picked,
@@ -7107,6 +7120,30 @@ mod tests {
         assert!(!journal_path(&root).exists());
         let state = state::read(&state_file).unwrap();
         assert_eq!(state.install_path.as_deref(), Some(root.as_path()));
+    }
+
+    /// A picked path is judged by its shape before the launcher looks at
+    /// what is there: a folder it could take over, reached by a path that
+    /// steps up, is refused and nothing is taken over or recorded.
+    #[test]
+    fn a_picked_path_of_a_shape_never_used_is_not_taken_over() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = interrupted_switch(&dir);
+        let state_file = abs(&dir, "other").join(STATE_FILE);
+        let trees = snapshot(&root);
+        let up = root.join("..").join(root.file_name().unwrap());
+
+        let installing = Installing::start();
+        let err = settle_root(&state_file, Ut99State::default(), Some(up), false, |_| {
+            false
+        })
+        .unwrap_err();
+        drop(installing);
+        assert!(err.contains("full folder path"), "{err}");
+        assert!(journal_path(&root).exists());
+        assert_eq!(snapshot(&root), trees, "nothing moved");
+        assert!(!state_file.exists(), "no folder was recorded");
     }
 
     /// With no install recorded, a picked folder an earlier install made is
