@@ -32,6 +32,7 @@ use super::read::{self, find_in};
 use super::{dest, latest};
 use super::{write_file, Fingerprint, ImportError, Record, State};
 use crate::ut99::boundary::Door;
+use crate::ut99::ini::read_game_file;
 use crate::ut99::preset::{write_backup, SettingsFile};
 use crate::ut99::switch::game_dir;
 use crate::ut99::{links, owner};
@@ -74,7 +75,7 @@ fn current(system: &Path, name: &str) -> Result<Option<(PathBuf, Vec<u8>)>, Impo
         return Ok(None);
     };
     not_linked(&path, name)?;
-    let bytes = fs::read(&path).map_err(|e| ImportError::io(&e))?;
+    let bytes = read_game_file(&path).map_err(|e| ImportError::io(&e))?;
     Ok(Some((path, bytes)))
 }
 
@@ -174,6 +175,9 @@ pub fn undo_latest(
     basis: &str,
     stamp: &str,
 ) -> Result<Undone, ImportError> {
+    // A snapshot folder that is a link is refused for what it is first:
+    // the latest import's pointer is not read through it.
+    dest::snapshot(&game_dir(door.root()), folder)?;
     if latest::folder(&game_dir(door.root())).as_deref() != Some(folder) {
         return Err(ImportError::Io(MOVED.into()));
     }
@@ -230,7 +234,8 @@ pub(crate) fn undo_with(
             .ok_or_else(|| ImportError::Io(format!("{} isn't a settings file", file.name)))?;
         let copy = match &file.before {
             Some(before) => {
-                let bytes = fs::read(dir.join(&file.name)).map_err(|e| ImportError::io(&e))?;
+                let bytes =
+                    read_game_file(&dir.join(&file.name)).map_err(|e| ImportError::io(&e))?;
                 if Fingerprint::of(&bytes) != *before {
                     return Err(ImportError::Io(format!(
                         "the copy of {} from before the import isn't the one it made",

@@ -1238,3 +1238,62 @@ fn an_answer_counts_only_for_the_question_it_was_given_to() {
     assert_eq!(row_of(&fx.plan(), IGPLUS_ROW).question, None);
     assert_eq!(fx.system_bytes(), before);
 }
+
+/// Every reader of the import's own files in the game folder stops at a
+/// file that is a link, before reading what it points to: this install's
+/// settings file (the plan), the latest import's pointer, an import's
+/// record and the copy Undo puts back. A readable outside file would be
+/// taken for the install's own; an unreadable one would fail another way.
+#[cfg(unix)]
+#[test]
+fn the_imports_readers_of_game_files_refuse_a_link_before_reading_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = fixture();
+    fx.import(&fx.plan()).unwrap();
+    let shown = latest(&fx.root).unwrap();
+    let snapshot = fx.game().join(SNAPSHOTS).join(&shown.folder);
+    let outside = fx.elsewhere("Outside");
+    let relink = |at: &Path, mode: u32, as_name: &str| {
+        let to = outside.join(as_name);
+        fs::rename(at, &to).unwrap();
+        fs::set_permissions(&to, fs::Permissions::from_mode(mode)).unwrap();
+        link(&to, at);
+        to
+    };
+
+    // The copy Undo puts back, unreadable outside.
+    let copy = relink(&snapshot.join("User.ini"), 0o000, "copy-User.ini");
+    let undone = fx.undo_latest("20261218-150000");
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = undone.unwrap_err();
+    assert!(
+        matches!(&err, ImportError::Io(m) if m.contains("User.ini in the game's")
+            && m.contains("is a link to a file somewhere else")),
+        "{err:?}"
+    );
+
+    // This install's settings file, unreadable outside.
+    let user = relink(&fx.system().join("User.ini"), 0o000, "User.ini");
+    let target = Target::load(&fx.game());
+    fs::set_permissions(&user, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = target.unwrap_err();
+    assert!(
+        err.contains("User.ini in the game's System folder is a link to a file somewhere else."),
+        "{err}"
+    );
+
+    // The import's record and the latest pointer, readable outside: not
+    // taken for this install's.
+    relink(&snapshot.join(super::RECORD_FILE), 0o644, "import.json");
+    assert!(Record::load(&snapshot).is_err(), "the record is not read");
+    relink(
+        &fx.game().join(SNAPSHOTS).join(super::latest::LATEST_FILE),
+        0o644,
+        "latest.json",
+    );
+    assert_eq!(
+        super::latest::folder(&fx.game()),
+        None,
+        "the pointer is not read"
+    );
+}

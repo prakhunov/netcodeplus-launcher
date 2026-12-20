@@ -59,7 +59,7 @@ use super::{
 };
 use crate::ut99::boundary::{Closed, Door, Refused};
 use crate::ut99::commit;
-use crate::ut99::ini::IniDoc;
+use crate::ut99::ini::{read_game_file, IniDoc};
 use crate::ut99::owner;
 use crate::ut99::preset::SettingsFile;
 use crate::ut99::switch::game_dir;
@@ -316,7 +316,8 @@ pub fn apply_with(
         }) {
             continue;
         }
-        let bytes = fs::read(&source.path).map_err(|_| ImportError::Changed)?;
+        // Its real path when planned: a link put there since is not followed.
+        let bytes = read_game_file(&source.path).map_err(|_| ImportError::Changed)?;
         let sha: [u8; 32] = Sha256::digest(&bytes).into();
         if sha != source.sha256 || package::check(&bytes).is_err() {
             return Err(ImportError::Changed);
@@ -540,7 +541,7 @@ fn place(
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let there = find_in(folder, name)?
-                .map(fs::read)
+                .map(|p| read_game_file(&p))
                 .transpose()?
                 .map(|b| <[u8; 32]>::from(Sha256::digest(&b)));
             if there == Some(*sha) {
@@ -575,7 +576,7 @@ fn commit_point(
         let found = find_in(&system, name).map_err(|e| ImportError::io(&e))?;
         let now = found
             .as_deref()
-            .map(fs::read)
+            .map(read_game_file)
             .transpose()
             .map_err(|e| ImportError::io(&e))?;
         if now != current.bytes {

@@ -45,6 +45,41 @@ use thiserror::Error;
 
 use crate::fs_util::annotate;
 
+/// The bytes of the file at `path` inside a game tree the launcher made: its
+/// name is looked at without following it first, and a link or junction is
+/// refused before anything opens or reads what it points to. The folders on
+/// the way are checked by the caller as before. A missing file is an error
+/// of kind [`io::ErrorKind::NotFound`].
+///
+/// # Errors
+///
+/// A link, with the sentence for the player; any I/O error reading the file,
+/// annotated with its path.
+pub(crate) fn read_game_file(path: &Path) -> io::Result<Vec<u8>> {
+    let read = |e| annotate(e, "read", path);
+    if super::links::kind(path).map_err(read)? == super::links::Kind::Link {
+        return Err(link_refusal(path));
+    }
+    std::fs::read(path).map_err(read)
+}
+
+/// Why the game file at `path` is not read: its name is a link or junction.
+/// The one sentence every reader of a game file gives the player.
+pub(crate) fn link_refusal(path: &Path) -> io::Error {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let folder = path
+        .parent()
+        .and_then(Path::file_name)
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    io::Error::other(format!(
+        "{name} in the game's {folder} folder is a link to a file somewhere else. Put the file itself there in place of the link."
+    ))
+}
+
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 const UTF16_LE_BOM: &[u8] = &[0xFF, 0xFE];
 
@@ -199,15 +234,19 @@ impl IniDoc {
         self.encoding == Encoding::Broken
     }
 
-    /// Read and parse the file at `path`.
+    /// Read and parse the file at `path`, a file of a game tree the launcher
+    /// made ([`read_game_file`]: a link or junction is refused before it is
+    /// read). The folder the player picks for an import is read by its own
+    /// rule, never through this.
     ///
     /// # Errors
     ///
-    /// Any I/O error reading the file, annotated with its path. A missing file
-    /// is an error of kind [`io::ErrorKind::NotFound`]; whether that matters
-    /// is the caller's call.
+    /// Any I/O error reading the file, annotated with its path; a link with
+    /// [`read_game_file`]'s sentence alone. A missing file is an error of
+    /// kind [`io::ErrorKind::NotFound`]; whether that matters is the
+    /// caller's call.
     pub fn load(path: &Path) -> io::Result<Self> {
-        let bytes = std::fs::read(path).map_err(|e| annotate(e, "read ini", path))?;
+        let bytes = read_game_file(path)?;
         Ok(Self::parse(&bytes))
     }
 
@@ -1194,5 +1233,130 @@ mod tests {
         assert_eq!(IniDoc::load(&path).unwrap(), doc);
         // Nothing but the file itself is left in the directory.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The game's `User.ini` and `UnrealTournament.ini` are links to files
+    /// outside the install that can't be read, so a read through a link
+    /// would fail with another error: every settings reader of the game
+    /// stops at the link with the one sentence, and nothing is written.
+    #[cfg(unix)]
+    #[test]
+    fn every_settings_reader_refuses_a_linked_file_before_reading_it() {
+        use crate::ut99::preset::SettingsFile;
+        use crate::ut99::tune::{Edit, When};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("game").join("System");
+        std::fs::create_dir_all(&system).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        for name in ["User.ini", "UnrealTournament.ini", "InstaGibPlus.ini"] {
+            let target = outside.join(name);
+            std::fs::write(&target, b"[Engine.Input]\r\nF=Feign\r\n").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+            std::os::unix::fs::symlink(&target, system.join(name)).unwrap();
+        }
+        let sentence = |name: &str| {
+            format!("{name} in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link.")
+        };
+        let user = system.join("User.ini");
+        let game = sentence("UnrealTournament.ini");
+
+        let load = IniDoc::load(&user).unwrap_err();
+        let files = crate::ut99::check::PlayerFiles::load(&system).map(|_| ());
+        let renderer = crate::ut99::tune::GameSettings::load(&system).map(|_| ());
+        let mouse = crate::ut99::mouse::Ut99Mouse::load(&system).map(|_| ());
+        let (forced, tuned) = crate::ut99::boundary::testing::guarded_system(&system, |g| {
+            let edit = Edit {
+                file: SettingsFile::User,
+                section: "Engine.Input",
+                when: When::AddSection,
+                key: "F",
+                value: "Jump".into(),
+            };
+            (
+                crate::ut99::force::enforce(g).map(|_| ()),
+                crate::ut99::tune::apply(g, &[edit]),
+            )
+        });
+        for name in ["User.ini", "UnrealTournament.ini", "InstaGibPlus.ini"] {
+            let target = outside.join(name);
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                b"[Engine.Input]\r\nF=Feign\r\n"
+            );
+            assert!(std::fs::symlink_metadata(system.join(name))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
+        assert_eq!(load.to_string(), sentence("User.ini"));
+        assert_eq!(files.unwrap_err().to_string(), game);
+        assert_eq!(renderer.unwrap_err().to_string(), game);
+        assert_eq!(mouse.unwrap_err().to_string(), sentence("User.ini"));
+        assert!(forced.unwrap_err().to_string().contains(&game), "force");
+        assert!(
+            tuned
+                .unwrap_err()
+                .to_string()
+                .contains(&sentence("User.ini")),
+            "tune"
+        );
+    }
+
+    /// Windows: `System` is a junction to a folder outside the install
+    /// (no privilege needed): a settings write refuses it as a link before
+    /// reading a file, and nothing outside changes. Where Windows lets the
+    /// test make a file link, `User.ini` as one is refused with the
+    /// sentence; otherwise that case is skipped.
+    #[cfg(windows)]
+    #[test]
+    fn windows_settings_reads_refuse_a_junction_and_a_file_link() {
+        use crate::ut99::preset::SettingsFile;
+        use crate::ut99::tune::{Edit, When};
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("game").join("System");
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("User.ini"), b"[Engine.Input]\r\nF=Feign\r\n").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&system)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J: {made:?}");
+        let edit = || Edit {
+            file: SettingsFile::User,
+            section: "Engine.Input",
+            when: When::AddSection,
+            key: "F",
+            value: "Jump".into(),
+        };
+        let tuned = crate::ut99::boundary::testing::guarded(dir.path(), |g| {
+            crate::ut99::tune::apply(g, &[edit()])
+        });
+        assert!(
+            tuned.unwrap_err().to_string().contains("link or junction"),
+            "refused as a link"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("User.ini")).unwrap(),
+            b"[Engine.Input]\r\nF=Feign\r\n"
+        );
+
+        // A file link in a plain folder, where links can be made.
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        if std::os::windows::fs::symlink_file(outside.join("User.ini"), plain.join("User.ini"))
+            .is_ok()
+        {
+            assert_eq!(
+                IniDoc::load(&plain.join("User.ini")).unwrap_err().to_string(),
+                "User.ini in the game's plain folder is a link to a file somewhere else. Put the file itself there in place of the link."
+            );
+        }
     }
 }
