@@ -171,6 +171,9 @@ const imp = {
   pending: null as number | null,
   // What the ticked rows write now (null until the backend answered).
   choice: null as Choice | null,
+  // A tick or answer changed and the backend has not answered for it yet:
+  // the counts shown are the earlier ones, so Import waits.
+  choosing: false,
   // Ids of the ticked rows.
   ticked: new Set<string>(),
   // The answers to the rows' questions, by row id: true for Yes.
@@ -291,6 +294,8 @@ async function refreshChoice(): Promise<void> {
   const p = imp.preview;
   if (!p || imp.list === null) return;
   const seq = ++choiceSeq;
+  imp.choosing = true;
+  redraw();
   try {
     const c = await tauriInvoke<Choice>("ut99_import_choose", {
       list: imp.list,
@@ -300,7 +305,10 @@ async function refreshChoice(): Promise<void> {
   } catch {
     if (seq === choiceSeq) imp.choice = null;
   }
-  if (seq === choiceSeq) redraw();
+  if (seq === choiceSeq) {
+    imp.choosing = false;
+    redraw();
+  }
 }
 
 // A sub-row's name: a picture setting names its renderer ("XOpenGL:
@@ -510,8 +518,8 @@ function previewHtml(p: Preview): string {
           <div class="src">We'll back up your settings so you can undo the import.</div></div>
         <div class="ut99-row ut99-import-footbtns">
           <button type="button" class="link-btn" data-ut99-import="cancel"${imp.busy ? " disabled" : ""}>Cancel</button>
-          <button type="button" class="ut99-primary" data-ut99-import="apply"${n === 0 || dis ? " disabled" : ""}>${
-            imp.busy ? "Importing…" : `Import ${settings(n)}`
+          <button type="button" class="ut99-primary" data-ut99-import="apply"${n === 0 || dis || imp.choosing ? " disabled" : ""}>${
+            imp.busy ? "Importing…" : imp.choosing ? "Updating the list…" : `Import ${settings(n)}`
           }</button></div></div>`
     : `<div class="ut99-import-footrow"><span></span><div class="ut99-row ut99-import-footbtns">
         <button type="button" class="ut99-secondary" data-ut99-import="cancel">Back to UT99</button></div></div>`;
@@ -873,7 +881,7 @@ async function exportSettings(): Promise<void> {
 
 async function apply(): Promise<void> {
   const p = imp.preview;
-  if (!p || imp.list === null || imp.busy || imp.scanning) return;
+  if (!p || imp.list === null || imp.busy || imp.scanning || imp.choosing) return;
   const picks = picksOf(p.groups, imp.ticked, imp.answers);
   if (picks.length === 0) return;
   const before = imp.last?.folder ?? null;
