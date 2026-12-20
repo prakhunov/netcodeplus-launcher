@@ -952,6 +952,9 @@ async function repairUt99(): Promise<void> {
   for (;;) {
     const ask = await runRepair(consent);
     if (!ask) return;
+    // Nothing runs while the question waits, so the tab is drawn again
+    // first: behind the question, and after Cancel, it shows Verify & Repair.
+    drawUt99();
     if (!(await replacePrevious(ask))) {
       setMessage(`<span class="warn">Repair didn't start. Nothing was changed.</span>`);
       return;
