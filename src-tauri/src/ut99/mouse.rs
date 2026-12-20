@@ -282,6 +282,42 @@ impl Target {
         }
     }
 
+    /// The way's name in the log.
+    fn way(self) -> &'static str {
+        match self {
+            Self::Cm360 { .. } => "distance",
+            Self::Ut4 { .. } => "ut4",
+            Self::Game { .. } => "game_sensitivity",
+        }
+    }
+
+    /// What was sent, for the log: `dpi=1600 distance=44.38 fov=none
+    /// speed_left_right=2 speed_up_down=none`, `none` for a box sent empty.
+    fn typed(self, shared: Ut99MouseShared) -> String {
+        let or_none = |v: Option<f64>| v.map_or_else(|| "none".to_string(), |v| v.to_string());
+        let way = match self {
+            Self::Cm360 { dpi, cm360 } => format!("dpi={dpi} distance={cm360}"),
+            Self::Ut4 {
+                sensitivity,
+                fov,
+                dpi,
+            } => format!(
+                "dpi={} ut4_sensitivity={sensitivity} ut4_fov={fov}",
+                or_none(dpi.map(f64::from))
+            ),
+            Self::Game { sensitivity, dpi } => format!(
+                "dpi={} sensitivity={sensitivity}",
+                or_none(dpi.map(f64::from))
+            ),
+        };
+        format!(
+            "{way} fov={} speed_left_right={} speed_up_down={}",
+            or_none(shared.fov),
+            or_none(shared.turn_speed),
+            or_none(shared.look_speed)
+        )
+    }
+
     /// Refuse what the row does not take. The game's own sensitivity needs
     /// no DPI: one the row does not take only means no turn is shown (and
     /// none is remembered).
@@ -598,6 +634,43 @@ impl Plan {
             None => String::new(),
         }
     }
+
+    /// The log's line for this plan applied (or found already there): the
+    /// way, what was sent, the values the file holds after it and what
+    /// changed (`nothing` when nothing did).
+    fn log_applied(&self, typed: &str) {
+        let written = self.written();
+        let changed: Vec<&str> = [
+            (!self.now.holds(self.new), "sensitivity"),
+            (self.fov_changes(), "fov"),
+            (self.turn_changes(), "speed_left_right"),
+            (self.look_changes(), "speed_up_down"),
+        ]
+        .into_iter()
+        .filter_map(|(changes, name)| changes.then_some(name))
+        .collect();
+        let result = format!(
+            "sensitivity={} fov={} speed_left_right={} speed_up_down={}",
+            self.text(),
+            written.fov,
+            speed_text(written.turn_speed),
+            written
+                .look_speed
+                .map_or_else(|| "none".to_string(), speed_text)
+        );
+        let changed = if changed.is_empty() {
+            "nothing".to_string()
+        } else {
+            changed.join(" ")
+        };
+        tracing::info!(
+            way = self.target.way(),
+            typed = %typed,
+            result = %result,
+            changed = %changed,
+            "mouse sensitivity applied"
+        );
+    }
 }
 
 /// Set the installed game's sensitivity from `target` at the field of view
@@ -611,7 +684,8 @@ impl Plan {
 /// and written again inside one boundary entry (the root proved the
 /// launcher's and the game closed at the entry, the game looked for again
 /// right before the write): refused while the game runs. Remembers the
-/// DPI. Returns the sentence for the player.
+/// DPI. Returns the sentence for the player. Writes one line to the UT99
+/// log: what was applied ([`Plan::log_applied`]), or the refusal.
 fn set_mouse(
     state_file: &Path,
     target: Target,
@@ -619,34 +693,54 @@ fn set_mouse(
     shown: Option<&Ut99MouseBasis>,
     game_running: impl Fn(&Path) -> bool,
 ) -> Result<String, String> {
+    let typed = target.typed(shared);
+    write_mouse(state_file, target, shared, shown, game_running, &typed).inspect_err(|e| {
+        tracing::warn!(
+            way = target.way(),
+            typed = %typed,
+            error = %e,
+            "mouse sensitivity not applied"
+        );
+    })
+}
+
+/// [`set_mouse`] without the refusal's log line; `typed` is what was sent,
+/// as the log names it.
+fn write_mouse(
+    state_file: &Path,
+    target: Target,
+    shared: Ut99MouseShared,
+    shown: Option<&Ut99MouseBasis>,
+    game_running: impl Fn(&Path) -> bool,
+    typed: &str,
+) -> Result<String, String> {
     let target = target.check()?;
     let shared = shared.check()?;
     let (root, _) = installed_root(state_file)?;
     let system = game_dir(&root).join("System");
-    // `Ok(Ok(plan))` when there is something to write, `Ok(Err(answer))`
-    // when there is not.
-    let read = || -> Result<Result<Plan, String>, String> {
+    let read = || -> Result<Plan, String> {
         let plan = Plan::make(&system, target, shared);
         if let (Ok(plan), Some(shown)) = (&plan, shown) {
             if shown.is_stale(&plan.now, target) {
-                tracing::info!("mouse: User.ini changed since the row showed it; nothing written");
                 return Err(CHANGED.into());
             }
         }
         if let Some(dpi) = target.dpi() {
             state::update(state_file, |s| s.mouse_dpi = Some(dpi))?;
         }
-        let plan = plan?;
-        if plan.unchanged() {
-            return Ok(Err(format!(
-                "Your sensitivity is already {}. Nothing changed.",
-                plan.summary()
-            )));
-        }
-        Ok(Ok(plan))
+        plan
     };
-    if let Err(answer) = read()? {
-        return Ok(answer);
+    // The file already holds it all: the answer, and its log line.
+    let nothing = |plan: &Plan| {
+        plan.log_applied(typed);
+        format!(
+            "Your sensitivity is already {}. Nothing changed.",
+            plan.summary()
+        )
+    };
+    let plan = read()?;
+    if plan.unchanged() {
+        return Ok(nothing(&plan));
     }
     boundary::with_closed_owned_game(
         &root,
@@ -656,11 +750,12 @@ fn set_mouse(
         |inside| {
             // Read again inside the boundary: what is written is what was
             // just read.
-            let plan = match read()? {
-                Ok(plan) => plan,
-                Err(answer) => return Ok(answer),
-            };
+            let plan = read()?;
+            if plan.unchanged() {
+                return Ok(nothing(&plan));
+            }
             tune::apply(inside, &plan.edits()).map_err(|e| tune_text(&root, e))?;
+            plan.log_applied(typed);
             Ok(plan.done())
         },
     )
@@ -1972,7 +2067,7 @@ mod tests {
         assert_eq!(mouse_status(&state_file, None).unwrap().dpi, None);
     }
 
-    /// The distance way with the distance left as shown (two decimals) and
+    /// The distance way with the distance left as shown and
     /// only a field of view or a mouse speed typed keeps the turn: the
     /// sensitivity is worked out for it at the new values, and the file then
     /// gives the same distance.
@@ -1986,7 +2081,7 @@ mod tests {
             let (_dir, state_file, _ini) = installed_with(USER_INI);
             let shown = mouse_status(&state_file, Some(1600)).unwrap();
             let before = shown.now.clone().unwrap();
-            let box_cm: f64 = format!("{:.2}", before.cm360.unwrap()).parse().unwrap();
+            let box_cm = untouched_turn(&before);
             set_mouse(
                 &state_file,
                 cm(1600, box_cm),
@@ -2002,5 +2097,123 @@ mod tests {
             let moved = (now.sensitivity.unwrap() - 6.0).abs() > 0.01;
             assert_eq!(moved, shared.look_speed.is_none(), "{shared:?}");
         }
+    }
+
+    /// What the distance box sends when the player did not type in it: the
+    /// turn the row's state gave, at full precision (the box rounds it for
+    /// display only).
+    fn untouched_turn(now: &Ut99MouseNow) -> f64 {
+        now.cm360.unwrap()
+    }
+
+    /// Opening the editor and clicking Apply with nothing typed sends the
+    /// shown turn: the file holds it already, nothing is written.
+    #[test]
+    fn the_untouched_shown_turn_writes_nothing() {
+        for ini in [
+            USER_INI.to_string(),
+            user_ini_at("110.000000", "1.360128"),
+            user_ini_at("97.500000", "3.141593"),
+        ] {
+            let (_dir, state_file, path) = installed_with(&ini);
+            let shown = mouse_status(&state_file, Some(1600)).unwrap();
+            let turn = untouched_turn(shown.now.as_ref().unwrap());
+            let after = preview(&state_file, cm(1600, turn), KEEP)
+                .unwrap()
+                .after
+                .unwrap();
+            assert!(after.unchanged, "{ini}");
+            let msg = set_mouse(
+                &state_file,
+                cm(1600, turn),
+                KEEP,
+                shown.basis.as_ref(),
+                |_| panic!("looked for the game"),
+            )
+            .unwrap();
+            assert!(msg.ends_with("Nothing changed."), "{msg}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), ini);
+        }
+    }
+
+    /// Only a field of view typed, twice: to 100 and back to 110. Each
+    /// Apply keeps the shown turn to the six decimals the sensitivity is
+    /// written with, and the way back gives the original file byte for byte.
+    #[test]
+    fn a_field_of_view_round_trip_returns_the_original_sensitivity() {
+        let start = user_ini_at("110.000000", "1.360128");
+        let (_dir, state_file, ini) = installed_with(&start);
+        for fov in [100.0, 110.0] {
+            let shown = mouse_status(&state_file, Some(1600)).unwrap();
+            let turn = untouched_turn(shown.now.as_ref().unwrap());
+            set_mouse(
+                &state_file,
+                cm(1600, turn),
+                at_fov(fov),
+                shown.basis.as_ref(),
+                |_| false,
+            )
+            .unwrap();
+            let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
+            assert_eq!(now.fov, fov);
+            assert!(
+                (now.cm360.unwrap() - turn).abs() <= turn * 1e-6,
+                "{fov}: {} vs {turn}",
+                now.cm360.unwrap()
+            );
+        }
+        assert_eq!(fs::read_to_string(&ini).unwrap(), start);
+    }
+
+    /// Every Apply writes one line to the UT99 log: an info line naming the
+    /// way, what was sent and what the file holds after it (with what
+    /// changed), or a warn line with the refusal.
+    #[test]
+    fn each_apply_writes_one_line_to_the_log() {
+        use crate::ut99::log::{LogFile, Ut99Subscriber, CAP};
+        use std::sync::Arc;
+
+        let logs = tempfile::tempdir().unwrap();
+        let log = Arc::new(LogFile::in_dir(logs.path(), CAP));
+        let (_dir, state_file, _ini) = installed_with(USER_INI);
+        let typed = Ut99MouseShared {
+            fov: Some(100.0),
+            turn_speed: Some(2.0),
+            look_speed: None,
+        };
+        let mut refused = String::new();
+        // With one subscriber registered, tracing decides a line's interest
+        // from the thread that first hits it; another test thread hitting
+        // these lines without a subscriber would turn them off for this one.
+        // A second registered subscriber makes it ask per line instead.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        tracing::subscriber::with_default(Ut99Subscriber::new(Arc::clone(&log)), || {
+            set_mouse(&state_file, cm(1600, 44.38), typed, None, |_| false).unwrap();
+            set_mouse(&state_file, game(6.0, None), KEEP, None, |_| false).unwrap();
+            set_mouse(&state_file, game(6.0, None), KEEP, None, |_| false).unwrap();
+            refused = set_mouse(
+                &state_file,
+                game(5.0, Some(800)),
+                at_fov(90.0),
+                None,
+                |_| true,
+            )
+            .unwrap_err();
+        });
+        let s =
+            sens::ut99_sensitivity_text(sens::ut99_sensitivity(44.38, 1600.0, 100.0, 2.0).unwrap());
+        let text = fs::read_to_string(logs.path().join("ut99.log")).unwrap();
+        // Without the time stamp.
+        let lines: Vec<&str> = text.lines().map(|l| l.split_once(' ').unwrap().1).collect();
+        let at = "netcodeplus_launcher_lib::ut99::mouse";
+        assert_eq!(
+            lines,
+            [
+                format!("INFO {at}: mouse sensitivity applied way=distance typed=\"dpi=1600 distance=44.38 fov=100 speed_left_right=2 speed_up_down=none\" result=\"sensitivity={s} fov=100 speed_left_right=2 speed_up_down=1\" changed=\"sensitivity fov speed_left_right\""),
+                format!("INFO {at}: mouse sensitivity applied way=game_sensitivity typed=\"dpi=none sensitivity=6 fov=none speed_left_right=none speed_up_down=none\" result=\"sensitivity=6.000000 fov=100 speed_left_right=2 speed_up_down=1\" changed=sensitivity"),
+                format!("INFO {at}: mouse sensitivity applied way=game_sensitivity typed=\"dpi=none sensitivity=6 fov=none speed_left_right=none speed_up_down=none\" result=\"sensitivity=6.000000 fov=100 speed_left_right=2 speed_up_down=1\" changed=nothing"),
+                format!("WARN {at}: mouse sensitivity not applied way=game_sensitivity typed=\"dpi=800 sensitivity=5 fov=90 speed_left_right=none speed_up_down=none\" error=\"{refused}\""),
+            ]
+        );
     }
 }
