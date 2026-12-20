@@ -13,6 +13,7 @@
 // Also reached from the message after a first install and from the old-ini
 // note; the tab may show its own Undo (data-ut99-import="undo") elsewhere.
 
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 
 import { groupBox, picksOf, rowEntries, setGroup } from "./ut99-import-pick";
@@ -50,7 +51,7 @@ interface Row {
   lines: string[];
   // Asked before the row is imported (mirrors plan::Question); Yes writes
   // `entries`, No writes `no`.
-  question: { text: string; no_label: string; no: Entry[]; no_line: string; no_sets_crosshair: boolean } | null;
+  question: { text: string; no_label: string | null; no: Entry[]; no_line: string } | null;
 }
 
 // Mirrors ncp_host::ut99::import::plan::Preview.
@@ -97,9 +98,21 @@ interface Undone<S> {
   backups: string[];
 }
 
-// How Import's refusal for a list that changed since it was shown starts
-// (ncp_host::ut99::import::ImportError::Changed).
-const LIST_CHANGED = "Your settings changed since this list was made.";
+// Import's refusal (mirrors src-tauri ut99::import::Ut99ImportRefusal): the
+// sentence and what kind of refusal it is. `changed`: the list changed since
+// it was shown and is read again.
+interface Refusal {
+  kind: "changed" | "unanswered" | "other";
+  message: string;
+}
+
+// A refusal from Import, or any other failure as one of kind `other`.
+function refusal(err: unknown): Refusal {
+  if (typeof err === "object" && err !== null && "kind" in err && "message" in err) {
+    return { kind: (err as Refusal).kind, message: String((err as Refusal).message) };
+  }
+  return { kind: "other", message: String(err) };
+}
 
 
 const imp = {
@@ -246,16 +259,25 @@ function afterCell(e: Entry | undefined, bind: boolean, on: boolean): string {
 }
 
 // A row's question, with Yes and No; neither is chosen to start with.
+// Without a No (PG's crosshair can't be selected here), Yes is a box to tick
+// and the line under it says what happens when it isn't.
 function questionHtml(r: Row, disabled: string): string {
   const q = r.question;
   if (!q) return "";
   const answer = imp.answers.get(r.id);
-  const radio = (yes: boolean, label: string): string =>
-    `<label><input type="radio" name="ut99-import-q-${escape(r.id)}" data-ut99-import-answer="${escape(r.id)}" value="${
+  const name = `ut99-import-q-${escape(r.id)}`;
+  const choice = (type: string, yes: boolean, label: string): string =>
+    `<label class="ut99-import-choice"><input type="${type}" name="${name}" data-ut99-import-answer="${escape(r.id)}" value="${
       yes ? "yes" : "no"
-    }"${answer === yes ? " checked" : ""}${disabled} /> ${escape(label)}</label>`;
-  return `<div class="ut99-import-question" role="group"><div class="warn">${escape(q.text)}</div>
-    <div class="ut99-row">${radio(true, "Yes")}${radio(false, q.no_label)}</div></div>`;
+    }"${answer === yes ? " checked" : ""}${disabled} />${escape(label)}</label>`;
+  const choices =
+    q.no_label === null
+      ? choice("checkbox", true, "Yes")
+      : `${choice("radio", true, "Yes")}${choice("radio", false, q.no_label)}`;
+  const hint = q.no_label === null ? `<div class="src ut99-import-if-not">${escape(q.no_line)}</div>` : "";
+  return `<div class="ut99-import-question" role="${q.no_label === null ? "group" : "radiogroup"}" aria-labelledby="${name}-text">
+    <div class="ut99-import-ask" id="${name}-text">${escape(q.text)}</div>
+    <div class="ut99-import-choices">${choices}</div>${hint}</div>`;
 }
 
 function rowHtml(r: Row, disabled: string): string {
@@ -598,7 +620,8 @@ async function apply(): Promise<void> {
   imp.message = "";
   redraw();
   try {
-    const done = await invoke<Done<ImportStatus>>("ut99_import_apply", {
+    // Called directly: its refusal is an object, logged here by its sentence.
+    const done = await tauriInvoke<Done<ImportStatus>>("ut99_import_apply", {
       path: imp.path,
       digest: p.digest,
       rows: picks,
@@ -611,13 +634,18 @@ async function apply(): Promise<void> {
     imp.busy = false;
     onChanged(done.status);
   } catch (err) {
-    const text = String(err);
-    imp.message = `<span class="warn">${escape(text)}</span>`;
+    const refused = refusal(err);
+    void invoke("ut99_log_error", { command: "ut99_import_apply", error: refused.message }).catch(() => {});
+    imp.message = `<span class="warn">${escape(refused.message)}</span>`;
     // An import that stopped after it changed a settings file is the
     // latest now: the list is out of date and Undo is offered.
     const now = await refreshStatus();
     if (now !== undefined && (now?.folder ?? null) !== before) imp.preview = null;
-    else if (text.startsWith(LIST_CHANGED)) relist = true;
+    else if (refused.kind === "changed") relist = true;
+    // The unanswered question is shown: its group opens.
+    else if (refused.kind === "unanswered" && imp.preview) {
+      for (const g of imp.preview.groups) if (g.rows.some((r) => r.question)) imp.open.add(g.group);
+    }
     // User.ini may have changed before it stopped, as after a whole import.
     void refreshUt99Mouse();
   } finally {
@@ -741,8 +769,10 @@ export function initUt99Import(changed: (status: unknown) => void): void {
     const t = ev.target as HTMLInputElement | null;
     if (!t) return;
     const answered = t.dataset.ut99ImportAnswer;
-    if (t.type === "radio" && answered !== undefined) {
-      imp.answers.set(answered, t.value === "yes");
+    if (answered !== undefined && (t.type === "radio" || t.type === "checkbox")) {
+      // Yes without a No is a box: cleared, the question is unanswered again.
+      if (t.type === "checkbox" && !t.checked) imp.answers.delete(answered);
+      else imp.answers.set(answered, t.value === "yes");
       redraw();
       return;
     }

@@ -19,7 +19,6 @@
 //! ([`crate::ut99::owner::installed`] first), with the game closed and the
 //! install slot held by the caller.
 
-use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -80,6 +79,10 @@ pub enum ImportError {
     /// The only rows sent have a question with no answer.
     #[error("Answer the question under InstaGibPlus crosshair, then click Import again.")]
     Unanswered,
+    /// The only rows sent were a declined question whose crosshairs stay as
+    /// they are; the sentence says why.
+    #[error("{0}")]
+    Kept(String),
     /// The game is running.
     #[error("Close Unreal Tournament first. It saves its settings when it closes and would undo the import.")]
     GameRunning,
@@ -176,7 +179,8 @@ impl Record {
     ///
     /// [`ImportError::NoImport`] when there is none or it can't be read.
     pub fn load(dir: &Path) -> Result<Self, ImportError> {
-        let bytes = fs::read(dir.join(RECORD_FILE)).map_err(|_| ImportError::NoImport)?;
+        let bytes = crate::ut99::ini::read_game_file(&dir.join(RECORD_FILE))
+            .map_err(|_| ImportError::NoImport)?;
         let record: Self = serde_json::from_slice(&bytes).map_err(|_| ImportError::NoImport)?;
         if record.schema != RECORD_SCHEMA {
             return Err(ImportError::NoImport);

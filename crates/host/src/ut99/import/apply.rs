@@ -6,8 +6,9 @@
 //! both values the player was shown. A row with a question
 //! ([`plan::Question`]) is compared with the question as shown and with what
 //! the answer writes: Yes the row's settings, No the question's own (then
-//! the crosshair list and pick row isn't written when No selects PG's
-//! crosshair); without an answer the row writes nothing. Any difference
+//! the crosshair list and pick row isn't written: No selects PG's
+//! crosshair). Without an answer the row writes nothing; where the list
+//! offers no No, that keeps the crosshair list and pick too. Any difference
 //! refuses, before anything is written. So does a folder it would write
 //! into that is a link or a file ([`super::dest`]). Then, with the game
 //! checked closed once more:
@@ -59,7 +60,7 @@ use super::{
 };
 use crate::ut99::boundary::{Closed, Door, Refused};
 use crate::ut99::commit;
-use crate::ut99::ini::IniDoc;
+use crate::ut99::ini::{read_game_file, IniDoc};
 use crate::ut99::owner;
 use crate::ut99::preset::SettingsFile;
 use crate::ut99::switch::game_dir;
@@ -234,6 +235,8 @@ pub fn apply_with(
     let mut lines: Vec<String> = Vec::new();
     let mut unanswered = false;
     let mut pg_crosshair = false;
+    // Without a No, an answer other than Yes keeps both crosshairs: why.
+    let mut declined: Option<String> = None;
     for pick in picks {
         if !seen.insert(pick.id.as_str()) {
             return Err(ImportError::Changed);
@@ -252,6 +255,10 @@ pub fn apply_with(
             &row.question,
             pick.answer.as_ref().and_then(|a| a.yes),
         ) {
+            (Some(q), None) if q.no_label.is_none() => {
+                declined = Some(q.no_line.clone());
+                continue;
+            }
             (Some(_), None) => {
                 unanswered = true;
                 lines.push(format!(
@@ -261,8 +268,12 @@ pub fn apply_with(
                 continue;
             }
             (Some(q), Some(false)) => {
+                // No is answered only where the list offers it.
+                if q.no_label.is_none() {
+                    return Err(ImportError::Changed);
+                }
                 lines.push(q.no_line.clone());
-                pg_crosshair |= q.no_sets_crosshair;
+                pg_crosshair = true;
                 (&q.no, true)
             }
             (None | Some(_), _) => (&row.entries, false),
@@ -285,6 +296,11 @@ pub fn apply_with(
                 row.label
             ));
         }
+    }
+    // Declined: the crosshair list and pick stay this install's too.
+    if let Some(line) = &declined {
+        chosen.retain(|(r, _, _)| r.id != crosshairs);
+        lines.push(line.clone());
     }
     let mut groups: Vec<(Group, usize, usize)> = Vec::new();
     for (row, entries, _) in &chosen {
@@ -316,7 +332,8 @@ pub fn apply_with(
         }) {
             continue;
         }
-        let bytes = fs::read(&source.path).map_err(|_| ImportError::Changed)?;
+        // Its real path when planned: a link put there since is not followed.
+        let bytes = read_game_file(&source.path).map_err(|_| ImportError::Changed)?;
         let sha: [u8; 32] = Sha256::digest(&bytes).into();
         if sha != source.sha256 || package::check(&bytes).is_err() {
             return Err(ImportError::Changed);
@@ -342,10 +359,10 @@ pub fn apply_with(
         })
         .collect();
     if edits.is_empty() && packs.is_empty() {
-        return Err(if unanswered {
-            ImportError::Unanswered
-        } else {
-            ImportError::Nothing
+        return Err(match (unanswered, declined) {
+            (true, _) => ImportError::Unanswered,
+            (false, Some(line)) => ImportError::Kept(line),
+            (false, None) => ImportError::Nothing,
         });
     }
     let touched: Vec<SettingsFile> = SettingsFile::ALL
@@ -540,7 +557,7 @@ fn place(
         Ok(()) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
             let there = find_in(folder, name)?
-                .map(fs::read)
+                .map(|p| read_game_file(&p))
                 .transpose()?
                 .map(|b| <[u8; 32]>::from(Sha256::digest(&b)));
             if there == Some(*sha) {
@@ -575,7 +592,7 @@ fn commit_point(
         let found = find_in(&system, name).map_err(|e| ImportError::io(&e))?;
         let now = found
             .as_deref()
-            .map(fs::read)
+            .map(read_game_file)
             .transpose()
             .map_err(|e| ImportError::io(&e))?;
         if now != current.bytes {
