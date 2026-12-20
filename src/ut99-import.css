@@ -214,6 +214,55 @@
   color: var(--txt-dim);
 }
 
+/* A row's question, asked before the row is imported, and its two choices:
+   the one picked is marked like a changed value. */
+.ut99-import-question {
+  grid-column: 1 / -1;
+  margin: 6px 0 0 25px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--orange);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--orange) 8%, transparent);
+}
+.ut99-import-ask {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.ut99-import-choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  margin-top: 8px;
+}
+.ut99-import-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.ut99-import-choice:hover {
+  border-color: var(--line-blue);
+}
+.ut99-import-choice:has(input:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  font-weight: 600;
+}
+.ut99-import-choice:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ut99-import-choice:has(input:disabled) {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .ut99-import-kept,
 .ut99-import-demos {
   border-top: 1px solid var(--line);
@@ -284,5 +333,8 @@
   }
   .ut99-import-row > label {
     grid-column: 1 / -1;
+  }
+  .ut99-import-question {
+    margin-left: 0;
   }
 }
