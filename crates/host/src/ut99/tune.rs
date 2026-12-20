@@ -1043,6 +1043,7 @@ WindowedRenderDevice=VulkanDrv.VulkanRenderDevice\r\nRenderDevice=VULKANDRV.VULK
             preset: None,
             clean_install: false,
             settings_from: None,
+            placed: Default::default(),
         }
         .save(&crate::ut99::switch::game_dir(&root))
         .unwrap();

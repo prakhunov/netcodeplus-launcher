@@ -1832,7 +1832,9 @@ enum Scope {
     DemosAndScreenshots,
     /// The demos and screenshots carried; every other file of the player's
     /// kept in a folder of [`kept_dir`] of its own, named after the tree
-    /// (`<tag>-clean-reinstall-<n>`), whatever the incoming tree has.
+    /// (`<tag>-clean-reinstall-<n>`), whatever the incoming tree has. A
+    /// settings file still exactly as the preset placed it
+    /// ([`BuildRecord::placed_as_is`]) is the launcher's and stays.
     SetAside,
 }
 
@@ -1889,6 +1891,14 @@ fn plan(
         }
         if let Some(record) = record {
             if record.owns_as_built(current, &file.key)? {
+                continue;
+            }
+            // Set aside only what the player made: a settings file still
+            // exactly as the launcher placed it stays with its build.
+            if scope == Scope::SetAside
+                && !is_demo_or_screenshot(&file.key)
+                && record.placed_as_is(current, &file.key)?
+            {
                 continue;
             }
         }
@@ -3047,6 +3057,7 @@ mod tests {
             preset: None,
             clean_install: false,
             settings_from: None,
+            placed: Default::default(),
         }
         .save(tree)
         .unwrap();
@@ -5271,6 +5282,82 @@ mod tests {
         assert!(folder.join("Maps/NewOnly.unr").is_file());
         assert!(folder.join(FRESH_ONLY).is_file());
         assert_moved_aside_holds_only_its_build(root, Operation::Revert);
+    }
+
+    /// Record `files` of the clean tree at `tree` as placed by the settings
+    /// preset, by their bytes now.
+    fn mark_placed(tree: &Path, files: &[&str]) {
+        let mut record = BuildRecord::load(tree).unwrap();
+        let mut buffer = vec![0u8; 4096];
+        for file in files {
+            let hash =
+                crate::ut99::tree::hash_file(&tree.join(file), &mut buffer, &mut |_| {}).unwrap();
+            record.placed.insert((*file).to_string(), hash);
+        }
+        record.save(tree).unwrap();
+    }
+
+    /// A clean reinstall whose preset files are recorded as placed, gone
+    /// back from untouched: nothing of it is set aside, so there is no kept
+    /// folder and nothing to say; its files stay with its build at game.new.
+    #[test]
+    fn going_back_from_an_untouched_reinstall_sets_nothing_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstall_staged(root);
+        mark_placed(&staging_dir(root), &["System/User.ini", FRESH_ONLY]);
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        assert_eq!(summary.set_aside, None);
+        assert!(summary.kept.is_empty());
+        assert!(!kept_dir(root).exists());
+        assert_eq!(
+            read(&staging_dir(root).join("System/User.ini")),
+            "v469f:System/User.ini"
+        );
+        assert!(staging_dir(root).join(FRESH_ONLY).is_file());
+    }
+
+    /// Among untouched preset files, one changed and one map added: only
+    /// those two are set aside; the untouched one stays with its build.
+    #[test]
+    fn going_back_from_a_reinstall_sets_aside_only_what_the_player_changed_or_added() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstall_staged(root);
+        mark_placed(&staging_dir(root), &["System/User.ini", FRESH_ONLY]);
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        put(
+            &game_dir(root),
+            "System/User.ini",
+            "changed after the reinstall",
+        );
+        put(
+            &game_dir(root),
+            "Maps/NewOnly.unr",
+            "downloaded after the reinstall",
+        );
+        let summary = crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        let folder = kept_dir(root).join("v469f-clean-reinstall-1");
+        assert_eq!(summary.set_aside.as_deref(), Some(folder.as_path()));
+        let mut kept: Vec<_> = summary.kept.iter().map(|k| k.original.clone()).collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                PathBuf::from("Maps/NewOnly.unr"),
+                PathBuf::from("System/User.ini")
+            ]
+        );
+        assert_eq!(
+            read(&folder.join("System/User.ini")),
+            "changed after the reinstall"
+        );
+        assert!(!folder.join(FRESH_ONLY).exists());
+        assert_eq!(
+            read(&staging_dir(root).join(FRESH_ONLY)),
+            format!("v469f:{FRESH_ONLY}")
+        );
     }
 
     /// After going back from a played clean reinstall, deleting its tree

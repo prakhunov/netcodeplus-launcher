@@ -279,6 +279,19 @@ fn apply_to_staged_inner(
     if let Some(game_ini) = game_ini {
         write_pc_settings(&on_disk(staging, game_ini), pc)?;
     }
+    // What was placed, by its final bytes: a file of the preset still
+    // exactly so is the launcher's, not something the player made.
+    let mut buffer = vec![0u8; 64 * 1024];
+    record.placed = applied
+        .written
+        .iter()
+        .map(|relative| {
+            let path = on_disk(staging, relative);
+            super::tree::hash_file(&path, &mut buffer, &mut |_| {})
+                .map(|hash| (relative.clone(), hash))
+                .map_err(io_error("hash a settings file", &path))
+        })
+        .collect::<Result<_, _>>()?;
     record.preset = Some(*sha256);
     record
         .save(staging)
@@ -1137,6 +1150,7 @@ mod tests {
             preset: None,
             clean_install: false,
             settings_from: None,
+            placed: Default::default(),
         }
         .save(&staging)
         .unwrap();
@@ -1158,6 +1172,15 @@ mod tests {
         let ini = fs::read_to_string(staging.join("System/UnrealTournament.ini")).unwrap();
         assert!(ini.contains("FullscreenViewportX=3440\r\nFullscreenViewportY=1440\r\n"));
         assert!(!ini.contains("1920"));
+        // Each placed file is recorded by its final bytes, the resolution
+        // edit included.
+        assert_eq!(record.placed.len(), applied.written.len());
+        for relative in &applied.written {
+            assert!(
+                record.placed_as_is(&staging, relative).unwrap(),
+                "{relative}"
+            );
+        }
         crate::ut99::boundary::testing::guarded(&root, switch).unwrap();
         assert!(game_dir(&root).join("System/User.ini").is_file());
     }
