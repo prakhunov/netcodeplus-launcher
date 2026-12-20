@@ -1041,7 +1041,7 @@ fn answered(row: &plan::Row, yes: Option<bool>) -> Pick {
             _ => row.entries.clone(),
         },
         answer: q.map(|q| Answer {
-            question: q.text.clone(),
+            question: q.key.clone(),
             yes,
         }),
     }
@@ -1223,7 +1223,7 @@ fn yes_imports_the_crosshair_without_the_missing_layer() {
 }
 
 #[test]
-fn an_unanswered_question_changes_nothing_for_its_row() {
+fn an_unanswered_question_changes_nothing_of_either_crosshair() {
     let fx = crosshair_fx();
     let plan = fx.plan();
     let igplus = row_of(&plan, IGPLUS_ROW);
@@ -1235,25 +1235,134 @@ fn an_unanswered_question_changes_nothing_for_its_row() {
     );
     assert_eq!(fx.system_bytes(), before);
     assert!(!fx.game().join(super::SNAPSHOTS).exists());
-    // With another row: that row comes over, the crosshair doesn't.
-    let applied = import_picks(
-        &fx,
-        &plan,
-        &[
-            answered(igplus, None),
-            answered(row_of(&plan, CROSSHAIR_ROW), None),
-        ],
+    // With the crosshair list and pick: that stays this install's too, and
+    // with nothing else nothing is written.
+    assert_eq!(
+        import_picks(
+            &fx,
+            &plan,
+            &[
+                answered(igplus, None),
+                answered(row_of(&plan, CROSSHAIR_ROW), None),
+            ],
+        )
+        .unwrap_err(),
+        ImportError::Unanswered
+    );
+    assert_eq!(fx.system_bytes(), before);
+}
+
+/// [`crosshair_fx`] whose other folder also has its own F key.
+fn crosshair_fx_with_bind() -> Fx {
+    let fx = crosshair_fx();
+    fs::write(
+        fx.old.join("System/User.ini"),
+        "[Engine.Input]\r\nF=Jump\r\n\r\n[Engine.HUD]\r\nCrosshair=1\r\n\r\n\
+         [Botpack.ChallengeHUD]\r\nCrosshairCount=15\r\n",
     )
     .unwrap();
+    fx
+}
+
+const BIND_ROW: &str = "User.ini|Engine.Input|F";
+
+#[test]
+fn the_count_the_rows_and_the_import_follow_one_choice_for_each_answer() {
+    for (yes, bind) in [
+        (Some(true), false),
+        (Some(true), true),
+        (Some(false), false),
+        (Some(false), true),
+        (None, false),
+        (None, true),
+    ] {
+        let fx = if bind {
+            crosshair_fx_with_bind()
+        } else {
+            crosshair_fx()
+        };
+        let plan = fx.plan();
+        let igplus = row_of(&plan, IGPLUS_ROW);
+        let crosshairs = row_of(&plan, CROSSHAIR_ROW);
+        let q = igplus.question.as_ref().unwrap();
+        assert_eq!(q.with, [CROSSHAIR_ROW]);
+        let mut picks = vec![answered(igplus, yes), answered(crosshairs, None)];
+        if bind {
+            picks.push(answered(row_of(&plan, BIND_ROW), None));
+        }
+        let choice = super::apply::choose(&plan.preview, &picks).unwrap();
+        let view = choice.view();
+        let ids: Vec<&str> = view.rows.iter().map(|r| r.id.as_str()).collect();
+        let mut expected: Vec<&str> = match yes {
+            Some(true) => vec![IGPLUS_ROW, CROSSHAIR_ROW],
+            Some(false) => vec![IGPLUS_ROW],
+            None => vec![],
+        };
+        if bind {
+            expected.push(BIND_ROW);
+        }
+        assert_eq!(ids, expected, "{yes:?} {bind}");
+        let settings = match yes {
+            Some(true) => igplus.entries.len() + crosshairs.entries.len(),
+            Some(false) => q.no.len(),
+            None => 0,
+        } + usize::from(bind);
+        assert_eq!(view.settings, settings, "{yes:?} {bind}");
+        // No copies none of the row's packs.
+        if yes == Some(false) {
+            assert!(view.rows[0].packs.is_empty());
+            assert_eq!(view.rows[0].entries, q.no);
+        }
+        let user = fx.read("User.ini").unwrap();
+        let applied = import_picks(&fx, &plan, &picks);
+        if settings == 0 {
+            assert_eq!(applied.unwrap_err(), ImportError::Unanswered);
+            continue;
+        }
+        let applied = applied.unwrap();
+        assert_eq!(applied.record.settings, settings, "{yes:?} {bind}");
+        let now = String::from_utf8(fx.read("User.ini").unwrap()).unwrap();
+        // The other folder's crosshair pick comes over only with Yes.
+        assert_eq!(now.contains("Crosshair=1\r\n"), yes == Some(true));
+        assert_eq!(now.contains("F=Jump"), bind);
+        if yes.is_none() {
+            assert!(applied.lines.contains(
+                &"Your crosshair list and pick wasn't imported either, because it goes with the crosshair question.".to_string()
+            ));
+            assert_eq!(
+                now,
+                String::from_utf8(user).unwrap().replace("F=Feign", "F=Jump")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_question_whose_choices_changed_since_it_was_shown_is_refused() {
+    // PG's crosshair pack is missing while the list is made: the question
+    // has only Yes. It is back before Import: the same text now has a No.
+    let fx = crosshair_fx();
+    let pg = fx.game().join("Textures/ZaxXHair.utx");
+    let bytes = fs::read(&pg).unwrap();
+    fs::remove_file(&pg).unwrap();
+    let plan = fx.plan();
+    let igplus = row_of(&plan, IGPLUS_ROW);
+    assert_eq!(igplus.question.as_ref().unwrap().no_label, None);
+    fs::write(&pg, bytes).unwrap();
+    let now = fx.plan();
+    let asked = row_of(&now, IGPLUS_ROW).question.as_ref().unwrap();
+    assert_eq!(asked.text, igplus.question.as_ref().unwrap().text);
+    assert!(asked.no_label.is_some());
+    let before = fx.system_bytes();
+    let picks = [
+        answered(igplus, None),
+        answered(row_of(&plan, CROSSHAIR_ROW), None),
+    ];
     assert_eq!(
-        applied.lines,
-        ["InstaGibPlus crosshair wasn't imported, because its question wasn't answered. To import it, choose the folder again and answer the question."]
+        import_picks(&fx, &plan, &picks).unwrap_err(),
+        ImportError::Changed
     );
-    assert_eq!(
-        fx.read("InstaGibPlus.ini").unwrap(),
-        own_igplus().as_bytes()
-    );
-    assert_ne!(fx.read("User.ini").unwrap(), OWN_USER.as_bytes());
+    assert_eq!(fx.system_bytes(), before);
 }
 
 #[test]

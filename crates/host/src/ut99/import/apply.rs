@@ -1,15 +1,15 @@
 //! Writing exactly the rows the player saw.
 //!
 //! [`apply`] works the list out again from the files as they are now and
-//! compares: the digest of the other folder's settings files and of its
-//! active renderer's file, and every ticked row's settings with
-//! both values the player was shown. A row with a question
-//! ([`plan::Question`]) is compared with the question as shown and with what
-//! the answer writes: Yes the row's settings, No the question's own (then
-//! the crosshair list and pick row isn't written: No selects PG's
-//! crosshair). Without an answer the row writes nothing; where the list
-//! offers no No, that keeps the crosshair list and pick too. Any difference
-//! refuses, before anything is written. So does a folder it would write
+//! compares: the digest of the other folder's settings files, of its
+//! active renderer's file and of the packs it copies, and every ticked
+//! row's settings with both values the player was shown. A row with a
+//! question ([`plan::Question`]) is compared with the question as shown,
+//! its choices included, and with what the answer writes ([`choose`]): Yes
+//! the row's settings, No the question's own (then the crosshair list and
+//! pick row isn't written: No selects PG's crosshair). Without an answer
+//! neither the row nor the crosshair list and pick is written. Any
+//! difference refuses, before anything is written. So does a folder it would write
 //! into that is a link or a file ([`super::dest`]). Then, with the game
 //! checked closed once more:
 //!
@@ -82,10 +82,197 @@ pub struct Pick {
 /// The answer to a row's question ([`plan::Question`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
-    /// The question as the tab showed it.
+    /// The question's key as the tab showed it ([`plan::Question::key`]).
     pub question: String,
     /// Yes or No; `None` when the player didn't answer.
     pub yes: Option<bool>,
+}
+
+/// One row the import writes, with what it writes.
+#[derive(Debug, Clone, Copy)]
+pub struct Chosen<'a> {
+    /// The row.
+    pub row: &'a plan::Row,
+    /// What it writes: its entries, or its question's No.
+    pub entries: &'a [Entry],
+    /// Its packs are copied (not after No).
+    pub packs: bool,
+}
+
+/// What the ticked rows and the answers write ([`choose`]).
+#[derive(Debug, Clone)]
+pub struct Choice<'a> {
+    /// The rows written, in the order sent.
+    pub rows: Vec<Chosen<'a>>,
+    /// Sentences for the result: what an answer did, what was left out.
+    pub lines: Vec<String>,
+    /// A question with a No was left unanswered.
+    pub unanswered: bool,
+    /// A question without a No was left unanswered: why both crosshairs
+    /// stay as they are.
+    pub declined: Option<String>,
+}
+
+/// One row of [`ChoiceView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChosenRow {
+    /// The row's id.
+    pub id: String,
+    /// What it writes.
+    pub entries: Vec<Entry>,
+    /// The packs copied with it.
+    pub packs: Vec<plan::PackCopy>,
+}
+
+/// A [`Choice`] as the tab shows it before Import: the rows written, what
+/// each writes, and how many settings in all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChoiceView {
+    /// The rows written.
+    pub rows: Vec<ChosenRow>,
+    /// How many settings are written.
+    pub settings: usize,
+}
+
+impl Choice<'_> {
+    /// How many settings it writes.
+    #[must_use]
+    pub fn settings(&self) -> usize {
+        self.rows.iter().map(|c| c.entries.len()).sum()
+    }
+
+    /// What the tab shows of it.
+    #[must_use]
+    pub fn view(&self) -> ChoiceView {
+        ChoiceView {
+            rows: self
+                .rows
+                .iter()
+                .map(|c| ChosenRow {
+                    id: c.row.id.clone(),
+                    entries: c.entries.to_vec(),
+                    packs: if c.packs {
+                        c.row.packs.clone()
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .collect(),
+            settings: self.settings(),
+        }
+    }
+}
+
+/// What the ticked rows `picks` write in the list `preview`, the one rule
+/// for the count before Import, the rows and packs the tab shows and what
+/// Import writes:
+///
+/// - a row without a question writes its entries and copies its packs;
+/// - Yes to a question does the same;
+/// - No writes the question's own settings, copies nothing, and the rows of
+///   [`plan::Question::with`] (the crosshair list and pick) are not
+///   written: No selects PG's crosshair instead;
+/// - no answer writes nothing for the row, and the rows of `with` are not
+///   written either: nothing of either crosshair comes over.
+///
+/// # Errors
+///
+/// [`ImportError::Changed`] when a pick isn't in the list, is sent twice,
+/// answers another question than the one asked (its key: the text, the
+/// choices and what each writes), answers No where there is none, or sends
+/// other entries than the answer writes.
+pub fn choose<'a>(preview: &'a plan::Preview, picks: &[Pick]) -> Result<Choice<'a>, ImportError> {
+    let mut seen = HashSet::new();
+    let mut rows: Vec<Chosen<'a>> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut unanswered = false;
+    let mut declined: Option<String> = None;
+    // Rows left out by an answer other than Yes, with whether it was No.
+    let mut out: Vec<(&str, bool)> = Vec::new();
+    for pick in picks {
+        if !seen.insert(pick.id.as_str()) {
+            return Err(ImportError::Changed);
+        }
+        let row = preview
+            .rows()
+            .find(|r| r.id == pick.id)
+            .ok_or(ImportError::Changed)?;
+        // An answer counts only for the question the list asks now.
+        let asked = pick.answer.as_ref().map(|a| a.question.as_str());
+        if asked != row.question.as_ref().map(|q| q.key.as_str()) {
+            return Err(ImportError::Changed);
+        }
+        let chosen = match (&row.question, pick.answer.as_ref().and_then(|a| a.yes)) {
+            (None, _) | (Some(_), Some(true)) => Chosen {
+                row,
+                entries: &row.entries,
+                packs: true,
+            },
+            (Some(q), Some(false)) => {
+                // No is answered only where the list offers it.
+                if q.no_label.is_none() {
+                    return Err(ImportError::Changed);
+                }
+                lines.push(q.no_line.clone());
+                out.extend(q.with.iter().map(|w| (w.as_str(), true)));
+                Chosen {
+                    row,
+                    entries: &q.no,
+                    packs: false,
+                }
+            }
+            (Some(q), None) => {
+                if q.no_label.is_none() {
+                    declined = Some(q.no_line.clone());
+                } else {
+                    unanswered = true;
+                    lines.push(format!(
+                        "{} wasn't imported, because its question wasn't answered. To import it, choose the folder again and answer the question.",
+                        row.label
+                    ));
+                }
+                out.extend(q.with.iter().map(|w| (w.as_str(), false)));
+                continue;
+            }
+        };
+        if pick.entries != chosen.entries {
+            return Err(ImportError::Changed);
+        }
+        if chosen.packs && row.id == format!("unit:{}", policy::IGPLUS_CROSSHAIR_UNIT) {
+            lines.extend(row.left_out.iter().cloned());
+        }
+        rows.push(chosen);
+    }
+    for (id, no) in out {
+        let Some(at) = rows.iter().position(|c| c.row.id == id) else {
+            continue;
+        };
+        let left = rows.remove(at);
+        // Without a No the question's own sentence says both stay.
+        if declined.is_some() && !no {
+            continue;
+        }
+        lines.push(if no {
+            format!(
+                "{} wasn't imported, because you chose PG's crosshair.",
+                left.row.label
+            )
+        } else {
+            format!(
+                "{} wasn't imported either, because it goes with the crosshair question.",
+                left.row.label
+            )
+        });
+    }
+    if let Some(line) = &declined {
+        lines.push(line.clone());
+    }
+    Ok(Choice {
+        rows,
+        lines,
+        unanswered,
+        declined,
+    })
 }
 
 /// What [`apply`] did.
@@ -227,89 +414,20 @@ pub fn apply_with(
     if picks.is_empty() {
         return Err(ImportError::Nothing);
     }
-    let crosshairs = format!("unit:{}", policy::CROSSHAIR_UNIT);
-    let igplus_crosshair = format!("unit:{}", policy::IGPLUS_CROSSHAIR_UNIT);
-    let mut seen = HashSet::new();
-    // Each row written with what it writes, and whether No was the answer.
-    let mut chosen: Vec<(&plan::Row, &[Entry], bool)> = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
-    let mut unanswered = false;
-    let mut pg_crosshair = false;
-    // Without a No, an answer other than Yes keeps both crosshairs: why.
-    let mut declined: Option<String> = None;
-    for pick in picks {
-        if !seen.insert(pick.id.as_str()) {
-            return Err(ImportError::Changed);
-        }
-        let row = plan
-            .preview
-            .rows()
-            .find(|r| r.id == pick.id)
-            .ok_or(ImportError::Changed)?;
-        // An answer counts only for the question the list asks now.
-        let asked = pick.answer.as_ref().map(|a| a.question.as_str());
-        if asked != row.question.as_ref().map(|q| q.text.as_str()) {
-            return Err(ImportError::Changed);
-        }
-        let (entries, no): (&[Entry], bool) = match (
-            &row.question,
-            pick.answer.as_ref().and_then(|a| a.yes),
-        ) {
-            (Some(q), None) if q.no_label.is_none() => {
-                declined = Some(q.no_line.clone());
-                continue;
-            }
-            (Some(_), None) => {
-                unanswered = true;
-                lines.push(format!(
-                        "{} wasn't imported, because its question wasn't answered. To import it, choose the folder again and answer the question.",
-                        row.label
-                    ));
-                continue;
-            }
-            (Some(q), Some(false)) => {
-                // No is answered only where the list offers it.
-                if q.no_label.is_none() {
-                    return Err(ImportError::Changed);
-                }
-                lines.push(q.no_line.clone());
-                pg_crosshair = true;
-                (&q.no, true)
-            }
-            (None | Some(_), _) => (&row.entries, false),
-        };
-        if pick.entries != entries {
-            return Err(ImportError::Changed);
-        }
-        if !no && row.id == igplus_crosshair {
-            lines.extend(row.left_out.iter().cloned());
-        }
-        chosen.push((row, entries, no));
-    }
-    // No selects PG's crosshair, which takes the place of the crosshair
-    // list and pick from the other folder.
-    if pg_crosshair {
-        if let Some(at) = chosen.iter().position(|(r, _, _)| r.id == crosshairs) {
-            let (row, _, _) = chosen.remove(at);
-            lines.push(format!(
-                "{} wasn't imported, because you chose PG's crosshair.",
-                row.label
-            ));
-        }
-    }
-    // Declined: the crosshair list and pick stay this install's too.
-    if let Some(line) = &declined {
-        chosen.retain(|(r, _, _)| r.id != crosshairs);
-        lines.push(line.clone());
-    }
+    let Choice {
+        rows: chosen,
+        lines,
+        unanswered,
+        declined,
+    } = choose(&plan.preview, picks)?;
     let mut groups: Vec<(Group, usize, usize)> = Vec::new();
-    for (row, entries, _) in &chosen {
-        match groups.iter_mut().find(|(g, _, _)| *g == row.group) {
+    for c in &chosen {
+        match groups.iter_mut().find(|(g, _, _)| *g == c.row.group) {
             Some(g) => {
                 g.1 += 1;
-                g.2 += entries.len();
+                g.2 += c.entries.len();
             }
-            None => groups.push((row.group, 1, entries.len())),
+            None => groups.push((c.row.group, 1, c.entries.len())),
         }
     }
     groups.sort_by_key(|(g, _, _)| Group::ALL.iter().position(|x| x == g));
@@ -318,8 +436,8 @@ pub fn apply_with(
     // now. No writes none of its row's packs.
     let pack_rows: HashSet<&str> = chosen
         .iter()
-        .filter(|(_, _, no)| !no)
-        .map(|(r, _, _)| r.id.as_str())
+        .filter(|c| c.packs)
+        .map(|c| c.row.id.as_str())
         .collect();
     let mut packs: Vec<(plan::PackCopy, Vec<u8>, [u8; 32])> = Vec::new();
     for source in plan
@@ -343,7 +461,7 @@ pub fn apply_with(
 
     let edits: Vec<(SettingsFile, Edit<'_>)> = chosen
         .iter()
-        .flat_map(|(_, entries, _)| entries.iter())
+        .flat_map(|c| c.entries.iter())
         .filter_map(|e| {
             let file = SettingsFile::from_name(&e.file)?;
             Some((
