@@ -1008,8 +1008,10 @@ mod tests {
         let zip = PathBuf::from(std::env::var("UT99_RUNTIME_ZIP").unwrap());
         let sha = hash_file(&zip).unwrap();
         let dir = TempDir::new().unwrap();
-        place_files(&zip, &sha, dir.path()).unwrap();
-        assert_eq!(check(dir.path()).state(), RuntimeState::Ok);
+        let system = dir.path().join("game").join("System");
+        fs::create_dir_all(&system).unwrap();
+        place_files(&zip, &sha, &system).unwrap();
+        assert_eq!(check(&system).state(), RuntimeState::Ok);
     }
 
     #[test]

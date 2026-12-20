@@ -609,7 +609,7 @@ pub(super) async fn index_for_build(
 
 /// Download the settings index at `url`, at most `limit` bytes.
 async fn fetch_list(url: String, limit: u64) -> Result<Vec<u8>, String> {
-    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
+    let client = super::metadata_client(super::METADATA_TIMEOUT).map_err(|e| e.to_string())?;
     match super::log::scope(ncp_net::fetch_bytes(&client, &url, limit)).await {
         Ok(bytes) => Ok(bytes),
         Err(ncp_net::NetError::ResponseTooLarge { .. }) => {
