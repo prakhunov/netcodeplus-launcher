@@ -7,7 +7,8 @@ file list (https://github.com/stijn-volckaert/ACE_Lists, `ACEFileList-OpenSSL.tx
 names every OldUnreal build of every renderer with its size and MD5. This script
 keeps the renderers the launcher offers (Direct3D 11, Vulkan, ICBIND, OpenGL,
 XOpenGL, Direct3D 9) of the builds it supports (469b to 469e, their release
-candidates, and the 469f release candidates), and writes them as a Rust table.
+candidates, and the 469f release candidates up to the newest one whose sources
+were checked), and writes them as a Rust table.
 
 Usage: tools/ut99-ace-renderers.py ACEFileList-OpenSSL.txt \
            > crates/host/src/ut99/import/look/builds.rs
@@ -41,6 +42,12 @@ IDENT = re.compile(
     r")$"
 )
 
+# The newest 469f release candidate whose renderer sources were compared with
+# RC7's for every key, default and formula the import reads or writes (RC8:
+# none of them changed in any of the six renderers). A later release
+# candidate is left out until its sources are compared and this number moves.
+NEWEST_CHECKED_469F_RC = 8
+
 
 def profile(renderer: str, letter: str, rc: int | None) -> str | None:
     """The formula profile of a build, or None when the launcher can't read it.
@@ -55,7 +62,10 @@ def profile(renderer: str, letter: str, rc: int | None) -> str | None:
     - OpenGL before 469f has `UseAA` instead of `AntiAliasingMode`.
     - Direct3D 9 got shader gamma in 469e (release notes; `UseShaderGamma`
       is in the 469e DLLs, not in those of 469b, 469c and 469d).
+    - A 469f release candidate after `NEWEST_CHECKED_469F_RC`: not checked.
     """
+    if letter == "f" and rc is not None and rc > NEWEST_CHECKED_469F_RC:
+        return None
     if renderer == "XOpenGl" and letter in "bc":
         return None
     if renderer in ("D3d11", "Vulkan"):
@@ -75,9 +85,10 @@ def main() -> None:
         sys.stdout.write(table(f))
 
 
-def table(lines) -> str:
-    """The Rust table for the ACE list `lines`."""
-    rows = []
+def rows(lines) -> list[tuple[str, str, int, str, str, str, str, str]]:
+    """The known builds of the ACE list `lines`, sorted, as (renderer, file,
+    size, md5, ident, platform, arch, profile)."""
+    found = []
     for line in lines:
         line = line.split("#", 1)[0].rstrip("\r\n")
         if not line.strip():
@@ -113,8 +124,13 @@ def table(lines) -> str:
         prof = profile(renderer, letter, rc)
         if prof is None:
             continue
-        rows.append((renderer, name.upper(), int(size), md5.lower(), ident, platform, arch, prof))
-    rows.sort(key=lambda r: (r[0], r[4], r[3]))
+        found.append((renderer, name.upper(), int(size), md5.lower(), ident, platform, arch, prof))
+    found.sort(key=lambda r: (r[0], r[4], r[3]))
+    return found
+
+
+def table(lines) -> str:
+    """The Rust table for the ACE list `lines`."""
     out = io.StringIO()
     out.write("//! Renderer builds whose picture formulas the import knows.\n")
     out.write("//!\n")
@@ -136,7 +152,7 @@ def table(lines) -> str:
     out.write("}\n\n")
     out.write("/// Every known build, by renderer and name.\n")
     out.write("pub const BUILDS: &[Build] = &[\n")
-    for renderer, name, size, md5, ident, platform, arch, prof in rows:
+    for renderer, name, size, md5, ident, platform, arch, prof in rows(lines):
         out.write("    Build {\n")
         out.write(f"        renderer: Renderer::{renderer},\n")
         out.write(f"        file: \"{name}\",\n")

@@ -25,49 +25,58 @@ LINES = [
 ]
 
 
-def entries(text):
-    """(file, md5, ident, platform, arch, profile) per table entry."""
-    out = []
-    for block in text.split("    Build {")[1:]:
-        field = lambda name: block.split(f"{name}: ", 1)[1].split(",", 1)[0].strip('"')
-        out.append(
-            (field("file"), field("md5"), field("ident"), field("platform"), field("arch"), field("profile"))
-        )
-    return out
+def entries(lines):
+    """(file, md5, ident, platform, arch, profile) per known build."""
+    return [(f, md5, ident, p, a, prof) for _, f, _, md5, ident, p, a, prof in ace.rows(lines)]
 
 
 class Table(unittest.TestCase):
     def test_linux_releases_without_the_word_release_are_kept(self):
-        got = entries(ace.table(LINES))
+        got = entries(LINES)
         self.assertIn(
-            ("VULKANDRV.SO", "cb1e95696102b1e7b2521cfddcca0d2f", "UT v469e Linux amd64", "Platform::Linux", "Arch::X64", "Profile::Rc7"),
+            ("VULKANDRV.SO", "cb1e95696102b1e7b2521cfddcca0d2f", "UT v469e Linux amd64", "Linux", "X64", "Rc7"),
             got,
         )
         self.assertIn(
-            ("OPENGLDRV.SO", "7e745d25303c725514a61a610b677ad5", "UT v469e Linux amd64", "Platform::Linux", "Arch::X64", "Profile::OpenGlPre469f"),
+            ("OPENGLDRV.SO", "7e745d25303c725514a61a610b677ad5", "UT v469e Linux amd64", "Linux", "X64", "OpenGlPre469f"),
             got,
         )
         self.assertIn(
-            ("OPENGLDRV.SO", "c188918c197c512bd58d9e4149fca31c", "UT v469b Linux x86", "Platform::Linux", "Arch::X86", "Profile::OpenGlPre469f"),
+            ("OPENGLDRV.SO", "c188918c197c512bd58d9e4149fca31c", "UT v469b Linux x86", "Linux", "X86", "OpenGlPre469f"),
             got,
         )
         self.assertIn(
-            ("XOPENGLDRV.SO", "36ab25d0553dcce69fe3e95d0b866dae", "UT v469d Linux amd64", "Platform::Linux", "Arch::X64", "Profile::Rc7"),
+            ("XOPENGLDRV.SO", "36ab25d0553dcce69fe3e95d0b866dae", "UT v469d Linux amd64", "Linux", "X64", "Rc7"),
             got,
         )
 
     def test_restrictions_stay(self):
-        idents = [e[2] for e in entries(ace.table(LINES))]
+        idents = [e[2] for e in entries(LINES)]
         # XOpenGL of 469c, anything of 469a, and non-renderers stay out.
         self.assertNotIn("UT v469c Linux amd64", idents)
         self.assertNotIn("UT v469a Linux x86", idents)
-        self.assertFalse(any(e[0] == "IPDRV.SO" for e in entries(ace.table(LINES))))
+        self.assertFalse(any(e[0] == "IPDRV.SO" for e in entries(LINES)))
         self.assertEqual(len(idents), 7)
 
     def test_profiles(self):
-        got = {(e[0], e[2]): e[5] for e in entries(ace.table(LINES))}
-        self.assertEqual(got[("D3D9DRV.DLL", "UT v469d Release")], "Profile::D3d9Pre469e")
-        self.assertEqual(got[("D3D11DRV.DLL", "UT v469f - RC7 - 64-bit")], "Profile::Rc7")
+        got = {(e[0], e[2]): e[5] for e in entries(LINES)}
+        self.assertEqual(got[("D3D9DRV.DLL", "UT v469d Release")], "D3d9Pre469e")
+        self.assertEqual(got[("D3D11DRV.DLL", "UT v469f - RC7 - 64-bit")], "Rc7")
+
+    def test_469f_release_candidates_only_up_to_the_newest_checked(self):
+        lines = [
+            "D3D11DRV.DLL\t\t\t337920\t\t\tC8CE59A966C79355BC5DBF4B19EB3049\t\tUT v469f - RC8 - 64-bit\n",
+            "VULKANDRV.SO\t\t\t5071464\t\t\t0CA5FA2F6BFB4BBA3DC67957188A79B7\t\tUT v469f - RC8 - Linux amd64\n",
+            "D3D11DRV.DLL\t\t\t1\t\t\t0123456789ABCDEF0123456789ABCDEF\t\tUT v469f - RC9 - 64-bit\n",
+        ]
+        got = {(e[0], e[2]): e[5] for e in entries(lines)}
+        self.assertEqual(
+            got,
+            {
+                ("D3D11DRV.DLL", "UT v469f - RC8 - 64-bit"): "Rc7",
+                ("VULKANDRV.SO", "UT v469f - RC8 - Linux amd64"): "Rc7",
+            },
+        )
 
     def test_a_64_bit_windows_build_before_469f_is_refused(self):
         with self.assertRaises(ValueError):
