@@ -241,6 +241,10 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::mouse::ut99_preview_mouse_from_ut4,
             #[cfg(feature = "ut99")]
+            ut99::mouse::ut99_set_game_sensitivity,
+            #[cfg(feature = "ut99")]
+            ut99::mouse::ut99_preview_game_sensitivity,
+            #[cfg(feature = "ut99")]
             ut99::install::ut99_cancel,
             #[cfg(feature = "ut99")]
             ut99::install::ut99_revert,
