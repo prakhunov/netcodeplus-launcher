@@ -2111,7 +2111,7 @@ fn the_brightness_shown_is_the_one_converted() {
 // ---- what PG's own look gives, and importing the same look again ------------
 
 /// The settings of PG's preset (`launcher/ut99/preset/UnrealTournament.ini`
-/// of the FragMath repository, 2026-12-19) the look reads or writes, as
+/// of the FragMath repository, 2026-12-20) the look reads or writes, as
 /// they stand there.
 const PG_LOOK: &str = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
     ViewportManager=WinDrv.WindowsClient\r\n\r\n\
@@ -2126,7 +2126,7 @@ const PG_LOOK: &str = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderD
     [ICBINDx11Drv.ICBINDx11RenderDevice]\r\nGammaMode=XOpenGL\r\nGammaOffset=0.0\r\n\
     GammaOffsetRed=0.0\r\nGammaOffsetGreen=0.0\r\nGammaOffsetBlue=0.0\r\nbOneXLightmaps=False\r\n\
     NumAASamples=1\r\nResolutionScale=1.0\r\nNumAFSamples=8\r\n\r\n\
-    [OpenGLDrv.OpenGLRenderDevice]\r\nUseShaderGamma=True\r\nGammaOffset=0.158000\r\n\
+    [OpenGLDrv.OpenGLRenderDevice]\r\nUseShaderGamma=True\r\nGammaOffset=0.166000\r\n\
     GammaOffsetRed=0.000000\r\nGammaOffsetGreen=0.000000\r\nGammaOffsetBlue=0.000000\r\n\
     OneXBlending=False\r\nAntiAliasingMode=Disabled\r\nNumAASamples=4\r\nMaxAnisotropy=8\r\n\
     ForceNoSmooth=False\r\n\r\n\
@@ -2141,14 +2141,9 @@ const PG_LOOK: &str = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderD
     [SDLDrv.SDLClient]\r\nBrightness=1.000000\r\nStartupFullscreen=True\r\n";
 
 /// Where the import's translation of PG's Direct3D 11 look doesn't give
-/// PG's own value: section, key, PG's value, the translation's. The test
-/// below fails when either side changes.
-const PG_DIFFERS: [(&str, &str, &str, &str); 1] = [(
-    "OpenGLDrv.OpenGLRenderDevice",
-    "GammaOffset",
-    "0.158000",
-    "0.166000",
-)];
+/// PG's own value: section, key, PG's value, the translation's. None: the
+/// test below fails when either side changes.
+const PG_DIFFERS: [(&str, &str, &str, &str); 0] = [];
 
 #[test]
 fn pg_s_direct3d_11_look_translates_to_pg_s_own_values_in_every_renderer() {
@@ -2338,7 +2333,7 @@ fn a_value_the_game_already_reads_when_the_key_is_missing_is_no_entry() {
         assert_eq!((e.now.as_deref(), e.yours.as_str()), (Some("5"), "0"));
         // A key the game reads differently when missing is still written:
         // OpenGL's GammaOffset (its default is not the translated value).
-        let here = PG_LOOK.replace("GammaOffset=0.158000\r\n", "");
+        let here = PG_LOOK.replace("GammaOffset=0.166000\r\n", "");
         let l = listed(&old, &install, &here);
         assert_eq!(
             entry(&l, OPENGL.section(), "GammaOffset").map(|e| e.now.clone()),
@@ -2437,7 +2432,6 @@ fn folder_cases(dir: &Path, install: &Path) -> Vec<(&'static str, String)> {
 /// rules of their own (2c8f025): a folder is listed exactly so.
 const FOLDER_LISTED: &str = r#"=====CASE self
 row look:tone Brightness and colours unit=true ticked=true
-  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.158000")|None|0.166000
   D3D9Drv.D3D9RenderDevice|Brightness|None|None|0
   line OpenGL can't match this brightness exactly, so the closest it has is used.
 note These come from the Direct3D 11 settings in the folder you picked and are set for every renderer here. The renderer you play with stays the same.
@@ -2446,7 +2440,7 @@ note These come from the Direct3D 11 settings in the folder you picked and are s
 row look:tone Brightness and colours unit=true ticked=true
   WinDrv.WindowsClient|Brightness|Some("1.000000")|Some("0.600000")|0.600000
   SDLDrv.SDLClient|Brightness|Some("1.000000")|Some("0.600000")|0.600000
-  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.158000")|None|0.064000
+  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.166000")|None|0.064000
   XOpenGLDrv.XOpenGLRenderDevice|GammaMultiplier|Some("1.818182")|None|1.714286
   D3D9Drv.D3D9RenderDevice|GammaOffset|Some("-0.200000")|None|-0.120000
   D3D9Drv.D3D9RenderDevice|Brightness|None|None|0
@@ -2455,7 +2449,6 @@ note These come from the Direct3D 11 settings in the folder you picked and are s
 =====END
 =====CASE unknown key
 row look:tone Brightness and colours unit=true ticked=true
-  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.158000")|None|0.166000
   D3D9Drv.D3D9RenderDevice|Brightness|None|None|0
   line OpenGL can't match this brightness exactly, so the closest it has is used.
 row look:aa Anti-aliasing unit=true ticked=true
@@ -2491,7 +2484,7 @@ row look:tone Brightness and colours unit=true ticked=true
   D3D11Drv.D3D11RenderDevice|GammaOffset|Some("0.000000")|None|0.600000
   VulkanDrv.VulkanRenderDevice|GammaOffset|Some("0.000000")|None|0.600000
   ICBINDx11Drv.ICBINDx11RenderDevice|GammaOffset|Some("0.0")|None|0.600000
-  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.158000")|None|0.648000
+  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.166000")|None|0.648000
   XOpenGLDrv.XOpenGLRenderDevice|GammaMultiplier|Some("1.818182")|None|2.500000
   D3D9Drv.D3D9RenderDevice|GammaOffset|Some("-0.200000")|Some("0.1")|0.100000
   D3D9Drv.D3D9RenderDevice|Brightness|None|None|0
