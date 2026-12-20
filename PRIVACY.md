@@ -26,9 +26,9 @@ you can verify every claim here against the code.
 - **`ut99-state.json`** (only in builds with the UT99 tab) — a plain-text JSON
   file next to `state.json`. It holds what the UT99 tab remembers: the UT99
   install folder, the testing and 32-bit choices, the installed build, the
-  UT99 update bookkeeping (manifest sequence floor), the mouse DPI you
-  typed, and which folder of your UT99 install holds the copies made before
-  the last settings import. It is **local only**.
+  checksum of the PG settings written at the first install, the UT99 update
+  bookkeeping (manifest sequence floor), the mouse DPI you typed, and whether
+  the game starts at high priority. It is **local only**.
 - **Settings from another UT99** (only in builds with the UT99 tab) — when
   you pick another UT99 folder, the launcher reads its settings files on this
   computer only and uploads nothing. That folder is only read. Your renderer
@@ -36,7 +36,8 @@ you can verify every claim here against the code.
   packs your settings need are copied from that folder. The only download is
   PG's public settings list. Before an
   import, copies of the settings files it changes are kept in your UT99
-  install (`game/LauncherImport`), for Undo.
+  install (`game/LauncherImport`), for Undo, with a note there
+  (`game/LauncherImport/latest.json`) saying which import Undo is for.
 - **`ut99.log`** (only in builds with the UT99 tab) — a plain-text log next to
   `state.json`, with one older file `ut99.old.log`. It records what the UT99
   tab did and what failed: file names inside your UT99 install, download
@@ -55,9 +56,9 @@ the UI, and/or delete `state.json` (and `ut99-state.json`).
 | Destination | When | What is sent |
 |---|---|---|
 | **GitHub releases** (`github.com`) | On startup, to check for updates | Nothing about you — a plain `GET` of public, signed files (the update manifest + the NetcodePlus plugin download). |
-| **PG's UT99 files** (`launcher.ut.banko.gg`) | Only in builds with the UT99 tab, and only for something you did in it: when you open the tab (to show whether an update is available); when you click Check for updates; when you click Install, Update, Switch or Reinstall (these also download PG's maps and files, with progress shown); when the tab checks your settings (on opening it, and after a settings import or a renderer change; after Play and when the game closes it uses the list it already has and contacts nothing); when you open Help; when you pick a folder to import settings from; and when you click Restore PG settings for a file. Play contacts nothing: missing Visual C++ runtime files next to the game are downloaded again by Update. Never on a timer, and never if you do not open the tab | Nothing about you — plain `GET`s of public files: the signed UT99 manifest and its signatures, and the maps, server files, mods, settings preset and help text it names. Each file is checked against the signed manifest before use. |
-| **UT99 game downloads** (`files.oldunreal.net`, `files2.oldunreal.net`, `files3.oldunreal.net`, `archive.org`, `github.com`) | Only when you click Install, Update, Switch or Reinstall in the UT99 tab | Nothing about you — plain `GET`s of the game's CD image and OldUnreal's patch. The CD image must match a digest built into the launcher; the patch must match the signed UT99 manifest. |
-| **Microsoft** (`download.visualstudio.microsoft.com`) | Only if UT99 needs the Visual C++ runtime and your PC does not have it | Nothing about you — a plain `GET` of Microsoft's installer, which must match a digest built into the launcher. |
+| **PG's UT99 files** (`launcher.ut.banko.gg`) | Only in builds with the UT99 tab, and only for something you did in it. The signed UT99 manifest and its two signatures are fetched first each time. When you open the tab or click Check for updates: the manifest, PG's list of maps and files (to check yours), and PG's settings list for your build (to check your settings). When you click Install, Update or Clean reinstall: also the file list of the build being made (every file is checked against it before the game is changed), and PG's maps and files that are missing or differ. When you click Verify: the manifest and the file list of your build. When you click Repair: the same, and what it puts back (PG's maps and files, the Visual C++ runtime files next to the game). When you click Install runtime: the manifest. When you open Help: the help text. When you pick a folder to import settings from: PG's settings list, unless the tab already has it. When you click a button under Restore PG settings: PG's settings for that file. Play, Aim trainer, Use PG's value, a renderer change, an import, Undo the import, and closing the game contact nothing: they use what the tab already has. Never on a timer, and never if you do not open the tab | Nothing about you — plain `GET`s of public files. Each file is checked against the signed manifest before use. |
+| **UT99 game downloads** (`files.oldunreal.net`, `files2.oldunreal.net`, `files3.oldunreal.net`, `archive.org`, `github.com`) | Only when you click Install, Update, Clean reinstall or Repair in the UT99 tab, and only for a file not already kept in the install's `downloads` folder | Nothing about you — plain `GET`s of the game's CD image and OldUnreal's patch. The CD image must match a digest built into the launcher; the patch must match the signed UT99 manifest. |
+| **Microsoft** (`download.visualstudio.microsoft.com`) | Only when you click Install runtime, or during Install, Update or Clean reinstall when the 64-bit game needs the Visual C++ runtime and your PC does not have it | Nothing about you — a plain `GET` of Microsoft's installer, which must match a digest built into the launcher. |
 | **UT4 master server** (`master-ut4.timiimit.com`) | When you sign in, launch, or open the Servers tab | Your username + password **once** at sign-in (over TLS), then only a rotating refresh token; the server browser list is fetched anonymously (no login). |
 | **ut4stats.com** | When you view your stats (if linked) or on startup for News | Your public ut4stats player id when fetching your own stats; nothing identifying for News. |
 | **PUG bot** (`ut4stats.com`, launcher API) | Only if you've set a PUG launcher token — to join/leave/spectate and poll queue status (every few seconds while the token is set) | Your PUG launcher token (in a header, over HTTPS); the bot resolves your identity from it. |

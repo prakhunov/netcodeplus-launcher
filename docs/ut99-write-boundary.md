@@ -1,9 +1,10 @@
 # UT99 tab: one write boundary for the live game folder
 
-Plan and record of the refactor that puts every change to the live game folder
-(`<root>/game`) behind one synchronous boundary and a small set of commit
-primitives. Source of the inventory: `ut99-launcher-write-audit.md` in the
-FragMath repo (39 mutation sites, classes A to E).
+Reference for how the UT99 tab changes the live game folder (`<root>/game`):
+every change runs behind one synchronous boundary and goes through a small
+set of commit primitives; every read of a file in the game folder refuses a
+link before it reads. `H/` = `crates/host/src/ut99/`, `A/` =
+`src-tauri/src/ut99/`.
 
 ## 1. Types (host crate, `crates/host/src/ut99/boundary.rs`)
 
@@ -35,8 +36,7 @@ impl Dest<'_> { path() -> &Path; pub(crate) into_path() -> PathBuf }
   (`owner::installed` for `Installed`; `owner::check` accepting Installed,
   Switching or Prepared for `Root`), which also refuses a root or tree that is
   a link or junction; then the probe. A `Root` that is only Prepared (a fresh
-  install: no game of ours was ever there) skips the probe, as the install
-  did before. Then it runs `work` with `&Closed`.
+  install: no game of ours was ever there) skips the probe. Then it runs `work` with `&Closed`.
 - The guard is a borrow that cannot leave the closure: `work` is
   `for<'r> FnOnce(&'r Closed<'_>) -> T` and `T` can't name `'r`; `Closed` is
   `!Send + !Sync` (`PhantomData<*const ()>`), so `&Closed` can't go to another
@@ -73,19 +73,29 @@ impl Dest<'_> { path() -> &Path; pub(crate) into_path() -> PathBuf }
   `commit::place_new` (a bare `&Path`, `E0308`), each next to a doctest that
   compiles.
 - Not an OS lock: a player can start the game by hand in the instant after
-  the probe. Stated once, on `with_closed_owned_game`; the other copies of
-  that caveat are gone.
+  the probe. Stated once, on `with_closed_owned_game` (section 10).
 
 ## 2. Bridge between the crates
 
 - Host defines `SlotHeld`, `GameProbe`, `Door`, `Closed`. It never sees the app.
-- App: `InstallSlot` implements `SlotHeld`; it becomes an `Arc` around the
-  claim, with `share()`, so a `spawn_blocking` thread holds the slot itself
-  (no slot release while a blocking thread still writes). The probe is the
-  plain function `process::game_running_in` (a `Fn(&Path) -> bool`).
-- App helper `install::closed_game(root, &slot, ownership, work)` with the
-  real probe; `*_with` variants take `&dyn GameProbe` for tests. The six
-  shapes of the probe collapse into `&dyn GameProbe`.
+- App: `InstallSlot` implements `SlotHeld`. It is an `Arc` around the
+  claim, with `share()`; the claim is released when its last handle goes.
+  The probe is the plain function `process::game_running_in` (a
+  `Fn(&Path) -> bool`). The app calls `boundary::with_closed_owned_game`
+  directly; `*_with` variants take `&dyn GameProbe` for tests.
+- Every blocking thread that writes into the install holds its own
+  `share()` of the claim, so the slot stays held while it runs, even when
+  the command's future is dropped: the build and switch of an install,
+  update, Clean reinstall or game-file Repair (`A/install.rs` `on_worker`,
+  passed to the recovery, the clearing of `game.new` and the switch), the
+  runtime files, Restore PG settings, PG's content, and import and Undo.
+- `CallerHolds` (`A/install.rs`) is what is left of a stand-in: a
+  zero-sized `SlotHeld` for functions whose caller holds the slot and does
+  not pass it down (recovery under `installed_root`, `adopt`, `settle_root`,
+  the status' recovery, Play's recovery before the start, going back and
+  deleting the previous build, `write_installed`, `enforce_held`,
+  `set_mouse`). It is not checked; its doc lists every function that passes
+  it and the command that claims the slot for each.
 
 ## 3. Commit primitives (host, `crates/host/src/ut99/commit.rs`)
 
@@ -129,14 +139,14 @@ Host:
   outside) and `preset::commit_reset(&Closed, PreparedReset, stamp)`.
 - `vcruntime::stage_files(archive, sha, system) -> StagedRuntime` (outside) and
   `vcruntime::commit_files(&Closed, StagedRuntime)`.
-- `content`: `Layout` loses `game_running`; gets `door: &Door` and
+- `content`: `Layout` holds `door: &Door` and
   `current: &dyn Fn() -> Result<(), ContentError>` (index approved, same
-  tree, no switch pending), asked inside the boundary. `download`'s `gate`
-  and `PlaceGuard` go: a commit the door refuses with `GameRunning` keeps the
-  "pile the zips up, place later" outcome.
+  tree, no switch pending), asked inside the boundary. A commit the door
+  refuses with `GameRunning` leaves the downloaded zips in the cache, to be
+  placed later.
 - `switch::{switch, revert, discard_old, discard_staged, keep_aside}` take
   `&Closed`; `recover` takes `&Closed` (the app enters only while a journal is
-  pending, as now).
+  pending).
 - `import::apply(.., &Door, ..)`: read, plan and pack checks outside, the
   snapshot, packs and settings writes inside one entry; `undo_latest(&Closed, ..)`.
 
@@ -146,69 +156,89 @@ looking for the game; otherwise read, plan and write again inside one
 entry), `enforce_installed(&Closed, when)`, `reset_practice_session(Option<&Closed>)`,
 `ut99_reset_settings`, `place_runtime_files`, `build_and_switch` (two
 entries: clearing `game.new`, then the switch), `ut99_revert`,
-`discard_previous`, `start_from` (content placement per file, then one entry
-for `Demos` + required settings + `ready` (practice reset, or the aim
-trainer's check), the spawn outside), import apply/undo.
+`discard_previous`, `start_from` (section 6), import apply/undo.
 
-## 5. Commits
 
-1. Boundary types, traits, compile-fail proof, tests; app slot bridge.
-2. Commit primitives (`commit.rs`) and their first users (retry and temp
-   dedup, `no_replace`, `persist_*`).
-3. Settings restore (rows 7 to 9, 39).
-4. Runtime files (row 10), set policy.
-5. Content placement (rows 1 to 5) and Repair.
-6. Import apply/undo (rows 11 to 16).
-7. Switch, revert, discard, recover (rows 22 to 25).
-8. Ini writers and the Play path (rows 17 to 21).
-9. `downloads` link checks (rows 31 to 34, 36).
-10. Deduplication leftovers; final table.
+## 5. Reading files in the game folder
 
-## 6. Status
+A file in a game tree the launcher made is read only after its own name is
+looked at without following it (`H/links.rs` `kind`); a link or junction is
+refused before anything opens or reads what it points to. The folders on the
+way are checked by the caller (`links::plain_below`, or the boundary's
+`Dest`).
 
-Done: every item of the plan. On top of it:
+| Reader | Used by |
+|---|---|
+| `H/ini.rs` `read_game_file` (one refusal sentence, `link_refusal`) | every `IniDoc::load`: the settings check, the required settings, renderer, 3D audio and frame limit, the mouse row, the practice session, every settings write (`tune::apply`); the import's reads of this install (settings files and packages, the files read again before writing, `LauncherImport/latest.json`, an import's record, the copies Undo puts back) |
+| `H/tree.rs` `plain_file` | Verify of the game's files (`check_installed`), the runtime DLL check (`A/verify.rs`), Play's preflight (game program and settings files, section 6) |
+| `H/content.rs` `is_link`, `open_plain`, `holds` | PG's maps and files: the files check, Verify and Repair |
+| `H/aimtrainer.rs` (`links::kind` before reading) | the aim trainer's status |
+| `H/import/undo.rs` `not_linked` | Undo, before a backup of a settings file is made |
 
-- destinations bound to the guard (`Dest`, section 1);
-- the ini writers and Play as one entry (rows 14, 17 to 21);
-- `downloads`, the content cache and the preset scratch looked at right
-  before each write, rename or delete (rows 31 to 34, 36, 39);
-- `write_installed` no longer reuses the recovery's answer about the game:
-  the write asks fresh at its entry and again right before it writes;
-- the import asks again right before its first pack, not only before its
-  first settings file;
-- deduplication: one "what is at this path" look (`links::kind`) behind
+The folder the player picks for an import is not the launcher's and keeps
+its own rule (`H/import/read.rs`). Downloaded archives (patch, CD image,
+content zips, preset, runtime files) are read through the handle their
+digest was checked on (`H/verified.rs` `open`).
+
+## 6. Play
+
+`A/install.rs` `start_from_with` in this order:
+
+1. An interrupted switch is put in order (`recover_before_play`).
+2. `play_preflight`, read only, before anything is placed, written or
+   started: the game folder, its `System` folder and the game program its
+   record names, and the settings files the required settings are checked
+   in (`User.ini`, `UnrealTournament.ini`, `InstaGibPlus.ini`), each looked
+   at without following a link. A link stops the start with one sentence
+   saying what to put back (`linked_sentence`). A missing settings file
+   stops nothing; a missing program does.
+3. PG's waiting content is placed, file by file, each in its own entry.
+4. One entry for the `Demos` folder, the required settings and `ready`
+   (the practice reset, or the aim trainer's check).
+5. The spawn, outside the boundary. Play makes no network call.
+
+## 7. Switch: the previous build and the player's agreement
+
+- Each switch that sets the tree in use aside as `game.old` writes a note in
+  the root (`game.old.set-aside-by-the-launcher`: seconds since 1970 and a
+  random nonce). `PreviousBuild` is the build `game.old`'s record names plus
+  that note, so an agreement for one tree never matches another set aside
+  later, even of the same build.
+- The journal carries the note before and after the operation
+  (`NoteChange`). The new note is written only once the journal is on disk;
+  undoing the operation, in the process or by `recover`, puts the one before
+  back (or its absence), and finishing it ends with the new one. When the
+  one before can't be put back, the journal stays for the next start.
+- A switch that would replace a previous build checks the agreement itself,
+  at switch time, before demos and screenshots move or anything else
+  changes (`H/switch.rs` `agreed`, `MayReplace`). Install, Update and Clean
+  reinstall say they replace it (`MayReplace::Any`); a game-file Repair
+  replaces only the previous build the player was shown and agreed to
+  (`MayReplace::Only`, from `A/install.rs` `repair_game`). The app checks
+  it before the build too (`unagreed_previous`) and again before the trees
+  move: the folder can change during the download.
+
+## 8. Design notes
+
+- Runtime files refuse a missing `System` folder instead of creating it. A
+  fresh install, an Update or a Clean reinstall place them after the switch
+  of a tree whose signed file list was checked (every build's list has
+  files in `System`); Verify & Repair rebuilds and switches the tree first
+  when the game's files are missing, then places the runtime files; an
+  adopted folder needs a build record in `game`, which only a built tree
+  has. Only Update's repair-only path could meet a `System` the player
+  deleted; it stops with the error, and Verify & Repair rebuilds it.
+- The app passes the game probe in two shapes besides `&dyn GameProbe`:
+  `impl Fn(&Path) -> bool` (a `GameProbe` already) and `impl Fn() -> bool`
+  closed over the root (recovery, adopt, the switch flow). The import's test
+  shim keeps the inverted `game_closed` of its tests. All of them end in
+  `Door`/`with_closed_owned_game`.
+- One "what is at this path" look (`links::kind`) sits behind
   `links::plain_folder`, `owner`'s and `switch`'s `plain_dir`, each keeping
-  its own words; `state::write` and `Journal::save` close their temporary
-  file through `commit::finish` (their locking unchanged); `PlaceGuard` is
-  gone; the "can be started by hand" caveat is stated once, at the boundary.
+  its own words. `state::write` and `Journal::save` close their temporary
+  file through `commit::finish`.
 
-Kept as it is, and why:
-
-- `CallerHolds` (app) stands for the install slot where the caller holds it
-  and does not pass it down. Its doc lists every function that passes it and
-  the command that claims the slot for each; Play passes its own slot, and
-  the build and switch of an install, update, Clean reinstall or game-file
-  Repair runs on a blocking thread with its own `share()` of the claim
-  (`on_worker`), passed to every entry there (recovery, clearing `game.new`,
-  the switch): the slot stays held while that thread runs, even when the
-  command's future is dropped.
-- Runtime files refuse a missing `System` folder instead of creating it. No
-  supported path reaches them without one: a fresh install, an Update or a
-  Reinstall place them after the switch of a tree whose signed file list was
-  checked (every build's list has files in `System`); Verify & Repair
-  rebuilds and switches the tree first when files are missing
-  (`found.game`), then places the runtime files; an adopted folder needs a
-  build record in `game`, which only a built tree has. Only Update's
-  repair-only path (the build current) could meet a `System` the player
-  deleted; it now stops with the error instead of putting three DLLs into an
-  empty folder of a game that can't start, and Verify & Repair rebuilds it.
-- The app still passes the game probe in two shapes besides `&dyn
-  GameProbe`: `impl Fn(&Path) -> bool` (a `GameProbe` already) and `impl Fn()
-  -> bool` closed over the root (recovery, adopt, the switch flow). The
-  import's test shim keeps the inverted `game_closed` of its tests. All of
-  them end in `Door`/`with_closed_owned_game`.
-
-## 7. Proof: every function under `H/` and `A/` that changes the disk
+## 9. Proof: every function under `H/` and `A/` that changes the disk
 
 Found with a grep of the non-test code for `fs::{write, rename,
 remove_file, remove_dir, remove_dir_all, create_dir, create_dir_all, copy}`,
@@ -216,7 +246,6 @@ remove_file, remove_dir, remove_dir_all, create_dir, create_dir_all, copy}`,
 no-replace moves, the commit primitives, `.save(`, `state::update/write`,
 and the launcher's own helpers around them (`make_downloads`,
 `remove_download`, `remove_own`, `remove_zip`, `reserve_aside`, `own_temp`).
-`H/` = `crates/host/src/ut99/`, `A/` = `src-tauri/src/ut99/`.
 
 Classes: **G** the game in use (`<root>/game`), **T** whole trees,
 **N** a tree no game runs from (`game.new`, the preset scratch, an ISO or
@@ -248,13 +277,13 @@ sites listed).
 | `H/tune.rs` `apply_in_build`, `H/ini.rs` `save`, `staged_beside` | N | atomic rename | `pub(crate)`: `game.new` and the scratch only; `staged_beside` also feeds `replace_atomic` |
 | `H/force.rs` `enforce`, `H/practice.rs` `reset` | G | Atomic | take `&Closed`, write through `tune::apply` |
 | `H/switch.rs` `switch`, `revert`, `discard_old`, `discard_staged`, `recover`, `keep_aside` | T / G | tree moves / Kept | take `&Closed`, every path from `inside.root()`; recheck after each long step; `keep_aside`: player's file `inside.file(..)`, destination `inside.in_root("kept/…")` |
-| `H/switch.rs` `replace_with`, `move_trees`, `finish`, `carry`, `roll_back`, `salvage`, `retire`, `clear_retired`, `delete_marked`, `move_entry`, `begin_staging`, `write_nonce`, `remove_mark`, `Journal::save`, `remove_journal` | T / L | tree moves, marks, journal | reached only from the guarded entry points above (or, for `begin_staging`, from the build of `game.new`) |
+| `H/switch.rs` `replace_with`, `move_trees`, `finish`, `carry`, `roll_back`, `salvage`, `retire`, `clear_retired`, `delete_marked`, `move_entry`, `begin_staging`, `write_nonce`, `set_note`, `remove_mark`, `Journal::save`, `remove_journal` | T / L | tree moves, marks, journal | reached only from the guarded entry points above (or, for `begin_staging`, from the build of `game.new`) |
 | `H/stage.rs` `stage`, `ensure_empty`, `unpack_patch`, `decompress_maps`, `remove_output`, `remove_byproducts`, `remove_skipped`, `dir`, `file`; `H/iso.rs` `extract` | N | build of `game.new` | no game runs from it |
 | `H/record.rs` `save` | N | build record | written into `game.new` (and by tests); the live record never changes |
 | `H/state.rs` `write` | L | atomic rename | `ut99-state.json` under its own lock |
 | `H/verified.rs` `open_for_reading` | – | read only (`OpenOptions` for reading) | – |
 | `A/install.rs` `demos_folder` | G | folder | inside Play's entry, `inside.folder("Demos")` |
-| `A/install.rs` `start_from_with` | G | one entry | `Demos` + required settings + `ready` in one `with_closed_owned_game` with Play's own slot; the spawn after it |
+| `A/install.rs` `start_from_with` | G | one entry | `play_preflight` first, read only; then `Demos` + required settings + `ready` in one `with_closed_owned_game` with Play's own slot; the spawn after it |
 | `A/install.rs` `write_installed`, `A/mouse.rs` `set_mouse`, `A/check.rs` `enforce_held`, `enforce_installed`, `reset_practice_session` | G | Atomic | through `tune::apply` inside `with_closed_owned_game` |
 | `A/install.rs` `ut99_reset_settings` / `reset_installed`, `place_downloaded_runtime`, `ut99_revert`, `discard_previous`, `build_and_switch`, `clear_for_staging`, `recover_owned` | G / T | via host | each commit inside `with_closed_owned_game` |
 | `A/install.rs` `prepare_fresh_root` | L | root, `downloads`, marker | a root `check_fresh_root` just proved empty or new; `make_downloads` |
@@ -263,26 +292,28 @@ sites listed).
 | `A/install.rs` `adopt`, `recover_and_sync_with`, `ut99_set_options`, `A/state.rs` `try_update` | L | state | state file only |
 | `A/log.rs` `append`, `init` | L | log | the launcher's log, not in the install |
 
-## 8. Audit section 5, now (39 rows)
+## 10. Not covered
 
-| Class | fresh | stale | none | total |
-|---|---|---|---|---|
-| A | 6 (3, 4, 5, 6, 7, 10) | 0 | 0 | 6 |
-| B | 9 (1, 2, 8, 9, 11, 12, 13, 15, 17) | 0 | 0 | 9 |
-| C | 4 (22, 23, 24, 25) | 0 | 3 (26, 27, 28: `game.new`, by design) | 7 |
-| D | 6 (14, 16, 18, 19, 20, 21) | 0 | 0 | 6 |
-| E | 9 (29, 30, 31, 32, 33, 34, 35, 36, 39) | 0 | 2 (37 state, 38 log: no boundary needed) | 11 |
-| **Total** | **34** | **0** | **5** | **39** |
-
-## 9. Not covered
-
-- The boundary is not an operating-system lock (section 1).
+- The boundary is not an operating-system lock: a player can start the game
+  by hand in the instant after the check, and nothing can see that. The
+  checks are as late as the code can make them, right before the change.
+- The game's own editor rewrites `System/UnrealEd.ini` (`H/record.rs`
+  `REWRITTEN_FILES`). An editor started by hand that saves it in the instant
+  of a switch can lose that save to the incoming copy moved to
+  `game.displaced`. Accepted: no lock and no `UnrealEd.exe` check.
 - A folder swapped for a link in the instant between its look and the
   write is not seen: no portable call writes relative to a folder handle
   held open (`links`). This includes the bytes the upstream downloader
   appends to a `.part` file during a long download: the folder is looked at
   right before the download starts and right before the finished file is
   renamed, not between the appends.
-- Row 1: the launcher's own temporary files of PG's content are written into
-  the game folder before the boundary (they are placed only by the commit,
-  and a crash leaves them for `remove_stale_temps`).
+- The launcher's own temporary files of PG's content are written into the
+  game folder before the boundary (they are placed only by the commit, and
+  a crash leaves them for `remove_stale_temps`).
+- Play's preflight looks at the game program and the settings files only.
+  The game's other files (DLLs, packages, maps) are not looked at before a
+  start: the game loads them itself, and Verify checks them.
+- `System/UCC.exe` in the tree being built (`game.new`) is run to unpack
+  the maps as it came out of the signed patch archive; it is not looked at
+  again before it runs. No game runs from that tree, and the whole tree is
+  checked against the signed file list before it is switched in.
