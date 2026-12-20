@@ -1,29 +1,37 @@
 // ---- UT99 tab: mouse sensitivity card ---------------------------------------
 //
-// Sets the installed game's mouse sensitivity from the centimetres a full
-// turn should take at the player's DPI, from their UT4 sensitivity, or from
-// the game's own sensitivity typed as it is, at the field of view and the
-// two mouse speeds in the editor. The backend (src-tauri ut99::mouse) reads
-// the game's User.ini on every call; this file only keeps what the player
-// typed. The field of view and the two mouse speed boxes (left/right and
+// Sets the installed game's mouse sensitivity, at the field of view and the
+// two mouse speeds in the editor, in one of two ways. "Distance / 360°" has
+// a distance box (centimetres for a full turn at the player's DPI) and a
+// Game sensitivity box. The distance (typed, or as shown) is what is kept:
+// the Game sensitivity box shows the sensitivity that gives it at the DPI,
+// field of view and left/right speed, so a new field of view or speed alone
+// keeps the turn and changes the sensitivity. Only once the player types in
+// the Game sensitivity box (and until they type a distance again) is that
+// value kept and sent, and the distance box shows the turn it gives. Both
+// filled-in values come from the backend's preview. "Match UT4" works the
+// sensitivity out from the player's UT4 sensitivity. The backend
+// (src-tauri ut99::mouse) reads the game's User.ini on every call;
+// this file only keeps what the player typed and does no turn maths of its
+// own. The field of view and the two mouse speed boxes (left/right and
 // up/down, each on its own) show the file's values until the player types
 // in them; Apply sends each only when the player typed it, and the backend
 // then writes it together with the sensitivity. A change that rests on a box
-// the player did not type in (the field of view, a mouse speed, the game's
-// sensitivity as shown, or the distance shown at a DPI) sends the basis that
-// box was filled from; the backend refuses it when User.ini changed since
-// (in the game, by a settings import or by a restore of PG's User.ini), and
-// the boxes are read again. Opening the editor reads the file again, and
-// Apply waits while a read is on its way, so it never sends a box that is
-// about to change. The card shows a short summary of what the game has now;
-// "Adjust sensitivity", "Match my UT4 sensitivity" and "Set the game's
-// sensitivity" open the editor below it, one way (and its fields) at a time;
-// the field of view and mouse speed boxes are shared by all three. While
-// they type, an "After" line shows what Apply would write, asked from the
-// same backend code (a preview that writes nothing). When up and down turn
-// at another rate than left and right, their distance is shown too. When a
-// setting the turn formula does not model is on (mouse smoothing,
-// acceleration), every distance says "about" and the summary says why.
+// the player did not type in (a shared box, the game's sensitivity as shown,
+// or the box filled in from the other one) sends the basis that box was
+// filled from; the backend refuses it when User.ini changed since (in the
+// game, by a settings import or by a restore of PG's User.ini), and the
+// boxes are read again. Opening the editor reads the file again, and Apply
+// waits while a read is on its way, so it never sends a box that is about to
+// change. The card shows a short summary of what the game has now; "Adjust
+// sensitivity" and "Match my UT4 sensitivity" open the editor below it, one
+// way (and its fields) at a time; the field of view and mouse speed boxes
+// are shared by both. While they type, an "After" line shows what Apply
+// would write, asked from the same backend code (a preview that writes
+// nothing). When up and down turn at another rate than left and right,
+// their distance is shown too. When a setting the turn formula does not
+// model is on (mouse smoothing, acceleration), every distance says "about"
+// and the summary says why.
 
 import { invoke } from "./ut99-log";
 import "./ut99-sens.css";
@@ -93,32 +101,41 @@ interface Ut99MouseShared {
   lookSpeed: number | null;
 }
 
-// The three ways to set the sensitivity: from cm at a DPI, from UT4, or the
-// game's own value.
-type Source = "cm" | "ut4" | "game";
-const SOURCES: Source[] = ["cm", "ut4", "game"];
+// The editor's two ways: the distance (or the game's sensitivity), or UT4.
+type Way = "cm" | "ut4";
+// What Apply sends: a distance, a UT4 sensitivity, or the game's own
+// sensitivity.
+type Command = "cm" | "ut4" | "game";
+const COMMANDS: Record<Command, { set: string; preview: string }> = {
+  cm: { set: "ut99_set_mouse", preview: "ut99_preview_mouse" },
+  ut4: { set: "ut99_mouse_from_ut4", preview: "ut99_preview_mouse_from_ut4" },
+  game: { set: "ut99_set_game_sensitivity", preview: "ut99_preview_game_sensitivity" },
+};
 
 const mouse = {
   status: null as Ut99MouseStatus | null,
-  // What the player typed, kept across redraws of the tab.
+  // What the boxes hold, kept across redraws of the tab.
   dpi: "",
   cm: "",
+  gameSens: "",
   ut4Sensitivity: "",
   ut4Fov: "",
-  // The game's sensitivity, as its box shows it.
-  gameSens: "",
   // The game's field of view and mouse speeds, as the shared boxes show
   // them.
   fov: "",
   turnSpeed: "",
   lookSpeed: "",
+  // Which of the distance and Game sensitivity boxes the player typed in
+  // last. Unless it is the Game sensitivity box, the distance (typed, or the
+  // game's turn as shown) is sent and the Game sensitivity box is filled in
+  // from it; otherwise the sensitivity is sent and the distance filled in.
+  // Until either is typed, both show the game's values until a preview
+  // fills the Game sensitivity box.
+  last: null as "cm" | "sens" | null,
   // The player has typed in that box. Until then the boxes show what the
-  // game has now (remembered DPI, current turn at that DPI, the game's
-  // sensitivity, field of view and mouse speeds); after it, nothing but the
-  // player changes them.
+  // game has now (remembered DPI, field of view and mouse speeds); after
+  // it, nothing but the player changes them.
   dpiTyped: false,
-  cmTyped: false,
-  gameSensTyped: false,
   fovTyped: false,
   turnSpeedTyped: false,
   lookSpeedTyped: false,
@@ -132,28 +149,27 @@ const mouse = {
   tabBusy: false,
   // One-line result of the last change (already escaped HTML).
   message: "",
-  // The "After" line of each source (already escaped HTML); empty = none.
-  after: { cm: "", ut4: "", game: "" } as Record<Source, string>,
+  // The "After" line of each way (already escaped HTML); empty = none.
+  after: { cm: "", ut4: "" } as Record<Way, string>,
   // The editor is open, showing `mode`'s fields; `opener` is the summary
   // button that opened it, which gets focus back on Done.
   open: false,
-  mode: "cm" as Source,
-  opener: "cm" as Source,
+  mode: "cm" as Way,
+  opener: "cm" as Way,
 };
 
 let mouseWired = false;
 // Count reads and previews, so one overtaken by a newer one (or by a
 // change) drops its answer.
 let mouseRead = 0;
-const previewGen: Record<Source, number> = { cm: 0, ut4: 0, game: 0 };
+const previewGen: Record<Way, number> = { cm: 0, ut4: 0 };
 // Typing waits this long before asking the backend.
 const TYPING_MS = 250;
-const timers: Record<"dpi" | "shared" | Source, number | undefined> = {
+const timers: Record<"dpi" | "shared" | Way, number | undefined> = {
   dpi: undefined,
   shared: undefined,
   cm: undefined,
   ut4: undefined,
-  game: undefined,
 };
 
 function escape(value: string): string {
@@ -177,19 +193,19 @@ function readBoxes(): void {
   const box = (id: string): string | null => (document.getElementById(id) as HTMLInputElement | null)?.value ?? null;
   mouse.dpi = box("ut99-dpi") ?? mouse.dpi;
   mouse.cm = box("ut99-cm360") ?? mouse.cm;
+  mouse.gameSens = box("ut99-game-sens") ?? mouse.gameSens;
   mouse.ut4Sensitivity = box("ut99-ut4-sens") ?? mouse.ut4Sensitivity;
   mouse.ut4Fov = box("ut99-ut4-fov") ?? mouse.ut4Fov;
-  mouse.gameSens = box("ut99-game-sens") ?? mouse.gameSens;
   mouse.fov = box("ut99-fov") ?? mouse.fov;
   mouse.turnSpeed = box("ut99-speed-x") ?? mouse.turnSpeed;
   mouse.lookSpeed = box("ut99-speed-y") ?? mouse.lookSpeed;
 }
 
-// Drop `source`'s After line (and its preview on the way) while its fields
+// Drop `way`'s After line (and its preview on the way) while its fields
 // change, so it never describes values the boxes no longer show.
-function staleAfter(source: Source): void {
-  ++previewGen[source];
-  mouse.after[source] = "";
+function staleAfter(way: Way): void {
+  ++previewGen[way];
+  mouse.after[way] = "";
 }
 
 function warn(text: string): string {
@@ -215,15 +231,15 @@ function sharedValue(typed: boolean, text: string): number | null | "bad" {
   return typedNumber(text) ?? "bad";
 }
 
-// The command and arguments a source's button sends, or why it can't be
-// sent. The preview uses the same, so it refuses in the same words. The
-// field of view and each mouse speed go only when the player typed them:
-// otherwise the game's own stay. `shown` is the basis of the boxes the
-// change rests on that the player did not type in, sent with the change
-// only.
-function request(
-  source: Source,
-): { set: string; preview: string; args: Record<string, unknown>; shown: Ut99MouseBasis | null } | string {
+// What `way`'s Apply sends, or why it can't be sent. The preview uses the
+// same, so it refuses in the same words. The field of view and each mouse
+// speed go only when the player typed them: otherwise the game's own stay.
+// The distance way sends the distance (typed, or as shown) unless the Game
+// sensitivity box was typed in last; then it sends that sensitivity.
+// `shown` is the basis of the boxes the change rests on that the player did
+// not type in, sent with the change only; with the distance as shown it
+// carries the DPI that distance was worked out at.
+function request(way: Way): { command: Command; args: Record<string, unknown>; shown: Ut99MouseBasis | null } | string {
   const fov = sharedValue(mouse.fovTyped, mouse.fov);
   const turnSpeed = sharedValue(mouse.turnSpeedTyped, mouse.turnSpeed);
   const lookSpeed = sharedValue(mouse.lookSpeedTyped, mouse.lookSpeed);
@@ -231,45 +247,42 @@ function request(
   if (turnSpeed === "bad") return "Type your mouse speed left/right.";
   if (lookSpeed === "bad") return "Type your mouse speed up/down.";
   const shared: Ut99MouseShared = { fov, turnSpeed, lookSpeed };
-  // The distance box left as shown is the turn at the DPI it was read at;
-  // the game's sensitivity box left as shown is the file's value.
-  const shownTurn = source === "cm" && !mouse.cmTyped;
-  const shownSens = source === "game" && !mouse.gameSensTyped;
-  const restsOnFile =
-    shownTurn || shownSens || !mouse.fovTyped || !mouse.turnSpeedTyped || !mouse.lookSpeedTyped;
+  // A box the player did not type in shows the file's value, or one filled
+  // in from it: the change rests on the basis. On the distance way that is
+  // also the box not sent (filled in from the other one), when it shows a
+  // value.
+  const sendsSens = mouse.last === "sens";
+  const other = sendsSens ? mouse.cm : mouse.gameSens;
+  const rests =
+    !mouse.fovTyped ||
+    !mouse.turnSpeedTyped ||
+    !mouse.lookSpeedTyped ||
+    (way === "cm" && (mouse.last === null || other.trim() !== ""));
+  // The distance box left as shown is the turn at the DPI it was read at.
+  const shownTurn = way === "cm" && mouse.last === null;
   const basis = mouse.status?.basis ?? null;
-  const shown = basis && restsOnFile ? { values: basis.values, dpi: shownTurn ? basis.dpi : null } : null;
-  if (source === "cm") {
-    const dpi = typedDpi();
-    const cm360 = typedNumber(mouse.cm);
-    if (dpi === null) return "Type your mouse DPI as a whole number.";
-    if (cm360 === null) return "Type the centimetres for a full turn.";
-    return { set: "ut99_set_mouse", preview: "ut99_preview_mouse", args: { dpi, cm360, shared }, shown };
+  const shown = basis && rests ? { values: basis.values, dpi: shownTurn ? basis.dpi : null } : null;
+  if (way === "ut4") {
+    const sensitivity = typedNumber(mouse.ut4Sensitivity);
+    const ut4Fov = typedNumber(mouse.ut4Fov) ?? (mouse.ut4Fov.trim() === "" ? 100 : null);
+    if (sensitivity === null) return "Type your UT4 sensitivity.";
+    if (ut4Fov === null) return "Type your UT4 field of view.";
+    return { command: "ut4", args: { sensitivity, fov: ut4Fov, dpi: typedDpi(), shared }, shown };
   }
-  if (source === "game") {
+  if (sendsSens) {
     const sensitivity = typedNumber(mouse.gameSens);
     if (sensitivity === null) return "Type the game's sensitivity.";
-    return {
-      set: "ut99_set_game_sensitivity",
-      preview: "ut99_preview_game_sensitivity",
-      args: { sensitivity, dpi: typedDpi(), shared },
-      shown,
-    };
+    return { command: "game", args: { sensitivity, dpi: typedDpi(), shared }, shown };
   }
-  const sensitivity = typedNumber(mouse.ut4Sensitivity);
-  const ut4Fov = typedNumber(mouse.ut4Fov) ?? (mouse.ut4Fov.trim() === "" ? 100 : null);
-  if (sensitivity === null) return "Type your UT4 sensitivity.";
-  if (ut4Fov === null) return "Type your UT4 field of view.";
-  return {
-    set: "ut99_mouse_from_ut4",
-    preview: "ut99_preview_mouse_from_ut4",
-    args: { sensitivity, fov: ut4Fov, dpi: typedDpi(), shared },
-    shown,
-  };
+  const dpi = typedDpi();
+  const cm360 = typedNumber(mouse.cm);
+  if (dpi === null) return "Type your mouse DPI as a whole number.";
+  if (cm360 === null) return "Type the centimetres for a full turn.";
+  return { command: "cm", args: { dpi, cm360, shared }, shown };
 }
 
 // Run `fn` once typing in `key` has paused.
-function afterTyping(key: "dpi" | "shared" | Source, fn: () => void): void {
+function afterTyping(key: "dpi" | "shared" | Way, fn: () => void): void {
   clearTimeout(timers[key]);
   timers[key] = window.setTimeout(fn, TYPING_MS);
 }
@@ -284,21 +297,30 @@ export function initUt99Mouse(): void {
     if (t?.id === "ut99-dpi") {
       mouse.dpi = t.value;
       mouse.dpiTyped = true;
-      // The distance box is worked out again at this DPI: Apply waits.
+      // The boxes not typed in are worked out again at this DPI: Apply
+      // waits.
       mouse.refreshing = true;
-      SOURCES.forEach(staleAfter);
+      staleAfter("cm");
+      staleAfter("ut4");
       drawMouseParts();
-      // The DPI changes the Now line and every After line.
+      // The DPI changes the Now line, the box not typed last and both
+      // After lines.
       afterTyping("dpi", () => {
         // Fired: the read below is the one Apply waits for now.
         timers.dpi = undefined;
         void readNow();
-        SOURCES.forEach((s) => void preview(s));
+        void preview("cm");
+        void preview("ut4");
       });
     }
-    if (t?.id === "ut99-cm360") {
-      mouse.cm = t.value;
-      mouse.cmTyped = true;
+    if (t?.id === "ut99-cm360" || t?.id === "ut99-game-sens") {
+      if (t.id === "ut99-cm360") {
+        mouse.cm = t.value;
+        mouse.last = "cm";
+      } else {
+        mouse.gameSens = t.value;
+        mouse.last = "sens";
+      }
       staleAfter("cm");
       drawMouseParts();
       afterTyping("cm", () => void preview("cm"));
@@ -309,13 +331,6 @@ export function initUt99Mouse(): void {
       staleAfter("ut4");
       drawMouseParts();
       afterTyping("ut4", () => void preview("ut4"));
-    }
-    if (t?.id === "ut99-game-sens") {
-      mouse.gameSens = t.value;
-      mouse.gameSensTyped = true;
-      staleAfter("game");
-      drawMouseParts();
-      afterTyping("game", () => void preview("game"));
     }
     if (t?.id === "ut99-fov" || t?.id === "ut99-speed-x" || t?.id === "ut99-speed-y") {
       if (t.id === "ut99-fov") {
@@ -328,10 +343,15 @@ export function initUt99Mouse(): void {
         mouse.lookSpeed = t.value;
         mouse.lookSpeedTyped = true;
       }
-      SOURCES.forEach(staleAfter);
+      staleAfter("cm");
+      staleAfter("ut4");
       drawMouseParts();
-      // The shared boxes change every After line.
-      afterTyping("shared", () => SOURCES.forEach((s) => void preview(s)));
+      // The shared boxes change the box not typed last and both After
+      // lines.
+      afterTyping("shared", () => {
+        void preview("cm");
+        void preview("ut4");
+      });
     }
   });
   view?.addEventListener("click", (ev) => {
@@ -341,12 +361,11 @@ export function initUt99Mouse(): void {
       const action = btn.dataset.ut99Mouse;
       if (action === "open-cm") openEditor("cm");
       else if (action === "open-ut4") openEditor("ut4");
-      else if (action === "open-game") openEditor("game");
       else if (action === "apply") void change(mouse.mode);
       return;
     }
     const ui = target?.closest<HTMLButtonElement>("#ut99-mouse [data-ut99-mouse-ui]")?.dataset.ut99MouseUi;
-    if (ui === "cm" || ui === "ut4" || ui === "game") selectMode(ui, false);
+    if (ui === "cm" || ui === "ut4") selectMode(ui, false);
     else if (ui === "done") closeEditor();
   });
   view?.addEventListener("keydown", (ev) => {
@@ -358,44 +377,39 @@ export function initUt99Mouse(): void {
       return;
     }
     // The segmented control is a tab list: arrows and Home/End move between
-    // the ways.
+    // the two ways.
     if (t.getAttribute("role") !== "tab") return;
-    const at = SOURCES.indexOf(mouse.mode);
-    const next: Source | null =
-      ev.key === "Home"
-        ? SOURCES[0]
-        : ev.key === "End"
-          ? SOURCES[SOURCES.length - 1]
-          : ev.key === "ArrowLeft"
-            ? SOURCES[(at + SOURCES.length - 1) % SOURCES.length]
-            : ev.key === "ArrowRight"
-              ? SOURCES[(at + 1) % SOURCES.length]
-              : null;
+    const next: Way | null =
+      ev.key === "ArrowLeft" || ev.key === "Home"
+        ? "cm"
+        : ev.key === "ArrowRight" || ev.key === "End"
+          ? "ut4"
+          : null;
     if (next === null) return;
     ev.preventDefault();
     selectMode(next, true);
   });
 }
 
-// Open the editor on `source`, read the game's values again (the player may
+// Open the editor on `way`, read the game's values again (the player may
 // have changed them in the game since they were shown) and move focus to
 // its first empty field (else its first field).
-function openEditor(source: Source): void {
+function openEditor(way: Way): void {
   mouse.open = true;
-  mouse.mode = source;
-  mouse.opener = source;
+  mouse.mode = way;
+  mouse.opener = way;
   drawEditor();
   void readNow();
-  const panel = document.getElementById(`ut99-sens-panel-${source}`);
+  const panel = document.getElementById(`ut99-sens-panel-${way}`);
   const inputs: HTMLInputElement[] = panel ? Array.from(panel.querySelectorAll<HTMLInputElement>("input")) : [];
   (inputs.find((i) => i.value.trim() === "") ?? inputs[0])?.focus();
 }
 
-// Show `source`'s fields; `focusTab` moves focus to its tab (arrow keys).
-function selectMode(source: Source, focusTab: boolean): void {
-  mouse.mode = source;
+// Show `way`'s fields; `focusTab` moves focus to its tab (arrow keys).
+function selectMode(way: Way, focusTab: boolean): void {
+  mouse.mode = way;
   drawEditor();
-  if (focusTab) document.getElementById(`ut99-sens-tab-${source}`)?.focus();
+  if (focusTab) document.getElementById(`ut99-sens-tab-${way}`)?.focus();
 }
 
 // Fold the editor away (what was typed stays) and give focus back to the
@@ -413,43 +427,45 @@ function drawEditor(): void {
   if (!root) return;
   root.querySelector(".ut99-sens-actions")?.toggleAttribute("hidden", mouse.open);
   root.querySelector(".ut99-sens-editor")?.toggleAttribute("hidden", !mouse.open);
-  SOURCES.forEach((s) => {
-    const on = s === mouse.mode;
-    const tab = document.getElementById(`ut99-sens-tab-${s}`);
+  (["cm", "ut4"] as const).forEach((w) => {
+    const on = w === mouse.mode;
+    const tab = document.getElementById(`ut99-sens-tab-${w}`);
     tab?.setAttribute("aria-selected", String(on));
     tab?.setAttribute("tabindex", on ? "0" : "-1");
-    document.getElementById(`ut99-sens-panel-${s}`)?.toggleAttribute("hidden", !on);
+    document.getElementById(`ut99-sens-panel-${w}`)?.toggleAttribute("hidden", !on);
   });
 }
 
 // The installed tree changed: the game's mouse values, the result of the
 // last change and the After lines were about the old files. Reads and
-// previews still on their way are dropped. What the player typed stays.
+// previews still on their way are dropped. What the player typed stays;
+// the boxes filled in from the file or from another box are emptied.
 export function resetUt99Mouse(): void {
   ++mouseRead;
-  SOURCES.forEach(staleAfter);
+  staleAfter("cm");
+  staleAfter("ut4");
   mouse.status = null;
   mouse.message = "";
   // The read that was on its way is dropped; Apply waits only for typing
   // in the DPI box, whose read comes later.
   mouse.refreshing = timers.dpi !== undefined;
-  const clear = (typed: boolean, id: string, set: (v: string) => void): void => {
-    if (typed) return;
+  const clear = (filled: boolean, id: string, set: (v: string) => void): void => {
+    if (!filled) return;
     set("");
     setBox(id, "");
   };
-  clear(mouse.cmTyped, "ut99-cm360", (v) => (mouse.cm = v));
-  clear(mouse.gameSensTyped, "ut99-game-sens", (v) => (mouse.gameSens = v));
-  clear(mouse.fovTyped, "ut99-fov", (v) => (mouse.fov = v));
-  clear(mouse.turnSpeedTyped, "ut99-speed-x", (v) => (mouse.turnSpeed = v));
-  clear(mouse.lookSpeedTyped, "ut99-speed-y", (v) => (mouse.lookSpeed = v));
+  clear(mouse.last !== "cm", "ut99-cm360", (v) => (mouse.cm = v));
+  clear(mouse.last !== "sens", "ut99-game-sens", (v) => (mouse.gameSens = v));
+  clear(!mouse.fovTyped, "ut99-fov", (v) => (mouse.fov = v));
+  clear(!mouse.turnSpeedTyped, "ut99-speed-x", (v) => (mouse.turnSpeed = v));
+  clear(!mouse.lookSpeedTyped, "ut99-speed-y", (v) => (mouse.lookSpeed = v));
   drawMouseParts();
 }
 
 // Called when the tab refreshes: re-read the game's mouse values, and redo
 // the After lines that are shown (the file may have changed).
 export async function refreshUt99Mouse(): Promise<void> {
-  SOURCES.filter((s) => mouse.after[s] !== "").forEach((s) => void preview(s));
+  (["cm", "ut4"] as const).filter((w) => mouse.after[w] !== "").forEach((w) => void preview(w));
   await readNow();
 }
 
@@ -473,8 +489,10 @@ async function readNow(): Promise<void> {
 }
 
 // Keep a status. Boxes the player has not typed in show the remembered DPI,
-// the game's current turn at the DPI, its sensitivity, field of view and
-// mouse speeds; a new value there redoes the After lines it changes.
+// the game's field of view and mouse speeds, and (until the distance or
+// Game sensitivity box is typed in) its sensitivity and the turn at the
+// DPI; a new value there redoes the After lines and filled-in boxes it
+// changes.
 function keep(s: Ut99MouseStatus): void {
   mouse.status = s;
   if (!mouse.dpiTyped && mouse.dpi.trim() === "" && s.dpi !== null) {
@@ -482,8 +500,8 @@ function keep(s: Ut99MouseStatus): void {
     setBox("ut99-dpi", mouse.dpi);
   }
   const now = s.now;
-  // A shared box the player did not type in takes the file's value.
-  const sharedBoxes: [boolean, string, string, (v: string) => void, string][] = [
+  // A box the player did not type in takes the file's value.
+  const fileBoxes: [boolean, string, string, (v: string) => void, string][] = [
     [mouse.fovTyped, mouse.fov, now ? String(now.fov) : "", (v) => (mouse.fov = v), "ut99-fov"],
     [mouse.turnSpeedTyped, mouse.turnSpeed, now ? String(now.speed) : "", (v) => (mouse.turnSpeed = v), "ut99-speed-x"],
     [
@@ -493,53 +511,65 @@ function keep(s: Ut99MouseStatus): void {
       (v) => (mouse.lookSpeed = v),
       "ut99-speed-y",
     ],
+    [
+      mouse.last !== null,
+      mouse.gameSens,
+      now?.sensitivity != null ? String(now.sensitivity) : "",
+      (v) => (mouse.gameSens = v),
+      "ut99-game-sens",
+    ],
+    [
+      mouse.last !== null,
+      mouse.cm,
+      now?.cm360 != null ? now.cm360.toFixed(2) : "",
+      (v) => (mouse.cm = v),
+      "ut99-cm360",
+    ],
   ];
-  const sharedChanged = sharedBoxes.filter(([typed, kept, file]) => !typed && file !== kept);
-  sharedChanged.forEach(([, , file, set, id]) => {
+  const changed = fileBoxes.filter(([typed, kept, file]) => !typed && file !== kept);
+  changed.forEach(([, , file, set, id]) => {
     set(file);
     setBox(id, file);
   });
-  if (sharedChanged.length > 0) {
-    SOURCES.forEach(staleAfter);
-    SOURCES.forEach((s) => void preview(s));
-  }
-  if (!mouse.gameSensTyped) {
-    const sens = now?.sensitivity != null ? String(now.sensitivity) : "";
-    if (sens !== mouse.gameSens) {
-      mouse.gameSens = sens;
-      setBox("ut99-game-sens", sens);
-      staleAfter("game");
-      void preview("game");
-    }
-  }
-  if (mouse.cmTyped) return;
-  const cm = now?.cm360;
-  const shown = cm != null ? cm.toFixed(2) : "";
-  if (shown === mouse.cm) return;
-  mouse.cm = shown;
-  setBox("ut99-cm360", shown);
+  if (changed.length === 0) return;
   staleAfter("cm");
+  staleAfter("ut4");
   void preview("cm");
+  void preview("ut4");
 }
 
-// Ask what `source`'s button would write now and show it as its After line.
-// An empty main field shows no line.
-async function preview(source: Source): Promise<void> {
-  const mine = ++previewGen[source];
-  const req = request(source);
-  const field = source === "cm" ? mouse.cm : source === "ut4" ? mouse.ut4Sensitivity : mouse.gameSens;
-  let line: string;
+// Ask what `way`'s Apply would write now and show it as its After line; on
+// the distance way, also fill the box not sent from the answer (the
+// sensitivity for the distance, or the distance the typed sensitivity
+// gives). An empty box to send shows no line; then the Game sensitivity box
+// keeps the game's value until a box is typed in.
+async function preview(way: Way): Promise<void> {
+  const mine = ++previewGen[way];
+  const req = request(way);
+  const sendsSens = mouse.last === "sens";
+  const field = way === "ut4" ? mouse.ut4Sensitivity : sendsSens ? mouse.gameSens : mouse.cm;
+  let line = "";
+  let answer: Ut99MousePreview | null = null;
   if (field.trim() === "") line = "";
   else if (typeof req === "string") line = warn(req);
   else {
     try {
-      line = afterHtml(source, await invoke<Ut99MousePreview>(req.preview, req.args));
+      answer = await invoke<Ut99MousePreview>(COMMANDS[req.command].preview, req.args);
+      line = afterHtml(req.command, answer);
     } catch (err) {
       line = warn(String(err));
     }
   }
-  if (mine !== previewGen[source]) return;
-  mouse.after[source] = line;
+  if (mine !== previewGen[way]) return;
+  mouse.after[way] = line;
+  const after = answer?.after ?? null;
+  if (way === "cm" && sendsSens) {
+    mouse.cm = after?.cm360 != null ? after.cm360.toFixed(2) : "";
+    setBox("ut99-cm360", mouse.cm);
+  } else if (way === "cm" && (after !== null || mouse.last === "cm")) {
+    mouse.gameSens = after?.sensitivity ?? "";
+    setBox("ut99-game-sens", mouse.gameSens);
+  }
   drawMouseParts();
 }
 
@@ -554,16 +584,16 @@ function lookHtml(look: Ut99MouseLook | null, approximate: boolean): string {
   return `<div class="src">${escape(`Up and down: ${turn} (mouse speed up/down ${look.speed}${inverted}).`)}</div>`;
 }
 
-// The After line for a preview.
-function afterHtml(source: Source, p: Ut99MousePreview): string {
+// The After line for a preview of `command`.
+function afterHtml(command: Command, p: Ut99MousePreview): string {
   if (p.refused !== null || p.after === null) return warn(p.refused ?? "");
   const a = p.after;
   let text: string;
   if (a.unchanged)
     text =
-      source === "ut4"
+      command === "ut4"
         ? "After: no change. Your sensitivity already turns the same as in UT4."
-        : source === "game"
+        : command === "game"
           ? "After: no change. The game already has these values."
           : "After: no change. Your sensitivity already gives this turn.";
   else {
@@ -572,11 +602,9 @@ function afterHtml(source: Source, p: Ut99MousePreview): string {
     const about = a.approximate ? "about " : "";
     const cm =
       a.cm360 !== null && a.dpi !== null ? `${about}${a.cm360.toFixed(2)} cm for a full turn at ${a.dpi} DPI` : null;
-    if (source === "cm") text = `After: ${cm ?? "the turn you typed"} ${values}.`;
-    else if (source === "game")
-      text = cm
-        ? `After: ${cm} ${values}.`
-        : `After: ${set}. Enter your DPI under Distance / 360° to see the turn.`;
+    if (command === "cm") text = `After: ${cm ?? "the turn you typed"} ${values}.`;
+    else if (command === "game")
+      text = cm ? `After: ${cm} ${values}.` : `After: ${set}. Enter your DPI to see cm / 360°.`;
     else
       text = cm
         ? `After: ${cm}, ${about}the same as in UT4 ${values}.`
@@ -641,11 +669,11 @@ export function mouseHtml(disabled: boolean): string {
   const dis = mouse.busy || disabled ? " disabled" : "";
   const applyDis = mouse.busy || disabled || mouse.refreshing ? " disabled" : "";
   const hide = (hidden: boolean): string => (hidden ? " hidden" : "");
-  const tab = (s: Source, label: string): string => {
-    const on = mouse.mode === s;
-    return `<button type="button" role="tab" id="ut99-sens-tab-${s}" aria-controls="ut99-sens-panel-${s}" aria-selected="${on}" tabindex="${
+  const tab = (w: Way, label: string): string => {
+    const on = mouse.mode === w;
+    return `<button type="button" role="tab" id="ut99-sens-tab-${w}" aria-controls="ut99-sens-panel-${w}" aria-selected="${on}" tabindex="${
       on ? 0 : -1
-    }" data-ut99-mouse-ui="${s}">${label}</button>`;
+    }" data-ut99-mouse-ui="${w}">${label}</button>`;
   };
   const box = (label: string, id: string, attrs: string, value: string): string =>
     `<label>${label}<input id="${id}" type="number" ${attrs} value="${escape(value)}"${dis} /></label>`;
@@ -656,17 +684,18 @@ export function mouseHtml(disabled: boolean): string {
       <div class="ut99-sens-actions"${hide(mouse.open)}>
         <button type="button" class="ut99-secondary" data-ut99-mouse="open-cm"${dis}>Adjust sensitivity</button>
         <button type="button" class="ut99-secondary" data-ut99-mouse="open-ut4"${dis}>Match my UT4 sensitivity</button>
-        <button type="button" class="ut99-secondary" data-ut99-mouse="open-game"${dis}>Set the game's sensitivity</button>
       </div>
       <div class="ut99-sens-editor"${hide(!mouse.open)}>
         <div class="ut99-sens-seg" role="tablist" aria-label="Set the sensitivity from">
-          ${tab("cm", "Distance / 360°")}${tab("ut4", "Match UT4")}${tab("game", "Game sensitivity")}
+          ${tab("cm", "Distance / 360°")}${tab("ut4", "Match UT4")}
         </div>
         <div id="ut99-sens-panel-cm" role="tabpanel" aria-labelledby="ut99-sens-tab-cm"${hide(mouse.mode !== "cm")}>
-          <div class="controls ut99-sens-fields">
+          <div class="controls ut99-sens-fields ut99-sens-three">
             ${box("Mouse DPI", "ut99-dpi", `min="100" max="64000" step="50"`, mouse.dpi)}
             ${box("cm / 360°", "ut99-cm360", `min="1" max="300" step="0.1"`, mouse.cm)}
+            ${box("Game sensitivity", "ut99-game-sens", `min="0.000001" max="10000" step="0.01"`, mouse.gameSens)}
           </div>
+          <div class="src ut99-sens-hint">Type the distance or the game sensitivity; the other one follows. Apply keeps the distance, unless you typed the game sensitivity last.</div>
           <div id="ut99-mouse-after-cm" class="ut99-sens-after">${mouse.after.cm}</div>
         </div>
         <div id="ut99-sens-panel-ut4" role="tabpanel" aria-labelledby="ut99-sens-tab-ut4"${hide(mouse.mode !== "ut4")}>
@@ -677,14 +706,7 @@ export function mouseHtml(disabled: boolean): string {
           <div class="src ut99-sens-hint">Enter both as UT4's settings show them.</div>
           <div id="ut99-mouse-after-ut4" class="ut99-sens-after">${mouse.after.ut4}</div>
         </div>
-        <div id="ut99-sens-panel-game" role="tabpanel" aria-labelledby="ut99-sens-tab-game"${hide(mouse.mode !== "game")}>
-          <div class="controls ut99-sens-fields">
-            ${box("Game sensitivity", "ut99-game-sens", `min="0.000001" max="10000" step="0.01"`, mouse.gameSens)}
-          </div>
-          <div class="src ut99-sens-hint">The sensitivity number the game itself uses. The turn is shown at the DPI under Distance / 360°.</div>
-          <div id="ut99-mouse-after-game" class="ut99-sens-after">${mouse.after.game}</div>
-        </div>
-        <div class="controls ut99-sens-fields">
+        <div class="controls ut99-sens-fields ut99-sens-three">
           ${box("Mouse speed left/right", "ut99-speed-x", `min="0.001" max="1000" step="0.1"`, mouse.turnSpeed)}
           ${box("Mouse speed up/down", "ut99-speed-y", `min="-1000" max="1000" step="0.1"`, mouse.lookSpeed)}
           ${box("Field of view", "ut99-fov", `min="80" max="130" step="1"`, mouse.fov)}
@@ -707,7 +729,6 @@ function drawMouseParts(): void {
     ["ut99-mouse-now", nowHtml()],
     ["ut99-mouse-after-cm", mouse.after.cm],
     ["ut99-mouse-after-ut4", mouse.after.ut4],
-    ["ut99-mouse-after-game", mouse.after.game],
     ["ut99-mouse-msg", mouse.message],
   ];
   parts.forEach(([id, html]) => {
@@ -720,14 +741,14 @@ function drawMouseParts(): void {
     .forEach((el) => (el.disabled = off || (el.dataset.ut99Mouse === "apply" && mouse.refreshing)));
 }
 
-// Send `source`'s button. A change that went through hides every After line
+// Send `way`'s Apply. A change that went through hides both After lines
 // (and drops previews still on their way) until the player types again. A
 // refused one reads the game's values again: it may have been refused
 // because the game changed them since they were shown.
-async function change(source: Source): Promise<void> {
+async function change(way: Way): Promise<void> {
   if (mouse.busy || mouse.refreshing) return;
   readBoxes();
-  const req = request(source);
+  const req = request(way);
   if (typeof req === "string") {
     mouse.message = `<span class="warn">${escape(req)}</span>`;
     return drawMouseParts();
@@ -738,16 +759,16 @@ async function change(source: Source): Promise<void> {
   ++mouseRead;
   let refused = false;
   try {
-    const c = await invoke<Ut99MouseChange>(req.set, { ...req.args, shown: req.shown });
+    const c = await invoke<Ut99MouseChange>(COMMANDS[req.command].set, { ...req.args, shown: req.shown });
     keep(c.status);
     mouse.message = `<span class="ok">${escape(c.message)}</span>`;
     clearTimeout(timers.dpi);
     timers.dpi = undefined;
     clearTimeout(timers.shared);
-    SOURCES.forEach((s) => {
-      ++previewGen[s];
-      clearTimeout(timers[s]);
-      mouse.after[s] = "";
+    (["cm", "ut4"] as const).forEach((w) => {
+      ++previewGen[w];
+      clearTimeout(timers[w]);
+      mouse.after[w] = "";
     });
   } catch (err) {
     refused = true;
