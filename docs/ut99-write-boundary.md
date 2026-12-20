@@ -186,7 +186,12 @@ Kept as it is, and why:
 
 - `CallerHolds` (app) stands for the install slot where the caller holds it
   and does not pass it down. Its doc lists every function that passes it and
-  the command that claims the slot for each; Play passes its own slot.
+  the command that claims the slot for each; Play passes its own slot, and
+  the build and switch of an install, update, Clean reinstall or game-file
+  Repair runs on a blocking thread with its own `share()` of the claim
+  (`on_worker`), passed to every entry there (recovery, clearing `game.new`,
+  the switch): the slot stays held while that thread runs, even when the
+  command's future is dropped.
 - Runtime files refuse a missing `System` folder instead of creating it. No
   supported path reaches them without one: a fresh install, an Update or a
   Reinstall place them after the switch of a tree whose signed file list was

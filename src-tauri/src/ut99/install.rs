@@ -93,8 +93,9 @@ use ncp_host::ut99::stage::{
 };
 use ncp_host::ut99::switch::{
     begin_staging, check_previous_build, discard_old, discard_staged, game_dir, journal_path,
-    kept_dir, old_dir, recover, retired_dir, retiring_mark, revert, staging_dir, staging_mark,
-    switch, Operation, Recovery, SwitchError,
+    kept_dir, old_dir, previous_build_now, recover, retired_dir, retiring_mark, revert,
+    staging_dir, staging_mark, switch_replacing, MayReplace, Operation, PreviousBuild, Recovery,
+    SwitchError,
 };
 use ncp_host::ut99::tree::{self, ListedBuild, TreeList, TreeListError};
 use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
@@ -103,7 +104,7 @@ use ncp_host::ut99::verified;
 use ncp_host::{BuildOptions, InstalledBuild, Ut99State};
 use ncp_manifest::ut99::{Arch, Artifact, Ut99Manifest};
 use ncp_manifest::Sha256Digest;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use super::process::game_running_in;
@@ -178,15 +179,14 @@ impl SlotHeld for InstallSlot {}
 ///   [`recover_before_play`] (Play, slot claimed at the start of
 ///   [`start_from`]), `ut99_revert` and [`discard_previous`] (their
 ///   commands claim it);
-/// - [`build_and_switch`] (called only from the install and update flow,
-///   which holds the slot for the whole operation) and
-///   [`clear_for_staging`] under it;
 /// - [`write_installed`] (its commands claim the slot in
 ///   [`edit_installed`] and `ut99_settings_use_pg*`), `enforce_held`
 ///   (`enforce_now` claims it) and the mouse row's `set_mouse`
 ///   (`ut99_set_mouse` claims it).
 ///
-/// Play passes the slot it holds itself.
+/// Play passes the slot it holds itself, and the build and switch of an
+/// install, update or repair runs on a thread with its own handle of the
+/// claim ([`on_worker`]).
 pub(super) struct CallerHolds;
 
 impl SlotHeld for CallerHolds {}
@@ -364,6 +364,17 @@ pub struct Ut99Status {
     /// ([`game_running_in`]), started by the launcher or by hand. Looked for
     /// on every status; no network.
     pub game_running: bool,
+    /// Nothing was done: the Repair would replace this previous build, and
+    /// the player has not agreed to replace it. The tab asks, naming it,
+    /// and sends it back with the next Repair.
+    pub confirm_previous: Option<PreviousBuild>,
+    /// Nothing was done: what Install, Update or Clean reinstall would do
+    /// now differs from what the tab offered. The check's answer for now,
+    /// for the tab to show instead before the player clicks again.
+    pub offer_changed: Option<super::Ut99ManifestStatus>,
+    /// The Update just done only put files back (PG's files, the runtime
+    /// files): the game build was already the one on offer.
+    pub files_only: bool,
 }
 
 /// The settings the tab shows outside the advanced options, as the installed
@@ -974,6 +985,9 @@ fn build_status(
         adopted: false,
         last_import: None,
         game_running: false,
+        confirm_previous: None,
+        offer_changed: None,
+        files_only: false,
     }
 }
 
@@ -1058,26 +1072,53 @@ impl From<RecoverError> for String {
 /// when it closes. `game_running` is asked only while a journal is pending,
 /// so a root with nothing to put in order never looks for the game.
 fn recover_owned(root: &Path, game_running: impl Fn() -> bool) -> Result<Recovery, RecoverError> {
+    recover_owned_in(root, &CallerHolds, game_running)
+}
+
+/// [`recover_owned`] with `slot`, the install slot the caller holds.
+fn recover_owned_in(
+    root: &Path,
+    slot: &dyn SlotHeld,
+    game_running: impl Fn() -> bool,
+) -> Result<Recovery, RecoverError> {
+    recover_owned_looking(root, slot, game_running, |path| {
+        std::fs::symlink_metadata(path).map(drop)
+    })
+}
+
+/// What a command says when it can't tell whether a switch is pending.
+const JOURNAL_UNREADABLE: &str = "Couldn't check whether an earlier update of UT99 was interrupted, so nothing was changed. Try again in a moment.";
+
+/// [`recover_owned_in`] with `look` asked whether anything is at the
+/// journal's name.
+fn recover_owned_looking(
+    root: &Path,
+    slot: &dyn SlotHeld,
+    game_running: impl Fn() -> bool,
+    look: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Recovery, RecoverError> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     // Anything at the journal's name counts as pending, a broken link
     // included: `recover` decides what it is, and only with the game closed.
     // Without one there is nothing to put in order and the game is not
-    // looked for (the status asks this on every refresh).
-    if std::fs::symlink_metadata(journal_path(root)).is_err() {
-        return Ok(Recovery::Nothing);
+    // looked for (the status asks this on every refresh). One that can't be
+    // looked at may be pending: nothing goes ahead, and the journal and the
+    // trees stay for the next try.
+    match look(&journal_path(root)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Recovery::Nothing),
+        Err(e) => {
+            tracing::warn!(root = %root.display(), error = %e, "UT99 switch journal can't be looked at");
+            return Err(RecoverError::Failed(JOURNAL_UNREADABLE.into()));
+        }
     }
     let probe = |_: &Path| game_running();
-    let recovery = match boundary::with_closed_owned_game(
-        root,
-        &CallerHolds,
-        &probe,
-        Ownership::Root,
-        recover,
-    ) {
-        Ok(done) => done,
-        Err(Refused::GameRunning) => Err(SwitchError::GameRunning),
-        Err(Refused::NotOurs(e)) => return Err(not_ours(root, &e).into()),
-    };
+    let recovery =
+        match boundary::with_closed_owned_game(root, slot, &probe, Ownership::Root, recover) {
+            Ok(done) => done,
+            Err(Refused::GameRunning) => Err(SwitchError::GameRunning),
+            Err(Refused::NotOurs(e)) => return Err(not_ours(root, &e).into()),
+        };
     let recovery = match recovery {
         Ok(recovery) => recovery,
         Err(SwitchError::GameRunning) => {
@@ -1637,9 +1678,18 @@ pub fn ut99_cancel() -> bool {
 /// put there after the switch; if that fails, the install still stands and
 /// the status says so.
 /// Emits `ut99-progress` events.
+///
+/// `offer` is what the tab offered when it was clicked ([`Ut99Offer`]):
+/// when what the fresh manifest selects now differs, nothing is done and
+/// the status carries the check's answer for now
+/// ([`Ut99Status::offer_changed`]).
 #[tauri::command]
-pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99Status, String> {
-    install(app, path, false).await
+pub async fn ut99_install(
+    app: AppHandle,
+    path: Option<String>,
+    offer: Option<Ut99Offer>,
+) -> Result<Ut99Status, String> {
+    install(app, path, false, offer).await
 }
 
 /// Reinstall the build the manifest selects for this player: a complete new
@@ -1648,10 +1698,94 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
 /// from the tree in use (not their settings, cache or downloaded maps). That
 /// tree is kept as the previous build, as after an update, so
 /// [`ut99_revert`] goes back to it as it was and [`ut99_discard_previous`]
-/// deletes it. Emits `ut99-progress` events.
+/// deletes it. Emits `ut99-progress` events. `offer` as for
+/// [`ut99_install`].
 #[tauri::command]
-pub async fn ut99_reinstall(app: AppHandle) -> Result<Ut99Status, String> {
-    install(app, None, true).await
+pub async fn ut99_reinstall(
+    app: AppHandle,
+    offer: Option<Ut99Offer>,
+) -> Result<Ut99Status, String> {
+    install(app, None, true, offer).await
+}
+
+/// What the tab offered when Install, Update or Clean reinstall was
+/// clicked.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Ut99Offer {
+    /// Only what is missing next to the current build: PG's files and the
+    /// runtime files.
+    Files,
+    /// This game build: release tag, architecture and patch archive.
+    Build {
+        tag: String,
+        arch: Arch,
+        sha256: Sha256Digest,
+    },
+}
+
+/// What an install would do now with `manifest` and `state`: only put
+/// files back when `files_only` ([`repair_only`]), else build the selected
+/// build (`None` when none fits this PC).
+fn would_do(manifest: &Ut99Manifest, state: &Ut99State, files_only: bool) -> Option<Ut99Offer> {
+    if files_only {
+        return Some(Ut99Offer::Files);
+    }
+    let sel = manifest.select_build(
+        state.testing_channel,
+        machine_64bit() && !state.prefer_32bit,
+    )?;
+    Some(Ut99Offer::Build {
+        tag: sel.build.tag.clone(),
+        arch: sel.arch,
+        sha256: sel.artifact.sha256,
+    })
+}
+
+/// Whether what was `offered` is still what an install would do. Nothing
+/// offered (an older tab) binds nothing.
+fn offer_holds(
+    offered: Option<&Ut99Offer>,
+    manifest: &Ut99Manifest,
+    state: &Ut99State,
+    files_only: bool,
+) -> bool {
+    offered.is_none_or(|offered| would_do(manifest, state, files_only).as_ref() == Some(offered))
+}
+
+/// The status of an install that did nothing because the offer changed,
+/// with the check's answer for now. The caller has released the install
+/// slot: PG's files are checked as the tab's check checks them.
+async fn offer_changed(state_file: &Path, manifest: &Ut99Manifest) -> Result<Ut99Status, String> {
+    let state = state::read(state_file)?;
+    tracing::info!("UT99 install: what is on offer changed since the check; nothing was done");
+    let (files, files_error) = if state.installed_build.is_some() {
+        match super::content::check_files(state_file, manifest.content.as_ref()).await {
+            Ok(files) => (files, None),
+            Err(e) => (None, Some(e)),
+        }
+    } else {
+        (None, None)
+    };
+    let selected = manifest.select_build(
+        state.testing_channel,
+        machine_64bit() && !state.prefer_32bit,
+    );
+    let runtime = selected
+        .filter(|sel| sel.arch == Arch::WindowsAmd64)
+        .and_then(|_| system_runtime());
+    let content = super::content::fresh_install_bytes(
+        manifest.content.as_ref(),
+        selected.is_some() && state.installed_build.is_none(),
+    )
+    .await;
+    let mut status = current_status(state_file, None)?;
+    status.offer_changed = Some(super::Ut99ManifestStatus {
+        files,
+        files_error,
+        ..super::status(manifest, &state, machine_64bit(), runtime, content)
+    });
+    Ok(status)
 }
 
 /// Where [`settle_root`] left an install.
@@ -1777,34 +1911,62 @@ fn previous_build_ours(root: &Path, reinstall: bool) -> Result<(), String> {
     })
 }
 
+/// What a Repair says when the previous build changed after the player
+/// agreed to replace it, found right before the switch.
+const PREVIOUS_CHANGED: &str =
+    "Your previous build changed, so Repair didn't replace it. Nothing was changed.";
+
+/// The previous build in `root` a switch would replace and the player has
+/// not agreed to replace (`agreed`, as they were shown it): `None` when
+/// there is none, or it is exactly the one agreed to. Only reads.
+pub(super) fn unagreed_previous(
+    root: &Path,
+    agreed: Option<&PreviousBuild>,
+) -> Result<Option<PreviousBuild>, String> {
+    previous_build_ours(root, false)?;
+    let found = previous_build_now(root)
+        .map_err(|e| format!("couldn't check the previous build: {e}. Nothing was changed."))?;
+    Ok(found.filter(|found| agreed != Some(found)))
+}
+
 /// The build step of an install in `root`, on a thread of its own: put a
 /// pending switch in order ([`recover_owned`]), check that a previous build
 /// there is the launcher's ([`previous_build_ours`]; `reinstall` picks the
-/// wording), clear the way for the new tree ([`clear_for_staging`]), `build`
-/// it into the folder it is given, then pass the point of no return
-/// ([`commit`]) and switch it in, calling `switching` with 0 before and 1
-/// after.
+/// wording) and one `may` allows to replace, clear the way for the new tree
+/// ([`clear_for_staging`]), `build` it into the folder it is given, then
+/// pass the point of no return ([`commit`]) and switch it in, calling
+/// `switching` with 0 before and 1 after. `slot` is the install slot this
+/// thread holds itself ([`InstallSlot::share`]), so it stays held while the
+/// trees move even when the command that claimed it is gone.
 ///
 /// `game_running` is asked again right before the trees move, after the
 /// long download and build: before clearing (which moves an earlier build's
 /// demos and screenshots into the game in use) and at the switch's boundary
 /// entry. While it runs nothing is switched; a built tree waits in
 /// `game.new`, and the next attempt clears it. The previous build is checked
-/// again here too: the folder can change during the download.
+/// again here too, and by the switch itself: the folder can change during
+/// the download.
 fn build_and_switch(
     root: &Path,
     reinstall: bool,
+    may: MayReplace<'_>,
+    slot: &dyn SlotHeld,
     game_running: impl Fn() -> bool,
     build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
     switching: impl Fn(u64),
 ) -> Result<BuildRecord, String> {
-    recover_owned(root, &game_running)?;
+    recover_owned_in(root, slot, &game_running)?;
     if game_running() {
         return Err(STARTED_DURING_INSTALL.into());
     }
     previous_build_ours(root, reinstall)?;
+    if let MayReplace::Only(agreed) = may {
+        if unagreed_previous(root, agreed)?.is_some() {
+            return Err(PREVIOUS_CHANGED.into());
+        }
+    }
     let probe = |_: &Path| game_running();
-    clear_for_staging(root, &probe)?;
+    clear_for_staging(root, slot, &probe)?;
     let record = build(&staging_dir(root))?;
     if game_running() {
         return Err(STARTED_DURING_INSTALL.into());
@@ -1813,12 +1975,15 @@ fn build_and_switch(
     // is taken after it.
     commit()?;
     switching(0);
-    boundary::with_closed_owned_game(root, &CallerHolds, &probe, Ownership::Root, switch)
-        .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
-        .map_err(|e| match e {
-            SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
-            other => other.to_string(),
-        })?;
+    boundary::with_closed_owned_game(root, slot, &probe, Ownership::Root, |inside| {
+        switch_replacing(inside, may)
+    })
+    .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
+    .map_err(|e| match e {
+        SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
+        SwitchError::NotAgreed { .. } => PREVIOUS_CHANGED.to_string(),
+        other => other.to_string(),
+    })?;
     super::content::tree_changed();
     switching(1);
     Ok(record)
@@ -2041,12 +2206,19 @@ async fn install(
     app: AppHandle,
     path: Option<String>,
     reinstall: bool,
+    offer: Option<Ut99Offer>,
 ) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
     let (manifest, state) = fetch_verify(&app).await?;
-    if !reinstall && repair_only(&state, &manifest) {
+    let files_only = !reinstall && repair_only(&state, &manifest);
+    if !offer_holds(offer.as_ref(), &manifest, &state, files_only) {
+        drop(installing);
+        drop(slot);
+        return offer_changed(&state_file, &manifest).await;
+    }
+    if files_only {
         let (runtime_note, files_note) = repair(&app, &state_file, &manifest, &slot).await?;
         // Released first: the status reports a running install as "busy".
         drop(installing);
@@ -2054,6 +2226,7 @@ async fn install(
         let mut status = current_status(&state_file, None)?;
         status.runtime_note = runtime_note;
         status.files_note = files_note;
+        status.files_only = true;
         return Ok(status);
     }
     // The image never changes: one with another digest is not even
@@ -2080,17 +2253,20 @@ async fn install(
         status.adopted = true;
         return Ok(status);
     };
-    let downloads = root.join(DOWNLOADS);
-
+    // Putting an interrupted switch in order may have changed the build in
+    // use or the boxes: what was offered must still be what is done.
+    let files_only = !reinstall && repair_only(&state, &manifest);
+    if !offer_holds(offer.as_ref(), &manifest, &state, files_only) {
+        drop(installing);
+        drop(slot);
+        return offer_changed(&state_file, &manifest).await;
+    }
     // Taken from the same read that selects the build, so the tree records
     // the boxes that actually chose it.
     let options = BuildOptions {
         testing_channel: state.testing_channel,
         prefer_32bit: state.prefer_32bit,
     };
-    // Where the settings of the tree in use came from, as far as the state
-    // knows: an update's tree records it when the tree's own record can't.
-    let state_preset = state.preset_applied;
     let allow_64bit = machine_64bit() && !state.prefer_32bit;
     let selected = manifest
         .select_build(state.testing_channel, allow_64bit)
@@ -2105,154 +2281,53 @@ async fn install(
         root = %root.display(),
         "UT99 install starts"
     );
-    let artifact = selected.artifact.clone();
-    // The settings preset goes only into a first install and a reinstall. An
-    // update, a switch and going back carry the player's own settings over
-    // instead.
-    let preset_artifact = selected
-        .build
-        .preset
-        .clone()
-        .filter(|_| first_install || reinstall);
-    // Building a 64-bit tree runs its `UCC.exe`, which loads Microsoft's
-    // runtime, so a Windows without it gets the installer before the build.
-    // Decided before anything is downloaded: an installer that can't be had
-    // stops the install before the image is fetched.
-    let runtime_first =
-        if arch == Arch::WindowsAmd64 && vcruntime::needed_before_build(system_runtime()) {
-            Some(installer_before_build(&manifest)?)
-        } else {
-            None
-        };
     // PG's file list of the build, before anything is downloaded: without one
     // the tree could not be checked, so it is not built.
     let list = tree_list_for(
         &manifest,
         &tag,
         arch,
-        artifact.sha256,
+        selected.artifact.sha256,
         reference_build(),
         fetch_tree_list,
     )
     .await?;
     let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
-
-    make_downloads(&downloads)
-        .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
-
-    let base = &manifest.base_game;
-    let image = Download {
-        sha256: base.sha256,
-        size: base.size_bytes,
-        path: downloads.join(image_file_name(&base.sha256)),
-        download_phase: "download_image",
-        verify_phase: "verify_image",
-    };
-    let patch_name = patch_file_name(&tag, arch, &artifact.sha256);
-    let patch = Download {
-        sha256: artifact.sha256,
-        size: artifact.size_bytes,
-        path: downloads.join(&patch_name),
-        download_phase: "download_patch",
-        verify_phase: "verify_patch",
-    };
-    let preset = preset_artifact.as_ref().map(|p| Download {
-        sha256: p.sha256,
-        size: p.size_bytes,
-        path: downloads.join(preset_file_name(&p.sha256)),
-        download_phase: "download_preset",
-        verify_phase: "verify_preset",
-    });
-
-    let image_ok = image.kept_is_good(&app).await?;
-    let patch_ok = patch.kept_is_good(&app).await?;
-    let preset_ok = match &preset {
-        Some(preset) => preset.kept_is_good(&app).await?,
-        None => true,
-    };
-    let tree = tree_estimate(image.size, patch.size);
-    check_space_before_download(
-        ncp_host::disk::available_space(&downloads),
-        reclaimable(&root),
-        (if image_ok { 0 } else { image.left() })
-            .saturating_add(if patch_ok { 0 } else { patch.left() })
-            .saturating_add(
-                preset
-                    .as_ref()
-                    .filter(|_| !preset_ok)
-                    .map_or(0, Download::left),
-            )
-            .saturating_add(runtime_first.map_or(0, |redist| redist.size_bytes)),
-        tree,
-    )?;
-
-    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-    if !image_ok {
-        let app = app.clone();
-        image
-            .fetch_from_mirrors(&base.urls, &client, move |phase, d, t| {
-                emit(&app, phase, d, t);
-            })
-            .await?;
-    }
-    if !patch_ok {
-        patch.fetch(&artifact.url, &app, &client).await?;
-    }
-    if let (Some(preset), Some(artifact)) = (&preset, &preset_artifact) {
-        if !preset_ok {
-            preset.fetch(&artifact.url, &app, &client).await?;
-        }
-    }
-    if CANCEL.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
-    if let Some(redist) = runtime_first {
-        runtime_before_build(&app, redist, &downloads, &client).await?;
-    }
-
-    let inputs = BuildInputs {
-        image: image.path.clone(),
-        image_sha256: image.sha256,
-        patch: patch.path.clone(),
-        tag,
-        arch,
-        patch_sha256: artifact.sha256,
-        options,
-        tree_bytes: tree,
-        list,
-        preset: preset.as_ref().map(|p| (p.path.clone(), p.sha256)),
-        fresh: first_install || reinstall,
-        clean: reinstall,
-        state_preset,
-    };
-    let app_bg = app.clone();
-    let root_bg = root.clone();
-    let handle = tauri::async_runtime::spawn_blocking(move || -> Result<BuildRecord, String> {
-        let root = root_bg;
-        // A first install has no game in this root yet: a game started from
-        // another folder holds none of the files the switch moves.
-        let open = || !first_install && game_running_in(&root);
-        build_and_switch(
-            &root,
+    let made = make_and_switch(
+        &app,
+        &state_file,
+        &manifest,
+        &slot,
+        Exact {
+            root: &root,
+            tag,
+            arch,
+            patch_sha256: selected.artifact.sha256,
+            patch_size: selected.artifact.size_bytes,
+            patch_offered: Some(selected.artifact),
+            list,
+            // The settings preset goes only into a first install and a
+            // reinstall. An update, a switch and going back carry the
+            // player's own settings over instead.
+            preset: selected
+                .build
+                .preset
+                .as_ref()
+                .filter(|_| first_install || reinstall),
+            options,
+            fresh: first_install || reinstall,
+            clean: reinstall,
+            // Where the settings of the tree in use came from, as far as
+            // the state knows: an update's tree records it when the tree's
+            // own record can't.
+            state_preset: state.preset_applied,
             reinstall,
-            open,
-            |staging| build_tree(&app_bg, &root, staging, &inputs),
-            |done| emit(&app_bg, "switch", done, 1),
-        )
-    });
-    let record = match handle.await {
-        Ok(res) => res?,
-        Err(e) => return Err(format!("the install step failed to run: {e}")),
-    };
-
-    let installed = installed_from(&record);
-    state::update(&state_file, |s| {
-        s.install_path = Some(root.clone());
-        s.installed_build = Some(installed);
-        take_settings_origin(s, &record);
-    })?;
-    tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), settings_from = ?record.settings_from, "UT99 install done");
-    prune_downloads(&root, &downloads, patch_name);
+            agreed: Agreed::Any,
+            first_install,
+        },
+    )
+    .await?;
+    let (downloads, client) = (made.downloads, made.client);
 
     // The game is installed now. The runtime is a step of its own, checked on
     // the tree just switched in (its files may have been carried over): when
@@ -2483,73 +2558,103 @@ where
 /// another build.
 pub(super) const PATCH_GONE: &str = "The game's files can't be repaired: the OldUnreal patch this install was built from is no longer here or on offer, and Repair doesn't switch to another build. Nothing was changed. To get the build on offer, click Check for updates.";
 
-/// Where the patch archive of a same-build repair comes from: the one kept
-/// in the downloads folder (`cached`, its digest checked: `Ok(None)`), else
-/// the exact archive the manifest still offers (`offered`). Neither is
-/// [`PATCH_GONE`].
-fn repair_patch(cached: bool, offered: Option<&Artifact>) -> Result<Option<&Artifact>, String> {
+/// Where the patch archive of a build comes from: the one kept in the
+/// downloads folder (`cached`, its digest checked: `Ok(None)`), else the
+/// exact archive the manifest offers (`offered`). Neither is
+/// [`PATCH_GONE`], which only a same-build repair can meet: an install
+/// always has the archive it selected.
+fn patch_source(cached: bool, offered: Option<&Artifact>) -> Result<Option<&Artifact>, String> {
     if cached {
         return Ok(None);
     }
     offered.map(Some).ok_or_else(|| PATCH_GONE.to_string())
 }
 
-/// Rebuild the installed build exactly as it was made (same release tag,
-/// architecture and patch archive digest, from its record) and switch it in
-/// as an update is switched in: the player's settings and own files are
-/// carried over, and the tree in use with the damaged files is kept as the
-/// previous build. The caller holds the install slot and an [`Installing`]
-/// mark, so a cancel stops it until the switch.
-///
-/// The patch is the one kept in the downloads folder, else downloaded from
-/// the manifest when it still offers that exact archive; else nothing is
-/// changed ([`PATCH_GONE`]). PG's file list of the build is required as for
-/// an install ([`tree_list_for`]). Returns the tab's sentence for a
-/// reference build. Errors are the tab's text; "cancelled" for a cancel.
-pub(super) async fn repair_game(
+/// Which previous build the switch of a [`make_and_switch`] may replace.
+enum Agreed {
+    /// Whatever is there: the action says it replaces the previous build.
+    Any,
+    /// Only the one the player was shown and agreed to; `None`: none.
+    Only(Option<PreviousBuild>),
+}
+
+impl Agreed {
+    fn may(&self) -> MayReplace<'_> {
+        match self {
+            Self::Any => MayReplace::Any,
+            Self::Only(agreed) => MayReplace::Only(agreed.as_ref()),
+        }
+    }
+}
+
+/// One exact build to make in `root` and switch in, as its entry point
+/// decided it: [`install`] for a first install, an update or a Clean
+/// reinstall, [`repair_game`] for the installed build made again.
+struct Exact<'a> {
+    root: &'a Path,
+    tag: String,
+    arch: Arch,
+    /// The patch archive's digest and size.
+    patch_sha256: Sha256Digest,
+    patch_size: u64,
+    /// That exact archive as the manifest offers it, downloaded when no
+    /// checked copy is kept; `None`: only a kept copy will do.
+    patch_offered: Option<&'a Artifact>,
+    /// PG's file list the tree must match; `None` only for a reference
+    /// build.
+    list: Option<TreeList>,
+    /// PG's settings preset to write into the tree.
+    preset: Option<&'a Artifact>,
+    /// The boxes that selected the build.
+    options: BuildOptions,
+    /// Nothing of the player's is carried in (a first install or a
+    /// reinstall), and a reinstall's clean tree ([`BuildInputs`]).
+    fresh: bool,
+    clean: bool,
+    /// Where the settings in use came from, as the state knows it.
+    state_preset: Option<Sha256Digest>,
+    /// A Clean reinstall, for the wording of a previous build refused.
+    reinstall: bool,
+    agreed: Agreed,
+    /// No game in the root yet: one started from another folder holds none
+    /// of the files the switch moves.
+    first_install: bool,
+}
+
+/// What [`make_and_switch`] leaves for the steps after the switch.
+struct Made {
+    downloads: PathBuf,
+    client: ncp_net::Client,
+}
+
+/// Everything after the build is chosen, the same for every entry point:
+/// the runtime installer a 64-bit build needs before it is built (decided
+/// before anything is downloaded), the downloads (each reused when its kept
+/// copy checks out), the space check, the build and switch on a thread of
+/// its own ([`build_and_switch`]), the state and pruning the downloads.
+/// The caller holds the install slot and an [`Installing`] mark. Errors are
+/// the tab's text; "cancelled" for a cancel.
+async fn make_and_switch(
     app: &AppHandle,
     state_file: &Path,
     manifest: &Ut99Manifest,
-) -> Result<Option<String>, String> {
-    let (root, record) = installed_root(state_file)?;
-    let state = state::read(state_file)?;
-    if !image_approved(&manifest.base_game.sha256) {
-        return Err(UNKNOWN_IMAGE.into());
-    }
+    slot: &InstallSlot,
+    exact: Exact<'_>,
+) -> Result<Made, String> {
+    let root = exact.root.to_path_buf();
     let downloads = root.join(DOWNLOADS);
-    let patch_name = patch_file_name(&record.tag, record.arch, &record.sha256);
-    let offered = manifest.patch_offered(&record.tag, record.arch, &record.sha256);
-    let kept_size = std::fs::metadata(downloads.join(&patch_name))
-        .ok()
-        .filter(std::fs::Metadata::is_file)
-        .map(|m| m.len());
-    let (patch_size, list) = repair_sources(
-        manifest,
-        &record,
-        kept_size,
-        reference_build(),
-        fetch_tree_list,
-    )
-    .await?;
-    let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
-    tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 repair: the installed build is made again");
+    // Building a 64-bit tree runs its `UCC.exe`, which loads Microsoft's
+    // runtime, so a Windows without it gets the installer before the build.
+    // An installer that can't be had stops before the image is fetched.
     let runtime_first =
-        if record.arch == Arch::WindowsAmd64 && vcruntime::needed_before_build(system_runtime()) {
+        if exact.arch == Arch::WindowsAmd64 && vcruntime::needed_before_build(system_runtime()) {
             Some(installer_before_build(manifest)?)
         } else {
             None
         };
     make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
-    let patch = Download {
-        sha256: record.sha256,
-        size: patch_size,
-        path: downloads.join(&patch_name),
-        download_phase: "download_patch",
-        verify_phase: "verify_patch",
-    };
-    let patch_ok = patch.kept_is_good(app).await?;
-    let fetch_patch = repair_patch(patch_ok, offered)?;
+
     let base = &manifest.base_game;
     let image = Download {
         sha256: base.sha256,
@@ -2558,16 +2663,45 @@ pub(super) async fn repair_game(
         download_phase: "download_image",
         verify_phase: "verify_image",
     };
+    let patch_name = patch_file_name(&exact.tag, exact.arch, &exact.patch_sha256);
+    let patch = Download {
+        sha256: exact.patch_sha256,
+        size: exact.patch_size,
+        path: downloads.join(&patch_name),
+        download_phase: "download_patch",
+        verify_phase: "verify_patch",
+    };
+    let preset = exact.preset.map(|p| Download {
+        sha256: p.sha256,
+        size: p.size_bytes,
+        path: downloads.join(preset_file_name(&p.sha256)),
+        download_phase: "download_preset",
+        verify_phase: "verify_preset",
+    });
+
     let image_ok = image.kept_is_good(app).await?;
+    let patch_ok = patch.kept_is_good(app).await?;
+    let fetch_patch = patch_source(patch_ok, exact.patch_offered)?;
+    let preset_ok = match &preset {
+        Some(preset) => preset.kept_is_good(app).await?,
+        None => true,
+    };
     let tree = tree_estimate(image.size, patch.size);
     check_space_before_download(
         ncp_host::disk::available_space(&downloads),
         reclaimable(&root),
         (if image_ok { 0 } else { image.left() })
             .saturating_add(if patch_ok { 0 } else { patch.left() })
+            .saturating_add(
+                preset
+                    .as_ref()
+                    .filter(|_| !preset_ok)
+                    .map_or(0, Download::left),
+            )
             .saturating_add(runtime_first.map_or(0, |redist| redist.size_bytes)),
         tree,
     )?;
+
     let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
     if !image_ok {
         let app = app.clone();
@@ -2580,51 +2714,185 @@ pub(super) async fn repair_game(
     if let Some(artifact) = fetch_patch {
         patch.fetch(&artifact.url, app, &client).await?;
     }
+    if let (Some(preset), Some(artifact)) = (&preset, exact.preset) {
+        if !preset_ok {
+            preset.fetch(&artifact.url, app, &client).await?;
+        }
+    }
     if CANCEL.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
     if let Some(redist) = runtime_first {
         runtime_before_build(app, redist, &downloads, &client).await?;
     }
+
     let inputs = BuildInputs {
         image: image.path.clone(),
         image_sha256: image.sha256,
         patch: patch.path.clone(),
-        tag: record.tag.clone(),
-        arch: record.arch,
-        patch_sha256: record.sha256,
-        options: record.options.unwrap_or(BuildOptions {
-            testing_channel: state.testing_channel,
-            prefer_32bit: state.prefer_32bit,
-        }),
+        tag: exact.tag,
+        arch: exact.arch,
+        patch_sha256: exact.patch_sha256,
+        options: exact.options,
         tree_bytes: tree,
-        list,
-        preset: None,
-        fresh: false,
-        clean: false,
-        state_preset: state.preset_applied,
+        list: exact.list,
+        preset: preset.as_ref().map(|p| (p.path.clone(), p.sha256)),
+        fresh: exact.fresh,
+        clean: exact.clean,
+        state_preset: exact.state_preset,
     };
+    let (reinstall, first_install, agreed) = (exact.reinstall, exact.first_install, exact.agreed);
     let app_bg = app.clone();
     let root_bg = root.clone();
-    let rebuilt = tauri::async_runtime::spawn_blocking(move || {
+    let record = on_worker(slot, move |held| {
         let root = root_bg;
+        let open = || !first_install && game_running_in(&root);
         build_and_switch(
             &root,
-            false,
-            || game_running_in(&root),
+            reinstall,
+            agreed.may(),
+            held,
+            open,
             |staging| build_tree(&app_bg, &root, staging, &inputs),
             |done| emit(&app_bg, "switch", done, 1),
         )
     })
     .await
-    .map_err(|e| format!("the repair step failed to run: {e}"))??;
+    .map_err(|e| format!("the build step failed to run: {e}"))??;
+
     state::update(state_file, |s| {
-        s.installed_build = Some(installed_from(&rebuilt));
-        take_settings_origin(s, &rebuilt);
+        s.install_path = Some(root.clone());
+        s.installed_build = Some(installed_from(&record));
+        take_settings_origin(s, &record);
     })?;
-    tracing::info!(tag = %rebuilt.tag, arch = ?rebuilt.arch, "UT99 repair: the game's files were made again");
+    tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), settings_from = ?record.settings_from, "UT99 build switched in");
     prune_downloads(&root, &downloads, patch_name);
-    Ok(build_note)
+    Ok(Made { downloads, client })
+}
+
+/// Run `work` on a blocking thread with its own handle of the install slot
+/// `slot` ([`InstallSlot::share`]): the slot stays held until `work`
+/// returns, even when the command that claimed it is gone.
+fn on_worker<T: Send + 'static>(
+    slot: &InstallSlot,
+    work: impl FnOnce(&dyn SlotHeld) -> T + Send + 'static,
+) -> tauri::async_runtime::JoinHandle<T> {
+    let held = slot.share();
+    tauri::async_runtime::spawn_blocking(move || work(&held))
+}
+
+/// What a Repair of the game's files did.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GameRepair {
+    /// The build was made again and switched in; the tab's sentence for a
+    /// reference build.
+    Done(Option<String>),
+    /// Nothing was changed: the switch would replace this previous build,
+    /// which the player has not agreed to replace.
+    Confirm(Box<PreviousBuild>),
+}
+
+/// Where a Repair of the game's files starts, before the manifest's
+/// sources or anything else is looked at: the installed game ([`installed_root`],
+/// which finishes an interrupted switch first) and its record, and the
+/// previous build its switch would replace without the player's agreement
+/// (`agreed`), if any. A previous build the launcher did not make stops it
+/// here, as it stops an Update before its downloads.
+fn repair_start(
+    state_file: &Path,
+    agreed: Option<&PreviousBuild>,
+) -> Result<(PathBuf, BuildRecord, Option<PreviousBuild>), String> {
+    let (root, record) = installed_root(state_file)?;
+    let unagreed = unagreed_previous(&root, agreed)?;
+    Ok((root, record, unagreed))
+}
+
+/// Rebuild the installed build exactly as it was made (same release tag,
+/// architecture and patch archive digest, from its record) and switch it in
+/// as an update is switched in ([`make_and_switch`]): the player's settings
+/// and own files are carried over, and the tree in use with the damaged
+/// files is kept as the previous build. The caller holds the install slot
+/// and an [`Installing`] mark, so a cancel stops it until the switch.
+///
+/// The previous build that switch replaces must be `agreed`, the one the
+/// player was shown and agreed to replace: asked before anything is
+/// downloaded and again by the switch itself. Otherwise nothing is changed
+/// and the answer names the previous build there now.
+///
+/// The patch is the one kept in the downloads folder, else downloaded from
+/// the manifest when it still offers that exact archive; else nothing is
+/// changed ([`PATCH_GONE`]). PG's file list of the build is required as for
+/// an install ([`tree_list_for`]). Errors are the tab's text; "cancelled"
+/// for a cancel.
+pub(super) async fn repair_game(
+    app: &AppHandle,
+    state_file: &Path,
+    manifest: &Ut99Manifest,
+    slot: &InstallSlot,
+    agreed: Option<&PreviousBuild>,
+) -> Result<GameRepair, String> {
+    let (root, record, unagreed) = repair_start(state_file, agreed)?;
+    if let Some(found) = unagreed {
+        return Ok(GameRepair::Confirm(Box::new(found)));
+    }
+    let state = state::read(state_file)?;
+    if !image_approved(&manifest.base_game.sha256) {
+        return Err(UNKNOWN_IMAGE.into());
+    }
+    let kept_size = std::fs::metadata(root.join(DOWNLOADS).join(patch_file_name(
+        &record.tag,
+        record.arch,
+        &record.sha256,
+    )))
+    .ok()
+    .filter(std::fs::Metadata::is_file)
+    .map(|m| m.len());
+    let (patch_size, list) = repair_sources(
+        manifest,
+        &record,
+        kept_size,
+        reference_build(),
+        fetch_tree_list,
+    )
+    .await?;
+    let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
+    tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 repair: the installed build is made again");
+    let made = make_and_switch(
+        app,
+        state_file,
+        manifest,
+        slot,
+        Exact {
+            root: &root,
+            tag: record.tag.clone(),
+            arch: record.arch,
+            patch_sha256: record.sha256,
+            patch_size,
+            patch_offered: manifest.patch_offered(&record.tag, record.arch, &record.sha256),
+            list,
+            preset: None,
+            options: record.options.unwrap_or(BuildOptions {
+                testing_channel: state.testing_channel,
+                prefer_32bit: state.prefer_32bit,
+            }),
+            fresh: false,
+            clean: false,
+            state_preset: state.preset_applied,
+            reinstall: false,
+            agreed: Agreed::Only(agreed.cloned()),
+            first_install: false,
+        },
+    )
+    .await;
+    match made {
+        Ok(_) => Ok(GameRepair::Done(build_note)),
+        // The previous build changed meanwhile: the tab asks again.
+        Err(e) if e == PREVIOUS_CHANGED => match unagreed_previous(&root, agreed)? {
+            Some(found) => Ok(GameRepair::Confirm(Box::new(found))),
+            None => Err(e),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 /// Clear the way for a new build at `game.new` in `root` and note that the
@@ -2633,9 +2901,14 @@ pub(super) async fn repair_game(
 /// with a demo or screenshot still in it; the same for a tree left waiting
 /// to be deleted. A folder of someone else's under either name stops the
 /// install with a message naming it, left as it is. From the note on, a
-/// build that stops part-way is still known as the launcher's.
-fn clear_for_staging(root: &Path, probe: &dyn GameProbe) -> Result<(), String> {
-    boundary::with_closed_owned_game(root, &CallerHolds, probe, Ownership::Root, discard_staged)
+/// build that stops part-way is still known as the launcher's. `slot` is
+/// the install slot the caller holds.
+fn clear_for_staging(
+    root: &Path,
+    slot: &dyn SlotHeld,
+    probe: &dyn GameProbe,
+) -> Result<(), String> {
+    boundary::with_closed_owned_game(root, slot, probe, Ownership::Root, discard_staged)
         .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
         .map_err(|e| match e {
             SwitchError::Refused { .. } => e.to_string(),
@@ -3290,11 +3563,19 @@ const RUNTIME_MISSING: &str =
 /// game are missing.
 const RUNTIME_FILES_MISSING: &str = "The Visual C++ runtime files are missing from the game folder. Click Update in the UT99 tab to put them back.";
 
+/// What Play and Aim trainer say while the game already runs from this
+/// install, started outside the launcher.
+const PLAY_WHILE_RUNNING: &str = "Unreal Tournament is already running from this install.";
+
+/// What Play says when the game program is missing from the game in use.
+const EXE_MISSING: &str = "UnrealTournament.exe is missing from the game folder. Open Advanced options and click Verify, then Repair.";
+
 /// What Play does, with `args` for the game. `ready` is asked last, with
-/// the game folder and the boundary's guard (`None` while the game runs),
-/// after the files are placed and right before the start, inside the same
-/// boundary entry as the settings PG's servers require; an error from it
-/// stops the start. A switch that was interrupted is put in order first
+/// the game folder and the boundary's guard (always given: the start is
+/// refused while the game runs from this install), after the files are
+/// placed and right before the start, inside the same boundary entry as the
+/// settings PG's servers require; an error from it stops the start. A
+/// switch that was interrupted is put in order first
 /// ([`recover_before_play`]). No network.
 pub(super) fn start_game(
     app: &AppHandle,
@@ -3344,6 +3625,12 @@ fn start_from_with(
         .install_path
         .ok_or("install UT99 first — there's nothing to launch")?;
     recover_before_play(state_file, &root, || probe.running_in(&root))?;
+    // The game already runs from this install (started outside the
+    // launcher): no second one, and nothing is written under it. A game
+    // running from another folder is not this one.
+    if probe.running_in(&root) {
+        return Err(PLAY_WHILE_RUNNING.into());
+    }
     let game = game_dir(&root);
     let record = owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
     match runtime_remedy(&game, record.arch, system) {
@@ -3353,7 +3640,7 @@ fn start_from_with(
     }
     let exe = game_exe(&game, &record)?;
     if !exe.is_file() {
-        return Err("UnrealTournament.exe is missing — update UT99 again".into());
+        return Err(EXE_MISSING.into());
     }
     let work = exe
         .parent()
@@ -3364,26 +3651,23 @@ fn start_from_with(
     super::content::place_before_play(&root, &slot, probe);
     // One entry for the rest: the `Demos` folder, the settings PG's servers
     // require and `ready`; the start itself comes after it, outside.
-    let mut ready = Some(ready);
     let entered =
         boundary::with_closed_owned_game(&root, &slot, probe, Ownership::Installed, |inside| {
             demos_folder(inside);
             // A damaged settings file stops the start: its forced settings
             // can't be kept.
             super::check::enforce_installed(inside, "before Play")?;
-            ready
-                .take()
-                .map_or(Ok(()), |ready| ready(&game, Some(inside)))
+            ready(&game, Some(inside))
         });
     match entered {
         Ok(done) => done?,
-        Err(Refused::GameRunning) => {
-            tracing::info!("required settings not checked: the game is running");
-            if let Some(ready) = ready.take() {
-                ready(&game, None)?;
-            }
-        }
+        // Started meanwhile: still no second one.
+        Err(Refused::GameRunning) => return Err(PLAY_WHILE_RUNNING.into()),
         Err(Refused::NotOurs(e)) => return Err(not_ours(&root, &e)),
+    }
+    // Started while the entry ran: the last look, right before the start.
+    if probe.running_in(&root) {
+        return Err(PLAY_WHILE_RUNNING.into());
     }
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
     // Requested only: Windows (or Wine) may accept the flag and change nothing.
@@ -3429,6 +3713,7 @@ fn recover_before_play(
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     recover_and_sync_with(state_file, root, game_running).map_err(|e| match e {
         RecoverError::GameOpen => PLAY_WHILE_PENDING.to_string(),
+        RecoverError::Failed(e) if e == JOURNAL_UNREADABLE => e,
         RecoverError::Failed(e) => {
             format!("UT99 can't start: an update that was interrupted couldn't be finished. {e}")
         }
@@ -3547,7 +3832,7 @@ mod tests {
     use std::fs;
 
     use ncp_host::ut99::state::STATE_FILE;
-    use ncp_host::ut99::switch::sentinel;
+    use ncp_host::ut99::switch::{sentinel, switch};
 
     use super::*;
 
@@ -4372,6 +4657,35 @@ mod tests {
         drop(claim_for_reset(|| false).unwrap());
     }
 
+    /// The command that started a build worker is gone (its future dropped,
+    /// its handle of the slot with it) while the worker still runs: no other
+    /// command can claim the install slot until the worker is done.
+    #[test]
+    fn a_build_worker_keeps_the_install_slot_after_its_command_is_gone() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let claim = || loop {
+            match InstallSlot::claim() {
+                Ok(slot) => break slot,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        let slot = claim();
+        let (started, is_started) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let worker = on_worker(&slot, move |_held| {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        is_started.recv().unwrap();
+        drop(slot);
+        assert!(InstallSlot::claim().is_err());
+        go.send(()).unwrap();
+        tauri::async_runtime::block_on(worker).unwrap();
+        drop(claim());
+    }
+
     #[test]
     fn reset_uses_the_preset_of_the_installed_builds_tag() {
         let artifact = |fill| Artifact {
@@ -5008,7 +5322,9 @@ mod tests {
             fs::write(theirs.join("MyBackup.dat"), b"backup").unwrap();
             fs::write(theirs.join("Demos").join("mine.dem"), b"demo").unwrap();
             let before = snapshot(&root);
-            let err = clear_for_staging(&root, &|_: &Path| false).unwrap_err();
+            let err =
+                clear_for_staging(&root, &crate::ut99::boundary_tests::Slot, &|_: &Path| false)
+                    .unwrap_err();
             assert!(err.contains(&theirs.display().to_string()), "{err}");
             assert!(err.contains("move or rename it"), "{err}");
             assert_eq!(snapshot(&root), before);
@@ -5033,7 +5349,7 @@ mod tests {
         demo(&retired_dir(&root), "retired.dem");
         fs::write(sentinel(&retired_dir(&root)), "nonce").unwrap();
         fs::write(retiring_mark(&root), "nonce").unwrap();
-        clear_for_staging(&root, &|_: &Path| false).unwrap();
+        clear_for_staging(&root, &crate::ut99::boundary_tests::Slot, &|_: &Path| false).unwrap();
         assert!(!retired_dir(&root).exists());
         assert!(!retiring_mark(&root).exists());
         // Only the new build's folder is left, holding its sentinel alone.
@@ -5054,7 +5370,7 @@ mod tests {
         fs::remove_file(sentinel(&staging_dir(&root))).unwrap();
         demo(&staging_dir(&root), "kept.dem");
         record(&[]).save(&staging_dir(&root)).unwrap();
-        clear_for_staging(&root, &|_: &Path| false).unwrap();
+        clear_for_staging(&root, &crate::ut99::boundary_tests::Slot, &|_: &Path| false).unwrap();
         assert!(!staging_dir(&root).join("Demos").exists());
         assert!(game.join("Demos/kept.dem").is_file());
     }
@@ -5166,6 +5482,34 @@ mod tests {
         assert_eq!(state.installed_build.unwrap().sha256, digest(1));
     }
 
+    /// What is at the journal's name can't be looked at: that counts as an
+    /// interrupted switch not put in order, never as none. Nothing goes
+    /// ahead, and the journal and both trees stay for the next try, which
+    /// finishes the switch.
+    #[test]
+    fn a_journal_that_cant_be_looked_at_leaves_everything_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = interrupted_switch(&dir);
+        let trees = snapshot(&root);
+        let slot = crate::ut99::boundary_tests::Slot;
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other] {
+            let err = recover_owned_looking(
+                &root,
+                &slot,
+                || panic!("the game is looked for only with a journal read"),
+                |_| Err(io::Error::from(kind)),
+            )
+            .unwrap_err();
+            assert_eq!(err, RecoverError::Failed(JOURNAL_UNREADABLE.into()));
+            assert_eq!(snapshot(&root), trees);
+        }
+        assert_eq!(
+            recover_owned_in(&root, &slot, || false).unwrap(),
+            Recovery::Finished(Operation::Switch)
+        );
+        assert!(!journal_path(&root).exists());
+    }
+
     /// A game started by hand after a switch was interrupted: the status,
     /// a setting change, Delete previous build and an update's build step
     /// leave the journal and both trees alone until it is closed.
@@ -5197,6 +5541,8 @@ mod tests {
         let built_anyway = build_and_switch(
             &root,
             false,
+            MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
             || true,
             |_| panic!("built under the game"),
             |_| panic!("switched under the game"),
@@ -5402,6 +5748,8 @@ mod tests {
             let err = build_and_switch(
                 &root,
                 false,
+                MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
                 || false,
                 |staging| {
                     let r = staged(staging, files);
@@ -5423,6 +5771,8 @@ mod tests {
         let switched = build_and_switch(
             &root,
             false,
+            MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| {
                 let r = staged(staging, &GAME_FILES);
@@ -5454,6 +5804,8 @@ mod tests {
         let rebuilt = build_and_switch(
             &root,
             false,
+            MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| Ok(staged(staging, &GAME_FILES)),
             |_| {},
@@ -5476,6 +5828,196 @@ mod tests {
         );
     }
 
+    /// A Clean reinstall of the same release keeps the player's tree (a
+    /// unique bind, a mod and a demo) as the previous build; a Repair of
+    /// the game's files would replace it. Without the player's agreement to
+    /// replace exactly that tree, nothing changes; with it, the Repair does
+    /// what the question says: the damaged install becomes the previous
+    /// build, the one before is gone but for its demo, which is kept.
+    #[test]
+    fn a_repair_replaces_the_previous_build_only_when_agreed() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let game = game_dir(&root);
+        staged(&game, &GAME_FILES);
+        fs::write(game.join("System/User.ini"), b"[binds] F5=unique-bind").unwrap();
+        fs::write(game.join("System/MyMod.u"), b"unique-mod").unwrap();
+        fs::create_dir_all(game.join("Demos")).unwrap();
+        fs::write(game.join("Demos/before.dem"), b"unique-demo").unwrap();
+        build_and_switch(
+            &root,
+            true,
+            MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
+            || false,
+            |staging| {
+                let mut clean = staged(staging, &GAME_FILES);
+                clean.clean_install = true;
+                clean.save(staging).map_err(|e| e.to_string())?;
+                Ok(clean)
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(old_dir(&root).join("System/MyMod.u")).unwrap(),
+            b"unique-mod"
+        );
+        // A demo recorded on the previous build after it was set aside.
+        fs::create_dir_all(old_dir(&root).join("Demos")).unwrap();
+        fs::write(old_dir(&root).join("Demos/later.dem"), b"later-demo").unwrap();
+        // The clean tree is damaged since.
+        fs::write(game.join("System/Core.dll"), b"broken").unwrap();
+        let shown = unagreed_previous(&root, None).unwrap().unwrap();
+        assert_eq!(
+            (shown.tag.as_str(), shown.arch),
+            ("v469f-rc7", Arch::WindowsAmd64)
+        );
+        assert!(shown.set_aside_at.is_some());
+        assert_eq!(unagreed_previous(&root, Some(&shown)).unwrap(), None);
+
+        // Not agreed, or agreed for another tree of the same build: both
+        // trees stay byte for byte, and the previous build is still the one
+        // Restore previous build goes back to.
+        let before = snapshot(&root);
+        let other = PreviousBuild {
+            note: Some("1 another tree".into()),
+            ..shown.clone()
+        };
+        for agreed in [None, Some(&other)] {
+            let err = build_and_switch(
+                &root,
+                false,
+                MayReplace::Only(agreed),
+                &crate::ut99::boundary_tests::Slot,
+                || false,
+                |_| panic!("built without the player's agreement"),
+                |_| panic!("switched without the player's agreement"),
+            )
+            .unwrap_err();
+            assert_eq!(err, PREVIOUS_CHANGED);
+            assert_eq!(snapshot(&root), before);
+            assert_eq!(unagreed_previous(&root, None).unwrap(), Some(shown.clone()));
+        }
+
+        // Agreed to the one shown.
+        COMMITTED.store(false, Ordering::Release);
+        build_and_switch(
+            &root,
+            false,
+            MayReplace::Only(Some(&shown)),
+            &crate::ut99::boundary_tests::Slot,
+            || false,
+            |staging| Ok(staged(staging, &GAME_FILES)),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(game.join("System/Core.dll")).unwrap(), b"core");
+        assert_eq!(
+            fs::read(old_dir(&root).join("System/Core.dll")).unwrap(),
+            b"broken"
+        );
+        assert_eq!(
+            fs::read(game.join("Demos/before.dem")).unwrap(),
+            b"unique-demo"
+        );
+        assert_eq!(
+            fs::read(game.join("Demos/later.dem")).unwrap(),
+            b"later-demo"
+        );
+        let everything = snapshot(&root);
+        for gone in [&b"[binds] F5=unique-bind"[..], b"unique-mod"] {
+            assert!(
+                !everything
+                    .iter()
+                    .any(|(_, bytes)| bytes.as_deref() == Some(gone)),
+                "{}",
+                String::from_utf8_lossy(gone)
+            );
+        }
+        assert_ne!(
+            unagreed_previous(&root, None).unwrap().unwrap().note,
+            shown.note
+        );
+    }
+
+    /// What the tab offered binds the click: a files-only Update that would
+    /// now switch builds, another build, architecture or archive is refused
+    /// for a fresh offer; a refresh of the manifest that changes none of
+    /// that is not.
+    #[test]
+    fn an_install_does_only_what_the_tab_offered() {
+        let m = manifest_with_installer(None);
+        let state = Ut99State::default();
+        let rc7 = Ut99Offer::Build {
+            tag: "v469f-rc7".into(),
+            arch: Arch::WindowsAmd64,
+            sha256: digest(1),
+        };
+        assert!(offer_holds(Some(&rc7), &m, &state, false));
+        assert!(offer_holds(Some(&Ut99Offer::Files), &m, &state, true));
+        assert!(offer_holds(None, &m, &state, false));
+
+        // A metadata refresh: later sequence and expiry, same build.
+        let mut refreshed = m.clone();
+        refreshed.sequence = 2;
+        refreshed.expires_at += chrono::Duration::days(30);
+        assert!(offer_holds(Some(&rc7), &refreshed, &state, false));
+
+        // A new patch appeared: files only became a switch, and the build
+        // offered is not the one selected.
+        let mut newer = m.clone();
+        newer.stable.tag = "v469f-rc8".into();
+        newer.stable.windows_amd64.as_mut().unwrap().sha256 = digest(5);
+        assert!(!offer_holds(Some(&Ut99Offer::Files), &newer, &state, false));
+        assert!(!offer_holds(Some(&rc7), &newer, &state, false));
+        // The same release re-issued with another archive.
+        let mut reissued = m.clone();
+        reissued.stable.windows_amd64.as_mut().unwrap().sha256 = digest(6);
+        assert!(!offer_holds(Some(&rc7), &reissued, &state, false));
+        // Only the 32-bit build left for this PC.
+        let mut x86 = m.clone();
+        x86.stable.windows_x86 = x86.stable.windows_amd64.take();
+        assert!(!offer_holds(Some(&rc7), &x86, &state, false));
+        // A build was offered, but only files would be put back now.
+        assert!(!offer_holds(Some(&rc7), &m, &state, true));
+    }
+
+    /// A Repair of the game's files stops at its start, before the
+    /// manifest's sources or any download, on a `game.old` the launcher did
+    /// not make, as an Update does; nothing in the root changes.
+    #[test]
+    fn a_repair_refuses_a_foreign_previous_build_before_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let live = record(&["System/UnrealTournament.exe"]);
+        built(&game_dir(&root), &live);
+        fs::create_dir_all(old_dir(&root)).unwrap();
+        fs::write(old_dir(&root).join("MyBackup.dat"), b"the player's backup").unwrap();
+        let state_file = abs(&dir, STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(installed_from(&live));
+        })
+        .unwrap();
+        let before = snapshot(&root);
+        assert_eq!(
+            repair_start(&state_file, None).unwrap_err(),
+            FOREIGN_OLD_UPDATE
+        );
+        assert_eq!(snapshot(&root), before);
+
+        // A previous build of the launcher's: the start names it, unless it
+        // is the one agreed to.
+        fs::remove_dir_all(old_dir(&root)).unwrap();
+        built(&old_dir(&root), &live);
+        let (_, _, unagreed) = repair_start(&state_file, None).unwrap();
+        let shown = unagreed.unwrap();
+        assert_eq!(shown.tag, live.tag);
+        assert_eq!(repair_start(&state_file, Some(&shown)).unwrap().2, None);
+    }
+
     /// The patch of the installed build is neither kept nor offered: Repair
     /// says so and switches to nothing else.
     #[test]
@@ -5485,10 +6027,10 @@ mod tests {
             sha256: digest(1),
             size_bytes: 1,
         };
-        assert_eq!(repair_patch(true, None), Ok(None));
-        assert_eq!(repair_patch(true, Some(&offered)), Ok(None));
-        assert_eq!(repair_patch(false, Some(&offered)), Ok(Some(&offered)));
-        assert_eq!(repair_patch(false, None), Err(PATCH_GONE.to_string()));
+        assert_eq!(patch_source(true, None), Ok(None));
+        assert_eq!(patch_source(true, Some(&offered)), Ok(None));
+        assert_eq!(patch_source(false, Some(&offered)), Ok(Some(&offered)));
+        assert_eq!(patch_source(false, None), Err(PATCH_GONE.to_string()));
         // The manifest offers only another build of the release: not it.
         let m = manifest_with_tree(None);
         assert_eq!(
@@ -5574,6 +6116,8 @@ mod tests {
         let err = build_and_switch(
             &root,
             false,
+            MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
             || running.get(),
             |staging| {
                 built(staging, &incoming);
@@ -5637,6 +6181,8 @@ mod tests {
             let err = build_and_switch(
                 &root,
                 reinstall,
+                MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
                 || false,
                 |_| panic!("built next to a foreign game.old"),
                 |_| panic!("switched next to a foreign game.old"),
@@ -6238,10 +6784,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
     }
 
-    /// Play's one boundary entry: the game is closed when it is entered and
-    /// starts after the required settings are read. The look again right
-    /// before the write sees it: no settings file changes. Play itself never
-    /// refused a running game, so the start still happens.
+    /// Play's one boundary entry: the game is closed when Play looks first
+    /// and when the entry is entered, and starts after the required
+    /// settings are read. The look again right before the write sees it: no
+    /// settings file changes, and the last look before the start refuses a
+    /// second game.
     #[test]
     fn a_game_started_inside_plays_entry_gets_nothing_written() {
         let _serial = SLOT_TESTS
@@ -6252,10 +6799,11 @@ mod tests {
         let system = ini.parent().unwrap().to_path_buf();
         fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
         let looks = std::cell::Cell::new(0);
-        // The first look is the entry's; every later one sees the game.
+        // Play's first look and the entry's see it closed; every later one
+        // sees the game.
         let probe = |_: &Path| {
             looks.set(looks.get() + 1);
-            looks.get() > 1
+            looks.get() > 2
         };
         let guarded = std::cell::Cell::new(None);
         let started = std::cell::Cell::new(false);
@@ -6284,8 +6832,8 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        assert_eq!(played, Ok(()));
-        assert!(started.get());
+        assert_eq!(played, Err(PLAY_WHILE_RUNNING.to_string()));
+        assert!(!started.get());
         assert_eq!(guarded.get(), Some(true), "ready ran inside the entry");
         assert_eq!(fs::read_to_string(&ini).unwrap(), broken);
         assert!(game_dir(
@@ -6313,6 +6861,87 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!fs::read_to_string(&ini).unwrap().contains("LODBias=2\r\n"));
+    }
+
+    /// This install's game was started outside the launcher: Play and the
+    /// aim trainer's start refuse a second one, write nothing and run no
+    /// check. A game running from another folder does not stop them.
+    #[test]
+    fn play_and_the_trainer_refuse_while_this_install_s_game_runs() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
+        let (_dir, state_file, ini) = installed_with(&broken);
+        fs::write(ini.with_file_name("UnrealTournament.exe"), b"MZ").unwrap();
+        let root = state::read(&state_file).unwrap().install_path.unwrap();
+        let start = |probe: &dyn GameProbe, args: &[&str]| loop {
+            let started = std::cell::Cell::new(false);
+            let readied = std::cell::Cell::new(false);
+            let done = start_from_with(
+                &state_file,
+                args,
+                None,
+                probe,
+                |_, _| {
+                    readied.set(true);
+                    Ok(())
+                },
+                |_, _, _, _| {
+                    started.set(true);
+                    Ok(())
+                },
+            );
+            if !done
+                .as_ref()
+                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
+            {
+                break (done, readied.get(), started.get());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let here = |p: &Path| p == root.as_path();
+        for args in [&[][..], &["DM-AimRange?game=AimTrainer.ATGame"][..]] {
+            assert_eq!(
+                start(&here, args),
+                (Err(PLAY_WHILE_RUNNING.to_string()), false, false),
+                "{args:?}"
+            );
+            assert_eq!(fs::read_to_string(&ini).unwrap(), broken);
+            assert!(!game_dir(&root).join("Demos").exists());
+        }
+        let elsewhere = |p: &Path| p != root.as_path();
+        assert_eq!(start(&elsewhere, &[]), (Ok(()), true, true));
+    }
+
+    /// The game program is gone from the game in use: Play points to Verify
+    /// & Repair, which makes the same build again, not to an Update of the
+    /// build already current.
+    #[test]
+    fn a_missing_game_program_points_to_verify_and_repair() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_dir, state_file, _) = installed_with(GAME_INI);
+        let closed = |_: &Path| false;
+        let done = loop {
+            let done = start_from_with(
+                &state_file,
+                &[],
+                None,
+                &closed,
+                |_, _| Ok(()),
+                |_, _, _, _| panic!("started without its program"),
+            );
+            if !done
+                .as_ref()
+                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
+            {
+                break done;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(done, Err(EXE_MISSING.to_string()));
     }
 
     /// The launcher's `downloads` folder is a link to a folder elsewhere:

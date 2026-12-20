@@ -71,6 +71,25 @@ interface Ut99Status {
   // Our copy of the game runs now (from this install folder); looked for on
   // every status, no network.
   game_running: boolean;
+  // Nothing was done: the Repair would replace this previous build, which
+  // the player has not agreed to replace. Sent back with the next Repair.
+  confirm_previous: Ut99PreviousBuild | null;
+  // Nothing was done: what Install, Update or Clean reinstall would do now
+  // differs from what was offered. The check's answer for now.
+  offer_changed: Ut99ManifestStatus | null;
+  // The Update only put files back; the build was already current.
+  files_only: boolean;
+}
+
+// Mirrors ncp_host::ut99::switch::PreviousBuild: the previous build as the
+// player agrees to replace it, sent back exactly as received.
+interface Ut99PreviousBuild {
+  tag: string;
+  arch: Ut99Arch;
+  sha256: string;
+  // Seconds since 1970 (UTC); null when it was not noted.
+  set_aside_at: number | null;
+  note: string | null;
 }
 
 // Mirrors src-tauri ut99::install::Ut99Settings: read from the installed
@@ -118,6 +137,8 @@ interface Ut99ManifestStatus {
   selected: {
     tag: string;
     arch: Ut99Arch;
+    // The patch archive's digest, sent back with Install or Update.
+    sha256: string;
     size_bytes: number;
     // Older than 469f RC8 (decided by the backend from the tag).
     weak_frame_limiter: boolean;
@@ -221,7 +242,9 @@ export async function initUt99(): Promise<void> {
   ut99Wired = true;
   initUt99Scale();
   initUt99Mouse();
-  initUt99AimTrainer({ starting: startLaunching, failed: stopLaunching });
+  // A refused start re-reads the local status: a game started outside the
+  // launcher then shows as Playing.
+  initUt99AimTrainer({ starting: startLaunching, failed: () => { stopLaunching(); void refreshAfterGame(); } });
   initUt99SettingsCheck();
   // After an Import or Undo: the tab's status, then the settings check and
   // the mouse card read the files again, without the network.
@@ -840,6 +863,14 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   // Worked out now: the manifest answer is cleared while the install runs.
   // An Update whose build is current only puts back what is missing.
   const repairing = isUpdate && !reinstall && !!ut99.manifest?.up_to_date;
+  // What is offered goes with the click: the backend does nothing when the
+  // fresh manifest says otherwise, and sends back what is on offer now.
+  const sel = ut99.manifest?.selected;
+  const offer = repairing
+    ? { kind: "files" }
+    : sel ? { kind: "build", tag: sel.tag, arch: sel.arch, sha256: sel.sha256 } : null;
+  const button = reinstall ? "Clean reinstall" : !isUpdate ? "Install" : "Update";
+  let changed: Ut99ManifestStatus | null = null;
   const done = reinstall ? "Reinstalled" : !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
   const what = reinstall ? "Reinstall" : !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
   ut99.installing = true;
@@ -852,17 +883,25 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   drawUt99();
   try {
     const s = reinstall
-      ? await invoke<Ut99Status>("ut99_reinstall")
-      : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
+      ? await invoke<Ut99Status>("ut99_reinstall", { offer })
+      : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath, offer });
     keepRecovered(s);
-    if (!repairing) treeChanged();
-    const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
-    ut99.message = s.adopted
-      ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
-      : repairing
-      ? notes.length > 0 ? "" : `<span class="ok">✓ Updated.</span>`
-      : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
-    for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
+    changed = s.offer_changed;
+    if (changed) {
+      ut99.message = `<span class="warn">What's on offer changed since you last checked, so nothing was done. Look at it again, then click ${button} again.</span>`;
+    } else {
+      // Only files put back: the build is the same, but what Verify found
+      // may not be true any more.
+      if (s.files_only) resetUt99Verify();
+      else treeChanged();
+      const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
+      ut99.message = s.adopted
+        ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
+        : s.files_only
+        ? notes.length > 0 ? "" : `<span class="ok">✓ Updated.</span>`
+        : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
+      for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
+    }
   } catch (err) {
     // Only the backend's own "cancelled" is a cancel; any other error is
     // shown as it is, also after a Cancel click.
@@ -879,6 +918,13 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
     ut99.progress = null;
     resetProgress();
   }
+  if (changed) {
+    ut99.manifest = changed;
+    ut99.manifestError = null;
+    ut99.manifestLoading = false;
+    drawUt99();
+    return;
+  }
   await refreshUt99();
 }
 
@@ -894,10 +940,37 @@ async function reinstallUt99(): Promise<void> {
 }
 
 // Repairs what the last Verify found: the game's files (the same build made
-// again), PG's files and the runtime files. Shown like an install, with its
-// progress and Cancel until the new files are put in place.
+// again), PG's files and the runtime files. When the game's part would
+// replace the previous build, asks first, naming it; the answer goes with
+// the request, and a previous build that changed meanwhile is asked about
+// again.
 async function repairUt99(): Promise<void> {
-  if (ut99.installing) return;
+  let consent: Ut99PreviousBuild | null = null;
+  for (;;) {
+    const ask = await runRepair(consent);
+    if (!ask) return;
+    if (!(await replacePrevious(ask))) {
+      setMessage(`<span class="warn">Repair didn't start. Nothing was changed.</span>`);
+      return;
+    }
+    consent = ask;
+  }
+}
+
+// The question before a Repair replaces the previous build `p`.
+function replacePrevious(p: Ut99PreviousBuild): Promise<boolean> {
+  const when = p.set_aside_at === null ? "" : `, set aside on ${new Date(p.set_aside_at * 1000).toLocaleString()}`;
+  return confirm(
+    `Repair makes the game's files again, and your current install becomes the previous build. That deletes the previous build you have now: OldUnreal ${p.tag}, ${archLabel(p.arch)}${when}. Its demos and screenshots are kept.\n\nAfter that, Restore previous build can't bring back that build's settings, maps and mods. To keep any of them, click Cancel and copy them out of the game.old folder in your install folder first.`,
+    { title: "Replace the previous build?", kind: "warning", okLabel: "Repair", cancelLabel: "Cancel" },
+  );
+}
+
+// One Repair request with `consent`; shown like an install, with its
+// progress and Cancel until the new files are put in place. Returns the
+// previous build to ask about when nothing was done.
+async function runRepair(consent: Ut99PreviousBuild | null): Promise<Ut99PreviousBuild | null> {
+  if (ut99.installing) return null;
   ut99.installing = true;
   ut99.fixing = true;
   ut99.cancelRequested = false;
@@ -907,8 +980,9 @@ async function repairUt99(): Promise<void> {
   drawUt99();
   try {
     // ut99::verify::Ut99Repair: the status, and whether everything was repaired.
-    const s = await invoke<Ut99Status & { finished: boolean }>("ut99_repair");
+    const s = await invoke<Ut99Status & { finished: boolean }>("ut99_repair", { consent });
     keepRecovered(s);
+    if (s.confirm_previous) return s.confirm_previous;
     treeChanged();
     const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
     ut99.message = s.finished
@@ -932,6 +1006,7 @@ async function repairUt99(): Promise<void> {
     resetProgress();
   }
   await refreshUt99();
+  return null;
 }
 
 // Puts one settings file back to PG's, keeping a dated copy of the old one.
@@ -993,6 +1068,7 @@ async function launchUt99(): Promise<void> {
   } catch (err) {
     stopLaunching();
     setMessage(`<span class="warn">Launch failed: ${escape(String(err))}</span>`);
+    void refreshAfterGame();
   }
 }
 
