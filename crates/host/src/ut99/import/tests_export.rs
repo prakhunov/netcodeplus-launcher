@@ -19,7 +19,6 @@ use super::read::read_folder;
 use super::shim::apply;
 use super::tests::{fixture, index_of, pack, Fx};
 use super::unpack::{self, UnpackError, MARK, MAX_ENTRIES};
-use crate::ut99::ini::link_refusal;
 
 const STAMP: &str = "20261219-120000";
 
@@ -360,6 +359,8 @@ fn typed_histories_count_as_saved_passwords() {
 #[cfg(unix)]
 #[test]
 fn a_linked_settings_file_refuses_the_export() {
+    use crate::ut99::ini::link_refusal;
+
     let source = fixture();
     let elsewhere = tempfile::tempdir().unwrap();
     let real = elsewhere.path().join("User.ini");
