@@ -1304,6 +1304,28 @@ fn a_setting_whose_value_can_t_be_told_refuses_the_export() {
     );
 }
 
+/// An install the launcher made from PG's published preset passes the
+/// export's check as it stands, read only. Run with
+/// `UT99_REAL_INSTALL=<install folder> UT99_SETTINGS_INDEX=<published
+/// settings.json> UT99_PRESET_BUILD=<tag> cargo test -p ncp-host --features
+/// ut99 a_real_install -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs a launcher-made install and its build's published settings list"]
+fn a_real_install_passes_the_export_check() {
+    let root = std::path::PathBuf::from(std::env::var("UT99_REAL_INSTALL").unwrap());
+    let index = fs::read(std::env::var("UT99_SETTINGS_INDEX").unwrap()).unwrap();
+    let tag = std::env::var("UT99_PRESET_BUILD").unwrap();
+    let checked = crate::ut99::check::parse_index(&index, &tag, None)
+        .unwrap()
+        .checked;
+    println!("{} checked settings", checked.len());
+    let gate = export::Gate {
+        checked: &checked,
+        client: crate::ut99::check::Client::Windows,
+    };
+    export::ready(&root, gate).unwrap();
+}
+
 #[test]
 fn a_flagged_setting_refuses_the_export_until_it_is_pg_s_value() {
     let source = source_install();
