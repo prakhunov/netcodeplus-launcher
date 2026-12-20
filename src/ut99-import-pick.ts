@@ -79,3 +79,25 @@ export function picksOf<E>(
         : { id: r.id, entries: r.entries },
     );
 }
+
+// What the count before Import asks for (ut99_import_choose): the rows of
+// the list `list` as Import would send them.
+export function chooseRequest<E>(
+  list: number,
+  groups: PickGroup<E>[],
+  ticked: ReadonlySet<string>,
+  answers: ReadonlyMap<string, boolean>,
+): { list: number; rows: Pick<E>[] } {
+  return { list, rows: picksOf(groups, ticked, answers) };
+}
+
+// What Import sends (ut99_import_apply): the list shown, the digest of the
+// files it was read from, and the same rows as the count before it.
+export function applyRequest<E>(
+  list: number,
+  preview: { digest: string; groups: PickGroup<E>[] },
+  ticked: ReadonlySet<string>,
+  answers: ReadonlyMap<string, boolean>,
+): { list: number; digest: string; rows: Pick<E>[] } {
+  return { list, digest: preview.digest, rows: picksOf(preview.groups, ticked, answers) };
+}

@@ -17,10 +17,9 @@
 // Also reached from the message after a first install and from the old-ini
 // note; the tab may show its own Undo (data-ut99-import="undo") elsewhere.
 
-import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 
-import { groupBox, picksOf, rowEntries, setGroup } from "./ut99-import-pick";
+import { applyRequest, chooseRequest, groupBox, rowEntries, setGroup } from "./ut99-import-pick";
 import { invoke } from "./ut99-log";
 import { clearResult, resultHtml, resultOf, showResult, startUt99Action } from "./ut99-result";
 import { refreshUt99Mouse } from "./ut99-sens";
@@ -297,18 +296,14 @@ async function refreshChoice(): Promise<void> {
   imp.choosing = true;
   redraw();
   try {
-    const c = await tauriInvoke<Choice>("ut99_import_choose", {
-      list: imp.list,
-      rows: picksOf(p.groups, imp.ticked, imp.answers),
-    });
+    const c = await invoke<Choice>("ut99_import_choose", chooseRequest(imp.list, p.groups, imp.ticked, imp.answers));
     if (seq === choiceSeq) imp.choice = c;
   } catch (err) {
-    // A refusal is never shown as "nothing to import": it is said and logged.
+    // A refusal is never shown as "nothing to import": it is said (and
+    // logged by invoke).
     if (seq === choiceSeq) {
       imp.choice = null;
-      const refused = refusal(err);
-      void invoke("ut99_log_error", { command: "ut99_import_choose", error: refused.message }).catch(() => {});
-      showResult("import", `<span class="warn">${escape(refused.message)}</span>`);
+      showResult("import", `<span class="warn">${escape(refusal(err).message)}</span>`);
     }
   }
   if (seq === choiceSeq) {
@@ -671,16 +666,22 @@ function redraw(): void {
 }
 
 // The tab's status read again, and its import kept here; handed to the tab
-// too when `tell` (which then checks the settings again). `null` when it
-// can't be read.
+// too when `tell` (which then checks the settings again), and a failure
+// then said under the result shown. `undefined` when it can't be read.
 async function refreshStatus(tell = true): Promise<Ut99LastImport | null | undefined> {
   try {
     const status = await invoke<ImportStatus>("ut99_status");
     imp.last = status.last_import;
     if (tell) onChanged(status);
     return status.last_import;
-  } catch (err) {
-    console.error("ut99 status after the import failed:", err);
+  } catch {
+    // invoke logged it. Without the status the card can't show Undo.
+    if (tell) {
+      showResult(
+        "import",
+        `${resultOf("import")}<div class="warn">The launcher couldn't read your settings files afterwards, so <strong>Undo the import</strong> may be missing. To read them again, click UT99 in the launcher's menu.</div>`,
+      );
+    }
     return undefined;
   }
 }
@@ -888,20 +889,15 @@ async function exportSettings(): Promise<void> {
 async function apply(): Promise<void> {
   const p = imp.preview;
   if (!p || imp.list === null || imp.busy || imp.scanning || imp.choosing) return;
-  const picks = picksOf(p.groups, imp.ticked, imp.answers);
-  if (picks.length === 0) return;
+  const req = applyRequest(imp.list, p, imp.ticked, imp.answers);
+  if (req.rows.length === 0) return;
   const before = imp.last?.folder ?? null;
   let relist = false;
   imp.busy = true;
   startUt99Action();
   redraw();
   try {
-    // Called directly: its refusal is an object, logged here by its sentence.
-    const done = await tauriInvoke<Done<ImportStatus>>("ut99_import_apply", {
-      list: imp.list,
-      digest: p.digest,
-      rows: picks,
-    });
+    const done = await invoke<Done<ImportStatus>>("ut99_import_apply", req);
     dropList();
     showResult(
       "import",
@@ -914,12 +910,12 @@ async function apply(): Promise<void> {
     onChanged(done.status);
   } catch (err) {
     const refused = refusal(err);
-    void invoke("ut99_log_error", { command: "ut99_import_apply", error: refused.message }).catch(() => {});
     showResult("import", `<span class="warn">${escape(refused.message)}</span>`);
     // An import that stopped after it changed a settings file is the
-    // latest now: the list is out of date and Undo is offered.
+    // latest now: the list is out of date and Undo is offered. Unread, it
+    // may be: the list goes, so Undo can be shown once the tab reads it.
     const now = await refreshStatus();
-    if (now !== undefined && (now?.folder ?? null) !== before) dropList();
+    if (now === undefined ? refused.kind === "other" : (now?.folder ?? null) !== before) dropList();
     else if (refused.kind === "changed") relist = true;
     // The unanswered question is shown: its group opens.
     else if (refused.kind === "unanswered" && imp.preview) {
@@ -1038,8 +1034,11 @@ export function initUt99Import(changed: (status: unknown) => void): void {
     else if (action === "export") void exportSettings();
     else if (action === "apply") void apply();
     else if (action === "undo") void undo(!btn.closest("#ut99-import"));
-    else if (action === "source") void invoke("ut99_import_open_source", { list: imp.list }).catch(() => {});
-    else if (action === "cancel" || action === "back") closeList();
+    else if (action === "source") {
+      void invoke("ut99_import_open_source", { list: imp.list }).catch((err) =>
+        showResult("import", `<span class="warn">${escape(String(err))}</span>`),
+      );
+    } else if (action === "cancel" || action === "back") closeList();
     else if (action === "kept") {
       imp.keptOpen = !imp.keptOpen;
       redraw();

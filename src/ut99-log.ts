@@ -2,11 +2,13 @@
 //
 // `invoke` for the UT99 tab's files: the same call, and a command that fails
 // is also written to the UT99 log (src-tauri ut99::log), one line with its
-// name and error text. The "Open log" row under Advanced options shows the
-// file, for a tester to send with a problem report.
+// name and error text (a refusal sent as an object by its sentence). The
+// "Open log" row under Advanced options shows the file, for a tester to
+// send with a problem report.
 
 import { invoke as tauriInvoke, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
 
+import { errorText } from "./ut99-format";
 import { resultHtml, showResult } from "./ut99-result";
 
 export async function invoke<T>(command: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
@@ -14,7 +16,7 @@ export async function invoke<T>(command: string, args?: InvokeArgs, options?: In
     return await tauriInvoke<T>(command, args, options);
   } catch (err) {
     // Never in the way of the caller's own handling.
-    void tauriInvoke("ut99_log_error", { command, error: String(err) }).catch(() => {});
+    void tauriInvoke("ut99_log_error", { command, error: errorText(err) }).catch(() => {});
     throw err;
   }
 }

@@ -138,6 +138,8 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev
       - run: npm ci
+      # What the UT99 tab sends its backend (tests/wire).
+      - run: npm run test:wire
       - name: Build AppImage + deb bundles
         run: npm run tauri build -- --bundles appimage,deb
       # linuxdeploy over-bundles libwayland-client.so.0, which is on the
@@ -233,5 +235,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features --no-fail-fast
       - run: npm ci
+      - run: npm run test:wire
       - name: Build the app with the ut99 feature (no installer)
         run: npm run tauri build -- --features ut99 --no-bundle

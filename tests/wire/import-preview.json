@@ -1,0 +1,79 @@
+{
+  "demos": false,
+  "digest": "c0ffee",
+  "found": [
+    "User.ini"
+  ],
+  "groups": [
+    {
+      "group": "crosshair_hud",
+      "label": "Crosshair and HUD",
+      "notes": [],
+      "rows": [
+        {
+          "entries": [
+            {
+              "file": "User.ini",
+              "key": "Crosshair",
+              "now": "9",
+              "old": "4",
+              "section": "Engine.HUD",
+              "yours": "4"
+            }
+          ],
+          "group": "crosshair_hud",
+          "id": "Engine.HUD/Crosshair",
+          "label": "Crosshair",
+          "left_out": [],
+          "lines": [],
+          "note": null,
+          "packs": [],
+          "question": {
+            "key": "crosshair-question-key-1",
+            "no": [
+              {
+                "file": "User.ini",
+                "key": "Crosshair",
+                "now": "9",
+                "old": "9",
+                "section": "Engine.HUD",
+                "yours": "9"
+              }
+            ],
+            "no_label": "Use PG's crosshair",
+            "no_line": "PG's crosshair is kept.",
+            "text": "Use the crosshair from your other UT99?",
+            "with": []
+          },
+          "ticked": true,
+          "unit": false
+        },
+        {
+          "entries": [
+            {
+              "file": "User.ini",
+              "key": "Opacity",
+              "now": "16",
+              "old": "12",
+              "section": "Botpack.ChallengeHUD",
+              "yours": "12"
+            }
+          ],
+          "group": "crosshair_hud",
+          "id": "Botpack.ChallengeHUD/Opacity",
+          "label": "HUD opacity",
+          "left_out": [],
+          "lines": [],
+          "note": null,
+          "packs": [],
+          "question": null,
+          "ticked": true,
+          "unit": false
+        }
+      ]
+    }
+  ],
+  "kept": [],
+  "source": "C:\\UnrealTournament",
+  "unread": []
+}

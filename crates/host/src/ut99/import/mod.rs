@@ -55,6 +55,8 @@ mod tests_apply;
 mod tests_export;
 #[cfg(test)]
 mod tests_plan;
+#[cfg(test)]
+mod tests_wire;
 pub mod undo;
 pub mod unpack;
 
