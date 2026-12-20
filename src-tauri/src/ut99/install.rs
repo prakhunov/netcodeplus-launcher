@@ -3604,6 +3604,13 @@ pub(super) fn linked_sentence(game: &Path, at: &Path) -> String {
     if name.eq_ignore_ascii_case("UnrealTournament.exe") {
         return EXE_LINKED.into();
     }
+    // Repair puts the runtime files back as a set.
+    if vcruntime::DLLS
+        .iter()
+        .any(|dll| name.eq_ignore_ascii_case(dll))
+    {
+        return format!("{name} in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link, or delete the link and then open Advanced options and click Verify, then Repair.");
+    }
     format!("{name} in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link.")
 }
 
@@ -3627,11 +3634,12 @@ pub(super) fn linked_settings(game: &Path) -> Option<String> {
 
 /// What Play must find before it places, writes or starts anything: the
 /// game program its record names, reached through the game folder and its
-/// `System` folder, and the settings files the required settings are
-/// checked in, each the thing itself and none a link or junction to
-/// somewhere else (looked at without following one), so no program
-/// outside the install is started and no setting goes unchecked. A
-/// missing settings file is fine. Only reads. Returns the program.
+/// `System` folder, the settings files the required settings are checked
+/// in and the Visual C++ runtime files next to the game, each the thing
+/// itself and none a link or junction to somewhere else (looked at without
+/// following one), so no program or runtime outside the install is started
+/// and no setting goes unchecked. A missing settings or runtime file is
+/// fine here. Only reads. Returns the program.
 fn play_preflight(game: &Path, record: &BuildRecord) -> Result<PathBuf, String> {
     game_exe(game, record)?;
     let exe = match tree::plain_file(game, GAME_EXE) {
@@ -3640,7 +3648,16 @@ fn play_preflight(game: &Path, record: &BuildRecord) -> Result<PathBuf, String> 
         Err(tree::GameCheckError::Linked(at)) => return Err(linked_sentence(game, &at)),
         Err(e) => return Err(e.to_string()),
     };
-    match linked_settings(game) {
+    if let Some(why) = linked_settings(game) {
+        return Err(why);
+    }
+    let runtime = vcruntime::DLLS.into_iter().find_map(|dll| {
+        match tree::plain_file(game, &format!("System/{dll}")) {
+            Err(tree::GameCheckError::Linked(at)) => Some(linked_sentence(game, &at)),
+            _ => None,
+        }
+    });
+    match runtime {
         Some(why) => Err(why),
         None => Ok(exe),
     }
@@ -7176,6 +7193,40 @@ mod tests {
         let (done, _, _, started) = start_watched(&state_file);
         assert_eq!(done, Ok(()));
         assert!(started);
+    }
+
+    /// A Visual C++ runtime file next to the game is a link to a file
+    /// somewhere else, one that can't even be read: Play refuses with the
+    /// sentence naming it, before anything is placed, written or started,
+    /// and the runtime check does not read through it.
+    #[cfg(unix)]
+    #[test]
+    fn play_refuses_a_linked_runtime_file_without_reading_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outside = tempfile::tempdir().unwrap();
+        let (_dir, state_file, ini) = installed_with(GAME_INI);
+        let system = ini.parent().unwrap().to_path_buf();
+        fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
+        for dll in vcruntime::DLLS {
+            fs::write(system.join(dll), good_dll()).unwrap();
+        }
+        let target = outside.path().join("vcruntime140.dll");
+        fs::write(&target, good_dll()).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_file(system.join("vcruntime140.dll")).unwrap();
+        std::os::unix::fs::symlink(&target, system.join("vcruntime140.dll")).unwrap();
+        let root = state::read(&state_file).unwrap().install_path.unwrap();
+        let (done, placed, readied, started) = start_watched(&state_file);
+        assert_eq!(
+            done,
+            Err("vcruntime140.dll in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link, or delete the link and then open Advanced options and click Verify, then Repair.".to_string())
+        );
+        assert!(!placed && !readied && !started);
+        assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
+        assert!(!game_dir(&root).join("Demos").exists());
     }
 
     /// The launcher's `downloads` folder is a link to a folder elsewhere:

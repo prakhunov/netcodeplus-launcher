@@ -140,12 +140,19 @@ impl FolderCheck {
 }
 
 /// Classify each of [`DLLS`] in `dir`. An absent folder holds none of them.
+/// A name that is a link or junction is not read through: it is no usable
+/// runtime file.
 #[must_use]
 pub fn check(dir: &Path) -> FolderCheck {
     FolderCheck(DLLS.map(|dll| match find(dir, dll) {
         None => RuntimeState::Missing,
-        // A file that can't be read has no version that can be read.
-        Some(path) => fs::read(path).map_or(RuntimeState::TooOld, |bytes| classify(&bytes)),
+        Some(path) => match super::links::kind(&path) {
+            // A file that can't be read has no version that can be read.
+            Ok(super::links::Kind::File) => {
+                fs::read(path).map_or(RuntimeState::TooOld, |bytes| classify(&bytes))
+            }
+            _ => RuntimeState::TooOld,
+        },
     }))
 }
 
@@ -693,6 +700,21 @@ mod tests {
         assert_eq!(classify(&none), TooOld);
         let unreadable = folder([Some(good()), Some(none), Some(good())]);
         assert_eq!(check(unreadable.path()).state(), TooOld);
+    }
+
+    /// A runtime file that is a link to a good one somewhere else is not
+    /// read through: it is not a usable runtime file.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_runtime_file_is_not_read_and_not_usable() {
+        let elsewhere = TempDir::new().unwrap();
+        let target = elsewhere.path().join("vcruntime140.dll");
+        fs::write(&target, good()).unwrap();
+        let dir = folder([Some(good()), None, Some(good())]);
+        std::os::unix::fs::symlink(&target, dir.path().join("vcruntime140.dll")).unwrap();
+        let found = check(dir.path());
+        assert_eq!(found.0, [RuntimeState::Ok, TooOld, RuntimeState::Ok]);
+        assert_eq!(remedy(found, Some(RuntimeState::Ok)), Remedy::GameFiles);
     }
 
     #[test]
