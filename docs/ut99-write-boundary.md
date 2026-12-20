@@ -184,6 +184,12 @@ Done: every item of the plan. On top of it:
 
 Kept as it is, and why:
 
+- Before Play and the aim trainer start, the game folder, `System`, the game
+  program, the three settings files and the three runtime DLLs are looked at
+  without following a link, and a link stops the start; the runtime
+  installer is refused at a link and run while a no-follow handle on it is
+  open. `UCC.exe` in `game.new` (a tree the launcher just unpacked itself)
+  and the game's other DLLs and packages are not looked at for links.
 - `CallerHolds` (app) stands for the install slot where the caller holds it
   and does not pass it down. Its doc lists every function that passes it and
   the command that claims the slot for each; Play passes its own slot, and

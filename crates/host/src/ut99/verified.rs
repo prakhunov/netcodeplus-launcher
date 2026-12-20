@@ -30,7 +30,44 @@ use sha2::{Digest, Sha256};
 /// The file can't be opened (on Windows also while another handle has it
 /// open for writing) or read.
 pub fn open(path: &Path, expected: &Sha256Digest) -> io::Result<Result<File, Sha256Digest>> {
-    let mut file = open_for_reading(path)?;
+    checked(open_for_reading(path)?, expected)
+}
+
+/// [`open`], for a file that must be the one at `path` itself: a link or
+/// junction there is refused and never read through. On Windows the handle
+/// is opened on the name itself (`FILE_FLAG_OPEN_REPARSE_POINT`), so a link
+/// put there after a look is the thing opened and refused; while the
+/// handle is open nobody can write to, rename or delete the file at that
+/// name. Elsewhere the name is looked at without following a
+/// link right before it is opened; a link put there between that look and
+/// the open is followed.
+///
+/// # Errors
+///
+/// As [`open`], and a link or junction at `path`.
+pub fn open_no_follow(
+    path: &Path,
+    expected: &Sha256Digest,
+) -> io::Result<Result<File, Sha256Digest>> {
+    let linked = || {
+        io::Error::other(format!(
+            "{} is a link to a file somewhere else",
+            path.display()
+        ))
+    };
+    if super::links::kind(path)? == super::links::Kind::Link {
+        return Err(linked());
+    }
+    let file = open_here(path)?;
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(linked());
+    }
+    checked(file, expected)
+}
+
+/// Check the SHA-256 of `file` against `expected`, and return it at its
+/// start; the inner error is the digest it has instead.
+fn checked(mut file: File, expected: &Sha256Digest) -> io::Result<Result<File, Sha256Digest>> {
     let mut hasher = Sha256::new();
     io::copy(&mut file, &mut hasher)?;
     let actual = Sha256Digest::from_bytes(hasher.finalize().into());
@@ -39,6 +76,28 @@ pub fn open(path: &Path, expected: &Sha256Digest) -> io::Result<Result<File, Sha
     }
     file.seek(SeekFrom::Start(0))?;
     Ok(Ok(file))
+}
+
+/// Open the name `path` itself for reading, a link there included, letting
+/// others only read it while the handle is open.
+#[cfg(windows)]
+fn open_here(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// `FILE_SHARE_READ` from the Win32 file sharing flags.
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT` from the Win32 file flags.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Open `path` for reading (the look before it refused a link).
+#[cfg(not(windows))]
+fn open_here(path: &Path) -> io::Result<File> {
+    File::open(path)
 }
 
 /// Open `path` for reading, on Windows letting others only read it while
@@ -107,5 +166,21 @@ mod tests {
         let mut read = Vec::new();
         file.read_to_end(&mut read).unwrap();
         assert_eq!(read, b"signed bytes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_the_signed_bytes_behind_it_is_refused_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.exe");
+        std::fs::write(&target, b"signed bytes").unwrap();
+        let path = dir.path().join("file.exe");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(open_no_follow(&path, &digest(b"signed bytes")).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"signed bytes").unwrap();
+        assert!(open_no_follow(&path, &digest(b"signed bytes"))
+            .unwrap()
+            .is_ok());
     }
 }

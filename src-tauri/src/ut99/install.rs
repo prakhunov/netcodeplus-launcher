@@ -2979,6 +2979,8 @@ async fn install_vc_runtime(
         download_phase: "runtime",
         verify_phase: "runtime",
     };
+    // Nothing is read or run through a link at the installer's name.
+    installer_not_linked(&file.path)?;
     if !file.kept_is_good(app).await? {
         file.fetch(&redist.url, app, client).await?;
     }
@@ -2993,18 +2995,7 @@ async fn install_vc_runtime(
     let exe = file.path.clone();
     let sha256 = redist.sha256;
     let ran = tauri::async_runtime::spawn_blocking(move || {
-        // A program can only be started by its path. The file is checked
-        // once more through a handle that stays open while it runs: on
-        // Windows that handle lets no one write, rename or delete the file
-        // meanwhile, so what runs is what was checked. Elsewhere the
-        // installer does not run at all.
-        let _held = verified::open(&exe, &sha256)
-            .map_err(|e| format!("couldn't read the Visual C++ runtime installer: {e}"))?
-            .map_err(|_| {
-                "the Visual C++ runtime installer changed after it was checked — try again"
-                    .to_string()
-            })?;
-        run_vc_installer(&exe)
+        run_checked_installer(&exe, &sha256, run_vc_installer)
     })
     .await;
     // Only needed once; should the runtime go missing again, it is fetched again.
@@ -3013,6 +3004,47 @@ async fn install_vc_runtime(
     let outcome = vcruntime::outcome(code).map_err(|e| e.to_string());
     tracing::info!(exit_code = ?code, ok = outcome.is_ok(), "VC runtime installer finished");
     outcome
+}
+
+/// What the tab says when the runtime installer's name in the downloads
+/// folder is a link.
+const INSTALLER_LINKED: &str = "The Visual C++ runtime installer in the downloads folder of your UT99 folder is a link to a file somewhere else, so it wasn't run. Delete the link, then try again.";
+
+/// Refuse the runtime installer at `path` when that name is a link or
+/// junction, looked at without following it: nothing is read or run
+/// through one.
+fn installer_not_linked(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(INSTALLER_LINKED.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Run the runtime installer at `exe` with `run`, only when it is the file
+/// itself, not a link, and its bytes are `sha256`: checked through a handle
+/// opened without following a link ([`verified::open_no_follow`]) that
+/// stays open until `run` returns. A program can only be started by its
+/// path; on Windows that handle lets no one write, rename or delete the
+/// file meanwhile, so what runs is what was checked. Elsewhere the installer
+/// does not run at all.
+fn run_checked_installer(
+    exe: &Path,
+    sha256: &Sha256Digest,
+    run: impl FnOnce(&Path) -> Result<Option<i32>, String>,
+) -> Result<Option<i32>, String> {
+    installer_not_linked(exe)?;
+    let _held = verified::open_no_follow(exe, sha256)
+        .map_err(|e| {
+            if installer_not_linked(exe).is_err() {
+                INSTALLER_LINKED.to_string()
+            } else {
+                format!("couldn't read the Visual C++ runtime installer: {e}")
+            }
+        })?
+        .map_err(|_| {
+            "the Visual C++ runtime installer changed after it was checked — try again".to_string()
+        })?;
+    run(exe)
 }
 
 /// What an install says when the manifest names a CD image other than
@@ -3627,6 +3659,13 @@ pub(super) fn linked_sentence(game: &Path, at: &Path) -> String {
     if name.eq_ignore_ascii_case("UnrealTournament.exe") {
         return EXE_LINKED.into();
     }
+    // Repair puts the runtime files back as a set.
+    if vcruntime::DLLS
+        .iter()
+        .any(|dll| name.eq_ignore_ascii_case(dll))
+    {
+        return format!("{name} in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link, or delete the link and then open Advanced options and click Verify, then Repair.");
+    }
     format!("{name} in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link.")
 }
 
@@ -3650,11 +3689,12 @@ pub(super) fn linked_settings(game: &Path) -> Option<String> {
 
 /// What Play must find before it places, writes or starts anything: the
 /// game program its record names, reached through the game folder and its
-/// `System` folder, and the settings files the required settings are
-/// checked in, each the thing itself and none a link or junction to
-/// somewhere else (looked at without following one), so no program
-/// outside the install is started and no setting goes unchecked. A
-/// missing settings file is fine. Only reads. Returns the program.
+/// `System` folder, the settings files the required settings are checked
+/// in and the Visual C++ runtime files next to the game, each the thing
+/// itself and none a link or junction to somewhere else (looked at without
+/// following one), so no program or runtime outside the install is started
+/// and no setting goes unchecked. A missing settings or runtime file is
+/// fine here. Only reads. Returns the program.
 fn play_preflight(game: &Path, record: &BuildRecord) -> Result<PathBuf, String> {
     game_exe(game, record)?;
     let exe = match tree::plain_file(game, GAME_EXE) {
@@ -3663,7 +3703,16 @@ fn play_preflight(game: &Path, record: &BuildRecord) -> Result<PathBuf, String> 
         Err(tree::GameCheckError::Linked(at)) => return Err(linked_sentence(game, &at)),
         Err(e) => return Err(e.to_string()),
     };
-    match linked_settings(game) {
+    if let Some(why) = linked_settings(game) {
+        return Err(why);
+    }
+    let runtime = vcruntime::DLLS.into_iter().find_map(|dll| {
+        match tree::plain_file(game, &format!("System/{dll}")) {
+            Err(tree::GameCheckError::Linked(at)) => Some(linked_sentence(game, &at)),
+            _ => None,
+        }
+    });
+    match runtime {
         Some(why) => Err(why),
         None => Ok(exe),
     }
@@ -7045,41 +7094,33 @@ mod tests {
         assert_eq!(done, Err(EXE_MISSING.to_string()));
     }
 
-    /// [`start_placing`] for a test, the game closed throughout: waits while
-    /// another test holds the install slot, and says whether waiting PG
-    /// content was placed, `ready` ran and the game program was started.
+    /// [`start_placing`] for a test, the game closed throughout, in the
+    /// caller's turn at the install slot: says whether waiting PG content
+    /// was placed, `ready` ran and the game program was started.
     #[cfg(unix)]
     fn start_watched(state_file: &Path) -> (Result<(), String>, bool, bool, bool) {
         let closed = |_: &Path| false;
-        loop {
-            let (placed, readied, started) = (
-                std::cell::Cell::new(false),
-                std::cell::Cell::new(false),
-                std::cell::Cell::new(false),
-            );
-            let done = start_placing(
-                state_file,
-                &[],
-                None,
-                &closed,
-                |_, _, _| placed.set(true),
-                |_, _| {
-                    readied.set(true);
-                    Ok(())
-                },
-                |_, _, _, _| {
-                    started.set(true);
-                    Ok(())
-                },
-            );
-            if !done
-                .as_ref()
-                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
-            {
-                return (done, placed.get(), readied.get(), started.get());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let (placed, readied, started) = (
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(false),
+        );
+        let done = start_placing(
+            state_file,
+            &[],
+            None,
+            &closed,
+            |_, _, _| placed.set(true),
+            |_, _| {
+                readied.set(true);
+                Ok(())
+            },
+            |_, _, _, _| {
+                started.set(true);
+                Ok(())
+            },
+        );
+        (done, placed.get(), readied.get(), started.get())
     }
 
     /// The game program, or the `System` folder it is in, is a link to
@@ -7176,6 +7217,76 @@ mod tests {
         let (done, _, _, started) = start_watched(&state_file);
         assert_eq!(done, Ok(()));
         assert!(started);
+    }
+
+    /// A Visual C++ runtime file next to the game is a link to a file
+    /// somewhere else, one that can't even be read: Play refuses with the
+    /// sentence naming it, before anything is placed, written or started,
+    /// and the runtime check does not read through it.
+    #[cfg(unix)]
+    #[test]
+    fn play_refuses_a_linked_runtime_file_without_reading_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let _turn = slot_turn();
+        let outside = tempfile::tempdir().unwrap();
+        let (_dir, state_file, ini) = installed_with(GAME_INI);
+        let system = ini.parent().unwrap().to_path_buf();
+        fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
+        for dll in vcruntime::DLLS {
+            fs::write(system.join(dll), good_dll()).unwrap();
+        }
+        let target = outside.path().join("vcruntime140.dll");
+        fs::write(&target, good_dll()).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_file(system.join("vcruntime140.dll")).unwrap();
+        std::os::unix::fs::symlink(&target, system.join("vcruntime140.dll")).unwrap();
+        let root = state::read(&state_file).unwrap().install_path.unwrap();
+        let (done, placed, readied, started) = start_watched(&state_file);
+        assert_eq!(
+            done,
+            Err("vcruntime140.dll in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link, or delete the link and then open Advanced options and click Verify, then Repair.".to_string())
+        );
+        assert!(!placed && !readied && !started);
+        assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
+        assert!(!game_dir(&root).join("Demos").exists());
+    }
+
+    /// The runtime installer's name in the downloads folder is a link to a
+    /// file with exactly the signed bytes somewhere else: it is refused
+    /// before anything is read or run. The file itself runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_runtime_installer_is_neither_read_nor_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let bytes = b"the signed installer";
+        let sha256 = hash_of(outside.path(), bytes).sha256;
+        let target = outside.path().join("VC_redist.x64.exe");
+        fs::write(&target, bytes).unwrap();
+        let exe = dir.path().join(vc_redist_file_name(&sha256));
+        std::os::unix::fs::symlink(&target, &exe).unwrap();
+        let ran = std::cell::Cell::new(false);
+        assert_eq!(
+            installer_not_linked(&exe),
+            Err(INSTALLER_LINKED.to_string())
+        );
+        let done = run_checked_installer(&exe, &sha256, |_| {
+            ran.set(true);
+            Ok(Some(0))
+        });
+        assert_eq!(done, Err(INSTALLER_LINKED.to_string()));
+        assert!(!ran.get());
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+
+        fs::remove_file(&exe).unwrap();
+        fs::write(&exe, bytes).unwrap();
+        assert_eq!(installer_not_linked(&exe), Ok(()));
+        let done = run_checked_installer(&exe, &sha256, |_| {
+            ran.set(true);
+            Ok(Some(0))
+        });
+        assert_eq!(done, Ok(Some(0)));
+        assert!(ran.get());
     }
 
     /// The launcher's `downloads` folder is a link to a folder elsewhere:
