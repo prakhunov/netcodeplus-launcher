@@ -1,6 +1,7 @@
 //! The mouse values of an installed game's `User.ini` that decide how far
-//! the view turns per mouse movement, and the one edit that sets the
-//! sensitivity and the field of view. The conversions are [`crate::sens`]'s.
+//! the view turns per mouse movement, and the edits that set the
+//! sensitivity, the field of view and the two mouse speeds. The conversions
+//! are [`crate::sens`]'s.
 //!
 //! Read from `User.ini` on every call, never remembered: players change
 //! their field of view and bindings all the time.
@@ -22,7 +23,10 @@
 //!   `[Engine.Input]`. The engine's default for a missing `Speed=` is in its
 //!   native code, which is not public, so a binding without one is refused.
 //!   `MouseY`'s speed only tilts the view up and down; it is read to tell the
-//!   player when it differs, and never changed.
+//!   player when it differs.
+//! - Either speed is changed only by [`speed_edit`], which rewrites the
+//!   number of that one `Speed=` and nothing else of the binding, and
+//!   refuses a binding it can't rewrite that way.
 //!
 //! Some settings change the turn in ways the cm/360 formula does not model
 //! ([`inexact`]); the turn is then still worked out, and shown as
@@ -30,6 +34,7 @@
 //! still the base of the turn, and the player may want them.
 
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 
 use thiserror::Error;
@@ -102,6 +107,23 @@ pub enum MouseError {
     NoSpeed {
         /// The `MouseX` binding as written.
         binding: String,
+    },
+
+    /// A speed to set, but its line as written is not exactly one `Axis`
+    /// command for the axis with a readable `Speed=`.
+    #[error("Your mouse binding {key}={binding} isn't the usual one with a single Speed= value, so the launcher can't change its speed.")]
+    SpeedNotSettable {
+        /// `MouseX` or `MouseY`.
+        key: &'static str,
+        /// The binding as the game reads it.
+        binding: String,
+    },
+
+    /// A speed to set, but its binding is written more than once.
+    #[error("Your User.ini has {key} more than once, so the launcher can't change its speed.")]
+    Repeated {
+        /// `MouseX` or `MouseY`.
+        key: &'static str,
     },
 
     /// A value is outside what the conversions take.
@@ -263,7 +285,7 @@ pub fn turn_speed(doc: &IniDoc) -> Result<f64, MouseError> {
         .ok_or(MouseError::Missing { key: "MouseX" })?
         .trim_ascii();
     match axis_speed(binding, "aMouseX") {
-        AxisSpeed::Speed(v) => Ok(sens::Quantity::AxisSpeed.check(v)?),
+        AxisSpeed::Speed { value, .. } => Ok(sens::Quantity::AxisSpeed.check(value)?),
         AxisSpeed::NoSpeed => Err(MouseError::NoSpeed {
             binding: binding.to_string(),
         }),
@@ -278,42 +300,139 @@ pub fn turn_speed(doc: &IniDoc) -> Result<f64, MouseError> {
 #[must_use]
 pub fn look_speed(doc: &IniDoc) -> Option<f64> {
     match axis_speed(doc.get(INPUT, "MouseY")?, "aMouseY") {
-        AxisSpeed::Speed(v) => Some(v),
+        AxisSpeed::Speed { value, .. } => Some(value),
         AxisSpeed::NoSpeed | AxisSpeed::NotOnce => None,
     }
 }
 
 /// What a binding says about one axis.
 enum AxisSpeed {
-    /// One `Axis <name>` command, with this `Speed=`.
-    Speed(f64),
+    /// One `Axis <name>` command, with this `Speed=` whose number is the
+    /// bytes `at` of the binding.
+    Speed { value: f64, at: Range<usize> },
     /// One `Axis <name>` command, without a readable `Speed=`.
     NoSpeed,
     /// None, or more than one.
     NotOnce,
 }
 
+/// The pieces of `text` between single `sep` bytes, each with where it
+/// starts in `text`, counting from `start`.
+fn pieces(
+    text: &str,
+    start: usize,
+    sep: impl Fn(char) -> bool,
+) -> impl Iterator<Item = (usize, &str)> {
+    text.split(sep).scan(start, |at, piece| {
+        let here = *at;
+        // Every separator is one ASCII byte.
+        *at += piece.len() + 1;
+        Some((here, piece))
+    })
+}
+
 /// The `Speed=` of the `Axis <axis>` command in `binding`, whose commands are
 /// separated by `|` (ASCII case ignored, as the engine does).
 fn axis_speed(binding: &str, axis: &str) -> AxisSpeed {
-    let mut found = binding.split('|').filter_map(|command| {
-        let mut words = command.split_ascii_whitespace();
-        let is_axis = words.next().is_some_and(|w| w.eq_ignore_ascii_case("Axis"))
-            && words.next().is_some_and(|w| w.eq_ignore_ascii_case(axis));
+    let mut found = pieces(binding, 0, |c| c == '|').filter_map(|(start, command)| {
+        let mut words =
+            pieces(command, start, |c| c.is_ascii_whitespace()).filter(|(_, w)| !w.is_empty());
+        let is_axis = words
+            .next()
+            .is_some_and(|(_, w)| w.eq_ignore_ascii_case("Axis"))
+            && words
+                .next()
+                .is_some_and(|(_, w)| w.eq_ignore_ascii_case(axis));
         is_axis.then(|| {
             words
-                .find_map(|w| {
+                .find_map(|(at, w)| {
                     w.get(..6)
                         .filter(|p| p.eq_ignore_ascii_case("Speed="))
-                        .map(|_| w[6..].parse::<f64>())
+                        .map(|_| (w[6..].parse::<f64>(), at + 6..at + w.len()))
                 })
-                .and_then(Result::ok)
+                .and_then(|(value, at)| value.ok().map(|value| (value, at)))
         })
     });
     match (found.next(), found.next()) {
-        (Some(Some(v)), None) => AxisSpeed::Speed(v),
+        (Some(Some((value, at))), None) => AxisSpeed::Speed { value, at },
         (Some(None), None) => AxisSpeed::NoSpeed,
         _ => AxisSpeed::NotOnce,
+    }
+}
+
+/// One of the two mouse axes whose speed [`speed_edit`] sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAxis {
+    /// Left and right: `MouseX`, `Axis aMouseX`.
+    LeftRight,
+    /// Up and down: `MouseY`, `Axis aMouseY`.
+    UpDown,
+}
+
+impl MouseAxis {
+    /// The key of `[Engine.Input]` and the axis command bound to it.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::LeftRight => ("MouseX", "aMouseX"),
+            Self::UpDown => ("MouseY", "aMouseY"),
+        }
+    }
+}
+
+/// A mouse speed as the launcher writes it: at most six decimals, without
+/// trailing zeros (`1`, `0.8`, `-0.6`).
+#[must_use]
+pub fn speed_text(speed: f64) -> String {
+    let text = format!("{speed:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    match text {
+        "-0" => "0".to_string(),
+        t => t.to_string(),
+    }
+}
+
+/// The edit that sets the `Speed=` of `axis`'s binding in `[Engine.Input]`
+/// of the parsed `User.ini` `doc` to `speed` ([`speed_text`]), for
+/// [`super::tune::apply`]. Only the number after that one `Speed=` changes:
+/// the rest of the line, every other command of the binding and every other
+/// line stay byte for byte.
+///
+/// # Errors
+///
+/// [`MouseError::Missing`] without the key, [`MouseError::Repeated`] when
+/// the section holds the key more than once (setting one would remove the
+/// others), and [`MouseError::SpeedNotSettable`] when the line as written
+/// is not exactly one `Axis` command for the axis with a readable `Speed=`.
+pub fn speed_edit(doc: &IniDoc, axis: MouseAxis, speed: f64) -> Result<Edit<'static>, MouseError> {
+    let (key, command) = axis.names();
+    let mut lines = doc
+        .entries(INPUT)
+        .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v);
+    let raw = match (lines.next(), lines.next()) {
+        (None, _) => return Err(MouseError::Missing { key }),
+        (Some(_), Some(_)) => return Err(MouseError::Repeated { key }),
+        (Some(raw), None) => raw,
+    };
+    // Read from the bytes as written, so the span points into them; the
+    // quotes the game would strip from around a value stay where they are.
+    match axis_speed(raw, command) {
+        AxisSpeed::Speed { at, .. } => Ok(Edit {
+            file: SettingsFile::User,
+            section: INPUT,
+            when: When::Always,
+            key,
+            value: format!(
+                "{}{}{}",
+                &raw[..at.start],
+                speed_text(speed),
+                &raw[at.end..]
+            ),
+        }),
+        AxisSpeed::NoSpeed | AxisSpeed::NotOnce => Err(MouseError::SpeedNotSettable {
+            key,
+            binding: doc.get(INPUT, key).unwrap_or(raw).to_string(),
+        }),
     }
 }
 
@@ -549,7 +668,7 @@ mod tests {
     #[test]
     fn bindings_are_read_as_the_engine_splits_them() {
         let speed = |b: &str| match axis_speed(b, "aMouseX") {
-            AxisSpeed::Speed(v) => Ok(v),
+            AxisSpeed::Speed { value, .. } => Ok(value),
             AxisSpeed::NoSpeed => Err("no speed"),
             AxisSpeed::NotOnce => Err("not once"),
         };
@@ -564,6 +683,78 @@ mod tests {
             speed("Axis aMouseX Speed=1 | Axis aMouseX Speed=1"),
             Err("not once")
         );
+    }
+
+    /// `ini` after [`speed_edit`] of `axis` to `speed`, written as
+    /// [`tune::apply_in_build`] writes it; the edit's error otherwise.
+    fn with_speed(ini: &str, axis: MouseAxis, speed: f64) -> Result<String, MouseError> {
+        let edit = speed_edit(&IniDoc::parse(ini.as_bytes()), axis, speed)?;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("User.ini"), ini).unwrap();
+        tune::apply_in_build(dir.path(), &[edit]).unwrap();
+        Ok(std::fs::read_to_string(dir.path().join("User.ini")).unwrap())
+    }
+
+    #[test]
+    fn a_speed_edit_changes_only_that_speed_s_number() {
+        assert_eq!(
+            with_speed(USER_INI, MouseAxis::LeftRight, 2.5).unwrap(),
+            USER_INI.replace("aMouseX Speed=1", "aMouseX Speed=2.5")
+        );
+        assert_eq!(
+            with_speed(USER_INI, MouseAxis::UpDown, -0.6).unwrap(),
+            USER_INI.replace("aMouseY Speed=1", "aMouseY Speed=-0.6")
+        );
+        // Other commands, the spelling, the blanks and what follows the
+        // number stay as written.
+        let busy = USER_INI.replace(
+            "MouseX=Axis aMouseX Speed=1\r\n",
+            "mousex=Count bXAxis |  axis AMOUSEX   speed=+6.000 Invert  \r\n",
+        );
+        assert_eq!(
+            with_speed(&busy, MouseAxis::LeftRight, 1.25).unwrap(),
+            busy.replace("speed=+6.000 ", "speed=1.25 ")
+        );
+        assert_eq!(speed_text(1.0), "1");
+        assert_eq!(speed_text(0.123_456_7), "0.123457");
+    }
+
+    #[test]
+    fn a_binding_a_speed_edit_can_not_rewrite_is_refused() {
+        let cases = [
+            (
+                USER_INI.replace("MouseY=Axis aMouseY Speed=1\r\n", ""),
+                MouseError::Missing { key: "MouseY" },
+            ),
+            (
+                USER_INI.replace("MouseY=", "MouseY=Axis aMouseY Speed=1\r\nMouseY="),
+                MouseError::Repeated { key: "MouseY" },
+            ),
+            (
+                USER_INI.replace("aMouseY Speed=1", "aMouseY"),
+                MouseError::SpeedNotSettable {
+                    key: "MouseY",
+                    binding: "Axis aMouseY".into(),
+                },
+            ),
+            (
+                USER_INI.replace("Axis aMouseY Speed=1", "\"Axis aMouseY Speed=1\""),
+                MouseError::SpeedNotSettable {
+                    key: "MouseY",
+                    binding: "Axis aMouseY Speed=1".into(),
+                },
+            ),
+            (
+                USER_INI.replace("Axis aMouseY Speed=1", "Axis aLookUp Speed=1"),
+                MouseError::SpeedNotSettable {
+                    key: "MouseY",
+                    binding: "Axis aLookUp Speed=1".into(),
+                },
+            ),
+        ];
+        for (ini, want) in cases {
+            assert_eq!(with_speed(&ini, MouseAxis::UpDown, 2.0), Err(want));
+        }
     }
 
     #[test]
