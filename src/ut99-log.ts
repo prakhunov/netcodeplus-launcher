@@ -7,6 +7,8 @@
 
 import { invoke as tauriInvoke, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
 
+import { resultHtml, showResult } from "./ut99-result";
+
 export async function invoke<T>(command: string, args?: InvokeArgs, options?: InvokeOptions): Promise<T> {
   try {
     return await tauriInvoke<T>(command, args, options);
@@ -17,36 +19,26 @@ export async function invoke<T>(command: string, args?: InvokeArgs, options?: In
   }
 }
 
-let message = "";
 let wired = false;
 
 function escape(value: string): string {
   return value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
-function inner(): string {
-  return `Send this file when you report a problem.
-    <button type="button" class="link-btn" data-ut99-log>Open log</button>${message}`;
-}
-
-function redraw(): void {
-  const el = document.getElementById("ut99-log");
-  if (el) el.innerHTML = inner();
-}
-
 // The row for Advanced options.
 export function logHtml(): string {
-  return `<div class="ut99-advanced-row" id="ut99-log">${inner()}</div>`;
+  return `<div class="ut99-advanced-row" id="ut99-log">Send this file when you report a problem.
+    <button type="button" class="link-btn" data-ut99-log>Open log</button>${resultHtml("log")}</div>`;
 }
 
+// Opens the log. It changes nothing, so it is no action that ends a result;
+// a failure is a result of its own.
 async function openLog(): Promise<void> {
-  message = "";
   try {
     await invoke("ut99_open_log");
   } catch (err) {
-    message = ` <span class="warn">${escape(String(err))}</span>`;
+    showResult("log", `<span class="warn">${escape(String(err))}</span>`);
   }
-  redraw();
 }
 
 // Wires the button. Called once at launcher start.

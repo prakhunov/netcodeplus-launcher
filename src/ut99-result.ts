@@ -28,7 +28,8 @@ export type Ut99ResultPlace =
   | "verify"
   | "build"
   | "restore"
-  | "performance";
+  | "performance"
+  | "log";
 
 // The holder of each place. The older ids are kept: the stylesheets use them.
 const HOLDER: Record<Ut99ResultPlace, string> = {
@@ -44,6 +45,7 @@ const HOLDER: Record<Ut99ResultPlace, string> = {
   build: "ut99-option-build-msg",
   restore: "ut99-option-restore-msg",
   performance: "ut99-option-performance-msg",
+  log: "ut99-log-msg",
 };
 
 // How long a flash is shown.
