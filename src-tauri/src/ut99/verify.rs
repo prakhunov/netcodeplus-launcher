@@ -39,9 +39,9 @@ use tauri::AppHandle;
 
 use super::content::{self, TreeKey, REPAIR_WHILE_OPEN};
 use super::install::{
-    cancel_requested, current_status, emit, fetch_tree_list, files_step_text, installed_root,
-    place_runtime_files, repair_game, repair_runtime, runtime_remedy, system_runtime, InstallSlot,
-    Installing, Ut99Status,
+    cancel_requested, current_status, emit, fetch_tree_list, installed_root, place_runtime_files,
+    repair_game, repair_runtime, runtime_remedy, system_runtime, InstallSlot, Installing,
+    Ut99Status,
 };
 use super::process::game_running_in;
 use super::state;
@@ -270,7 +270,11 @@ fn pg_files(totals: &Totals) -> Ut99PgFiles {
             .map(|p| tree::windows_path(p))
             .collect(),
         differ: totals.other.iter().map(|p| tree::windows_path(p)).collect(),
-        linked: totals.linked.iter().map(|p| tree::windows_path(p)).collect(),
+        linked: totals
+            .linked
+            .iter()
+            .map(|p| tree::windows_path(p))
+            .collect(),
         note: None,
     }
 }
@@ -379,12 +383,36 @@ fn take_found(now: &TreeKey) -> Result<Found, String> {
     Ok(found)
 }
 
+/// The answer of Repair: the tab's status, with what was and was not
+/// repaired in its notes.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ut99Repair {
+    /// The tab's status after the Repair.
+    #[serde(flatten)]
+    pub status: Ut99Status,
+    /// Everything Verify found was repaired. When `false`, the notes say
+    /// what was and was not.
+    pub finished: bool,
+}
+
+/// What Repair says when it stopped after something in the game folder
+/// changed, with the tab's text `error` of the step that stopped.
+fn stopped_after_changes(error: &str) -> String {
+    if error == "cancelled" {
+        "Repair was cancelled after it had changed files in the game folder. Click Verify to see what is still missing or different.".into()
+    } else {
+        format!("{error} Repair stopped after it had changed files in the game folder. Click Verify to see what is still missing or different.")
+    }
+}
+
 /// Repair what the last Verify found, as described in the [module
 /// documentation](self), then the tab's status with what could not be
 /// repaired in its notes. Reports `ut99-progress` events; the game's part
 /// can be cancelled ([`super::install::ut99_cancel`]) until its switch.
+/// An error means nothing in the game folder changed; once something did,
+/// a stop comes back as a note with `finished` false.
 #[tauri::command]
-pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
+pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Repair, String> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
@@ -408,48 +436,64 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
     } else {
         None
     };
-    let files_note = if found.pg_differ.is_empty() && found.pg_absent == 0 {
-        None
-    } else if game_running_in(&root) {
-        return Err(REPAIR_WHILE_OPEN.into());
-    } else {
-        emit(&app, "content", 0, 0);
-        let app_p = app.clone();
-        let done = content::repair_files(
-            &state_file,
-            &root,
-            &slot,
-            manifest.content.as_ref(),
-            &found.pg_differ,
-            move |p: &ncp_host::ut99::content::Progress| {
-                emit(&app_p, "content", p.bytes_done, p.bytes_total);
-            },
-            cancel_requested,
-        )
-        .await;
-        let (done, repair_note) = match done {
-            Ok((totals, note)) => (Ok(totals), note),
-            Err(e) => (Err(e), None),
+    // The game's files were made again and switched in: a later stop is a
+    // note, not "nothing changed".
+    let mut changed = found.game;
+    let mut finished = true;
+    let mut files_note = None;
+    if !found.pg_differ.is_empty() || found.pg_absent > 0 {
+        let done = if game_running_in(&root) {
+            Err(REPAIR_WHILE_OPEN.to_string())
+        } else {
+            emit(&app, "content", 0, 0);
+            let app_p = app.clone();
+            content::repair_files(
+                &state_file,
+                &root,
+                &slot,
+                manifest.content.as_ref(),
+                &found.pg_differ,
+                move |p: &ncp_host::ut99::content::Progress| {
+                    emit(&app_p, "content", p.bytes_done, p.bytes_total);
+                },
+                cancel_requested,
+            )
+            .await
         };
-        let rest = files_step_text(done)?;
-        match (repair_note, rest) {
-            (Some(a), Some(b)) => Some(format!("{a} {b}")),
-            (a, b) => a.or(b),
+        match done {
+            Ok(done) => {
+                changed = true;
+                finished = done.finished;
+                files_note = done.note;
+            }
+            Err(e) if changed => {
+                finished = false;
+                files_note = Some(stopped_after_changes(&e));
+            }
+            Err(e) => return Err(e),
         }
-    };
-    let runtime_note = if found.runtime {
+    }
+    let runtime_note = if !found.runtime {
+        None
+    } else if !finished && cancel_requested() {
+        Some("The Visual C++ runtime files weren't put back.".to_string())
+    } else {
         let downloads = root.join(ncp_host::ut99::owner::DOWNLOADS);
-        repair_runtime(&game, record.arch, system_runtime(), || async {
+        let placed = repair_runtime(&game, record.arch, system_runtime(), || async {
             super::install::make_downloads(&downloads)
                 .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
             let client =
                 super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
             place_runtime_files(&app, &manifest, &downloads, &client, &root, &slot).await
         })
-        .await?
-    } else {
-        None
+        .await;
+        match placed {
+            Ok(note) => note,
+            Err(e) if changed => Some(stopped_after_changes(&e)),
+            Err(e) => return Err(e),
+        }
     };
+    finished &= runtime_note.is_none();
     // Released first: the status reports a running install as "busy".
     drop(installing);
     drop(slot);
@@ -457,7 +501,7 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
     status.runtime_note = runtime_note;
     status.files_note = files_note;
     status.build_note = build_note;
-    Ok(status)
+    Ok(Ut99Repair { status, finished })
 }
 
 #[cfg(test)]
