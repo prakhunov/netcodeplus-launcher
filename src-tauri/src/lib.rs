@@ -280,6 +280,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::import::ut99_settings_export,
             #[cfg(feature = "ut99")]
+            ut99::import::ut99_settings_export_ready,
+            #[cfg(feature = "ut99")]
             ut99::check::ut99_settings_check_local,
             #[cfg(feature = "ut99")]
             ut99::check::ut99_settings_use_pg,

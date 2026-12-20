@@ -717,10 +717,30 @@ function closeList(): void {
   redraw();
 }
 
-// Ask where to save, then save this install's settings into one .zip file.
-// The save dialog asks before it replaces a file of that name.
+// Check the settings, then ask where to save, then save this install's
+// settings into one .zip file. The save dialog asks before it replaces a
+// file of that name.
 async function exportSettings(): Promise<void> {
   if (imp.busy || imp.scanning) return;
+  // The settings must pass PG's settings check: asked before the save
+  // dialog, so a refusal comes first. The export checks again on the
+  // files it writes.
+  imp.busy = true;
+  imp.exporting = true;
+  imp.message = "";
+  redraw();
+  let ready = true;
+  try {
+    await invoke("ut99_settings_export_ready");
+  } catch (err) {
+    ready = false;
+    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+  } finally {
+    imp.busy = false;
+    imp.exporting = false;
+  }
+  redraw();
+  if (!ready) return;
   let dest: string | null;
   try {
     dest = await save({

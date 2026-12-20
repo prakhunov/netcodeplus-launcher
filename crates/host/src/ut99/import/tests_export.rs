@@ -49,10 +49,59 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
+/// The settings PG checks, as these tests' settings list names them:
+/// vertical sync off in two of the renderers the tab offers.
+static PG_CHECKED: std::sync::LazyLock<Vec<crate::ut99::check::Checked>> =
+    std::sync::LazyLock::new(|| {
+        [
+            ("D3D11Drv.D3D11RenderDevice", "UseVSync"),
+            ("OpenGLDrv.OpenGLRenderDevice", "SwapInterval"),
+        ]
+        .into_iter()
+        .map(|(section, key)| crate::ut99::check::Checked {
+            file: crate::ut99::preset::SettingsFile::UnrealTournament,
+            section: section.into(),
+            key: key.into(),
+            value: if key == "UseVSync" { "False" } else { "0" }.into(),
+            comment: vec!["Vertical sync off.".into()],
+            game_default: None,
+        })
+        .collect()
+    });
+
+/// The export's check against [`PG_CHECKED`].
+fn gate() -> export::Gate<'static> {
+    export::Gate {
+        checked: &PG_CHECKED,
+        client: crate::ut99::check::Client::Linux,
+    }
+}
+
+/// The renderer lines of `[Engine.Engine]` naming Direct3D 11 all three.
+const ENGINE_D3D11: &str = "GameRenderDevice=D3D11Drv.D3D11RenderDevice\r\nWindowedRenderDevice=D3D11Drv.D3D11RenderDevice\r\nRenderDevice=D3D11Drv.D3D11RenderDevice\r\n";
+
+/// `UnrealTournament.ini` of `fx` with one renderer named by all three
+/// renderer lines, as a game the tab set up has it (the export's check
+/// wants one renderer the tab offers).
+fn one_renderer(fx: &Fx) {
+    let path = fx.system().join("UnrealTournament.ini");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = if text.contains("GameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n") {
+        text.replace(
+            "GameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n",
+            ENGINE_D3D11,
+        )
+    } else {
+        format!("[Engine.Engine]\r\n{ENGINE_D3D11}\r\n{text}")
+    };
+    fs::write(&path, text).unwrap();
+}
+
 /// An install whose settings use a crosshair pack and a hit sound pack of
 /// its own, in its `Textures` and `Sounds`.
 fn source_install() -> Fx {
     let fx = fixture();
+    one_renderer(&fx);
     let game = fx.game();
     fs::write(game.join("Textures/MyXHair.utx"), pack(&["Cross"], &[])).unwrap();
     fs::write(game.join("Sounds/MySounds.uax"), pack(&[], &["Ding"])).unwrap();
@@ -101,7 +150,7 @@ fn plan_for(old: &Path, target: &Fx) -> Plan {
 /// The export of `fx` into `dir/name`.
 fn export_to(fx: &Fx, dir: &Path, name: &str) -> PathBuf {
     let dest = dir.join(name);
-    export::export(&fx.root, &dest, "1.2.3", Utc::now()).unwrap();
+    export::export(&fx.root, &dest, "1.2.3", Utc::now(), gate()).unwrap();
     dest
 }
 
@@ -261,7 +310,7 @@ fn secret_files() -> [(&'static str, String); 3] {
         (
             "UnrealTournament.ini",
             format!(
-                "[URL]\r\nProtocol=unreal\r\n\r\n[UTServerAdmin.UTServerAdmin]\r\nAdminUsername=admin\r\nAdminPassword ={admin}\r\n\r\n\
+                "[Engine.Engine]\r\n{ENGINE_D3D11}\r\n[URL]\r\nProtocol=unreal\r\n\r\n[UTServerAdmin.UTServerAdmin]\r\nAdminUsername=admin\r\nAdminPassword ={admin}\r\n\r\n\
                  [UMenu.UMenuRootWindow]\r\nSavedPasswords[0]=1.2.3.4:7777 {saved}\r\nGUIScale=1\r\n\r\n\
                  [UBrowser.UBrowserOpenCW]\r\nOpenHistory[0]=uk1.example.eu:7797?password={open}\r\n\r\n\
                  [Engine.GameReplicationInfo]\r\nServerName=My server\r\nAdminName={name}\r\nAdminEmail={mail}\r\n"
@@ -386,7 +435,7 @@ fn a_linked_settings_file_refuses_the_export() {
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("s.zip");
     fs::write(&dest, b"the player's older file").unwrap();
-    let err = export::export(&source.root, &dest, "1.2.3", Utc::now()).unwrap_err();
+    let err = export::export(&source.root, &dest, "1.2.3", Utc::now(), gate()).unwrap_err();
     assert_eq!(err, ExportError::Read(link_refusal(&user).to_string()));
     assert_eq!(tree(&source.root), before);
     // The file at the chosen name is as it was, and nothing else is there.
@@ -405,6 +454,7 @@ fn an_export_never_writes_into_the_install() {
         &source.game().join("System/s.zip"),
         "1.2.3",
         Utc::now(),
+        gate(),
     )
     .unwrap_err();
     assert_eq!(err, ExportError::InInstall);
@@ -443,7 +493,7 @@ fn an_existing_file_at_the_chosen_name_is_replaced_whole() {
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("s.zip");
     fs::write(&dest, b"older").unwrap();
-    export::export(&source.root, &dest, "1.2.3", Utc::now()).unwrap();
+    export::export(&source.root, &dest, "1.2.3", Utc::now(), gate()).unwrap();
     assert!(entries(&dest).contains_key(MARKER));
     assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
 }
@@ -709,6 +759,7 @@ fn picture_install() -> Fx {
          [D3D11Drv.D3D11RenderDevice]\r\nLODBias=0.000000\r\nGammaOffset=0.300000\r\nBloom=True\r\nLightMode=OneXBlending\r\n",
     )
     .unwrap();
+    one_renderer(&fx);
     fs::write(fx.system().join("D3D11Drv.dll"), BIN32).unwrap();
     fx
 }
@@ -932,7 +983,7 @@ fn an_export_just_within_the_limits_imports_and_one_just_over_is_refused() {
     // exports are the same size.
     let now = Utc::now();
     let first = out.path().join("first.zip");
-    export::export(&source.root, &first, "1.2.3", now).unwrap();
+    export::export(&source.root, &first, "1.2.3", now, gate()).unwrap();
     let (total, count) = zip_size(&first);
 
     let exact = export::Limits {
@@ -941,7 +992,7 @@ fn an_export_just_within_the_limits_imports_and_one_just_over_is_refused() {
         ..export::LIMITS
     };
     let dest = out.path().join("fits.zip");
-    export::export_with(&source.root, &dest, "1.2.3", now, exact).unwrap();
+    export::export_with(&source.root, &dest, ("1.2.3", now), gate(), exact).unwrap();
     let folder = unpack::unpack_with(&dest, &out.path().join("u"), exact).unwrap();
     let target = fixture();
     let plan = plan_for(&folder, &target);
@@ -951,8 +1002,8 @@ fn an_export_just_within_the_limits_imports_and_one_just_over_is_refused() {
     let err = export::export_with(
         &source.root,
         &dest,
-        "1.2.3",
-        now,
+        ("1.2.3", now),
+        gate(),
         export::Limits {
             total: total - 1,
             ..exact
@@ -964,8 +1015,8 @@ fn an_export_just_within_the_limits_imports_and_one_just_over_is_refused() {
     let err = export::export_with(
         &source.root,
         &dest,
-        "1.2.3",
-        now,
+        ("1.2.3", now),
+        gate(),
         export::Limits {
             entries: count - 1,
             ..exact
@@ -1006,7 +1057,8 @@ fn a_pack_larger_than_the_import_copies_is_left_out_and_named() {
         pack: size(big) - 1,
         ..export::LIMITS
     };
-    let done = export::export_with(&source.root, &dest, "1.2.3", Utc::now(), limits).unwrap();
+    let done =
+        export::export_with(&source.root, &dest, ("1.2.3", Utc::now()), gate(), limits).unwrap();
     assert_eq!(done.left_out, [big]);
     assert!(!entries(&dest).contains_key(big));
     assert!(entries(&dest).contains_key(small));
@@ -1037,6 +1089,7 @@ fn the_import_refuses_a_zip_over_128_mb_in_all() {
 #[test]
 fn key_binds_holding_a_password_are_left_out_of_the_export() {
     let source = fixture();
+    one_renderer(&source);
     let secrets = [
         "hunter2bind",
         "pug123bind",
@@ -1055,7 +1108,7 @@ fn key_binds_holding_a_password_are_left_out_of_the_export() {
     let before = tree(&source.root);
     let out = tempfile::tempdir().unwrap();
     let dest = out.path().join("s.zip");
-    let done = export::export(&source.root, &dest, "1.2.3", Utc::now()).unwrap();
+    let done = export::export(&source.root, &dest, "1.2.3", Utc::now(), gate()).unwrap();
     assert_eq!(tree(&source.root), before, "the game folder is unchanged");
     assert_eq!(done.binds, 5);
 
@@ -1068,5 +1121,162 @@ fn key_binds_holding_a_password_are_left_out_of_the_export() {
         text,
         "[Engine.Input]\r\nF8=say gg wp\r\nSpace=Jump\r\nAliases[0]=(Command=\"Button bFire | Fire\",Alias=Fire)\r\n\r\n\
          [Botpack.ChallengeHUD]\r\nOpacity=10\r\n"
+    );
+}
+
+// ---- the export passes PG's settings check first ---------------------------------
+
+/// Set `key` = `value` in `section` of the install's `UnrealTournament.ini`
+/// (adding the section when it has none).
+fn set_game(fx: &Fx, section: &str, key: &str, value: &str) {
+    let path = fx.system().join("UnrealTournament.ini");
+    let mut doc = crate::ut99::ini::IniDoc::parse(&fs::read(&path).unwrap());
+    doc.set(section, key, value).unwrap();
+    fs::write(&path, doc.to_bytes()).unwrap();
+}
+
+fn refused_export(fx: &Fx, gate: export::Gate<'_>) -> String {
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("s.zip");
+    fs::write(&dest, b"older").unwrap();
+    let before = tree(&fx.root);
+    let err = export::export(&fx.root, &dest, "1.2.3", Utc::now(), gate).unwrap_err();
+    assert_eq!(tree(&fx.root), before, "the game folder is unchanged");
+    assert_eq!(
+        fs::read(&dest).unwrap(),
+        b"older",
+        "nothing written at the name"
+    );
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
+    err.to_string()
+}
+
+#[test]
+fn a_flagged_setting_refuses_the_export_until_it_is_pg_s_value() {
+    let source = source_install();
+    set_game(&source, "D3D11Drv.D3D11RenderDevice", "UseVSync", "True");
+    let err = refused_export(&source, gate());
+    assert_eq!(
+        err,
+        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: Direct3D 11: UseVSync). Click Use PG's value in the Settings check. Then click Export settings again."
+    );
+    set_game(&source, "D3D11Drv.D3D11RenderDevice", "UseVSync", "False");
+    let out = tempfile::tempdir().unwrap();
+    export_to(&source, out.path(), "s.zip");
+}
+
+#[test]
+fn a_renderer_not_in_use_is_checked_too_and_one_not_offered_is_not() {
+    let source = source_install();
+    // Direct3D 11 is in use and clean; OpenGL, offered, has vertical sync on.
+    set_game(&source, "OpenGLDrv.OpenGLRenderDevice", "SwapInterval", "1");
+    let files = crate::ut99::check::PlayerFiles::load(&source.system()).unwrap();
+    assert!(
+        crate::ut99::check::check(&PG_CHECKED, &files, crate::ut99::check::Client::Linux)
+            .is_empty(),
+        "the tab's own check still looks at the renderer in use only"
+    );
+    let err = refused_export(&source, gate());
+    assert!(err.contains("(1 setting: OpenGL: SwapInterval)"), "{err}");
+    assert!(err.contains("For a renderer you don't play with, choose it in Video & audio, click Use PG's value in the Settings check, then choose your renderer again."), "{err}");
+    set_game(&source, "OpenGLDrv.OpenGLRenderDevice", "SwapInterval", "0");
+
+    // A renderer the tab doesn't offer is never checked, even when the
+    // settings list names it.
+    let mut list = PG_CHECKED.clone();
+    list.push(crate::ut99::check::Checked {
+        file: crate::ut99::preset::SettingsFile::UnrealTournament,
+        section: "GlideDrv.GlideRenderDevice".into(),
+        key: "UseVSync".into(),
+        value: "False".into(),
+        comment: vec![],
+        game_default: None,
+    });
+    set_game(&source, "GlideDrv.GlideRenderDevice", "UseVSync", "True");
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("s.zip");
+    export::export(
+        &source.root,
+        &dest,
+        "1.2.3",
+        Utc::now(),
+        export::Gate {
+            checked: &list,
+            client: crate::ut99::check::Client::Linux,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_required_setting_off_refuses_the_export_and_is_not_fixed_by_it() {
+    let source = source_install();
+    set_game(&source, "D3D11Drv.D3D11RenderDevice", "LODBias", "2.000000");
+    let err = refused_export(&source, gate());
+    assert_eq!(
+        err,
+        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: Direct3D 11: LODBias). Click Check for updates: it sets the settings PG's servers require. Then click Export settings again."
+    );
+}
+
+#[test]
+fn without_settings_to_check_the_export_is_refused() {
+    let source = source_install();
+    let err = refused_export(
+        &source,
+        export::Gate {
+            checked: &[],
+            client: crate::ut99::check::Client::Linux,
+        },
+    );
+    assert_eq!(err, ExportError::NoCheck.to_string());
+}
+
+#[test]
+fn the_export_checks_again_what_it_reads_after_the_click() {
+    let source = source_install();
+    // Clean when the button is clicked.
+    export::ready(&source.root, gate()).unwrap();
+    // Changed before the export reads the files: refused, nothing written.
+    set_game(&source, "D3D11Drv.D3D11RenderDevice", "UseVSync", "True");
+    let err = refused_export(&source, gate());
+    assert!(err.contains("Direct3D 11: UseVSync"), "{err}");
+    // The click-time check says so too.
+    assert_eq!(
+        export::ready(&source.root, gate()).unwrap_err().to_string(),
+        err
+    );
+}
+
+#[test]
+fn a_long_refusal_names_the_first_three_and_counts_the_rest() {
+    let source = source_install();
+    let mut list = PG_CHECKED.clone();
+    // Twelve flags (two keys in six renderers; the first two are on the
+    // tests' list already) and Direct3D 9's required texture size limit,
+    // which its new section lacks.
+    for key in ["UseVSync", "SwapInterval"] {
+        for r in crate::ut99::tune::RENDERERS {
+            list.push(crate::ut99::check::Checked {
+                file: crate::ut99::preset::SettingsFile::UnrealTournament,
+                section: r.id.into(),
+                key: key.into(),
+                value: "False".into(),
+                comment: vec![],
+                game_default: None,
+            });
+            set_game(&source, r.id, key, "True");
+        }
+    }
+    let err = refused_export(
+        &source,
+        export::Gate {
+            checked: &list,
+            client: crate::ut99::check::Client::Linux,
+        },
+    );
+    assert!(
+        err.starts_with("Your settings don't pass PG's settings check, so they can't be exported (13 settings: Direct3D 11: UseVSync, OpenGL: SwapInterval, Vulkan: UseVSync, and 10 more)."),
+        "{err}"
     );
 }

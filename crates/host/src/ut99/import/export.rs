@@ -50,11 +50,14 @@ use super::package::MAX_PACK_BYTES;
 use super::plan;
 use super::policy;
 use super::read::{self, find_in, MAX_FILE_BYTES};
+use crate::ut99::check::{self, Checked, Client, Flag, PlayerFiles, Scope};
+use crate::ut99::force;
 use crate::ut99::ini::{read_game_file, IniDoc};
 use crate::ut99::links;
 use crate::ut99::owner;
 use crate::ut99::preset::SettingsFile;
 use crate::ut99::switch::game_dir;
+use crate::ut99::tune::{self, GameSettings};
 
 /// The file at the top of an export that says what it is.
 pub const MARKER: &str = "pg-ut99-settings.json";
@@ -202,6 +205,150 @@ pub enum ExportError {
     /// The zip could not be written.
     #[error("Couldn't save the file: {0}.")]
     Write(String),
+    /// The settings list names no settings to check, so the settings
+    /// can't be checked.
+    #[error("PG's settings list doesn't name any settings to check yet, so your settings can't be checked or exported.")]
+    NoCheck,
+    /// The settings don't pass PG's settings check; the sentence names what
+    /// failed and what to do ([`passes`]).
+    #[error("{0}")]
+    NotPg(String),
+}
+
+/// What an export is checked against: the settings PG checks (the settings
+/// list of the installed build) and the window section the game reads.
+#[derive(Debug, Clone, Copy)]
+pub struct Gate<'a> {
+    /// The settings PG checks.
+    pub checked: &'a [Checked],
+    /// Which window and input section the game reads.
+    pub client: Client,
+}
+
+/// How many settings a refusal names before "and N more".
+const NAMED: usize = 3;
+
+/// Whether `files` pass PG's settings check: no flag of the tab's Settings
+/// check, compared for every renderer the tab offers and not only the one
+/// in use ([`check::check_in`] with [`Scope::Offered`]: the zip carries
+/// every renderer's section and its receiver may switch renderer), and
+/// every required setting at its value ([`force::fixes`] empty). Compares
+/// only; writes nothing and fixes nothing.
+///
+/// # Errors
+///
+/// [`ExportError::NoCheck`] when `gate` names no settings to check,
+/// [`ExportError::NotPg`] naming what failed and what to do.
+pub fn passes(files: &PlayerFiles, gate: Gate<'_>) -> Result<(), ExportError> {
+    if gate.checked.is_empty() {
+        return Err(ExportError::NoCheck);
+    }
+    let flags = check::check_in(gate.checked, files, gate.client, Scope::Offered);
+    let fixes = force::fixes(files);
+    if flags.is_empty() && fixes.is_empty() {
+        return Ok(());
+    }
+    let active = files
+        .game
+        .as_ref()
+        .map(GameSettings::read)
+        .and_then(|s| s.offered_renderer().map(|r| r.id));
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    };
+    let (mut in_use, mut not_in_use, mut renderer) = (false, false, false);
+    for flag in &flags {
+        match flag {
+            Flag::Differs { section, key, .. } | Flag::NotSet { section, key, .. } => {
+                let other = tune::renderer(section)
+                    .is_some_and(|r| !active.is_some_and(|a| a.eq_ignore_ascii_case(r.id)));
+                if other {
+                    not_in_use = true;
+                } else {
+                    in_use = true;
+                }
+                add(label(section, key));
+            }
+            Flag::Renderer { .. } => {
+                renderer = true;
+                add("the renderer".into());
+            }
+        }
+    }
+    for fix in &fixes {
+        add(label(&fix.section, fix.rule.key));
+    }
+    let listed = if names.len() > NAMED {
+        format!(
+            "{}, and {} more",
+            names[..NAMED].join(", "),
+            names.len() - NAMED
+        )
+    } else {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        super::dest::names(&refs)
+    };
+    let n = names.len();
+    let mut text = format!(
+        "Your settings don't pass PG's settings check, so they can't be exported ({n} setting{}: {listed}).",
+        if n == 1 { "" } else { "s" }
+    );
+    if in_use {
+        text.push_str(" Click Use PG's value in the Settings check.");
+    }
+    if not_in_use {
+        text.push_str(" For a renderer you don't play with, choose it in Video & audio, click Use PG's value in the Settings check, then choose your renderer again.");
+    }
+    if renderer {
+        text.push_str(" Choose a renderer in Video & audio.");
+    }
+    if !fixes.is_empty() {
+        text.push_str(" Click Check for updates: it sets the settings PG's servers require.");
+    }
+    text.push_str(" Then click Export settings again.");
+    Err(ExportError::NotPg(text))
+}
+
+/// A setting as a refusal names it: the key, after the renderer's name for
+/// a renderer's section ("Direct3D 9: SwapInterval").
+fn label(section: &str, key: &str) -> String {
+    match tune::renderer(section) {
+        Some(r) => format!("{}: {key}", r.label.trim_end_matches(" (default)")),
+        None => key.to_string(),
+    }
+}
+
+/// [`passes`] for the files of the install at `root` as they are now, read
+/// only: for the tab to say so before it asks where to save. The export
+/// itself checks again on the files it reads ([`export`]).
+///
+/// # Errors
+///
+/// As [`passes`]; [`ExportError::NotOurs`] or [`ExportError::Read`] when
+/// the install or its files can't be read.
+pub fn ready(root: &Path, gate: Gate<'_>) -> Result<(), ExportError> {
+    owner::installed(root).map_err(|e| ExportError::NotOurs(e.to_string()))?;
+    let game = game_dir(root);
+    let read_error = |e: io::Error| ExportError::Read(e.to_string());
+    let system = find_in(&game, "System")
+        .map_err(read_error)?
+        .unwrap_or_else(|| game.join("System"));
+    links::plain_below(&game, &system).map_err(read_error)?;
+    let files = PlayerFiles::load(&system).map_err(read_error)?;
+    if let Some(file) = files.damaged().first() {
+        return Err(damaged(file.name()));
+    }
+    passes(&files, gate)
+}
+
+/// The refusal for a settings file whose text doesn't decode.
+fn damaged(name: &str) -> ExportError {
+    ExportError::Read(format!(
+        "This install's {name} is damaged. Restore PG's settings for it first."
+    ))
 }
 
 /// What an export wrote.
@@ -232,7 +379,10 @@ struct Collected {
 }
 
 /// Export the settings of the install at `root` to the file `dest` (see the
-/// module docs). `launcher` is the launcher's version, `now` the time.
+/// module docs). `launcher` is the launcher's version, `now` the time. The
+/// settings files read for the zip must pass PG's settings check ([`passes`]
+/// against `gate`), checked on exactly what goes into the zip, before
+/// anything is written.
 ///
 /// # Errors
 ///
@@ -242,16 +392,17 @@ pub fn export(
     dest: &Path,
     launcher: &str,
     now: DateTime<Utc>,
+    gate: Gate<'_>,
 ) -> Result<Exported, ExportError> {
-    export_with(root, dest, launcher, now, LIMITS)
+    export_with(root, dest, (launcher, now), gate, LIMITS)
 }
 
 /// [`export`] within `limits`.
 pub(crate) fn export_with(
     root: &Path,
     dest: &Path,
-    launcher: &str,
-    now: DateTime<Utc>,
+    (launcher, now): (&str, DateTime<Utc>),
+    gate: Gate<'_>,
     limits: Limits,
 ) -> Result<Exported, ExportError> {
     let record = owner::installed(root).map_err(|e| ExportError::NotOurs(e.to_string()))?;
@@ -270,7 +421,7 @@ pub(crate) fn export_with(
     tally
         .add(EntryKind::Marker, json.len() as u64)
         .map_err(too_big)?;
-    let mut collected = collect(&game, &mut tally)?;
+    let mut collected = collect(&game, &mut tally, gate)?;
     collected.entries.insert(0, (MARKER.to_string(), json));
     let entries = collected.entries;
     place(dest, |file| write_zip(file, &entries)).map_err(|e| ExportError::Write(e.to_string()))?;
@@ -310,8 +461,9 @@ const fn too_big(over: Over) -> ExportError {
 }
 
 /// The settings files (saved passwords and personal data out) and the packs
-/// they name, from the game folder `game`, each counted in `tally`.
-fn collect(game: &Path, tally: &mut Tally) -> Result<Collected, ExportError> {
+/// they name, from the game folder `game`, each counted in `tally`. The
+/// settings files as they go into the zip must pass `gate`.
+fn collect(game: &Path, tally: &mut Tally, gate: Gate<'_>) -> Result<Collected, ExportError> {
     let read_error = |e: io::Error| ExportError::Read(e.to_string());
     let system = find_in(game, "System")
         .map_err(read_error)?
@@ -334,9 +486,7 @@ fn collect(game: &Path, tally: &mut Tally) -> Result<Collected, ExportError> {
         };
         let mut doc = IniDoc::parse(&bytes);
         if doc.is_undecodable() {
-            return Err(ExportError::Read(format!(
-                "This install's {name} is damaged. Restore PG's settings for it first."
-            )));
+            return Err(damaged(name));
         }
         let removed = doc.remove_where(|section, key, value| {
             let out = policy::is_left_out_of_export(section, key, value);
@@ -362,6 +512,19 @@ fn collect(game: &Path, tally: &mut Tally) -> Result<Collected, ExportError> {
     if docs.is_empty() {
         return Err(ExportError::Nothing);
     }
+    let doc_of = |file: SettingsFile| {
+        docs.iter()
+            .find(|(f, _)| *f == file)
+            .map(|(_, doc)| doc.clone())
+    };
+    passes(
+        &PlayerFiles {
+            game: doc_of(SettingsFile::UnrealTournament),
+            user: doc_of(SettingsFile::User),
+            instagibplus: doc_of(SettingsFile::InstaGibPlus),
+        },
+        gate,
+    )?;
     let value_of = |key: &policy::Key| {
         docs.iter()
             .find(|(f, _)| *f == key.file)

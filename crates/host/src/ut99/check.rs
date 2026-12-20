@@ -464,10 +464,27 @@ pub enum Flag {
     },
 }
 
+/// Which renderer sections a comparison covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The renderer the game uses now, as the tab's Settings check does.
+    Active,
+    /// Every renderer the tab offers ([`tune::RENDERERS`]): a section of
+    /// one of them is checked whichever renderer the game uses now. A
+    /// section of any other renderer is never checked.
+    Offered,
+}
+
 /// Compare the player's files with the settings PG checks. Empty when all is
 /// as PG recommends.
 #[must_use]
 pub fn check(list: &[Checked], files: &PlayerFiles, client: Client) -> Vec<Flag> {
+    check_in(list, files, client, Scope::Active)
+}
+
+/// [`check`] with the renderer sections of `scope`.
+#[must_use]
+pub fn check_in(list: &[Checked], files: &PlayerFiles, client: Client, scope: Scope) -> Vec<Flag> {
     let settings = files
         .game
         .as_ref()
@@ -483,7 +500,7 @@ pub fn check(list: &[Checked], files: &PlayerFiles, client: Client) -> Vec<Flag>
             render,
         });
     }
-    for c in list.iter().filter(|c| applies(c, renderer, client)) {
+    for c in list.iter().filter(|c| applies(c, renderer, client, scope)) {
         let values = files
             .doc(c.file)
             .map(|doc| doc.get_all(&c.section, &c.key))
@@ -513,14 +530,18 @@ pub fn check(list: &[Checked], files: &PlayerFiles, client: Client) -> Vec<Flag>
     flags
 }
 
-/// Whether the game reads the setting `c` now (see the module docs).
-fn applies(c: &Checked, renderer: Option<&Renderer>, client: Client) -> bool {
+/// Whether the comparison of `scope` covers the setting `c` (see the module
+/// docs).
+fn applies(c: &Checked, renderer: Option<&Renderer>, client: Client, scope: Scope) -> bool {
     if c.file != SettingsFile::UnrealTournament {
         return true;
     }
     let section = c.section.trim_ascii();
     if is_renderer_section(section) {
-        renderer.is_some_and(|r| r.id.eq_ignore_ascii_case(section))
+        match scope {
+            Scope::Active => renderer.is_some_and(|r| r.id.eq_ignore_ascii_case(section)),
+            Scope::Offered => tune::renderer(section).is_some(),
+        }
     } else if section.eq_ignore_ascii_case(WINDOWS_CLIENT) {
         client == Client::Windows
     } else if section.eq_ignore_ascii_case(SDL_CLIENT) {
