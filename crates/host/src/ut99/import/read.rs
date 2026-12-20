@@ -53,20 +53,53 @@ pub enum Unread {
 }
 
 impl Unread {
-    /// What the tab says about `file`.
+    /// What the tab says about `file` of a source read as `from`.
     #[must_use]
-    pub fn sentence(&self, file: SettingsFile) -> String {
+    pub fn sentence(&self, file: SettingsFile, from: Source) -> String {
         let name = file.name();
+        let picked = from.picked();
         match self {
-            Self::TooLarge => format!(
-                "{name} in the folder you picked is left out: it is larger than 1 MB."
-            ),
-            Self::Failed(reason) => format!(
-                "{name} in the folder you picked is left out: the launcher couldn't read it ({reason})."
-            ),
-            Self::NotText => format!(
-                "{name} in the folder you picked is left out: it isn't a valid text file."
-            ),
+            Self::TooLarge => {
+                format!("{name} in {picked} is left out: it is larger than 1 MB.")
+            }
+            Self::Failed(reason) => {
+                format!("{name} in {picked} is left out: the launcher couldn't read it ({reason}).")
+            }
+            Self::NotText => {
+                format!("{name} in {picked} is left out: it isn't a valid text file.")
+            }
+        }
+    }
+}
+
+/// What the player picked to import from, for the sentences that name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A UT99 folder.
+    Folder,
+    /// A folder unpacked from an export file ([`super::unpack`]): it has a
+    /// [`super::export::MARKER`] of a known format at its top. The marker
+    /// tags the layout only; it proves nothing about where the files came
+    /// from.
+    Export,
+}
+
+impl Source {
+    /// "the folder you picked" or "the file you picked".
+    #[must_use]
+    pub const fn picked(self) -> &'static str {
+        match self {
+            Self::Folder => "the folder you picked",
+            Self::Export => "the file you picked",
+        }
+    }
+
+    /// "this install" or "this file": where the settings came from.
+    #[must_use]
+    pub const fn this(self) -> &'static str {
+        match self {
+            Self::Folder => "this install",
+            Self::Export => "this file",
         }
     }
 }
@@ -120,10 +153,15 @@ pub struct OldFolder {
     /// The folder the player picked.
     pub picked: PathBuf,
     /// What the list and the import's record call it: the folder as picked,
-    /// or, for a folder unpacked from an export file
-    /// ([`super::export::MARKER`] at its top), the folder's own name, which
-    /// is the export file's name ([`super::unpack`]).
+    /// or, for a folder unpacked from an export file, the folder's own name,
+    /// which is the export file's name ([`super::unpack`]).
     pub source: String,
+    /// A folder or an unpacked export file.
+    pub from: Source,
+    /// For an export file: the renderer builds its marker names, as
+    /// (renderer package, ACE's name of the build). Unchecked text; the
+    /// look takes only names of its own table ([`super::look`]).
+    pub renderers: Vec<(String, String)>,
     /// The folder the files were found in (`System` or `System64` of
     /// `root`).
     pub system: PathBuf,
@@ -287,9 +325,20 @@ pub fn read_folder(picked: &Path, install_root: &Path) -> Result<OldFolder, Fold
         if !is_ut99 {
             continue;
         }
+        let marker = export_marker(picked, &picked_real);
+        let (from, renderers) = match marker {
+            Some(renderers) => (Source::Export, renderers),
+            None => (Source::Folder, Vec::new()),
+        };
+        let source = match picked.file_name() {
+            Some(name) if from == Source::Export => name.to_string_lossy().into_owned(),
+            _ => picked.display().to_string(),
+        };
         return Ok(OldFolder {
             picked: picked.to_path_buf(),
-            source: source_name(picked),
+            source,
+            from,
+            renderers,
             system: dir,
             root: picked.to_path_buf(),
             boundary: picked_real,
@@ -308,16 +357,37 @@ pub fn read_folder(picked: &Path, install_root: &Path) -> Result<OldFolder, Fold
     }
 }
 
-/// What the list calls the folder `picked` ([`OldFolder::source`]). The
-/// marker only says how the folder is laid out; it proves nothing about
-/// where the files came from.
-fn source_name(picked: &Path) -> String {
-    let marked = crate::ut99::links::kind(&picked.join(super::export::MARKER))
-        .is_ok_and(|k| k == crate::ut99::links::Kind::File);
-    match picked.file_name() {
-        Some(name) if marked => name.to_string_lossy().into_owned(),
-        _ => picked.display().to_string(),
+/// The most renderer entries taken from a marker, and the longest name.
+const MAX_MARKER_RENDERERS: usize = 16;
+const MAX_MARKER_TEXT: usize = 128;
+
+/// The renderer builds the [`super::export::MARKER`] at the top of `picked`
+/// names, when it is a marker of a known format; `None` otherwise. An entry
+/// that isn't a plain name and text is passed over, so one malformed entry
+/// costs only its own renderer. The marker proves nothing about where the
+/// files came from.
+fn export_marker(picked: &Path, inside: &Path) -> Option<Vec<(String, String)>> {
+    let path = picked.join(super::export::MARKER);
+    if !crate::ut99::links::kind(&path).is_ok_and(|k| k == crate::ut99::links::Kind::File) {
+        return None;
     }
+    let value: serde_json::Value =
+        serde_json::from_slice(&read_limited(&path, inside).ok()?).ok()?;
+    if value.get("format")?.as_u64()? != u64::from(super::export::FORMAT) {
+        return None;
+    }
+    let renderers = value
+        .get("renderers")
+        .and_then(serde_json::Value::as_object)
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .filter(|(k, v)| k.len() <= MAX_MARKER_TEXT && v.len() <= MAX_MARKER_TEXT)
+                .take(MAX_MARKER_RENDERERS)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(renderers)
 }
 
 /// A Linux install: the native game program in `System` or `System64`.

@@ -924,6 +924,18 @@ pub fn is_secret_entry(section: &str, key: &str) -> bool {
         })
 }
 
+/// Whether the line `key` of `section` is left out of an export: a saved
+/// password ([`is_secret_entry`]), or the server admin name and e-mail a
+/// listen server shows (`AdminName`, `AdminEmail`): personal data in a file
+/// players pass around. The import never brings either over.
+#[must_use]
+pub fn is_left_out_of_export(section: &str, key: &str) -> bool {
+    let key = key.trim_ascii();
+    is_secret_entry(section, key)
+        || key.eq_ignore_ascii_case("AdminName")
+        || key.eq_ignore_ascii_case("AdminEmail")
+}
+
 /// Why the setting `key` of `section` in `file` is never brought over;
 /// `None` for a setting this list does not name (which comes over only when
 /// [`list`] names it).

@@ -18,7 +18,7 @@ use super::policy;
 use super::read::read_folder;
 use super::shim::apply;
 use super::tests::{fixture, index_of, pack, Fx};
-use super::unpack::{self, UnpackError, MARK, MAX_ENTRIES};
+use super::unpack::{self, UnpackError, MARK};
 
 const STAMP: &str = "20261219-120000";
 
@@ -147,6 +147,15 @@ fn an_export_imported_into_another_install_gives_the_list_of_the_folder() {
     assert_eq!(from_zip.preview.source, "my settings.zip");
     let mut same = from_zip.preview.clone();
     same.source.clone_from(&direct.preview.source);
+    // The digest also covers how the renderer was identified, and the
+    // fixture has no renderer: each says so in its own words.
+    same.digest.clone_from(&direct.preview.digest);
+    let no_renderer = |from| super::look::Skip::NoBinary.sentence(from).to_string();
+    for k in &mut same.kept {
+        if *k == no_renderer(super::read::Source::Export) {
+            *k = no_renderer(super::read::Source::Folder);
+        }
+    }
     assert_eq!(same, direct.preview);
     let packs = |p: &Plan| {
         p.packs
@@ -221,7 +230,7 @@ fn the_marker_says_what_the_export_is() {
 
 // ---- saved passwords ---------------------------------------------------------
 
-const SECRET_VALUES: [&str; 8] = [
+const SECRET_VALUES: [&str; 10] = [
     "pawnsecret1",
     "worldsecret2",
     "historysecret3",
@@ -230,12 +239,15 @@ const SECRET_VALUES: [&str; 8] = [
     "igpsecret6",
     "leaguesecret7",
     "opensecret8",
+    "Admin Person9",
+    "person10@example.com",
 ];
 
-/// Settings files holding saved passwords in all three files, with the
-/// lines that must go marked by the secret they hold.
+/// Settings files holding saved passwords in all three files and the
+/// server admin's name and e-mail, with the lines that must go marked by
+/// the value they hold.
 fn secret_files() -> [(&'static str, String); 3] {
-    let [pawn, world, history, admin, saved, igp, league, open] = SECRET_VALUES;
+    let [pawn, world, history, admin, saved, igp, league, open, name, mail] = SECRET_VALUES;
     [
         (
             "User.ini",
@@ -251,7 +263,8 @@ fn secret_files() -> [(&'static str, String); 3] {
             format!(
                 "[URL]\r\nProtocol=unreal\r\n\r\n[UTServerAdmin.UTServerAdmin]\r\nAdminUsername=admin\r\nAdminPassword ={admin}\r\n\r\n\
                  [UMenu.UMenuRootWindow]\r\nSavedPasswords[0]=1.2.3.4:7777 {saved}\r\nGUIScale=1\r\n\r\n\
-                 [UBrowser.UBrowserOpenCW]\r\nOpenHistory[0]=uk1.example.eu:7797?password={open}\r\n"
+                 [UBrowser.UBrowserOpenCW]\r\nOpenHistory[0]=uk1.example.eu:7797?password={open}\r\n\r\n\
+                 [Engine.GameReplicationInfo]\r\nServerName=My server\r\nAdminName={name}\r\nAdminEmail={mail}\r\n"
             ),
         ),
         (
@@ -261,7 +274,7 @@ fn secret_files() -> [(&'static str, String); 3] {
     ]
 }
 
-/// `text` without the lines whose key [`policy::is_secret_entry`] names,
+/// `text` without the lines whose key [`policy::is_left_out_of_export`] names,
 /// cut by hand at every line end.
 fn without_secret_lines(text: &str) -> Vec<u8> {
     let mut out = String::new();
@@ -280,7 +293,7 @@ fn without_secret_lines(text: &str) -> Vec<u8> {
         }
         let secret = line
             .split_once('=')
-            .is_some_and(|(k, _)| policy::is_secret_entry(&section, k));
+            .is_some_and(|(k, _)| policy::is_left_out_of_export(&section, k));
         if !secret {
             out.push_str(&rest[..end + eol]);
         }
@@ -471,17 +484,20 @@ fn refused(bytes: &[u8], why: &UnpackError, what: &str) {
 #[test]
 fn a_zip_without_the_marker_or_with_another_format_is_refused() {
     refused(
-        &zip_of(&[("System/User.ini", USER)]),
+        &zip_of(&[("System/UnrealTournament.ini", USER)]),
         &UnpackError::NotExport,
         "no marker",
     );
     refused(
-        &zip_of(&[(MARKER, b"not json"), ("System/User.ini", USER)]),
+        &zip_of(&[(MARKER, b"not json"), ("System/UnrealTournament.ini", USER)]),
         &UnpackError::NotExport,
         "marker that doesn't read",
     );
     refused(
-        &zip_of(&[(MARKER, br#"{"format":2}"#), ("System/User.ini", USER)]),
+        &zip_of(&[
+            (MARKER, br#"{"format":2}"#),
+            ("System/UnrealTournament.ini", USER),
+        ]),
         &UnpackError::NewerFormat,
         "newer format",
     );
@@ -491,7 +507,15 @@ fn a_zip_without_the_marker_or_with_another_format_is_refused() {
         "no settings file",
     );
     refused(b"not a zip", &UnpackError::NotExport, "not a zip");
-    let (ok, _) = try_unpack(&zip_of(&[(MARKER, MARKER_JSON), ("System/User.ini", USER)]));
+    refused(
+        &zip_of(&[(MARKER, MARKER_JSON), ("System/User.ini", USER)]),
+        &UnpackError::NotExport,
+        "no UnrealTournament.ini",
+    );
+    let (ok, _) = try_unpack(&zip_of(&[
+        (MARKER, MARKER_JSON),
+        ("System/UnrealTournament.ini", USER),
+    ]));
     assert!(ok.is_ok());
 }
 
@@ -568,7 +592,7 @@ fn a_link_or_a_folder_entry_refuses_the_whole_zip() {
 #[test]
 fn too_many_or_too_large_entries_refuse_the_whole_zip() {
     let pack_bytes = pack(&["Cross"], &[]);
-    let names: Vec<String> = (0..MAX_ENTRIES)
+    let names: Vec<String> = (0..export::LIMITS.entries)
         .map(|i| format!("Textures/P{i}.utx"))
         .collect();
     let mut files: Vec<(&str, &[u8])> = vec![(MARKER, MARKER_JSON), ("System/User.ini", USER)];
@@ -634,4 +658,376 @@ fn a_link_in_the_unpack_folder_is_never_followed() {
     std::os::unix::fs::symlink(&elsewhere, &linked_base).unwrap();
     assert!(unpack::unpack(&zip_path, &linked_base).is_err());
     assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 1);
+}
+
+// ---- picture settings from an export file -------------------------------------
+
+use super::look::builds::Build;
+use super::look::model::{Arch as BuildArch, Platform, Profile, Renderer};
+
+/// A made-up 32-bit Direct3D 11 binary and its MD5 (as `look`'s tests use).
+const BIN32: &[u8] = b"a 32-bit D3D11Drv.dll";
+const MD5_32: &str = "02cf161ae19755a2231931e25347eedd";
+const BIN64: &[u8] = b"a 64-bit D3D11Drv.dll";
+const MD5_64: &str = "30ded5588cc94a76e903fa65531573aa";
+const KNOWN: &str = "UT v469f - RC7";
+const OTHER_KNOWN: &str = "UT v469e - RC2";
+
+fn fake(bytes: &[u8], md5: &'static str, ident: &'static str, profile: Profile) -> Build {
+    Build {
+        renderer: Renderer::D3d11,
+        file: "D3D11DRV.DLL",
+        size: bytes.len() as u64,
+        md5,
+        ident,
+        platform: Platform::Windows,
+        arch: BuildArch::X86,
+        profile,
+    }
+}
+
+/// `f` with a build table of two known Direct3D 11 builds of different
+/// formulas.
+fn with_builds<T>(f: impl FnOnce() -> T) -> T {
+    super::look::TEST_BUILDS.set(Some(vec![
+        fake(BIN32, MD5_32, KNOWN, Profile::Rc7),
+        fake(BIN64, MD5_64, OTHER_KNOWN, Profile::Rc7NoClampProof),
+    ]));
+    let out = f();
+    super::look::TEST_BUILDS.set(None);
+    out
+}
+
+/// [`source_install`] whose game uses Direct3D 11 with a look of its own,
+/// next to that renderer's known binary.
+fn picture_install() -> Fx {
+    let fx = source_install();
+    fs::write(
+        fx.system().join("UnrealTournament.ini"),
+        "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\nViewportManager=WinDrv.WindowsClient\r\n\r\n\
+         [WinDrv.WindowsClient]\r\nBrightness=0.700000\r\nUseRawHIDInput=True\r\n\r\n\
+         [D3D11Drv.D3D11RenderDevice]\r\nLODBias=0.000000\r\nGammaOffset=0.300000\r\nBloom=True\r\nLightMode=OneXBlending\r\n",
+    )
+    .unwrap();
+    fs::write(fx.system().join("D3D11Drv.dll"), BIN32).unwrap();
+    fx
+}
+
+fn plan_indexed(old: &Path, target: &Fx, index: &crate::ut99::check::Index) -> Plan {
+    let old = read_folder(old, &target.root).unwrap();
+    let reserved = Reserved::new([]);
+    plan::build(
+        &old,
+        &Target::load(&target.game()).unwrap(),
+        &Context {
+            index,
+            reserved: Some(&reserved),
+        },
+    )
+}
+
+fn picture_rows(plan: &Plan) -> Vec<plan::Row> {
+    plan.preview
+        .groups
+        .iter()
+        .filter(|g| g.group == policy::Group::Picture)
+        .flat_map(|g| g.rows.clone())
+        .collect()
+}
+
+/// Rewrite the marker of the unpacked export at `folder` with `renderers`
+/// (a JSON value) in place of what the export wrote.
+fn set_renderers(folder: &Path, renderers: Option<serde_json::Value>) {
+    let path = folder.join(MARKER);
+    let mut marker: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let map = marker.as_object_mut().unwrap();
+    match renderers {
+        Some(v) => map.insert("renderers".into(), v),
+        None => map.remove("renderers"),
+    };
+    fs::write(&path, serde_json::to_vec(&marker).unwrap()).unwrap();
+}
+
+#[test]
+fn picture_settings_come_over_from_an_export_as_from_the_folder() {
+    with_builds(|| {
+        let source = picture_install();
+        let target = fixture();
+        let out = tempfile::tempdir().unwrap();
+        let zip_path = export_to(&source, out.path(), "backup.zip");
+        let files = entries(&zip_path);
+        assert!(files
+            .keys()
+            .all(|n| !n.to_ascii_lowercase().ends_with(".dll")));
+        let marker: serde_json::Value = serde_json::from_slice(&files[MARKER]).unwrap();
+        assert_eq!(
+            marker["renderers"],
+            serde_json::json!({ "D3D11Drv": KNOWN })
+        );
+
+        let folder = unpack::unpack(&zip_path, &out.path().join("u")).unwrap();
+        let direct = plan_for(&source.game(), &target);
+        let from_zip = plan_for(&folder, &target);
+        assert!(!picture_rows(&direct).is_empty(), "the fixture has a look");
+        assert_eq!(picture_rows(&from_zip), picture_rows(&direct));
+        let mut same = from_zip.preview.clone();
+        same.source.clone_from(&direct.preview.source);
+        same.digest.clone_from(&direct.preview.digest);
+        // The note under the group names what was picked.
+        for g in &mut same.groups {
+            for n in &mut g.notes {
+                *n = n.replace("the file you picked", "the folder you picked");
+            }
+        }
+        assert_eq!(same, direct.preview);
+    });
+}
+
+#[test]
+fn a_marker_without_a_known_build_brings_no_picture_settings() {
+    with_builds(|| {
+        let source = picture_install();
+        let target = fixture();
+        let out = tempfile::tempdir().unwrap();
+        let zip_path = export_to(&source, out.path(), "backup.zip");
+        let folder = unpack::unpack(&zip_path, &out.path().join("u")).unwrap();
+        let line = super::look::Skip::NoBinary.sentence(super::read::Source::Export);
+        for (what, renderers) in [
+            (
+                "unknown build",
+                Some(serde_json::json!({ "D3D11Drv": "UT v999 - made up" })),
+            ),
+            ("no renderers", None),
+            ("not text", Some(serde_json::json!({ "D3D11Drv": 7 }))),
+            ("not a map", Some(serde_json::json!(["D3D11Drv", KNOWN]))),
+            (
+                "other renderer",
+                Some(serde_json::json!({ "VulkanDrv": KNOWN })),
+            ),
+        ] {
+            set_renderers(&folder, renderers);
+            let plan = plan_for(&folder, &target);
+            assert!(picture_rows(&plan).is_empty(), "{what}");
+            assert!(
+                plan.preview.kept.iter().any(|k| k == line),
+                "{what}: {:?}",
+                plan.preview.kept
+            );
+        }
+    });
+}
+
+#[test]
+fn a_wrong_build_in_the_marker_still_never_writes_a_setting_pg_fixes() {
+    with_builds(|| {
+        let source = picture_install();
+        let target = fixture();
+        let out = tempfile::tempdir().unwrap();
+        let zip_path = export_to(&source, out.path(), "backup.zip");
+        let folder = unpack::unpack(&zip_path, &out.path().join("u")).unwrap();
+        // Another known build than the install's: read with its formulas.
+        set_renderers(
+            &folder,
+            Some(serde_json::json!({ "D3D11Drv": OTHER_KNOWN })),
+        );
+        let mut index = index_of(&target);
+        let plan = plan_indexed(&folder, &target, &index);
+        let rows = picture_rows(&plan);
+        assert!(!rows.is_empty());
+        for e in rows.iter().flat_map(|r| &r.entries) {
+            assert!(!crate::ut99::force::governs(
+                crate::ut99::preset::SettingsFile::UnrealTournament,
+                &e.section,
+                &e.key
+            ));
+            assert!(!e.key.eq_ignore_ascii_case("LODBias"), "{}", e.key);
+            assert!(
+                !e.key.eq_ignore_ascii_case("MaxLogTextureSize"),
+                "{}",
+                e.key
+            );
+        }
+        // A value PG checks keeps its unit out, whatever the marker says.
+        let first = &rows[0];
+        let e = &first.entries[0];
+        index.checked.push(crate::ut99::check::Checked {
+            file: crate::ut99::preset::SettingsFile::UnrealTournament,
+            section: e.section.clone(),
+            key: e.key.clone(),
+            value: String::new(),
+            comment: vec![],
+            game_default: None,
+        });
+        let plan = plan_indexed(&folder, &target, &index);
+        assert!(picture_rows(&plan).iter().all(|r| r.id != first.id));
+        let kept = format!(
+            "{} stays as it is here: PG keeps one of its settings fixed.",
+            first.label
+        );
+        assert!(plan.preview.kept.contains(&kept), "{:?}", plan.preview.kept);
+    });
+}
+
+// ---- wording for a file --------------------------------------------------------
+
+#[test]
+fn every_line_of_a_list_from_an_export_names_the_file() {
+    with_builds(|| {
+        let source = picture_install();
+        // A crosshair whose pack is nowhere, and an IG+ file that can't be read.
+        let user = fs::read_to_string(source.system().join("User.ini"))
+            .unwrap()
+            .replace(
+                "CrossHairs[1]=Botpack.CHair2",
+                "CrossHairs[1]=Nowhere.Cross",
+            );
+        fs::write(source.system().join("User.ini"), user).unwrap();
+        let target = fixture();
+        let out = tempfile::tempdir().unwrap();
+        let zip_path = export_to(&source, out.path(), "backup.zip");
+        let folder = unpack::unpack(&zip_path, &out.path().join("u")).unwrap();
+        fs::write(
+            folder.join("System/InstaGibPlus.ini"),
+            b"[ClientSettings]\r\nbShowFPS=\0True\r\n",
+        )
+        .unwrap();
+        set_renderers(&folder, Some(serde_json::json!({ "D3D11Drv": "UT v999" })));
+        let plan = plan_for(&folder, &target);
+        let text = serde_json::to_string(&plan.preview).unwrap();
+        assert!(!text.contains("folder you picked"), "{text}");
+        assert!(!text.contains("from this install:"), "{text}");
+        assert!(
+            text.contains("InstaGibPlus.ini in the file you picked is left out"),
+            "{text}"
+        );
+        assert!(
+            text.contains("is in neither this install nor the file you picked"),
+            "{text}"
+        );
+        assert!(text.contains("over from this file"), "{text}");
+
+        // The same files picked as a folder say "folder".
+        let direct = plan_for(&source.game(), &target);
+        let text = serde_json::to_string(&direct.preview).unwrap();
+        assert!(
+            text.contains("is in neither this install nor the folder you picked"),
+            "{text}"
+        );
+    });
+}
+
+// ---- what an export may hold ----------------------------------------------------
+
+/// The size of every entry of the zip at `path` together, and how many.
+fn zip_size(path: &Path) -> (u64, usize) {
+    let files = entries(path);
+    (files.values().map(|b| b.len() as u64).sum(), files.len())
+}
+
+#[test]
+fn an_export_just_within_the_limits_imports_and_one_just_over_is_refused() {
+    let source = source_install();
+    let out = tempfile::tempdir().unwrap();
+    // The same export, for its size. The marker's time is fixed so both
+    // exports are the same size.
+    let now = Utc::now();
+    let first = out.path().join("first.zip");
+    export::export(&source.root, &first, "1.2.3", now).unwrap();
+    let (total, count) = zip_size(&first);
+
+    let exact = export::Limits {
+        total,
+        entries: count,
+        ..export::LIMITS
+    };
+    let dest = out.path().join("fits.zip");
+    export::export_with(&source.root, &dest, "1.2.3", now, exact).unwrap();
+    let folder = unpack::unpack_with(&dest, &out.path().join("u"), exact).unwrap();
+    let target = fixture();
+    let plan = plan_for(&folder, &target);
+    assert_eq!(plan.packs.len(), 2, "both packs come back");
+
+    let dest = out.path().join("over.zip");
+    let err = export::export_with(
+        &source.root,
+        &dest,
+        "1.2.3",
+        now,
+        export::Limits {
+            total: total - 1,
+            ..exact
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, ExportError::TooLarge);
+    assert!(!dest.exists());
+    let err = export::export_with(
+        &source.root,
+        &dest,
+        "1.2.3",
+        now,
+        export::Limits {
+            entries: count - 1,
+            ..exact
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, ExportError::TooMany);
+    assert!(!dest.exists());
+    // The import side holds the export to the same limits.
+    let (result, _) = {
+        let base = out.path().join("u2");
+        let r = unpack::unpack_with(
+            &first,
+            &base,
+            export::Limits {
+                total: total - 1,
+                ..exact
+            },
+        );
+        (r, base)
+    };
+    assert_eq!(result.err(), Some(UnpackError::TooLarge));
+}
+
+#[test]
+fn a_pack_larger_than_the_import_copies_is_left_out_and_named() {
+    let source = source_install();
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("s.zip");
+    let size = |p: &str| fs::metadata(source.game().join(p)).unwrap().len();
+    let (big, small) = if size("Sounds/MySounds.uax") > size("Textures/MyXHair.utx") {
+        ("Sounds/MySounds.uax", "Textures/MyXHair.utx")
+    } else {
+        ("Textures/MyXHair.utx", "Sounds/MySounds.uax")
+    };
+    assert!(size(small) < size(big));
+    let limits = export::Limits {
+        pack: size(big) - 1,
+        ..export::LIMITS
+    };
+    let done = export::export_with(&source.root, &dest, "1.2.3", Utc::now(), limits).unwrap();
+    assert_eq!(done.left_out, [big]);
+    assert!(!entries(&dest).contains_key(big));
+    assert!(entries(&dest).contains_key(small));
+}
+
+#[test]
+fn the_import_refuses_a_zip_over_128_mb_in_all() {
+    let chunk = vec![0u8; 15 * 1024 * 1024];
+    let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    w.start_file(MARKER, stored).unwrap();
+    w.write_all(MARKER_JSON).unwrap();
+    w.start_file("System/UnrealTournament.ini", stored).unwrap();
+    w.write_all(USER).unwrap();
+    // Nine packs of 15 MB: each within its own limit, 135 MB in all.
+    for i in 0..9 {
+        w.start_file(format!("Textures/P{i}.utx"), stored).unwrap();
+        w.write_all(&chunk).unwrap();
+    }
+    let bytes = w.finish().unwrap().into_inner();
+    let (result, empty) = try_unpack(&bytes);
+    assert_eq!(result.err(), Some(UnpackError::TooLarge));
+    assert!(empty);
 }

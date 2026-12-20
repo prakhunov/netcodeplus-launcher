@@ -2225,7 +2225,7 @@ fn a_build_that_can_t_be_told_skips_only_the_look() {
                 .preview
                 .kept
                 .iter()
-                .any(|k| k == look::Skip::Ambiguous.sentence()));
+                .any(|k| k == look::Skip::Ambiguous.sentence(super::read::Source::Folder)));
             assert!(plan.preview.rows().count() > 0, "the other rows stay");
             assert!(plan
                 .preview

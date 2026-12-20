@@ -1535,7 +1535,10 @@ fn real_installs_in_counts() {
         let p = prepare(&old, BUILDS);
         match p.outcome {
             None => println!("   no renderer named"),
-            Some(Err(skip)) => println!("   look skipped: {}", skip.sentence()),
+            Some(Err(skip)) => println!(
+                "   look skipped: {}",
+                skip.sentence(crate::ut99::import::read::Source::Folder)
+            ),
             Some(Ok(look)) => {
                 println!(
                     "   active: {} via {}",
@@ -1909,7 +1912,7 @@ fn an_unknown_file_beside_the_settings_skips_only_the_picture_settings() {
             .preview
             .kept
             .iter()
-            .any(|k| k == Skip::Ambiguous.sentence()));
+            .any(|k| k == Skip::Ambiguous.sentence(crate::ut99::import::read::Source::Folder)));
         assert!(
             plan.preview.rows().any(|r| r.group != Group::Picture),
             "the other rows stay"

@@ -5,10 +5,11 @@
 //!
 //! - it has [`MARKER`] at its top with a known [`FORMAT`] (the marker tags
 //!   the layout; anyone can write one, so it proves nothing about where the
-//!   zip came from), and at least one settings file;
-//! - at most [`MAX_ENTRIES`] entries and [`MAX_TOTAL_BYTES`] unpacked; each
-//!   settings file at most [`MAX_FILE_BYTES`], each pack at most
-//!   [`MAX_PACK_BYTES`], the marker at most [`MAX_MARKER_BYTES`];
+//!   zip came from), and `System/UnrealTournament.ini`, as every export
+//!   has;
+//! - it stays within the export's [`LIMITS`], checked with the same
+//!   [`Tally`] the export uses: entry count, size in all, and each entry's
+//!   size by its kind;
 //! - every entry is a regular file (no folder, no link, no other kind),
 //!   stored or deflated, at a relative path with `/` only, no `..`, no drive
 //!   and no name twice in any ASCII case;
@@ -34,24 +35,11 @@ use serde::Deserialize;
 use thiserror::Error;
 use zip::CompressionMethod;
 
-use super::export::{FORMAT, MARKER};
-use super::package::MAX_PACK_BYTES;
+use super::export::{EntryKind, Limits, Tally, FORMAT, LIMITS, MARKER};
 use super::plan::plain_package_name;
-use super::read::MAX_FILE_BYTES;
 use crate::ut99::links::{self, Kind};
 use crate::ut99::preset::SettingsFile;
 use crate::zip_safety::is_safe_entry;
-
-/// The most entries an export may have: the marker, three settings files
-/// and one pack for each of the 20 crosshairs, 32 crosshair layers and 16
-/// hit sounds, with room to spare.
-pub const MAX_ENTRIES: usize = 100;
-
-/// The most bytes all entries of an export may unpack to.
-pub const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
-
-/// The largest marker.
-pub const MAX_MARKER_BYTES: u64 = 64 * 1024;
 
 /// The file in each unpack folder that says the launcher made it: its own
 /// folder's name.
@@ -61,8 +49,8 @@ pub const MARK: &str = ".made-by-the-launcher";
 /// is the sentence the tab shows.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum UnpackError {
-    /// Not a zip, no marker, a marker that doesn't read, or no settings
-    /// file.
+    /// Not a zip, no marker, a marker that doesn't read, or no
+    /// `UnrealTournament.ini`.
     #[error("That file isn't a settings export. Choose a .zip file made with Export settings.")]
     NotExport,
     /// A marker of a layout this launcher doesn't know.
@@ -82,24 +70,6 @@ pub enum UnpackError {
 impl UnpackError {
     fn io(e: &io::Error) -> Self {
         Self::Io(e.to_string())
-    }
-}
-
-/// What an entry is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EntryKind {
-    Marker,
-    Settings,
-    Pack,
-}
-
-impl EntryKind {
-    const fn max(self) -> u64 {
-        match self {
-            Self::Marker => MAX_MARKER_BYTES,
-            Self::Settings => MAX_FILE_BYTES,
-            Self::Pack => MAX_PACK_BYTES,
-        }
     }
 }
 
@@ -146,14 +116,19 @@ struct Format {
     format: u32,
 }
 
-/// Check every entry of `zip` (see the module docs). Reads only.
-fn check<R: Read + io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Vec<Planned>, UnpackError> {
-    if zip.len() > MAX_ENTRIES {
+/// Check every entry of `zip` against `limits` (see the module docs). Reads
+/// only.
+fn check<R: Read + io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    limits: Limits,
+) -> Result<Vec<Planned>, UnpackError> {
+    // A directory this long is refused before its entries are looked at.
+    if zip.len() > limits.entries {
         return Err(UnpackError::TooLarge);
     }
     let mut planned = Vec::with_capacity(zip.len());
     let mut seen = HashSet::new();
-    let mut total = 0u64;
+    let mut tally = Tally::new(limits);
     for index in 0..zip.len() {
         let entry = zip.by_index_raw(index).map_err(|_| UnpackError::Refused)?;
         let name = entry.name().map_err(|_| UnpackError::Refused)?.to_string();
@@ -176,13 +151,9 @@ fn check<R: Read + io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Vec<Planned
         if !seen.insert(name.to_ascii_lowercase()) {
             return Err(UnpackError::Refused);
         }
-        if entry.size() > kind.max() {
-            return Err(UnpackError::TooLarge);
-        }
-        total = total.saturating_add(entry.size());
-        if total > MAX_TOTAL_BYTES {
-            return Err(UnpackError::TooLarge);
-        }
+        tally
+            .add(kind, entry.size())
+            .map_err(|_| UnpackError::TooLarge)?;
         planned.push(Planned {
             index,
             kind,
@@ -195,7 +166,11 @@ fn check<R: Read + io::Seek>(zip: &mut zip::ZipArchive<R>) -> Result<Vec<Planned
         .iter()
         .find(|p| p.kind == EntryKind::Marker)
         .ok_or(UnpackError::NotExport)?;
-    if !planned.iter().any(|p| p.kind == EntryKind::Settings) {
+    let game_ini = SettingsFile::UnrealTournament.name();
+    if !planned
+        .iter()
+        .any(|p| p.kind == EntryKind::Settings && p.file.eq_ignore_ascii_case(game_ini))
+    {
         return Err(UnpackError::NotExport);
     }
     let bytes = read_entry(zip, marker)?;
@@ -259,12 +234,21 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// [`UnpackError`]. For any refusal of the zip nothing was written; a
 /// failure while writing removes the folder made for it.
 pub fn unpack(zip_path: &Path, base: &Path) -> Result<PathBuf, UnpackError> {
+    unpack_with(zip_path, base, LIMITS)
+}
+
+/// [`unpack`] within `limits`.
+pub(crate) fn unpack_with(
+    zip_path: &Path,
+    base: &Path,
+    limits: Limits,
+) -> Result<PathBuf, UnpackError> {
     let file = fs::File::open(zip_path).map_err(|e| UnpackError::io(&e))?;
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err(UnpackError::NotExport);
     }
     let mut zip = zip::ZipArchive::new(file).map_err(|_| UnpackError::NotExport)?;
-    let planned = check(&mut zip)?;
+    let planned = check(&mut zip, limits)?;
     let label = zip_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
