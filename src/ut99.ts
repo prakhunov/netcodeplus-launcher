@@ -79,6 +79,9 @@ interface Ut99Status {
   offer_changed: Ut99ManifestStatus | null;
   // The Update only put files back; the build was already current.
   files_only: boolean;
+  // Why `settings` is null with a build installed: UnrealTournament.ini is
+  // a link, which the launcher does not read through.
+  settings_note: string | null;
 }
 
 // Mirrors ncp_host::ut99::switch::PreviousBuild: the previous build as the
@@ -777,7 +780,7 @@ function settingsHtml(s: Ut99Status): string {
       ? `<div class="warn">Your desktop runs at ${d.current_hz} Hz, but your monitor can do ${d.max_hz} Hz at this resolution. Change it in Windows display settings.</div>`
       : "";
   const set = s.settings;
-  if (!set) return notice;
+  if (!set) return notice + (s.settings_note ? `<div class="warn">${escape(s.settings_note)}</div>` : "");
   const dis =
     s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting || gameOpen()
       ? " disabled"

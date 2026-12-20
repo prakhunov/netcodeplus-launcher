@@ -375,6 +375,10 @@ pub struct Ut99Status {
     /// The Update just done only put files back (PG's files, the runtime
     /// files): the game build was already the one on offer.
     pub files_only: bool,
+    /// Why [`Self::settings`] is `None` though a build is installed, when
+    /// the tab can say: its `UnrealTournament.ini` is a link to somewhere
+    /// else, which the launcher does not read through.
+    pub settings_note: Option<String>,
 }
 
 /// The settings the tab shows outside the advanced options, as the installed
@@ -988,6 +992,7 @@ fn build_status(
         confirm_previous: None,
         offer_changed: None,
         files_only: false,
+        settings_note: None,
     }
 }
 
@@ -1323,6 +1328,10 @@ fn current_status_with(
     status.game_running = state.install_path.as_deref().is_some_and(running);
     if let Some(root) = root.filter(|_| state.installed_build.is_some()) {
         status.settings = installed_settings(&game_dir(root));
+        if status.settings.is_none() {
+            status.settings_note =
+                linked_settings_file(&game_dir(root), SettingsFile::UnrealTournament);
+        }
         // Without a readable ini there is no limit box to point to: only the
         // driver note can be due.
         status.frame_cap_note =
@@ -3570,6 +3579,73 @@ const PLAY_WHILE_RUNNING: &str = "Unreal Tournament is already running from this
 /// What Play says when the game program is missing from the game in use.
 const EXE_MISSING: &str = "UnrealTournament.exe is missing from the game folder. Open Advanced options and click Verify, then Repair.";
 
+/// What Play says when the game program is a link or junction.
+const EXE_LINKED: &str = "UnrealTournament.exe in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link, or delete the link and then open Advanced options and click Verify, then Repair.";
+
+/// What Play says when the game's `System` folder is a link or junction.
+const SYSTEM_LINKED: &str = "The game's System folder is a link to a folder somewhere else. Put the folder itself there in place of the link.";
+
+/// What Play says when the game folder itself is a link or junction.
+const GAME_LINKED: &str = "The game folder is a link to a folder somewhere else. Put the folder itself there in place of the link.";
+
+/// The sentence for `at`, a link or junction found in the game at `game`
+/// on the way to a file Play starts or reads.
+pub(super) fn linked_sentence(game: &Path, at: &Path) -> String {
+    if at == game {
+        return GAME_LINKED.into();
+    }
+    if at.parent() == Some(game) {
+        return SYSTEM_LINKED.into();
+    }
+    let name = at
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    if name.eq_ignore_ascii_case("UnrealTournament.exe") {
+        return EXE_LINKED.into();
+    }
+    format!("{name} in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link.")
+}
+
+/// The sentence for the settings file `file` of the game at `game` when it
+/// is a link or junction, or reached through one, looked at without
+/// following any; `None` otherwise (a missing file too).
+pub(super) fn linked_settings_file(game: &Path, file: SettingsFile) -> Option<String> {
+    match tree::plain_file(game, &format!("System/{}", file.name())) {
+        Err(tree::GameCheckError::Linked(at)) => Some(linked_sentence(game, &at)),
+        _ => None,
+    }
+}
+
+/// [`linked_settings_file`] for the first of the settings files the
+/// required settings are checked in ([`SettingsFile::ALL`]) that is a link.
+pub(super) fn linked_settings(game: &Path) -> Option<String> {
+    SettingsFile::ALL
+        .into_iter()
+        .find_map(|file| linked_settings_file(game, file))
+}
+
+/// What Play must find before it places, writes or starts anything: the
+/// game program its record names, reached through the game folder and its
+/// `System` folder, and the settings files the required settings are
+/// checked in, each the thing itself and none a link or junction to
+/// somewhere else (looked at without following one), so no program
+/// outside the install is started and no setting goes unchecked. A
+/// missing settings file is fine. Only reads. Returns the program.
+fn play_preflight(game: &Path, record: &BuildRecord) -> Result<PathBuf, String> {
+    game_exe(game, record)?;
+    let exe = match tree::plain_file(game, GAME_EXE) {
+        Ok(Some(exe)) => exe,
+        Ok(None) => return Err(EXE_MISSING.into()),
+        Err(tree::GameCheckError::Linked(at)) => return Err(linked_sentence(game, &at)),
+        Err(e) => return Err(e.to_string()),
+    };
+    match linked_settings(game) {
+        Some(why) => Err(why),
+        None => Ok(exe),
+    }
+}
+
 /// What Play does, with `args` for the game. `ready` is asked last, with
 /// the game folder and the boundary's guard (always given: the start is
 /// refused while the game runs from this install), after the files are
@@ -3613,6 +3689,28 @@ fn start_from_with(
     ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
     spawn: impl FnOnce(&Path, &Path, &[&str], bool) -> Result<(), String>,
 ) -> Result<(), String> {
+    start_placing(
+        state_file,
+        args,
+        system,
+        probe,
+        super::content::place_before_play,
+        ready,
+        spawn,
+    )
+}
+
+/// [`start_from_with`] with `place` putting in what an earlier Update
+/// downloaded and could not place yet ([`super::content::place_before_play`]).
+fn start_placing(
+    state_file: &Path,
+    args: &[&str],
+    system: Option<RuntimeState>,
+    probe: &dyn GameProbe,
+    place: impl FnOnce(&Path, &dyn SlotHeld, &dyn GameProbe),
+    ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
+    spawn: impl FnOnce(&Path, &Path, &[&str], bool) -> Result<(), String>,
+) -> Result<(), String> {
     // Held until the game has been started, so a settings reset can't
     // replace a file between this check and the start.
     let slot = InstallSlot::claim()
@@ -3633,14 +3731,13 @@ fn start_from_with(
     }
     let game = game_dir(&root);
     let record = owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
+    // Only reads, before anything is placed or written: what is started
+    // must be the install's own.
+    let exe = play_preflight(&game, &record)?;
     match runtime_remedy(&game, record.arch, system) {
         Remedy::Nothing => {}
         Remedy::Installer => return Err(RUNTIME_MISSING.into()),
         Remedy::GameFiles => return Err(RUNTIME_FILES_MISSING.into()),
-    }
-    let exe = game_exe(&game, &record)?;
-    if !exe.is_file() {
-        return Err(EXE_MISSING.into());
     }
     let work = exe
         .parent()
@@ -3648,7 +3745,7 @@ fn start_from_with(
         .to_path_buf();
     // What an earlier Update downloaded and could not place yet, from the
     // index it verified: no network. One boundary entry per file or set.
-    super::content::place_before_play(&root, &slot, probe);
+    place(&root, &slot, probe);
     // One entry for the rest: the `Demos` folder, the settings PG's servers
     // require and `ready`; the start itself comes after it, outside.
     let entered =
@@ -6942,6 +7039,143 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         assert_eq!(done, Err(EXE_MISSING.to_string()));
+    }
+
+    /// [`start_placing`] for a test, the game closed throughout: waits while
+    /// another test holds the install slot, and says whether waiting PG
+    /// content was placed, `ready` ran and the game program was started.
+    #[cfg(unix)]
+    fn start_watched(state_file: &Path) -> (Result<(), String>, bool, bool, bool) {
+        let closed = |_: &Path| false;
+        loop {
+            let (placed, readied, started) = (
+                std::cell::Cell::new(false),
+                std::cell::Cell::new(false),
+                std::cell::Cell::new(false),
+            );
+            let done = start_placing(
+                state_file,
+                &[],
+                None,
+                &closed,
+                |_, _, _| placed.set(true),
+                |_, _| {
+                    readied.set(true);
+                    Ok(())
+                },
+                |_, _, _, _| {
+                    started.set(true);
+                    Ok(())
+                },
+            );
+            if !done
+                .as_ref()
+                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
+            {
+                return (done, placed.get(), readied.get(), started.get());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The game program, or the `System` folder it is in, is a link to
+    /// somewhere else: Play refuses before anything changes. No waiting PG
+    /// content is placed, no `Demos` folder made, no settings file written,
+    /// and nothing is started.
+    #[cfg(unix)]
+    #[test]
+    fn play_refuses_a_linked_game_program_or_system_folder_before_anything_changes() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outside = tempfile::tempdir().unwrap();
+        let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
+        let elsewhere = outside.path().join("UnrealTournament.exe");
+        fs::write(&elsewhere, b"MZ somewhere else").unwrap();
+        let link_program = |system: &Path| {
+            std::os::unix::fs::symlink(&elsewhere, system.join("UnrealTournament.exe")).unwrap();
+        };
+        let link_system = |system: &Path| {
+            fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
+            let moved = outside.path().join("System");
+            fs::rename(system, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, system).unwrap();
+        };
+        type Link<'a> = &'a dyn Fn(&Path);
+        let cases: [(Link<'_>, &str); 2] =
+            [(&link_program, EXE_LINKED), (&link_system, SYSTEM_LINKED)];
+        for (link, refusal) in cases {
+            let (_dir, state_file, ini) = installed_with(&broken);
+            link(ini.parent().unwrap());
+            let root = state::read(&state_file).unwrap().install_path.unwrap();
+            let before = snapshot(&root);
+            let (done, placed, readied, started) = start_watched(&state_file);
+            assert_eq!(done, Err(refusal.to_string()));
+            assert!(!placed && !readied && !started, "{refusal}");
+            assert_eq!(snapshot(&root), before, "{refusal}");
+            assert_eq!(fs::read_to_string(&ini).unwrap(), broken);
+            assert!(!game_dir(&root).join("Demos").exists());
+        }
+    }
+
+    /// One of the settings files the required settings are checked in is a
+    /// link to a file somewhere else: Play and the aim trainer's start stop
+    /// as for a damaged one, before anything is placed or written, and
+    /// nothing is started; the file the link points to keeps its bytes. The
+    /// status says why the renderer and frame limit controls are missing
+    /// when it is `UnrealTournament.ini`. A missing settings file stops
+    /// nothing.
+    #[cfg(unix)]
+    #[test]
+    fn play_refuses_a_linked_settings_file_before_anything_changes() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
+        for file in SettingsFile::ALL {
+            let outside = tempfile::tempdir().unwrap();
+            let (_dir, state_file, ini) = installed_with(&broken);
+            let system = ini.parent().unwrap().to_path_buf();
+            fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
+            fs::write(system.join("User.ini"), "[Engine.PlayerPawn]\r\nBob=0\r\n").unwrap();
+            let target = outside.path().join(file.name());
+            let at = system.join(file.name());
+            if at.exists() {
+                fs::rename(&at, &target).unwrap();
+            } else {
+                fs::write(&target, "[Client]\r\n").unwrap();
+            }
+            std::os::unix::fs::symlink(&target, &at).unwrap();
+            let target_bytes = fs::read(&target).unwrap();
+            let root = state::read(&state_file).unwrap().install_path.unwrap();
+            let before = snapshot(&root);
+            let why = format!(
+                "{} in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link.",
+                file.name()
+            );
+            let (done, placed, readied, started) = start_watched(&state_file);
+            assert_eq!(done, Err(why.clone()), "{}", file.name());
+            assert!(!placed && !readied && !started, "{}", file.name());
+            assert_eq!(snapshot(&root), before, "{}", file.name());
+            assert_eq!(fs::read(&target).unwrap(), target_bytes);
+            assert!(!game_dir(&root).join("Demos").exists());
+
+            let status = current_status_with(&state_file, None, None, |_| false).unwrap();
+            if file == SettingsFile::UnrealTournament {
+                assert_eq!(status.settings, None);
+                assert_eq!(status.settings_note, Some(why));
+            } else {
+                assert!(status.settings.is_some());
+                assert_eq!(status.settings_note, None);
+            }
+        }
+
+        // InstaGibPlus.ini missing: the start goes on.
+        let (_dir, state_file, ini) = installed_with(GAME_INI);
+        fs::write(ini.with_file_name("UnrealTournament.exe"), b"MZ").unwrap();
+        let (done, _, _, started) = start_watched(&state_file);
+        assert_eq!(done, Ok(()));
+        assert!(started);
     }
 
     /// The launcher's `downloads` folder is a link to a folder elsewhere:
