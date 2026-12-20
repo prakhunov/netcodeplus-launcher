@@ -66,14 +66,6 @@ pub struct Last {
     pub basis: String,
 }
 
-fn system_of(root: &Path) -> PathBuf {
-    let game = game_dir(root);
-    find_in(&game, "System")
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| game.join("System"))
-}
-
 /// The current bytes of `name` in `system`, when there is such a file. A
 /// link or junction under that name is refused before anything reads what
 /// it points to.
@@ -120,14 +112,16 @@ pub fn last(root: &Path, folder: &str) -> Option<Last> {
     let build = owner::installed(root).ok()?.tag;
     let dir = super::snapshot_dir(&game_dir(root), folder)?;
     let record = Record::load(&dir).ok()?;
-    let system = system_of(root);
+    // A `System` that is a link or junction is not read through: its files
+    // count as not there, and Undo itself refuses it.
+    let system = dest::checked(&game_dir(root), "System").ok();
     let now: Vec<Option<Fingerprint>> = record
         .files
         .iter()
         .map(|f| {
-            current(&system, &f.name)
-                .ok()
-                .flatten()
+            system
+                .as_deref()
+                .and_then(|system| current(system, &f.name).ok().flatten())
                 .map(|(_, b)| Fingerprint::of(&b))
         })
         .collect();

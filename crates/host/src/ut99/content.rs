@@ -7356,4 +7356,109 @@ mod tests {
         assert_eq!(p.totals.files_in_game, 1);
         assert_eq!(SURVEYS.with(std::cell::Cell::get), 1, "one survey");
     }
+
+    // ---- Windows: junctions (no privilege needed) and file links ----
+
+    /// A junction at `at` to the folder `target`, made the way a player
+    /// could without any privilege.
+    #[cfg(windows)]
+    fn junction(at: &Path, target: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(at)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "mklink /J: {made:?}");
+    }
+
+    /// Every file under `dir` with its bytes.
+    #[cfg(windows)]
+    fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        tree(dir)
+            .into_iter()
+            .map(|f| {
+                let bytes = fs::read(dir.join(&f)).unwrap();
+                (f, bytes)
+            })
+            .collect()
+    }
+
+    /// `Maps` is a junction to a folder outside the install holding PG's
+    /// exact map: the survey stops on the link, not "missing" and not
+    /// another error, and a round writes nothing outside.
+    #[cfg(windows)]
+    #[test]
+    fn a_maps_folder_that_is_a_junction_is_refused_as_a_link() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-Junction.unr", 90);
+        let index = index_of(&[&map]);
+        let outside = s.root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("CTF-Junction.unr"), &map.plain).unwrap();
+        junction(&s.game().join("Maps"), &outside);
+        let before = files_under(&outside);
+
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            list_current: &listed,
+        };
+        let err = totals(&index, layout).unwrap_err();
+        assert!(err.to_string().contains("link or junction"), "{err}");
+        let never = AtomicBool::new(false);
+        let mut host = FakeHost::serving(&[&map]);
+        let err = download(
+            &index,
+            layout,
+            &mut host,
+            &never,
+            &mut |_| {},
+            &|w: &mut Work<'_>| open(&game, w),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("link or junction"), "{err}");
+        assert_eq!(files_under(&outside), before, "nothing changed outside");
+    }
+
+    /// A map whose own name is a file link to PG's bytes outside: reported
+    /// as a link. File links need a privilege on Windows; without it the
+    /// case is skipped.
+    #[cfg(windows)]
+    #[test]
+    fn a_map_that_is_a_file_link_is_reported_as_a_link_where_links_can_be_made() {
+        let s = Setup::new();
+        let map = item("Maps/CTF-FileLink.unr", 91);
+        let index = index_of(&[&map]);
+        let outside = s.root.join("outside.unr");
+        fs::write(&outside, &map.plain).unwrap();
+        let at = s.game().join("Maps/CTF-FileLink.unr");
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        if std::os::windows::fs::symlink_file(&outside, &at).is_err() {
+            return;
+        }
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let t = totals(
+            &index,
+            Layout {
+                game: &game,
+                previous: None,
+                cache: &cache,
+                free_space: &plenty,
+                shared_drive: false,
+                list_current: &listed,
+            },
+        )
+        .unwrap();
+        assert_eq!(t.linked, ["Maps/CTF-FileLink.unr"]);
+        assert_eq!(t.files_in_game, 0);
+        assert!(t.absent.is_empty() && t.other.is_empty(), "{t:?}");
+        assert_eq!(fs::read(&outside).unwrap(), map.plain);
+    }
 }

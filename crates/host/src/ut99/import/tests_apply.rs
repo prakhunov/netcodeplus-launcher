@@ -1155,3 +1155,86 @@ fn an_answer_counts_only_for_the_question_it_was_given_to() {
     assert_eq!(row_of(&fx.plan(), IGPLUS_ROW).question, None);
     assert_eq!(fx.system_bytes(), before);
 }
+
+/// The status of the latest import does not read settings files through a
+/// `System` that is a link: they count as not there (so the files read as
+/// changed since), instead of the outside copies being read as this
+/// install's.
+#[cfg(unix)]
+#[test]
+fn the_import_status_reads_nothing_through_a_linked_system_folder() {
+    let fx = fixture();
+    fx.import(&fx.plan()).unwrap();
+    assert!(!latest(&fx.root).unwrap().changed_since);
+    let other = fx.elsewhere("OtherUT");
+    fs::rename(fx.system(), other.join("System")).unwrap();
+    link(&other.join("System"), &fx.system());
+    let shown = latest(&fx.root).unwrap();
+    assert!(shown.changed_since, "nothing read through the link");
+    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    assert!(is_link_refusal(&err), "{err:?}");
+}
+
+/// A junction at `at` to the folder `target`, made without any privilege.
+#[cfg(windows)]
+fn junction(at: &Path, target: &Path) {
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(at)
+        .arg(target)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink /J: {made:?}");
+}
+
+/// `System` is a junction to a folder outside the install holding the
+/// imported settings files: Undo refuses it as a link, and nothing under
+/// that folder changes or is copied into the install.
+#[cfg(windows)]
+#[test]
+fn undo_refuses_a_system_folder_that_is_a_junction() {
+    let fx = fixture();
+    fx.import(&fx.plan()).unwrap();
+    let outside = fx.dir.path().join("OtherUT");
+    fs::rename(fx.system(), &outside).unwrap();
+    junction(&fx.system(), &outside);
+    let before = files_in(&outside);
+    let shown = latest(&fx.root).unwrap();
+    assert!(shown.changed_since, "nothing read through the junction");
+    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    assert!(
+        matches!(&err, ImportError::Io(m) if m.contains("link or junction")),
+        "{err:?}"
+    );
+    assert_eq!(files_in(&outside), before, "nothing changed outside");
+}
+
+/// A settings file the import created, replaced by a file link to a file
+/// outside: Undo stops at the link with its sentence. File links need a
+/// privilege on Windows; without it the case is skipped.
+#[cfg(windows)]
+#[test]
+fn undo_stops_at_a_settings_file_that_is_a_file_link_where_links_can_be_made() {
+    let fx = fixture();
+    fs::remove_file(fx.system().join("InstaGibPlus.ini")).unwrap();
+    fx.import(&fx.plan()).unwrap();
+    let outside = fx.dir.path().join("private-InstaGibPlus.ini");
+    fs::write(&outside, b"private settings").unwrap();
+    let at = fx.system().join("InstaGibPlus.ini");
+    fs::remove_file(&at).unwrap();
+    if std::os::windows::fs::symlink_file(&outside, &at).is_err() {
+        return;
+    }
+    let err = fx.undo_latest("20261218-150000").unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "InstaGibPlus.ini in the game's System folder is a link to a file somewhere else, \
+             so nothing was undone. Put the file itself there in place of the link, then click \
+             Undo the import again."
+                .into()
+        )
+    );
+    assert!(fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&outside).unwrap(), b"private settings");
+}
