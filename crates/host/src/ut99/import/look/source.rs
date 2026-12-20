@@ -274,13 +274,17 @@ fn tone(
             Ok(plain(Curve::Power([exponent((b + 0.1) * gm)?; 3])))
         }
         Renderer::D3d9 => {
-            let mode = or(
-                s.choice("UseShaderGamma", &["Never", "Non-fullscreen", "Always"]),
-                0,
-            )?;
             // Shader gamma came with 469e; an older Direct3D 9 always uses
-            // the ramp, whatever the file says.
+            // the ramp, whatever the file says, so its value isn't read.
             let capable = profile != Profile::D3d9Pre469e;
+            let mode = if capable {
+                or(
+                    s.choice("UseShaderGamma", &["Never", "Non-fullscreen", "Always"]),
+                    0,
+                )?
+            } else {
+                0
+            };
             let fragment = capable && or(s.flag("UseFragmentProgram"), false)?;
             let shader = fragment
                 && match mode {
