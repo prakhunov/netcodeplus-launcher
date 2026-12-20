@@ -77,6 +77,9 @@ pub enum ImportError {
     /// Nothing ticked, or nothing to import.
     #[error("Your settings there already match this install. Nothing to import.")]
     Nothing,
+    /// The only rows sent have a question with no answer.
+    #[error("Answer the question under InstaGibPlus crosshair, then click Import again.")]
+    Unanswered,
     /// The game is running.
     #[error("Close Unreal Tournament first. It saves its settings when it closes and would undo the import.")]
     GameRunning,

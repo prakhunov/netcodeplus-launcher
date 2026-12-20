@@ -3,9 +3,14 @@
 //! [`apply`] works the list out again from the files as they are now and
 //! compares: the digest of the other folder's settings files and of its
 //! active renderer's file, and every ticked row's settings with
-//! both values the player was shown. Any difference refuses, before anything
-//! is written. So does a folder it would write into that is a link or a
-//! file ([`super::dest`]). Then, with the game checked closed once more:
+//! both values the player was shown. A row with a question
+//! ([`plan::Question`]) is compared with the question as shown and with what
+//! the answer writes: Yes the row's settings, No the question's own (then
+//! the crosshair list and pick row isn't written when No selects PG's
+//! crosshair); without an answer the row writes nothing. Any difference
+//! refuses, before anything is written. So does a folder it would write
+//! into that is a link or a file ([`super::dest`]). Then, with the game
+//! checked closed once more:
 //!
 //! 1. a snapshot folder `game/LauncherImport/<stamp>` gets a byte-for-byte
 //!    copy of every settings file the import writes (only those), and the
@@ -46,7 +51,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::plan::{self, Context, Entry, Target};
-use super::policy::Group;
+use super::policy::{self, Group};
 use super::read::{self, find_in};
 use super::{dest, latest, package};
 use super::{
@@ -67,6 +72,19 @@ pub struct Pick {
     pub id: String,
     /// Its settings with both values as shown.
     pub entries: Vec<Entry>,
+    /// The row's question as shown, with the answer; `None` for a row the
+    /// tab showed without a question.
+    #[serde(default)]
+    pub answer: Option<Answer>,
+}
+
+/// The answer to a row's question ([`plan::Question`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    /// The question as the tab showed it.
+    pub question: String,
+    /// Yes or No; `None` when the player didn't answer.
+    pub yes: Option<bool>,
 }
 
 /// What [`apply`] did.
@@ -78,6 +96,8 @@ pub struct Applied {
     pub record: Record,
     /// How many rows and settings came over, per group, in list order.
     pub groups: Vec<(Group, usize, usize)>,
+    /// Sentences for the result: what an answer did, what was left out.
+    pub lines: Vec<String>,
 }
 
 /// The snapshot folder for `stamp` in `game`: `<stamp>`, or `<stamp>-2` and
@@ -129,7 +149,9 @@ pub struct Request<'a> {
 /// [`ImportError::NotOurs`] for an install the launcher can't prove it
 /// made, [`ImportError::Folder`] for the other folder, [`ImportError::Changed`]
 /// when anything differs from what the player saw, [`ImportError::Nothing`]
-/// with no row, [`ImportError::GameRunning`], [`ImportError::Io`] for a
+/// with no row or nothing to write, [`ImportError::Unanswered`] when the
+/// only rows sent have an unanswered question, [`ImportError::GameRunning`],
+/// [`ImportError::Io`] for a
 /// folder that is a link; nothing is written for any of them before the
 /// snapshot, and no settings file after it. [`ImportError::Io`] while
 /// writing.
@@ -204,8 +226,14 @@ pub fn apply_with(
     if picks.is_empty() {
         return Err(ImportError::Nothing);
     }
+    let crosshairs = format!("unit:{}", policy::CROSSHAIR_UNIT);
+    let igplus_crosshair = format!("unit:{}", policy::IGPLUS_CROSSHAIR_UNIT);
     let mut seen = HashSet::new();
-    let mut groups: Vec<(Group, usize, usize)> = Vec::new();
+    // Each row written with what it writes, and whether No was the answer.
+    let mut chosen: Vec<(&plan::Row, &[Entry], bool)> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut unanswered = false;
+    let mut pg_crosshair = false;
     for pick in picks {
         if !seen.insert(pick.id.as_str()) {
             return Err(ImportError::Changed);
@@ -215,22 +243,74 @@ pub fn apply_with(
             .rows()
             .find(|r| r.id == pick.id)
             .ok_or(ImportError::Changed)?;
-        if row.entries != pick.entries {
+        // An answer counts only for the question the list asks now.
+        let asked = pick.answer.as_ref().map(|a| a.question.as_str());
+        if asked != row.question.as_ref().map(|q| q.text.as_str()) {
             return Err(ImportError::Changed);
         }
+        let (entries, no): (&[Entry], bool) = match (
+            &row.question,
+            pick.answer.as_ref().and_then(|a| a.yes),
+        ) {
+            (Some(_), None) => {
+                unanswered = true;
+                lines.push(format!(
+                        "{} wasn't imported, because its question wasn't answered. To import it, choose the folder again and answer the question.",
+                        row.label
+                    ));
+                continue;
+            }
+            (Some(q), Some(false)) => {
+                lines.push(q.no_line.clone());
+                pg_crosshair |= q.no_sets_crosshair;
+                (&q.no, true)
+            }
+            (None | Some(_), _) => (&row.entries, false),
+        };
+        if pick.entries != entries {
+            return Err(ImportError::Changed);
+        }
+        if !no && row.id == igplus_crosshair {
+            lines.extend(row.left_out.iter().cloned());
+        }
+        chosen.push((row, entries, no));
+    }
+    // No selects PG's crosshair, which takes the place of the crosshair
+    // list and pick from the other folder.
+    if pg_crosshair {
+        if let Some(at) = chosen.iter().position(|(r, _, _)| r.id == crosshairs) {
+            let (row, _, _) = chosen.remove(at);
+            lines.push(format!(
+                "{} wasn't imported, because you chose PG's crosshair.",
+                row.label
+            ));
+        }
+    }
+    let mut groups: Vec<(Group, usize, usize)> = Vec::new();
+    for (row, entries, _) in &chosen {
         match groups.iter_mut().find(|(g, _, _)| *g == row.group) {
             Some(g) => {
                 g.1 += 1;
-                g.2 += row.entries.len();
+                g.2 += entries.len();
             }
-            None => groups.push((row.group, 1, row.entries.len())),
+            None => groups.push((row.group, 1, entries.len())),
         }
     }
     groups.sort_by_key(|(g, _, _)| Group::ALL.iter().position(|x| x == g));
 
-    // The packs of the ticked rows, once each, read and checked again now.
+    // The packs of the rows written, once each, read and checked again
+    // now. No writes none of its row's packs.
+    let pack_rows: HashSet<&str> = chosen
+        .iter()
+        .filter(|(_, _, no)| !no)
+        .map(|(r, _, _)| r.id.as_str())
+        .collect();
     let mut packs: Vec<(plan::PackCopy, Vec<u8>, [u8; 32])> = Vec::new();
-    for source in plan.packs.iter().filter(|p| seen.contains(p.row.as_str())) {
+    for source in plan
+        .packs
+        .iter()
+        .filter(|p| pack_rows.contains(p.row.as_str()))
+    {
         if packs.iter().any(|(p, _, _)| {
             p.folder == source.pack.folder && p.name.eq_ignore_ascii_case(&source.pack.name)
         }) {
@@ -244,9 +324,9 @@ pub fn apply_with(
         packs.push((source.pack.clone(), bytes, sha));
     }
 
-    let edits: Vec<(SettingsFile, Edit<'_>)> = picks
+    let edits: Vec<(SettingsFile, Edit<'_>)> = chosen
         .iter()
-        .flat_map(|p| p.entries.iter())
+        .flat_map(|(_, entries, _)| entries.iter())
         .filter_map(|e| {
             let file = SettingsFile::from_name(&e.file)?;
             Some((
@@ -261,6 +341,13 @@ pub fn apply_with(
             ))
         })
         .collect();
+    if edits.is_empty() && packs.is_empty() {
+        return Err(if unanswered {
+            ImportError::Unanswered
+        } else {
+            ImportError::Nothing
+        });
+    }
     let touched: Vec<SettingsFile> = SettingsFile::ALL
         .into_iter()
         .filter(|f| edits.iter().any(|(e, _)| e == f))
@@ -405,6 +492,7 @@ pub fn apply_with(
             folder,
             record,
             groups,
+            lines,
         })
     })
     .map_err(refused)?

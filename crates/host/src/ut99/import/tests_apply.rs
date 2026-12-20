@@ -11,7 +11,7 @@ use chrono::Utc;
 use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 
-use super::apply::{Applied, Pick, Request, Steps};
+use super::apply::{Answer, Applied, Pick, Request, Steps};
 use super::package::tests::sound_pack;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::read::read_folder;
@@ -107,6 +107,7 @@ impl Fx {
             .map(|r| Pick {
                 id: r.id.clone(),
                 entries: r.entries.clone(),
+                answer: None,
             })
             .collect();
         let reserved = Reserved::new([]);
@@ -861,4 +862,296 @@ fn an_import_stops_when_system_turns_into_a_link_after_the_first_file() {
     assert_eq!(find("User.ini").unwrap(), TARGET_USER.as_bytes());
     // Undo is for this import: InstaGibPlus.ini was written.
     assert_eq!(latest(&fx.root).unwrap().record.state, State::Writing);
+}
+
+// ---- the InstaGibPlus crosshair question ---------------------------------------------
+
+const OFF_LAYER: &str = "(Texture=\"\",OffsetX=0,Color=(R=0,G=0,B=0,A=0),bUse=False)";
+const SHAPE_LAYER: &str =
+    "(Texture=\"\",ScaleX=8.000000,ScaleY=8.000000,Color=(R=0,G=255,B=0,A=255),bUse=True,Shape=1,Thickness=0)";
+
+/// This install's `User.ini` with a crosshair pick and list of its own.
+const OWN_USER: &str =
+    "[Engine.Input]\r\nF=Feign\r\n\r\n[Engine.HUD]\r\nHudMode=0\r\nCrosshair=3\r\n\r\n\
+    [Botpack.ChallengeHUD]\r\nOpacity=16\r\nCrosshairCount=12\r\nCrossHairs[3]=MyOwn.X\r\n\
+    CrossHairs[9]=CrossDot.CrossDot0\r\nCrosshairColor=(R=0,G=16,B=0)\r\n";
+
+/// A texture pack holding the pictures `names`.
+fn texture_pack(names: &[&str]) -> Vec<u8> {
+    let exports: Vec<(i64, i32, &str)> = names.iter().map(|n| (-3, 0, *n)).collect();
+    super::package::tests::package(
+        &[
+            ("Core", "Package", 0, "Core"),
+            ("Core", "Package", 0, "Engine"),
+            ("Core", "Class", -2, "Texture"),
+            ("Core", "Class", -1, "Package"),
+        ],
+        &exports,
+    )
+}
+
+/// This install's `InstaGibPlus.ini`: the factory on, all 32 layers off.
+fn own_igplus() -> String {
+    let layers: String = (0..32)
+        .map(|i| format!("CrosshairLayers[{i}]={OFF_LAYER}\r\n"))
+        .collect();
+    format!("[ClientSettings]\r\nbShowFPS=False\r\nbUseCrosshairFactory=True\r\n{layers}")
+}
+
+/// An install with its own crosshair pick and the factory on, PG's
+/// crosshair (pick 9, `ZaxXHair.LGCross12`) in its settings index and its
+/// pack in `Textures`; the other folder has its own crosshair pick and an
+/// InstaGibPlus crosshair whose layer 0 picture is missing there too.
+fn crosshair_fx() -> Fx {
+    let mut fx = fixture();
+    fx.write("User.ini", OWN_USER);
+    fx.write("InstaGibPlus.ini", own_igplus());
+    fs::write(
+        fx.game().join("Textures/ZaxXHair.utx"),
+        texture_pack(&["LGCross12"]),
+    )
+    .unwrap();
+    fx.index = index_of(&fx.system());
+    for (key, value) in [
+        ("Crosshair", "9"),
+        ("CrosshairCount", "20"),
+        ("CrossHairs[9]", "ZaxXHair.LGCross12"),
+    ] {
+        fx.index
+            .known
+            .iter_mut()
+            .find(|k| k.key == key)
+            .unwrap()
+            .value = value.into();
+    }
+    fs::write(
+        fx.old.join("System/User.ini"),
+        "[Engine.HUD]\r\nCrosshair=1\r\n\r\n[Botpack.ChallengeHUD]\r\nCrosshairCount=15\r\n",
+    )
+    .unwrap();
+    fs::write(
+        fx.old.join("System/InstaGibPlus.ini"),
+        format!(
+            "[ClientSettings]\r\nbUseCrosshairFactory=True\r\n\
+             CrosshairLayers[0]=(Texture=\"Gone.Ring\",ScaleX=1.000000,ScaleY=1.000000,bUse=True)\r\n\
+             CrosshairLayers[1]={SHAPE_LAYER}\r\n"
+        ),
+    )
+    .unwrap();
+    fx
+}
+
+const IGPLUS_ROW: &str = "unit:igplus_crosshair";
+const CROSSHAIR_ROW: &str = "unit:crosshairs";
+
+fn row_of<'a>(plan: &'a Plan, id: &str) -> &'a plan::Row {
+    plan.preview.rows().find(|r| r.id == id).unwrap()
+}
+
+/// The pick the tab sends for `row` with the answer `yes` to its question.
+fn answered(row: &plan::Row, yes: Option<bool>) -> Pick {
+    let q = row.question.as_ref();
+    Pick {
+        id: row.id.clone(),
+        entries: match (q, yes) {
+            (Some(q), Some(false)) => q.no.clone(),
+            _ => row.entries.clone(),
+        },
+        answer: q.map(|q| Answer {
+            question: q.text.clone(),
+            yes,
+        }),
+    }
+}
+
+fn import_picks(fx: &Fx, plan: &Plan, picks: &[Pick]) -> Result<Applied, ImportError> {
+    let reserved = Reserved::new([]);
+    apply_with(
+        &fx.root,
+        Request {
+            picked: &fx.old,
+            digest: &plan.preview.digest,
+            picks,
+        },
+        &Context {
+            index: &fx.index,
+            reserved: Some(&reserved),
+        },
+        (STAMP, Utc::now()),
+        &|| true,
+        &mut Steps {
+            place_pack: &mut |g, dir, target, bytes| {
+                super::write_file(g, dir, target, bytes, false)
+            },
+            write_ini: &mut |_, path, doc| doc.save(path),
+        },
+    )
+}
+
+#[test]
+fn no_switches_the_factory_off_selects_pg_s_crosshair_and_undo_brings_it_all_back() {
+    let fx = crosshair_fx();
+    let plan = fx.plan();
+    let igplus = row_of(&plan, IGPLUS_ROW);
+    let q = igplus.question.as_ref().unwrap();
+    assert_eq!(q.no_label, "No, use PG's crosshair");
+    let user_before = fx.read("User.ini").unwrap();
+    let igplus_before = fx.read("InstaGibPlus.ini").unwrap();
+    // The crosshair pick from the other folder is sent too: No wins.
+    let applied = import_picks(
+        &fx,
+        &plan,
+        &[
+            answered(igplus, Some(false)),
+            answered(row_of(&plan, CROSSHAIR_ROW), None),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        applied.lines,
+        [
+            "The InstaGibPlus crosshair is switched off, so the game shows PG's crosshair.",
+            "Your crosshair list and pick wasn't imported, because you chose PG's crosshair.",
+        ]
+    );
+    // Only the crosshair settings change; every other line stays as it was.
+    assert_eq!(
+        String::from_utf8(fx.read("User.ini").unwrap()).unwrap(),
+        OWN_USER
+            .replace("Crosshair=3", "Crosshair=9")
+            .replace("CrosshairCount=12", "CrosshairCount=20")
+            .replace(
+                "CrossHairs[9]=CrossDot.CrossDot0",
+                "CrossHairs[9]=ZaxXHair.LGCross12"
+            )
+    );
+    // The factory is off; the layers are this install's.
+    assert_eq!(
+        String::from_utf8(fx.read("InstaGibPlus.ini").unwrap()).unwrap(),
+        own_igplus().replace("bUseCrosshairFactory=True", "bUseCrosshairFactory=False")
+    );
+    fx.undo_latest("20261219-100000").unwrap();
+    assert_eq!(fx.read("User.ini").unwrap(), user_before);
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), igplus_before);
+}
+
+#[test]
+fn no_without_pg_s_crosshair_pack_leaves_the_crosshair_pick_alone() {
+    let fx = crosshair_fx();
+    fs::remove_file(fx.game().join("Textures/ZaxXHair.utx")).unwrap();
+    let plan = fx.plan();
+    let igplus = row_of(&plan, IGPLUS_ROW);
+    let q = igplus.question.as_ref().unwrap();
+    assert_eq!(q.no_label, "No, use the game's own crosshair");
+    let applied = import_picks(
+        &fx,
+        &plan,
+        &[
+            answered(igplus, Some(false)),
+            answered(row_of(&plan, CROSSHAIR_ROW), None),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        applied.lines,
+        ["The InstaGibPlus crosshair is switched off, so the game shows its own crosshair. PG's crosshair picture ZaxXHair.LGCross12 isn't in this install, so your crosshair pick stays as it is."]
+    );
+    // The crosshair pick from the other folder still comes over.
+    assert_eq!(
+        String::from_utf8(fx.read("User.ini").unwrap()).unwrap(),
+        OWN_USER
+            .replace("Crosshair=3", "Crosshair=1")
+            .replace("CrosshairCount=12", "CrosshairCount=15")
+    );
+}
+
+#[test]
+fn yes_imports_the_crosshair_without_the_missing_layer() {
+    let fx = crosshair_fx();
+    let plan = fx.plan();
+    let igplus = row_of(&plan, IGPLUS_ROW);
+    let applied = import_picks(
+        &fx,
+        &plan,
+        &[
+            answered(igplus, Some(true)),
+            answered(row_of(&plan, CROSSHAIR_ROW), None),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        applied.lines,
+        ["IG+ crosshair layer 0 is left out: its file Gone is in neither this install nor the folder you picked."]
+    );
+    assert_eq!(
+        String::from_utf8(fx.read("InstaGibPlus.ini").unwrap()).unwrap(),
+        own_igplus().replace(
+            &format!("CrosshairLayers[1]={OFF_LAYER}"),
+            &format!("CrosshairLayers[1]={SHAPE_LAYER}")
+        )
+    );
+    assert_eq!(
+        String::from_utf8(fx.read("User.ini").unwrap()).unwrap(),
+        OWN_USER
+            .replace("Crosshair=3", "Crosshair=1")
+            .replace("CrosshairCount=12", "CrosshairCount=15")
+    );
+}
+
+#[test]
+fn an_unanswered_question_changes_nothing_for_its_row() {
+    let fx = crosshair_fx();
+    let plan = fx.plan();
+    let igplus = row_of(&plan, IGPLUS_ROW);
+    let before = fx.system_bytes();
+    // Alone: nothing is written.
+    assert_eq!(
+        import_picks(&fx, &plan, &[answered(igplus, None)]).unwrap_err(),
+        ImportError::Unanswered
+    );
+    assert_eq!(fx.system_bytes(), before);
+    assert!(!fx.game().join(super::SNAPSHOTS).exists());
+    // With another row: that row comes over, the crosshair doesn't.
+    let applied = import_picks(
+        &fx,
+        &plan,
+        &[
+            answered(igplus, None),
+            answered(row_of(&plan, CROSSHAIR_ROW), None),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        applied.lines,
+        ["InstaGibPlus crosshair wasn't imported, because its question wasn't answered. To import it, choose the folder again and answer the question."]
+    );
+    assert_eq!(
+        fx.read("InstaGibPlus.ini").unwrap(),
+        own_igplus().as_bytes()
+    );
+    assert_ne!(fx.read("User.ini").unwrap(), OWN_USER.as_bytes());
+}
+
+#[test]
+fn an_answer_counts_only_for_the_question_it_was_given_to() {
+    let fx = crosshair_fx();
+    let plan = fx.plan();
+    let igplus = row_of(&plan, IGPLUS_ROW);
+    let before = fx.system_bytes();
+    // Another question's text.
+    let mut other = answered(igplus, Some(true));
+    other.answer.as_mut().unwrap().question = "Import the crosshair anyway?".into();
+    assert_eq!(
+        import_picks(&fx, &plan, &[other]).unwrap_err(),
+        ImportError::Changed
+    );
+    // The missing picture showed up in the other folder since: the list has
+    // no question any more.
+    fs::write(fx.old.join("Textures/Gone.utx"), texture_pack(&["Ring"])).unwrap();
+    assert_eq!(
+        import_picks(&fx, &plan, &[answered(igplus, Some(false))]).unwrap_err(),
+        ImportError::Changed
+    );
+    assert_eq!(row_of(&fx.plan(), IGPLUS_ROW).question, None);
+    assert_eq!(fx.system_bytes(), before);
 }

@@ -459,6 +459,7 @@ pub fn list(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index
             packs: Vec::new(),
             left_out: Vec::new(),
             lines: out.line().into_iter().collect(),
+            question: None,
         });
     }
     if !listed.rows.is_empty() {

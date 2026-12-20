@@ -31,12 +31,10 @@ fn target_user() -> String {
 const OFF: &str = "(Texture=\"\",OffsetX=0,Color=(R=0,G=0,B=0,A=0),bUse=False)";
 
 /// This install's `InstaGibPlus.ini` with the factory `factory` and these
-/// four layers.
+/// layers first, then empty ones up to the 32 InstaGibPlus reads.
 fn target_igplus(factory: &str, layers: [&str; 4]) -> String {
-    let layers: String = layers
-        .iter()
-        .enumerate()
-        .map(|(i, l)| format!("CrosshairLayers[{i}]={l}\r\n"))
+    let layers: String = (0..32)
+        .map(|i| format!("CrosshairLayers[{i}]={}\r\n", layers.get(i).unwrap_or(&OFF)))
         .collect();
     format!(
         "[ClientSettings]\r\nsHitSound[0]=InstaGibPlusAssets_v2.HitSound\r\nsHitSound[1]=\r\n\
@@ -164,56 +162,70 @@ fn pack(textures: &[&str], sounds: &[&str]) -> Vec<u8> {
 const IGPLUS_UNIT: &str = "unit:igplus_crosshair";
 
 const NO_LAYER: &str = "InstaGibPlus crosshair is left out: none of its layers can come over, and without one the game shows no crosshair. This install's crosshair stays as it is.";
+const SAME: &str = "Your old install had the same problem.";
+const TEN: &str = "On ictf-all and cup servers this crosshair won't show, because that game version draws only the first ten layers.";
+const GONE: &str = "IG+ crosshair layer 0 is left out: its file Gone is in neither this install nor the folder you picked.";
+const PG_NAME: &str = "IG+ crosshair layer 0 is left out: PG has a file of the same name as CrossDot.utx, so yours isn't copied.";
 
-/// The other folder's `InstaGibPlus.ini`: the factory on and these layers.
-fn old_layers(fx: &Fx, layers: &[&str]) {
-    let layers: String = layers
+/// A filled circle 8 by 8 pixels.
+const SHAPE: &str =
+    "(Texture=\"\",ScaleX=8.000000,ScaleY=8.000000,Color=(R=0,G=255,B=0,A=255),bUse=True,Shape=1,Thickness=0)";
+/// The same circle with no height: it draws no row.
+const FLAT: &str =
+    "(Texture=\"\",ScaleX=8.000000,ScaleY=0.000000,Color=(R=0,G=255,B=0,A=255),bUse=True,Shape=1,Thickness=0)";
+
+/// A layer in use drawing the picture `name` at its own size.
+fn picture(name: &str) -> String {
+    format!("(Texture=\"{name}\",ScaleX=1.000000,ScaleY=1.000000,Color=(R=255,G=255,B=255,A=255),bUse=True)")
+}
+
+/// The other folder's `InstaGibPlus.ini`: the factory `factory` and these
+/// layers in these slots.
+fn old_slots(fx: &Fx, factory: &str, slots: &[(usize, &str)]) {
+    let layers: String = slots
         .iter()
-        .enumerate()
         .map(|(i, l)| format!("CrosshairLayers[{i}]={l}\r\n"))
         .collect();
     fx.put_old(
         "System/InstaGibPlus.ini",
-        format!("[ClientSettings]\r\nbUseCrosshairFactory=True\r\n{layers}"),
+        format!("[ClientSettings]\r\nbUseCrosshairFactory={factory}\r\n{layers}"),
     );
+}
+
+/// The other folder's `InstaGibPlus.ini`: the factory on and these layers.
+fn old_layers(fx: &Fx, layers: &[&str]) {
+    let slots: Vec<(usize, &str)> = layers.iter().copied().enumerate().collect();
+    old_slots(fx, "True", &slots);
+}
+
+fn question(row: &plan::Row) -> &str {
+    row.question.as_ref().map_or("", |q| q.text.as_str())
 }
 
 #[test]
 fn a_factory_whose_only_layer_is_nowhere_keeps_this_install_s_crosshair() {
     let fx = fixture();
-    old_layers(&fx, &["(Texture=\"Gone.Ring\",bUse=True)"]);
+    old_layers(&fx, &[&picture("Gone.Ring")]);
     let plan = plan_of(&fx);
     assert!(row(&plan, IGPLUS_UNIT).is_none());
-    assert_eq!(
-        plan.preview.kept,
-        [
-            "IG+ crosshair layer 0 is left out: its file Gone is in neither this install nor the folder you picked.",
-            NO_LAYER,
-        ]
-    );
+    assert_eq!(plan.preview.kept, [GONE, NO_LAYER]);
 }
 
 #[test]
 fn a_factory_whose_only_layer_is_a_pg_name_keeps_this_install_s_crosshair() {
     let fx = fixture();
     fx.put_old("Textures/CrossDot.utx", pack(&["Dot"], &[]));
-    old_layers(&fx, &["(Texture=\"CrossDot.Dot\",bUse=True)"]);
+    old_layers(&fx, &[&picture("CrossDot.Dot")]);
     let plan = plan_of(&fx);
     assert!(row(&plan, IGPLUS_UNIT).is_none());
-    assert_eq!(
-        plan.preview.kept,
-        [
-            "IG+ crosshair layer 0 is left out: PG has a file of the same name as CrossDot.utx, so yours isn't copied.",
-            NO_LAYER,
-        ]
-    );
+    assert_eq!(plan.preview.kept, [PG_NAME, NO_LAYER]);
 }
 
 #[test]
 fn a_factory_whose_only_layer_waits_for_pg_s_files_keeps_this_install_s_crosshair() {
     let fx = fixture();
     fx.put_old("Textures/MyXHair.utx", pack(&["Dot"], &[]));
-    old_layers(&fx, &["(Texture=\"MyXHair.Dot\",bUse=True)"]);
+    old_layers(&fx, &[&picture("MyXHair.Dot")]);
     let plan = plan_with(&fx, None);
     assert!(row(&plan, IGPLUS_UNIT).is_none());
     assert_eq!(
@@ -228,61 +240,221 @@ fn a_factory_whose_only_layer_waits_for_pg_s_files_keeps_this_install_s_crosshai
     let unit = row(&plan, IGPLUS_UNIT).unwrap();
     assert_eq!(keys(unit), ["bUseCrosshairFactory", "CrosshairLayers[0]"]);
     assert_eq!(unit.packs[0].name, "MyXHair.utx");
+    assert_eq!(unit.question, None);
 }
 
 #[test]
-fn one_layer_that_comes_over_is_enough() {
+fn a_picture_the_other_folder_lacks_too_is_asked_about() {
+    // Its file is nowhere.
     let fx = fixture();
     fx.put_old("Textures/MyXHair.utx", pack(&["Dot"], &[]));
-    old_layers(
-        &fx,
-        &[
-            "(Texture=\"MyXHair.Dot\",bUse=True)",
-            "(Texture=\"Gone.Ring\",bUse=True)",
-        ],
-    );
+    old_layers(&fx, &[&picture("MyXHair.Dot"), &picture("Gone.Ring")]);
     let plan = plan_of(&fx);
     let unit = row(&plan, IGPLUS_UNIT).unwrap();
     assert!(unit.ticked);
+    assert_eq!(
+        question(unit),
+        format!("Your crosshair uses the picture Gone.Ring, which isn't in the folder you picked. {SAME} Import the crosshair without it?")
+    );
+    // Yes: what draws comes over, the missing layer stays out.
     assert_eq!(keys(unit), ["bUseCrosshairFactory", "CrosshairLayers[0]"]);
     assert_eq!(
         unit.left_out,
         ["IG+ crosshair layer 1 is left out: its file Gone is in neither this install nor the folder you picked."]
     );
-    assert!(!plan.preview.kept.iter().any(|k| k == NO_LAYER));
+    assert_eq!(unit.packs[0].name, "MyXHair.utx");
+    assert!(plan.preview.kept.is_empty());
+
+    // The other folder's file has no picture of that name.
+    let fx = fixture();
+    fx.put_old("Textures/MyXHair.utx", pack(&["Dot"], &[]));
+    old_layers(&fx, &[&picture("MyXHair.Dot"), &picture("MyXHair.Ring")]);
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(
+        question(unit),
+        format!("Your crosshair uses the picture MyXHair.Ring, which isn't in the folder you picked. {SAME} Import the crosshair without it?")
+    );
+    assert_eq!(
+        unit.left_out,
+        ["IG+ crosshair layer 1 is left out: the file MyXHair.utx in the folder you picked has no picture named Ring."]
+    );
 }
 
 #[test]
-fn a_layer_this_install_keeps_or_a_shape_counts_as_drawn() {
-    // This install's own layer 1 is in use and stays: the factory has
-    // something to draw.
+fn a_picture_the_launcher_can_t_bring_is_left_out_without_a_question() {
+    // This install's visible layer 0 stays; the other folder's two layers
+    // have their pictures there, but they can't come over: a PG name, and
+    // a file this install has without that picture.
     let fx = fixture();
     fx.put(
         "System/InstaGibPlus.ini",
-        target_igplus(
-            "False",
-            [OFF, "(Texture=\"\",ScaleX=4,ScaleY=4,bUse=True)", OFF, OFF],
+        target_igplus("False", [SHAPE, OFF, OFF, OFF]),
+    );
+    fx.put("Textures/MyXHair.utx", pack(&["Other"], &[]));
+    fx.put_old("Textures/MyXHair.utx", pack(&["Dot"], &[]));
+    fx.put_old("Textures/CrossDot.utx", pack(&["Dot"], &[]));
+    old_layers(&fx, &[&picture("CrossDot.Dot"), &picture("MyXHair.Dot")]);
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(unit.question, None);
+    assert_eq!(keys(unit), ["bUseCrosshairFactory"]);
+    assert_eq!(
+        unit.left_out,
+        [
+            PG_NAME,
+            "IG+ crosshair layer 1 is left out: this install's file MyXHair.utx has no picture named Dot."
+        ]
+    );
+    assert!(plan.preview.kept.is_empty());
+}
+
+#[test]
+fn a_missing_first_layer_with_one_above_the_tenth_is_asked_about() {
+    // The picture is missing in the other folder too: the old install drew
+    // nothing on the servers that read ten layers either.
+    let fx = fixture();
+    old_slots(&fx, "True", &[(0, &picture("Gone.Ring")), (10, SHAPE)]);
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(
+        question(unit),
+        format!("Your crosshair uses the picture Gone.Ring, which isn't in the folder you picked. {TEN} {SAME} Import the crosshair without it?")
+    );
+    assert_eq!(keys(unit), ["bUseCrosshairFactory", "CrosshairLayers[10]"]);
+    assert_eq!(unit.left_out, [GONE]);
+
+    // Nothing below the eleventh layer there at all: the same problem.
+    let fx = fixture();
+    old_slots(&fx, "True", &[(10, SHAPE)]);
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(
+        question(unit),
+        format!("{TEN} {SAME} Import the crosshair anyway?")
+    );
+    assert!(unit.left_out.is_empty());
+
+    // The first layer showed there but can't come over: the old install
+    // drew on those servers, so this install's crosshair stays.
+    let fx = fixture();
+    fx.put_old("Textures/CrossDot.utx", pack(&["Dot"], &[]));
+    old_slots(&fx, "True", &[(0, &picture("CrossDot.Dot")), (10, SHAPE)]);
+    let plan = plan_of(&fx);
+    assert!(row(&plan, IGPLUS_UNIT).is_none());
+    assert_eq!(
+        plan.preview.kept,
+        [
+            PG_NAME,
+            "InstaGibPlus crosshair is left out: on ictf-all and cup servers it wouldn't show, because the layers it needs there can't come over. This install's crosshair stays as it is.",
+        ]
+    );
+}
+
+#[test]
+fn a_shape_with_no_height_draws_nothing() {
+    // The only layer in use: no question, nothing would show.
+    let fx = fixture();
+    old_layers(&fx, &[FLAT]);
+    let plan = plan_of(&fx);
+    assert!(row(&plan, IGPLUS_UNIT).is_none());
+    assert_eq!(
+        plan.preview.kept,
+        ["InstaGibPlus crosshair is left out: in the folder you picked its layers in use have no width or height, so it shows no crosshair there either. This install's crosshair stays as it is."]
+    );
+
+    // Next to a layer above the tenth: asked, and Yes leaves it out.
+    let fx = fixture();
+    old_slots(&fx, "True", &[(0, FLAT), (10, SHAPE)]);
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(
+        question(unit),
+        format!("{TEN} {SAME} Import the crosshair anyway?")
+    );
+    assert_eq!(keys(unit), ["bUseCrosshairFactory", "CrosshairLayers[10]"]);
+    assert_eq!(
+        unit.left_out,
+        ["IG+ crosshair layer 0 is left out: it has no width or height, so it draws nothing."]
+    );
+
+    // Next to this install's visible layer, which stays: it shows on
+    // every server, no question.
+    let fx = fixture();
+    fx.put(
+        "System/InstaGibPlus.ini",
+        target_igplus("False", [OFF, SHAPE, OFF, OFF]),
+    );
+    old_layers(&fx, &[FLAT]);
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(unit.question, None);
+    assert_eq!(keys(unit), ["bUseCrosshairFactory", "CrosshairLayers[0]"]);
+}
+
+#[test]
+fn working_layers_below_and_above_the_tenth_come_over_without_a_question() {
+    let fx = fixture();
+    fx.put_old("Textures/MyXHair.utx", pack(&["Dot"], &[]));
+    old_slots(&fx, "True", &[(0, SHAPE), (12, &picture("MyXHair.Dot"))]);
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(unit.question, None);
+    assert_eq!(
+        keys(unit),
+        [
+            "bUseCrosshairFactory",
+            "CrosshairLayers[0]",
+            "CrosshairLayers[12]"
+        ]
+    );
+    assert_eq!(unit.packs[0].name, "MyXHair.utx");
+    assert!(unit.left_out.is_empty() && plan.preview.kept.is_empty());
+}
+
+#[test]
+fn with_the_factory_off_there_a_missing_picture_is_only_skipped() {
+    let fx = fixture();
+    fx.put_old(
+        "System/InstaGibPlus.ini",
+        format!(
+            "[ClientSettings]\r\nbUseCrosshairFactory=False\r\nCrosshairPreset=2\r\n\
+             CrosshairLayers[0]={}\r\nCrosshairLayers[1]={SHAPE}\r\n",
+            picture("Gone.Ring")
         ),
     );
-    old_layers(&fx, &["(Texture=\"Gone.Ring\",bUse=True)"]);
     let plan = plan_of(&fx);
     let unit = row(&plan, IGPLUS_UNIT).unwrap();
-    assert_eq!(keys(unit), ["bUseCrosshairFactory"]);
-    assert_eq!(unit.left_out.len(), 1);
+    assert_eq!(unit.question, None);
+    assert!(unit.ticked);
+    assert_eq!(keys(unit), ["CrosshairPreset", "CrosshairLayers[1]"]);
+    assert_eq!(unit.left_out, [GONE]);
+    assert!(plan.preview.kept.is_empty());
+}
 
-    // A shape layer names no pack and comes over.
+#[test]
+fn no_switches_the_factory_off_and_keeps_the_game_s_crosshair_when_pg_s_is_missing() {
+    // This install's factory is on; PG's crosshair (here this install's
+    // pick, Botpack.CHair1) has no file in it.
     let fx = fixture();
-    old_layers(
-        &fx,
-        &[
-            "(Texture=\"Gone.Ring\",bUse=True)",
-            "(Texture=\"\",Color=(R=0,G=255,B=0,A=255),Shape=1,Thickness=0,bUse=True)",
-        ],
+    fx.put(
+        "System/InstaGibPlus.ini",
+        target_igplus("True", [OFF, OFF, OFF, OFF]),
     );
+    old_layers(&fx, &[SHAPE, &picture("Gone.Ring")]);
     let plan = plan_of(&fx);
-    let unit = row(&plan, IGPLUS_UNIT).unwrap();
-    assert_eq!(keys(unit), ["bUseCrosshairFactory", "CrosshairLayers[1]"]);
-    assert!(!plan.preview.kept.iter().any(|k| k == NO_LAYER));
+    let q = row(&plan, IGPLUS_UNIT).unwrap().question.clone().unwrap();
+    assert_eq!(q.no_label, "No, use the game's own crosshair");
+    assert_eq!(
+        q.no_line,
+        "The InstaGibPlus crosshair is switched off, so the game shows its own crosshair. PG's crosshair picture Botpack.CHair1 isn't in this install, so your crosshair pick stays as it is."
+    );
+    assert!(!q.no_sets_crosshair);
+    let no: Vec<(&str, &str)> =
+        q.no.iter()
+            .map(|e| (e.key.as_str(), e.yours.as_str()))
+            .collect();
+    assert_eq!(no, [("bUseCrosshairFactory", "False")]);
 }
 
 #[test]

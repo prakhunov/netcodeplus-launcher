@@ -87,6 +87,8 @@ pub struct Ut99ImportDone {
     pub status: Ut99Status,
     /// How many settings it wrote.
     pub settings: usize,
+    /// Sentences about what an answer did and what was left out.
+    pub lines: Vec<String>,
 }
 
 /// What Undo did.
@@ -310,6 +312,7 @@ pub async fn ut99_import_apply(
     Ok(Ut99ImportDone {
         status: current_status(&state_file, None)?,
         settings: applied.record.settings,
+        lines: applied.lines,
     })
 }
 
@@ -588,6 +591,7 @@ mod tests {
             .map(|r| Pick {
                 id: r.id.clone(),
                 entries: r.entries.clone(),
+                answer: None,
             })
             .collect()
     }
