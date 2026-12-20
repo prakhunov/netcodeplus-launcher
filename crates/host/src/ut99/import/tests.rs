@@ -2563,3 +2563,83 @@ fn the_look_is_worked_out_the_same_with_the_renderer_switched_or_not() {
         assert_eq!(picture(&plan), on_d3d11);
     });
 }
+
+/// Import every row of `plan` with `write_ini` writing the settings files.
+fn import_steps(
+    fx: &Fx,
+    plan: &Plan,
+    write_ini: &mut dyn FnMut(&std::path::Path, &IniDoc) -> std::io::Result<()>,
+) -> Result<super::apply::Applied, ImportError> {
+    let index = index_of(fx);
+    let picks = picks(plan, &[]);
+    apply_with(
+        &fx.root,
+        Request {
+            picked: &fx.old,
+            digest: &plan.preview.digest,
+            picks: &picks,
+        },
+        &Context {
+            index: &index,
+            reserved: None,
+        },
+        (STAMP, Utc::now()),
+        &|| true,
+        &mut super::apply::Steps {
+            place_pack: &mut |g, dir, target, bytes| {
+                super::write_file(g, dir, target, bytes, false)
+            },
+            write_ini: &mut |_, path, doc| write_ini(path, doc),
+        },
+    )
+}
+
+#[test]
+fn the_renderer_switch_is_written_once_with_the_rest_or_not_at_all() {
+    let is_game_ini = |path: &std::path::Path| path.ends_with("UnrealTournament.ini");
+    // A failure while writing: the renderer here stays, and Undo puts back
+    // whatever was written before it.
+    let fx = fixture();
+    d3d9_export(&fx, OLD_D3D11);
+    fx.write_old("User.ini", old_user_469e());
+    with_builds(vec![d3d9_build()], || {
+        let before = system_bytes(&fx);
+        let original = fx.read("UnrealTournament.ini");
+        let plan = plan_of(&fx);
+        assert!(row(&plan, look::RENDERER).is_some());
+        let err = import_steps(&fx, &plan, &mut |path, doc| {
+            if is_game_ini(path) {
+                return Err(std::io::Error::other("disk full"));
+            }
+            doc.save(path)
+        })
+        .unwrap_err();
+        assert!(matches!(err, ImportError::Io(_)));
+        assert_eq!(fx.read("UnrealTournament.ini"), original);
+        undo(&fx.root, STAMP, "20261219-150000", &|| true).unwrap();
+        let after: Vec<(String, Vec<u8>)> = system_bytes(&fx)
+            .into_iter()
+            .filter(|(n, _)| !n.contains(".backup-"))
+            .collect();
+        assert_eq!(after, before);
+    });
+    // Without one: the switch and the look in one write of the file.
+    let fx = fixture();
+    d3d9_export(&fx, OLD_D3D11);
+    with_builds(vec![d3d9_build()], || {
+        let plan = plan_of(&fx);
+        let mut writes = 0;
+        import_steps(&fx, &plan, &mut |path, doc| {
+            if is_game_ini(path) {
+                writes += 1;
+            }
+            doc.save(path)
+        })
+        .unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(
+            ut_value(&fx, "Engine.Engine", "GameRenderDevice").as_deref(),
+            Some(D3D9)
+        );
+    });
+}

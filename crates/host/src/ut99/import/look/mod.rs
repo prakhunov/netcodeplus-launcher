@@ -588,10 +588,10 @@ fn list_folder(prepared: &Prepared, old: &OldFolder, target: &Target, index: &In
 ///
 /// - First the renderer row ([`switch`]); the picture rows are worked out
 ///   against this install as it is with that switch made.
-/// - A picture unit is left out whole when this install's own setting of
-///   the old active renderer already reads as the old one (nothing to carry
-///   over), or when any value it writes is one PG checks or requires, one a
-///   built-in rule holds, or one the look never writes.
+/// - A picture unit is left out whole when this install already has the
+///   file's settings for it in every renderer ([`unchanged`]: nothing to
+///   carry over), or when any value it writes is one PG checks or requires,
+///   one a built-in rule holds, or one the look never writes.
 fn list_export(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index) -> Listed {
     let mut listed = Listed::default();
     let switched = switch(old, target);
@@ -612,7 +612,11 @@ fn list_export(prepared: &Prepared, old: &OldFolder, target: &Target, index: &In
         doc: target.file(SettingsFile::UnrealTournament).doc.clone(),
         single_byte: false,
     };
-    let mine = here_look(&here, look.renderer);
+    let platform = prepared
+        .found
+        .as_ref()
+        .map_or(Platform::Windows, |f| f.platform);
+    let pairs = both_looks(look, old, &here, platform);
     let marked = |section: &str, key: &str| {
         let is = |f: SettingsFile, s: &str, k: &str| {
             f == SettingsFile::UnrealTournament
@@ -625,7 +629,7 @@ fn list_export(prepared: &Prepared, old: &OldFolder, target: &Target, index: &In
             || !write::allowed(section, key)
     };
     for (id, label, unit) in units(look, d3d9_gamma(target)) {
-        if unchanged(id, look, &mine) {
+        if unchanged(id, &pairs) {
             continue;
         }
         let out = match unit {
@@ -815,20 +819,67 @@ fn here_look(here: &OldFile, renderer: Renderer) -> Look {
     source::read_export(here, renderer, Profile::Rc7, Platform::Windows)
 }
 
-/// Whether the unit `id` reads the same in the old look and in `mine`, this
-/// install's look of the same renderer.
-fn unchanged(id: &str, look: &Look, mine: &Look) -> bool {
-    fn read_same<T: PartialEq>(old: &Unit<T>, here: &Unit<T>) -> bool {
-        matches!(old, Unit::Read(_)) && old == here
+/// The builds the import knows ([`builds::BUILDS`]).
+fn known_builds<T>(f: impl FnOnce(&[Build]) -> T) -> T {
+    #[cfg(test)]
+    if let Some(table) = TEST_BUILDS.with_borrow(Clone::clone) {
+        return f(&table);
     }
-    match id {
-        TONE => read_same(&look.tone, &mine.tone),
-        LIGHT => read_same(&look.light, &mine.light),
-        AA => read_same(&look.aa, &mine.aa),
-        FILTER => read_same(&look.filter, &mine.filter),
-        BLOOM => read_same(&look.bloom, &mine.bloom),
+    f(builds::BUILDS)
+}
+
+/// The file's look and this install's ([`here_look`]) in every renderer the
+/// launcher offers. The file's active renderer is `look`; another one is read
+/// with the build the file's marker names for it, else with the formulas
+/// the look writes for (469f RC7: the build an export file is made from),
+/// on `platform`, the active renderer's.
+fn both_looks(
+    look: &Look,
+    old: &OldFolder,
+    here: &OldFile,
+    platform: Platform,
+) -> Vec<(Look, Look)> {
+    let Some(file) = old.file(SettingsFile::UnrealTournament) else {
+        return Vec::new();
+    };
+    known_builds(|table| {
+        Renderer::ALL
+            .iter()
+            .map(|&r| {
+                let theirs = if r == look.renderer {
+                    look.clone()
+                } else {
+                    let (profile, platform) =
+                        recorded(&old.renderers, r, table, &mut String::new())
+                            .map_or((Profile::Rc7, platform), |b| (b.profile, b.platform));
+                    source::read_export(file, r, profile, platform)
+                };
+                (theirs, here_look(here, r))
+            })
+            .collect()
+    })
+}
+
+/// Whether the unit `id` reads the same in the file and in this install in
+/// every renderer of `pairs` ([`both_looks`]): this install already has
+/// that picture, so there is nothing to carry over.
+fn unchanged(id: &str, pairs: &[(Look, Look)]) -> bool {
+    fn same_unit<T: PartialEq>(theirs: &Unit<T>, mine: &Unit<T>) -> bool {
+        match (theirs, mine) {
+            (Unit::Read(a), Unit::Read(b)) => a == b,
+            (Unit::Absent, Unit::Absent) => true,
+            _ => false,
+        }
+    }
+    let agree = |(theirs, mine): &(Look, Look)| match id {
+        TONE => same_unit(&theirs.tone, &mine.tone),
+        LIGHT => same_unit(&theirs.light, &mine.light),
+        AA => same_unit(&theirs.aa, &mine.aa),
+        FILTER => same_unit(&theirs.filter, &mine.filter),
+        BLOOM => same_unit(&theirs.bloom, &mine.bloom),
         _ => false,
-    }
+    };
+    !pairs.is_empty() && pairs.iter().all(agree)
 }
 
 /// Whether `set`'s key, which this install doesn't have, reads the same left
