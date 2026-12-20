@@ -117,6 +117,9 @@ const mouse = {
   // What the boxes hold, kept across redraws of the tab.
   dpi: "",
   cm: "",
+  // The turn the distance box shows when the player did not type in it, at
+  // full precision: the box shows it rounded, Apply sends this.
+  cmExact: null as number | null,
   gameSens: "",
   ut4Sensitivity: "",
   ut4Fov: "",
@@ -275,7 +278,8 @@ function request(way: Way): { command: Command; args: Record<string, unknown>; s
     return { command: "game", args: { sensitivity, dpi: typedDpi(), shared }, shown };
   }
   const dpi = typedDpi();
-  const cm360 = typedNumber(mouse.cm);
+  // An untouched distance box sends the exact turn it shows rounded.
+  const cm360 = mouse.last === "cm" ? typedNumber(mouse.cm) : mouse.cmExact;
   if (dpi === null) return "Type your mouse DPI as a whole number.";
   if (cm360 === null) return "Type the centimetres for a full turn.";
   return { command: "cm", args: { dpi, cm360, shared }, shown };
@@ -455,6 +459,7 @@ export function resetUt99Mouse(): void {
     setBox(id, "");
   };
   clear(mouse.last !== "cm", "ut99-cm360", (v) => (mouse.cm = v));
+  if (mouse.last !== "cm") mouse.cmExact = null;
   clear(mouse.last !== "sens", "ut99-game-sens", (v) => (mouse.gameSens = v));
   clear(!mouse.fovTyped, "ut99-fov", (v) => (mouse.fov = v));
   clear(!mouse.turnSpeedTyped, "ut99-speed-x", (v) => (mouse.turnSpeed = v));
@@ -500,6 +505,11 @@ function keep(s: Ut99MouseStatus): void {
     setBox("ut99-dpi", mouse.dpi);
   }
   const now = s.now;
+  // Until the distance or Game sensitivity box is typed in, the distance
+  // sent is the game's own turn, exact.
+  const exact = now?.cm360 ?? null;
+  const exactChanged = mouse.last === null && exact !== mouse.cmExact;
+  if (mouse.last === null) mouse.cmExact = exact;
   // A box the player did not type in takes the file's value.
   const fileBoxes: [boolean, string, string, (v: string) => void, string][] = [
     [mouse.fovTyped, mouse.fov, now ? String(now.fov) : "", (v) => (mouse.fov = v), "ut99-fov"],
@@ -521,7 +531,7 @@ function keep(s: Ut99MouseStatus): void {
     [
       mouse.last !== null,
       mouse.cm,
-      now?.cm360 != null ? now.cm360.toFixed(2) : "",
+      exact !== null ? exact.toFixed(2) : "",
       (v) => (mouse.cm = v),
       "ut99-cm360",
     ],
@@ -531,7 +541,7 @@ function keep(s: Ut99MouseStatus): void {
     set(file);
     setBox(id, file);
   });
-  if (changed.length === 0) return;
+  if (changed.length === 0 && !exactChanged) return;
   staleAfter("cm");
   staleAfter("ut4");
   void preview("cm");
@@ -564,10 +574,13 @@ async function preview(way: Way): Promise<void> {
   mouse.after[way] = line;
   const after = answer?.after ?? null;
   if (way === "cm" && sendsSens) {
-    mouse.cm = after?.cm360 != null ? after.cm360.toFixed(2) : "";
+    mouse.cmExact = after?.cm360 ?? null;
+    mouse.cm = mouse.cmExact !== null ? mouse.cmExact.toFixed(2) : "";
     setBox("ut99-cm360", mouse.cm);
   } else if (way === "cm" && (after !== null || mouse.last === "cm")) {
-    mouse.gameSens = after?.sensitivity ?? "";
+    // The value as it would be written, shown without trailing zeros (the
+    // game's own 6 shows as 6).
+    mouse.gameSens = after ? String(Number(after.sensitivity)) : "";
     setBox("ut99-game-sens", mouse.gameSens);
   }
   drawMouseParts();
