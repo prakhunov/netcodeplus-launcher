@@ -1926,17 +1926,24 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
     }
     let prepared = look::prepare_known(old);
     let picture = look::list(&prepared, old, target, ctx.index);
+    // The line about passed-over settings goes under the group when it is there.
+    let (skipped_note, skipped_kept) = if picture.rows.is_empty() {
+        (None, picture.skipped)
+    } else {
+        (picture.skipped, None)
+    };
     if !picture.rows.is_empty() {
         groups.push(GroupView {
             group: Group::Picture,
             label: Group::Picture.label(),
             rows: picture.rows,
-            notes: picture.note.into_iter().collect(),
+            notes: picture.note.into_iter().chain(skipped_note).collect(),
         });
     }
     let has_picture = groups.iter().any(|g| g.group == Group::Picture);
     b.kept_off_list(&listed, has_picture);
     b.kept.extend(picture.kept);
+    b.kept.extend(skipped_kept);
     let kept = b.kept;
     let packs = b.packs;
     Plan {

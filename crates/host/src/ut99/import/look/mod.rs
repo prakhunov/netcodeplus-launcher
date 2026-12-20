@@ -36,12 +36,14 @@ use sha2::{Digest as _, Sha256};
 use self::builds::Build;
 use self::model::{Look, Platform, Profile, Renderer, Unit};
 use self::tone::D3d9Gamma;
-use self::write::Out;
+use self::write::{Out, Set};
 use super::plan::{Entry, Row, Target};
 use super::policy::{Group, Key};
-use super::read::{find_in, hex, OldFolder, Source};
+use super::read::{find_in, hex, OldFile, OldFolder, Source};
 use crate::ut99::check::{same, Index};
+use crate::ut99::ini::IniDoc;
 use crate::ut99::preset::SettingsFile;
+use crate::ut99::tune;
 
 /// The largest renderer binary hashed (the biggest known is about 5 MB).
 const MAX_BINARY_BYTES: u64 = 32 * 1024 * 1024;
@@ -369,11 +371,11 @@ pub fn prepare(old: &OldFolder, table: &[Build]) -> Prepared {
     });
     match found {
         Ok(found) => Prepared {
-            outcome: Some(Ok(source::read(
-                file,
-                found.renderer,
-                found.profile,
-                found.platform,
+            outcome: Some(Ok(match old.from {
+                Source::Folder => source::read,
+                Source::Export => source::read_export,
+            }(
+                file, found.renderer, found.profile, found.platform
             ))),
             found: Some(found),
             token,
@@ -478,13 +480,26 @@ pub struct Listed {
     pub note: Option<String>,
     /// "Kept as it is" lines.
     pub kept: Vec<String>,
+    /// The line naming the export file's settings passed over.
+    pub skipped: Option<String>,
 }
 
-/// The rows of `prepared` against this install's `target`. A unit is left
-/// out whole when any value it writes is one PG checks or requires, one a
-/// built-in rule holds, or one the look never writes.
+/// The rows of `prepared` against this install's `target`. A folder (the
+/// way over from an old install) is listed as it always was; an export file
+/// carries only what differs, and the renderer it was played with.
 #[must_use]
 pub fn list(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index) -> Listed {
+    match old.from {
+        Source::Folder => list_folder(prepared, old, target, index),
+        Source::Export => list_export(prepared, old, target, index),
+    }
+}
+
+/// [`list`] for a folder, the way over from an old install: every unit the
+/// old look has, carried into every renderer. A unit is left out whole when
+/// any value it writes is one PG checks or requires, one a built-in rule
+/// holds, or one the look never writes.
+fn list_folder(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index) -> Listed {
     let mut listed = Listed::default();
     let look = match &prepared.outcome {
         None => return listed,
@@ -567,6 +582,285 @@ pub fn list(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index
         ));
     }
     listed
+}
+
+/// [`list`] for an export file.
+///
+/// - First the renderer row ([`switch`]); the picture rows are worked out
+///   against this install as it is with that switch made.
+/// - A picture unit is left out whole when this install's own setting of
+///   the old active renderer already reads as the old one (nothing to carry
+///   over), or when any value it writes is one PG checks or requires, one a
+///   built-in rule holds, or one the look never writes.
+fn list_export(prepared: &Prepared, old: &OldFolder, target: &Target, index: &Index) -> Listed {
+    let mut listed = Listed::default();
+    let switched = switch(old, target);
+    let target = switched.as_ref().map_or(target, |(_, t)| t);
+    listed
+        .rows
+        .extend(switched.iter().map(|(row, _)| row.clone()));
+    let look = match &prepared.outcome {
+        None => return listed,
+        Some(Err(skip)) => {
+            listed.kept.push(skip.sentence(old.from).to_string());
+            return listed;
+        }
+        Some(Ok(look)) => look,
+    };
+    let here = OldFile {
+        file: SettingsFile::UnrealTournament,
+        doc: target.file(SettingsFile::UnrealTournament).doc.clone(),
+        single_byte: false,
+    };
+    let mine = here_look(&here, look.renderer);
+    let marked = |section: &str, key: &str| {
+        let is = |f: SettingsFile, s: &str, k: &str| {
+            f == SettingsFile::UnrealTournament
+                && s.eq_ignore_ascii_case(section)
+                && k.eq_ignore_ascii_case(key)
+        };
+        index.checked.iter().any(|c| is(c.file, &c.section, &c.key))
+            || index.forced.iter().any(|c| is(c.file, &c.section, &c.key))
+            || crate::ut99::force::governs(SettingsFile::UnrealTournament, section, key)
+            || !write::allowed(section, key)
+    };
+    for (id, label, unit) in units(look, d3d9_gamma(target)) {
+        if unchanged(id, look, &mine) {
+            continue;
+        }
+        let out = match unit {
+            Unit::Absent => continue,
+            Unit::Unreadable => {
+                listed.kept.push(format!(
+                    "{label} stays as it is here: the launcher can't read it from {}.",
+                    old.from.picked()
+                ));
+                continue;
+            }
+            Unit::Read(out) => out,
+        };
+        if out.sets.iter().any(|s| marked(s.section, s.key)) {
+            listed.kept.push(format!(
+                "{label} stays as it is here: PG keeps one of its settings fixed."
+            ));
+            continue;
+        }
+        let entries: Vec<Entry> = out
+            .sets
+            .iter()
+            .filter_map(|s| {
+                let now = target.get(&Key {
+                    file: SettingsFile::UnrealTournament,
+                    section: s.section,
+                    key: s.key.to_string(),
+                });
+                let changes = match now.as_deref() {
+                    Some(n) => !same(n, &s.value),
+                    None => !default_already(&here, &out, s),
+                };
+                changes.then(|| Entry {
+                    file: SettingsFile::UnrealTournament.name().to_string(),
+                    section: s.section.to_string(),
+                    key: s.key.to_string(),
+                    now,
+                    old: own_value(old, look, s.section, s.key),
+                    yours: s.value.clone(),
+                })
+            })
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        listed.rows.push(Row {
+            id: id.to_string(),
+            group: Group::Picture,
+            label: label.to_string(),
+            unit: true,
+            entries,
+            ticked: true,
+            note: None,
+            packs: Vec::new(),
+            left_out: Vec::new(),
+            lines: out.line().into_iter().collect(),
+            question: None,
+        });
+    }
+    listed.skipped = skipped_line(&passed_over(look, old, index), old.from);
+    if listed.rows.len() > usize::from(switched.is_some()) {
+        let stays = if switched.is_some() {
+            ""
+        } else {
+            " The renderer you play with stays the same."
+        };
+        listed.note = Some(format!(
+            "These come from the {} settings in {} and are set for every renderer here.{stays}",
+            look.renderer.name(),
+            old.from.picked()
+        ));
+    }
+    listed
+}
+
+/// The keys of the old active renderer's section passed over: those this
+/// build's settings don't have, and those whose value can't be read where
+/// the look doesn't use it.
+fn passed_over(look: &Look, old: &OldFolder, index: &Index) -> Vec<String> {
+    let section = look.renderer.section();
+    let unknown = old
+        .file(SettingsFile::UnrealTournament)
+        .into_iter()
+        .flat_map(|f| f.doc.entries(section).map(|(k, _)| k.trim().to_string()))
+        .filter(|key| {
+            !index.known.iter().any(|k| {
+                k.file == SettingsFile::UnrealTournament
+                    && k.section.eq_ignore_ascii_case(section)
+                    && k.key.eq_ignore_ascii_case(key)
+            })
+        });
+    let mut keys: Vec<String> = Vec::new();
+    for key in unknown.chain(look.skipped.iter().map(|k| (*k).to_string())) {
+        if !keys.iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// The most keys [`skipped_line`] names.
+const NAMED: usize = 8;
+
+/// What the list says about `keys` passed over, if any.
+fn skipped_line(keys: &[String], from: Source) -> Option<String> {
+    let (first, rest) = keys.split_at(keys.len().min(NAMED));
+    let names = match rest.len() {
+        0 => first.join(", "),
+        n => format!("{} and {n} more", first.join(", ")),
+    };
+    match keys.len() {
+        0 => None,
+        1 => Some(format!(
+            "1 setting in {} was skipped because it doesn't matter for the renderers here: {names}.",
+            from.picked()
+        )),
+        n => Some(format!(
+            "{n} settings in {} were skipped because they don't matter for the renderers here: {names}.",
+            from.picked()
+        )),
+    }
+}
+
+/// The id of the renderer row.
+pub const RENDERER: &str = "look:renderer";
+
+/// The renderer row, with this install as it is with the switch made (in
+/// memory), when the old install played with a renderer the tab's Renderer
+/// list offers and this install starts with another one. It writes what the
+/// list writes for that choice ([`tune::renderer_edits`], applied as
+/// [`tune::edit_doc`] does); `None` where the list would refuse it.
+fn switch(old: &OldFolder, target: &Target) -> Option<(Row, Target)> {
+    let device = |doc: &IniDoc| super::read::get(doc, "Engine.Engine", "GameRenderDevice");
+    let file = old.file(SettingsFile::UnrealTournament)?;
+    let wanted = tune::renderer(&device(&file.doc)?)?;
+    let doc = &target.file(SettingsFile::UnrealTournament).doc;
+    if device(doc).and_then(|d| tune::renderer(&d)) == Some(wanted) {
+        return None;
+    }
+    let edits = tune::renderer_edits(wanted.id)?;
+    let mut after = target.clone();
+    let file_after = after
+        .files
+        .iter_mut()
+        .find(|f| f.file == SettingsFile::UnrealTournament)?;
+    tune::edit_doc(&mut file_after.doc, &edits).ok()?;
+    let entries = edits
+        .iter()
+        .map(|e| Entry {
+            file: SettingsFile::UnrealTournament.name().to_string(),
+            section: e.section.to_string(),
+            key: e.key.to_string(),
+            now: target.get(&Key {
+                file: SettingsFile::UnrealTournament,
+                section: e.section,
+                key: e.key.to_string(),
+            }),
+            old: file.get(e.section, e.key),
+            yours: e.value.clone(),
+        })
+        .collect();
+    let picked = old.from.picked();
+    let row = Row {
+        id: RENDERER.to_string(),
+        group: Group::Picture,
+        label: "Renderer".to_string(),
+        unit: false,
+        entries,
+        ticked: true,
+        note: None,
+        packs: Vec::new(),
+        left_out: Vec::new(),
+        lines: vec![format!(
+            "{}{} was played with {}.",
+            picked[..1].to_ascii_uppercase(),
+            &picked[1..],
+            wanted.label
+        )],
+        question: None,
+    };
+    Some((row, after))
+}
+
+/// The look of `renderer` in this install's `UnrealTournament.ini`, read
+/// with the formulas the look writes for (469f RC7) and the Windows client.
+fn here_look(here: &OldFile, renderer: Renderer) -> Look {
+    source::read_export(here, renderer, Profile::Rc7, Platform::Windows)
+}
+
+/// Whether the unit `id` reads the same in the old look and in `mine`, this
+/// install's look of the same renderer.
+fn unchanged(id: &str, look: &Look, mine: &Look) -> bool {
+    fn read_same<T: PartialEq>(old: &Unit<T>, here: &Unit<T>) -> bool {
+        matches!(old, Unit::Read(_)) && old == here
+    }
+    match id {
+        TONE => read_same(&look.tone, &mine.tone),
+        LIGHT => read_same(&look.light, &mine.light),
+        AA => read_same(&look.aa, &mine.aa),
+        FILTER => read_same(&look.filter, &mine.filter),
+        BLOOM => read_same(&look.bloom, &mine.bloom),
+        _ => false,
+    }
+}
+
+/// Whether `set`'s key, which this install doesn't have, reads the same left
+/// out as written, with every other value of `out` written: the renderer's
+/// default is that value. Every unit must read in both.
+fn default_already(here: &OldFile, out: &Out, set: &Set) -> bool {
+    let Some(renderer) = Renderer::from_section(set.section) else {
+        return false;
+    };
+    let mut with = here.clone();
+    if out
+        .sets
+        .iter()
+        .any(|s| with.doc.set(s.section, s.key, &s.value).is_err())
+    {
+        return false;
+    }
+    let mut without = with.clone();
+    without.doc.remove(set.section, set.key);
+    let written = here_look(&with, renderer);
+    let unreadable = matches!(written.tone, Unit::Unreadable)
+        || matches!(written.light, Unit::Unreadable)
+        || matches!(written.aa, Unit::Unreadable)
+        || matches!(written.filter, Unit::Unreadable)
+        || matches!(written.bloom, Unit::Unreadable);
+    let without = here_look(&without, renderer);
+    !unreadable
+        && written.tone == without.tone
+        && written.light == without.light
+        && written.aa == without.aa
+        && written.filter == without.filter
+        && written.bloom == without.bloom
 }
 
 /// The old folder's own value for a picture setting: only the old active

@@ -162,6 +162,8 @@ const imp = {
   message: "",
   // The tab disables its controls (an install or another change runs).
   tabBusy: false,
+  // The Renderer list's choices, to name the renderer row's values as it does.
+  renderers: [] as { id: string; label: string }[],
   // What had the focus when the list was asked for, and how far the tab was
   // scrolled: both come back when the list is left without a result.
   opener: null as HTMLElement | null,
@@ -218,6 +220,15 @@ function mouseSummary(group: Row[]): string {
   const fov = pick("DefaultFOV") ?? pick("DesiredFOV");
   if (fov) parts.push(`field of view ${escape(num(fov.now))} → ${escape(num(fov.yours))}`);
   return parts.length ? parts.join(", ") : changes(entries.length);
+}
+
+// The renderer row (mirrors look::RENDERER): its values are named as the
+// Renderer list names them; a value the list doesn't offer shows as it is.
+const RENDERER_ROW = "look:renderer";
+
+function rendererName(value: string): string {
+  const id = value.trim().toLowerCase();
+  return imp.renderers.find((r) => r.id.toLowerCase() === id)?.label ?? value;
 }
 
 // What a player calls the section a picture setting is in: the renderer, or
@@ -325,6 +336,13 @@ function rowHtml(r: Row, disabled: string): string {
     (no ? "" : r.left_out.map((n) => `<div class="ut99-import-skip">${escape(n)}</div>`).join("")) +
     r.lines.map((l) => `<div class="src">${escape(l)}</div>`).join("");
   const cls = `ut99-import-row${r.unit ? " ut99-import-unit" : ""}${on ? "" : " ut99-import-off"}`;
+  if (r.id === RENDERER_ROW) {
+    const e = r.entries[0];
+    const name = (v: string | null | undefined) => shown(v == null ? null : rendererName(v), false);
+    const after = on ? `<span class="ut99-import-after ut99-import-changed">${name(e?.yours)}</span>` : `<span class="ut99-import-after ut99-import-same">${name(e?.now)}</span>`;
+    return `<li class="${cls}"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
+      <span>${name(e?.now)}</span><span>${name(e?.old)}</span>${after}${note}</li>`;
+  }
   if (!r.unit) {
     const e = r.entries[0];
     return `<li class="${cls}"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
@@ -491,9 +509,14 @@ function inner(): string {
 
 // The card, inside a holder that is drawn again in place. `last` comes with
 // the tab's status; `disabled` while another change or an install runs.
-export function importHtml(last: Ut99LastImport | null, disabled: boolean): string {
+export function importHtml(
+  last: Ut99LastImport | null,
+  disabled: boolean,
+  renderers: { id: string; label: string }[],
+): string {
   imp.last = last;
   imp.tabBusy = disabled;
+  imp.renderers = renderers;
   const wide = isOpen() ? " ut99-import-open" : "";
   const keep = focusKey();
   // The tab puts the returned markup in place right after this call.

@@ -820,17 +820,38 @@ fn picture_settings_come_over_from_an_export_as_from_the_folder() {
         let direct = plan_for(&source.game(), &target);
         let from_zip = plan_for(&folder, &target);
         assert!(!picture_rows(&direct).is_empty(), "the fixture has a look");
-        assert_eq!(picture_rows(&from_zip), picture_rows(&direct));
-        let mut same = from_zip.preview.clone();
+        // An export file brings only what differs: no unit this install's
+        // Direct3D 11 already has the same, no setting this install doesn't
+        // have and already reads as that value (in this fixture every entry
+        // left out is one this install doesn't have). Every other entry, and
+        // everything outside the picture settings, is the folder's.
+        let folder_entries: Vec<plan::Entry> = picture_rows(&direct)
+            .into_iter()
+            .flat_map(|r| r.entries)
+            .collect();
+        let zip_entries: Vec<plan::Entry> = picture_rows(&from_zip)
+            .into_iter()
+            .flat_map(|r| r.entries)
+            .collect();
+        assert!(!zip_entries.is_empty());
+        assert!(zip_entries.iter().all(|e| folder_entries.contains(e)));
+        for e in &folder_entries {
+            assert!(
+                zip_entries.contains(e) || e.now.is_none(),
+                "{} {}",
+                e.section,
+                e.key
+            );
+        }
+        let others = |p: &Plan| {
+            let mut v = p.preview.clone();
+            v.groups.retain(|g| g.group != policy::Group::Picture);
+            v
+        };
+        let mut same = others(&from_zip);
         same.source.clone_from(&direct.preview.source);
         same.digest.clone_from(&direct.preview.digest);
-        // The note under the group names what was picked.
-        for g in &mut same.groups {
-            for n in &mut g.notes {
-                *n = n.replace("the file you picked", "the folder you picked");
-            }
-        }
-        assert_eq!(same, direct.preview);
+        assert_eq!(same, others(&direct));
     });
 }
 

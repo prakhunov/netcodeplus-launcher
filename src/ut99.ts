@@ -757,7 +757,7 @@ function drawUt99(): void {
     <div class="ut99-grid">
       ${settingsHtml(s)}
       ${mouseHtml(busy || open)}
-      ${importHtml(s.last_import, busy || open)}
+      ${importHtml(s.last_import, busy || open, s.settings?.renderers ?? [])}
     </div>
     ${optionsHtml(s, busy)}`;
 }

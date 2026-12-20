@@ -2271,3 +2271,295 @@ fn a_pack_linked_from_outside_the_picked_folder_is_not_read() {
     );
     assert!(plan.packs.is_empty());
 }
+
+// ---- export files: only what differs, and the renderer ----------------------------
+
+/// Make the old folder an unpacked export file: its marker at the top.
+fn as_export(fx: &Fx) {
+    fs::write(
+        fx.old.join(super::export::MARKER),
+        format!("{{\"format\":{}}}", super::export::FORMAT),
+    )
+    .unwrap();
+}
+
+#[test]
+fn importing_this_install_s_own_settings_file_changes_no_picture_setting() {
+    let fx = fixture();
+    // This install: Direct3D 11 with a look of its own, and other renderers
+    // set by hand away from what that look translates to.
+    let mut doc = IniDoc::parse(TARGET_GAME.as_bytes());
+    for (section, key, value) in [
+        ("WinDrv.WindowsClient", "Brightness", "0.800000"),
+        ("D3D11Drv.D3D11RenderDevice", "GammaOffset", "0.100000"),
+        ("D3D11Drv.D3D11RenderDevice", "AntialiasMode", "MSAA_2x"),
+        ("OpenGLDrv.OpenGLRenderDevice", "UseShaderGamma", "True"),
+        ("OpenGLDrv.OpenGLRenderDevice", "GammaOffset", "0.300000"),
+        ("VulkanDrv.VulkanRenderDevice", "AntialiasMode", "MSAA_4x"),
+        ("D3D9Drv.D3D9RenderDevice", "Brightness", "5"),
+        ("D3D9Drv.D3D9RenderDevice", "MaxAnisotropy", "16"),
+        (
+            "XOpenGLDrv.XOpenGLRenderDevice",
+            "GammaMultiplier",
+            "2.000000",
+        ),
+    ] {
+        doc.set(section, key, value).unwrap();
+    }
+    let own = doc.to_bytes();
+    fs::write(fx.system().join("UnrealTournament.ini"), &own).unwrap();
+    fx.write_old("UnrealTournament.ini", &own);
+    fx.write_old("User.ini", old_user_469e());
+    fx.write_old("D3D11Drv.dll", OLD_D3D11);
+    as_export(&fx);
+    with_builds(
+        vec![d3d11_build(
+            OLD_D3D11,
+            OLD_D3D11_MD5,
+            look::model::Profile::Rc7,
+        )],
+        || {
+            let plan = plan_of(&fx);
+            assert!(!plan
+                .preview
+                .groups
+                .iter()
+                .any(|g| g.group == Group::Picture));
+            assert!(plan
+                .preview
+                .rows()
+                .flat_map(|r| &r.entries)
+                .all(|e| e.file != SettingsFile::UnrealTournament.name()));
+            import(&fx, &plan, &[]).unwrap();
+            assert_eq!(fx.read("UnrealTournament.ini"), own);
+        },
+    );
+}
+
+// ---- the renderer the old install played with ------------------------------------
+
+/// An old install that played with Direct3D 9, with a look of its own.
+const OLD_D3D9: &str = "[URL]\r\nProtocol=unreal\r\n\r\n[Engine.Engine]\r\n\
+    GameRenderDevice=D3D9Drv.D3D9RenderDevice\r\nWindowedRenderDevice=D3D9Drv.D3D9RenderDevice\r\n\
+    RenderDevice=D3D9Drv.D3D9RenderDevice\r\nViewportManager=WinDrv.WindowsClient\r\n\r\n\
+    [WinDrv.WindowsClient]\r\nBrightness=0.700000\r\nStartupFullscreen=True\r\n\r\n\
+    [D3D9Drv.D3D9RenderDevice]\r\nGammaOffset=0.1\r\nUseAA=True\r\nNumAASamples=4\r\n";
+
+/// [`OLD_D3D11`] as a made-up Direct3D 9 binary.
+fn d3d9_build() -> look::builds::Build {
+    look::builds::Build {
+        renderer: look::model::Renderer::D3d9,
+        file: "D3D9DRV.DLL",
+        ..d3d11_build(OLD_D3D11, OLD_D3D11_MD5, look::model::Profile::Rc7)
+    }
+}
+
+const D3D9: &str = "D3D9Drv.D3D9RenderDevice";
+
+/// This install's settings with the Direct3D 9 settings PG's index knows,
+/// and [`OLD_D3D9`] exported beside its binary.
+fn d3d9_export(fx: &Fx, binary: &[u8]) {
+    fs::write(
+        fx.system().join("UnrealTournament.ini"),
+        format!("{TARGET_GAME}\r\n[{D3D9}]\r\nGammaOffset=-0.200000\r\nUseAA=False\r\nNumAASamples=4\r\n"),
+    )
+    .unwrap();
+    fx.write_old("UnrealTournament.ini", OLD_D3D9);
+    fx.write_old("D3D9Drv.dll", binary);
+    as_export(fx);
+}
+const DEVICE_KEYS: [&str; 3] = ["GameRenderDevice", "WindowedRenderDevice", "RenderDevice"];
+
+/// The `[Engine.Engine]` section's lines of this install's file.
+fn engine_lines(fx: &Fx) -> Vec<(String, String)> {
+    IniDoc::parse(&fx.read("UnrealTournament.ini"))
+        .entries("Engine.Engine")
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+#[test]
+fn the_renderer_the_old_install_played_with_is_offered_first_and_written_with_the_look() {
+    let fx = fixture();
+    d3d9_export(&fx, OLD_D3D11);
+    with_builds(vec![d3d9_build()], || {
+        let plan = plan_of(&fx);
+        let picture = plan
+            .preview
+            .groups
+            .iter()
+            .find(|g| g.group == Group::Picture)
+            .expect("a Picture group");
+        let first = &picture.rows[0];
+        assert_eq!(first.id, look::RENDERER);
+        assert_eq!(first.label, "Renderer");
+        assert!(first.ticked && !first.unit);
+        assert_eq!(
+            first.lines,
+            ["The file you picked was played with Direct3D 9 (not recommended)."]
+        );
+        // What the Renderer list writes for Direct3D 9, nothing else.
+        let edits = crate::ut99::tune::renderer_edits(D3D9).unwrap();
+        let written: Vec<(&str, &str, &str)> = first
+            .entries
+            .iter()
+            .map(|e| (e.section.as_str(), e.key.as_str(), e.yours.as_str()))
+            .collect();
+        let listed: Vec<(&str, &str, &str)> = edits
+            .iter()
+            .map(|e| (e.section, e.key, e.value.as_str()))
+            .collect();
+        assert_eq!(written, listed);
+        assert_eq!(
+            first.entries[0].now.as_deref(),
+            Some("D3D11Drv.D3D11RenderDevice")
+        );
+        // The look comes with it, into every renderer.
+        let ids: Vec<&str> = picture.rows.iter().map(|r| r.id.as_str()).collect();
+        assert!(
+            ids.contains(&look::TONE) && ids.contains(&look::AA),
+            "{ids:?}"
+        );
+        assert_eq!(
+            picture.notes,
+            ["These come from the Direct3D 9 settings in the file you picked and are set for every renderer here."]
+        );
+
+        let original = fx.read("UnrealTournament.ini");
+        let applied = import(&fx, &plan, &[]).unwrap();
+        // The file is the original with the Renderer list's edits, then the
+        // look's values, each as the list shows it.
+        let mut expected = IniDoc::parse(&original);
+        crate::ut99::tune::edit_doc(&mut expected, &edits).unwrap();
+        for e in picture.rows.iter().skip(1).flat_map(|r| &r.entries) {
+            expected.set(&e.section, &e.key, &e.yours).unwrap();
+        }
+        assert_eq!(fx.read("UnrealTournament.ini"), expected.to_bytes());
+        for e in picture.rows.iter().flat_map(|r| &r.entries) {
+            assert_eq!(
+                ut_value(&fx, &e.section, &e.key).as_deref(),
+                Some(e.yours.as_str()),
+                "{} {}",
+                e.section,
+                e.key
+            );
+        }
+        // Undo puts the renderer back with the rest.
+        undo(&fx.root, &applied.folder, "20261219-150000", &|| true).unwrap();
+        assert_eq!(fx.read("UnrealTournament.ini"), original);
+    });
+}
+
+#[test]
+fn an_unticked_renderer_row_leaves_the_renderer_as_it_is() {
+    let fx = fixture();
+    d3d9_export(&fx, OLD_D3D11);
+    with_builds(vec![d3d9_build()], || {
+        let plan = plan_of(&fx);
+        let before = engine_lines(&fx);
+        let others: Vec<&str> = plan
+            .preview
+            .rows()
+            .filter(|r| r.id != look::RENDERER)
+            .map(|r| r.id.as_str())
+            .collect();
+        assert!(others.contains(&look::TONE));
+        import(&fx, &plan, &others).unwrap();
+        assert_eq!(engine_lines(&fx), before);
+        assert_eq!(
+            ut_value(&fx, "Engine.Engine", "GameRenderDevice").as_deref(),
+            Some("D3D11Drv.D3D11RenderDevice")
+        );
+    });
+}
+
+#[test]
+fn the_same_renderer_and_one_the_launcher_does_not_offer_get_no_renderer_row() {
+    for (device, why) in [
+        ("D3D11Drv.D3D11RenderDevice", None),
+        (
+            "GlideDrv.GlideRenderDevice",
+            Some(look::Skip::OldRenderer.sentence(super::read::Source::Export)),
+        ),
+    ] {
+        let fx = fixture();
+        fx.write_old(
+            "UnrealTournament.ini",
+            OLD_D3D9.replace("D3D9Drv.D3D9RenderDevice", device),
+        );
+        fx.write_old("D3D9Drv.dll", OLD_D3D11);
+        as_export(&fx);
+        fx.write_old("D3D11Drv.dll", OLD_D3D11);
+        let plan = with_builds(
+            vec![d3d11_build(
+                OLD_D3D11,
+                OLD_D3D11_MD5,
+                look::model::Profile::Rc7,
+            )],
+            || plan_of(&fx),
+        );
+        assert!(row(&plan, look::RENDERER).is_none(), "{device}");
+        assert!(plan
+            .preview
+            .rows()
+            .flat_map(|r| &r.entries)
+            .all(|e| e.section != "Engine.Engine"));
+        if let Some(why) = why {
+            assert!(plan.preview.kept.iter().any(|k| k == why), "{device}");
+        }
+    }
+}
+
+#[test]
+fn an_offered_renderer_of_a_build_not_known_is_still_offered_without_the_look() {
+    let fx = fixture();
+    d3d9_export(&fx, OTHER_D3D11);
+    with_builds(vec![d3d9_build()], || {
+        let plan = plan_of(&fx);
+        let picture = plan
+            .preview
+            .groups
+            .iter()
+            .find(|g| g.group == Group::Picture)
+            .expect("a Picture group");
+        let ids: Vec<&str> = picture.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, [look::RENDERER]);
+        assert!(picture.notes.is_empty());
+        let unknown = look::Skip::Unknown.sentence(super::read::Source::Export);
+        assert!(plan.preview.kept.iter().any(|k| k == unknown));
+        import(&fx, &plan, &[]).unwrap();
+        for key in DEVICE_KEYS {
+            assert_eq!(
+                ut_value(&fx, "Engine.Engine", key).as_deref(),
+                Some(D3D9),
+                "{key}"
+            );
+        }
+    });
+}
+
+#[test]
+fn the_look_is_worked_out_the_same_with_the_renderer_switched_or_not() {
+    // The Renderer list writes only [Engine.Engine]'s three keys, which the
+    // look neither reads nor writes: the picture rows don't depend on the
+    // renderer row's box.
+    let fx = fixture();
+    d3d9_export(&fx, OLD_D3D11);
+    with_builds(vec![d3d9_build()], || {
+        let picture = |plan: &Plan| -> Vec<plan::Row> {
+            plan.preview
+                .rows()
+                .filter(|r| r.group == Group::Picture && r.id != look::RENDERER)
+                .cloned()
+                .collect()
+        };
+        let on_d3d11 = picture(&plan_of(&fx));
+        let mut doc = IniDoc::parse(&fx.read("UnrealTournament.ini"));
+        crate::ut99::tune::edit_doc(&mut doc, &crate::ut99::tune::renderer_edits(D3D9).unwrap())
+            .unwrap();
+        fs::write(fx.system().join("UnrealTournament.ini"), doc.to_bytes()).unwrap();
+        let plan = plan_of(&fx);
+        assert!(row(&plan, look::RENDERER).is_none());
+        assert_eq!(picture(&plan), on_d3d11);
+    });
+}

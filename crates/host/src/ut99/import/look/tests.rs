@@ -1793,12 +1793,25 @@ fn target_with(text: &str) -> crate::ut99::import::plan::Target {
 fn listed(old: &Path, install: &Path, target: &str) -> super::Listed {
     let folder = read_folder(old, install).unwrap();
     let p = super::prepare_known(&folder);
-    super::list(
-        &p,
-        &folder,
-        &target_with(target),
-        &crate::ut99::check::Index::default(),
-    )
+    super::list(&p, &folder, &target_with(target), &index_of(target))
+}
+
+/// A settings index that knows every key of `UnrealTournament.ini` `text`.
+fn index_of(text: &str) -> crate::ut99::check::Index {
+    let doc = IniDoc::parse(text.as_bytes());
+    let mut index = crate::ut99::check::Index::default();
+    let sections: Vec<String> = doc.section_names().map(str::to_string).collect();
+    for section in sections {
+        for (key, value) in doc.entries(&section) {
+            index.known.push(crate::ut99::check::Known {
+                file: SettingsFile::UnrealTournament,
+                section: section.clone(),
+                key: key.to_string(),
+                value: value.to_string(),
+            });
+        }
+    }
+    index
 }
 
 fn entry<'a>(
@@ -2092,5 +2105,538 @@ fn the_brightness_shown_is_the_one_converted() {
             assert_eq!(e.old.as_deref(), Some("0.4"), "{client}");
             assert_eq!(e.yours, "0.400000", "{client}");
         }
+    });
+}
+
+// ---- what PG's own look gives, and importing the same look again ------------
+
+/// The settings of PG's preset (`launcher/ut99/preset/UnrealTournament.ini`
+/// of the FragMath repository, 2026-12-19) the look reads or writes, as
+/// they stand there.
+const PG_LOOK: &str = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
+    ViewportManager=WinDrv.WindowsClient\r\n\r\n\
+    [D3D11Drv.D3D11RenderDevice]\r\nGammaMode=D3D9\r\nGammaOffset=0.000000\r\n\
+    GammaOffsetRed=0.000000\r\nGammaOffsetGreen=0.000000\r\nGammaOffsetBlue=0.000000\r\n\
+    LinearBrightness=128\r\nContrast=128\r\nSaturation=255\r\nGrayFormula=1\r\nLightMode=Normal\r\n\
+    AntialiasMode=Off\r\nBloom=False\r\nBloomAmount=128\r\n\r\n\
+    [VulkanDrv.VulkanRenderDevice]\r\nGammaMode=D3D9\r\nGammaOffset=0.000000\r\n\
+    GammaOffsetRed=0.000000\r\nGammaOffsetGreen=0.000000\r\nGammaOffsetBlue=0.000000\r\n\
+    LinearBrightness=128\r\nContrast=128\r\nSaturation=255\r\nGrayFormula=1\r\nLightMode=Normal\r\n\
+    AntialiasMode=Off\r\nBloom=False\r\nBloomAmount=128\r\n\r\n\
+    [ICBINDx11Drv.ICBINDx11RenderDevice]\r\nGammaMode=XOpenGL\r\nGammaOffset=0.0\r\n\
+    GammaOffsetRed=0.0\r\nGammaOffsetGreen=0.0\r\nGammaOffsetBlue=0.0\r\nbOneXLightmaps=False\r\n\
+    NumAASamples=1\r\nResolutionScale=1.0\r\nNumAFSamples=8\r\n\r\n\
+    [OpenGLDrv.OpenGLRenderDevice]\r\nUseShaderGamma=True\r\nGammaOffset=0.158000\r\n\
+    GammaOffsetRed=0.000000\r\nGammaOffsetGreen=0.000000\r\nGammaOffsetBlue=0.000000\r\n\
+    OneXBlending=False\r\nAntiAliasingMode=Disabled\r\nNumAASamples=4\r\nMaxAnisotropy=8\r\n\
+    ForceNoSmooth=False\r\n\r\n\
+    [XOpenGLDrv.XOpenGLRenderDevice]\r\nGammaMultiplier=1.818182\r\nOneXBlending=True\r\n\
+    ActorXBlending=True\r\nUseAA=False\r\nNumAASamples=4\r\nMaxAnisotropy=8.000000\r\n\
+    UseTrilinear=True\r\nNoFiltering=False\r\n\r\n\
+    [D3D9Drv.D3D9RenderDevice]\r\nUseShaderGamma=Never\r\nUseFragmentProgram=True\r\n\
+    GammaOffset=-0.200000\r\nGammaOffsetRed=0.000000\r\nGammaOffsetGreen=0.000000\r\n\
+    GammaOffsetBlue=0.000000\r\nOneXBlending=False\r\nUseAA=False\r\nNumAASamples=4\r\n\
+    MaxAnisotropy=8\r\nUseTrilinear=True\r\nNoFiltering=False\r\n\r\n\
+    [WinDrv.WindowsClient]\r\nBrightness=1.000000\r\nStartupFullscreen=True\r\n\r\n\
+    [SDLDrv.SDLClient]\r\nBrightness=1.000000\r\nStartupFullscreen=True\r\n";
+
+/// Where the import's translation of PG's Direct3D 11 look doesn't give
+/// PG's own value: section, key, PG's value, the translation's. The test
+/// below fails when either side changes.
+const PG_DIFFERS: [(&str, &str, &str, &str); 1] = [(
+    "OpenGLDrv.OpenGLRenderDevice",
+    "GammaOffset",
+    "0.158000",
+    "0.166000",
+)];
+
+#[test]
+fn pg_s_direct3d_11_look_translates_to_pg_s_own_values_in_every_renderer() {
+    let file = old_file(PG_LOOK);
+    let look = super::source::read(&file, D3D11, Profile::Rc7, Platform::Windows);
+    let d3d9 = super::d3d9_gamma(&target_with(PG_LOOK));
+    assert_eq!(d3d9, D3d9Gamma::Ramp);
+    let mut differs = Vec::new();
+    for (id, _, unit) in units(&look, d3d9) {
+        let Unit::Read(out) = unit else {
+            panic!("{id} not read: {unit:?}")
+        };
+        for s in &out.sets {
+            let pg = file.get(s.section, s.key);
+            let same = match pg.as_deref() {
+                Some(v) => crate::ut99::check::same(v, &s.value),
+                None => super::default_already(&file, &out, s),
+            };
+            if !same {
+                differs.push((s.section, s.key, pg.unwrap_or_default(), s.value.clone()));
+            }
+        }
+    }
+    let expected: Vec<_> = PG_DIFFERS
+        .iter()
+        .map(|(s, k, pg, ours)| (*s, *k, (*pg).to_string(), (*ours).to_string()))
+        .collect();
+    assert_eq!(differs, expected);
+}
+
+/// An old folder `<dir>/<name>` holding `text` as its
+/// `UnrealTournament.ini` with [`BIN32`] beside it.
+fn old_ini(dir: &Path, name: &str, text: &str) -> std::path::PathBuf {
+    let old = dir.join(name);
+    fs::create_dir_all(old.join("System")).unwrap();
+    fs::write(old.join("System/UnrealTournament.ini"), text).unwrap();
+    fs::write(old.join("System/D3D11Drv.dll"), BIN32).unwrap();
+    old
+}
+
+/// [`old_ini`] as an unpacked export file: its marker at the top.
+fn exported(dir: &Path, name: &str, text: &str) -> std::path::PathBuf {
+    let old = old_ini(dir, name, text);
+    fs::write(
+        old.join(crate::ut99::import::export::MARKER),
+        format!("{{\"format\":{}}}", crate::ut99::import::export::FORMAT),
+    )
+    .unwrap();
+    old
+}
+
+/// [`PG_LOOK`] with `key` of `section` set to `value`.
+fn with_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let mut doc = IniDoc::parse(text.as_bytes());
+    doc.set(section, key, value).unwrap();
+    String::from_utf8(doc.to_bytes()).unwrap()
+}
+
+/// A player's own install: Direct3D 11 active with a look of its own, and
+/// the other renderers set by hand away from what that look translates to.
+fn own_install() -> String {
+    [
+        ("WinDrv.WindowsClient", "Brightness", "0.800000"),
+        ("SDLDrv.SDLClient", "Brightness", "0.800000"),
+        (D3D11.section(), "GammaOffset", "0.100000"),
+        (D3D11.section(), "LightMode", "BrighterActors"),
+        (OPENGL.section(), "GammaOffset", "0.300000"),
+        (VULKAN.section(), "AntialiasMode", "MSAA_4x"),
+        (ICBIND.section(), "GammaMode", "DX9"),
+        (XOPENGL.section(), "GammaMultiplier", "2.000000"),
+        (XOPENGL.section(), "ActorXBlending", "True"),
+        (D3D9.section(), "Brightness", "5"),
+        (D3D9.section(), "MaxAnisotropy", "16"),
+        (OPENGL.section(), "ForceNoSmooth", "True"),
+    ]
+    .iter()
+    .fold(PG_LOOK.to_string(), |text, (s, k, v)| {
+        with_value(&text, s, k, v)
+    })
+}
+
+/// Section, key and the value written.
+type Written3 = (String, String, String);
+
+fn rows_of(l: &super::Listed) -> Vec<(String, Vec<Written3>)> {
+    l.rows
+        .iter()
+        .map(|r| {
+            (
+                r.id.clone(),
+                r.entries
+                    .iter()
+                    .map(|e| (e.section.clone(), e.key.clone(), e.yours.clone()))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn importing_this_install_s_own_look_plans_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
+        for (name, text) in [("Pg", PG_LOOK.to_string()), ("Own", own_install())] {
+            let old = exported(dir.path(), name, &text);
+            let l = listed(&old, &install, &text);
+            assert_eq!(rows_of(&l), [], "{name}");
+            assert_eq!(l.note, None, "{name}");
+            assert_eq!(l.kept, Vec::<String>::new(), "{name}");
+        }
+    });
+}
+
+/// The rows the look plans for the unit `id` of `old` against `here`, as
+/// every value of the unit that this install doesn't already have.
+fn every_changed_value(old: &str, here: &str, id: &str) -> Vec<Written3> {
+    let look = super::source::read(&old_file(old), D3D11, Profile::Rc7, Platform::Windows);
+    let target = target_with(here);
+    let here = old_file(here);
+    units(&look, super::d3d9_gamma(&target))
+        .into_iter()
+        .find(|(i, _, _)| *i == id)
+        .and_then(|(_, _, u)| match u {
+            Unit::Read(out) => Some(out),
+            _ => None,
+        })
+        .unwrap()
+        .sets
+        .iter()
+        .filter(|s| {
+            !here
+                .get(s.section, s.key)
+                .is_some_and(|v| crate::ut99::check::same(&v, &s.value))
+        })
+        .map(|s| (s.section.to_string(), s.key.to_string(), s.value.clone()))
+        .collect()
+}
+
+#[test]
+fn only_the_unit_whose_setting_differs_is_planned_and_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    let here = own_install();
+    with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
+        for (name, id, old) in [
+            (
+                "brightness",
+                super::TONE,
+                with_value(&here, "WinDrv.WindowsClient", "Brightness", "0.600000"),
+            ),
+            (
+                "anti-aliasing",
+                super::AA,
+                with_value(&here, D3D11.section(), "AntialiasMode", "MSAA_2x"),
+            ),
+            (
+                "lighting",
+                super::LIGHT,
+                with_value(&here, D3D11.section(), "LightMode", "OneXBlending"),
+            ),
+        ] {
+            let old_dir = exported(dir.path(), name, &old);
+            let l = listed(&old_dir, &install, &here);
+            let expected = every_changed_value(&old, &here, id);
+            assert!(!expected.is_empty(), "{name}");
+            assert_eq!(rows_of(&l), [(id.to_string(), expected)], "{name}");
+        }
+    });
+}
+
+#[test]
+fn a_value_the_game_already_reads_when_the_key_is_missing_is_no_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    // PG's preset has no Direct3D 9 Brightness, which the game reads as 0.
+    let old = with_value(PG_LOOK, "WinDrv.WindowsClient", "Brightness", "0.600000");
+    with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
+        let old = exported(dir.path(), "Old", &old);
+        let l = listed(&old, &install, PG_LOOK);
+        assert!(entry(&l, D3D9.section(), "GammaOffset").is_some());
+        assert!(entry(&l, D3D9.section(), "Brightness").is_none());
+        // A Brightness of its own here is set back to 0.
+        let here = with_value(PG_LOOK, D3D9.section(), "Brightness", "5");
+        let l = listed(&old, &install, &here);
+        let e = entry(&l, D3D9.section(), "Brightness").unwrap();
+        assert_eq!((e.now.as_deref(), e.yours.as_str()), (Some("5"), "0"));
+        // A key the game reads differently when missing is still written:
+        // OpenGL's GammaOffset (its default is not the translated value).
+        let here = PG_LOOK.replace("GammaOffset=0.158000\r\n", "");
+        let l = listed(&old, &install, &here);
+        assert_eq!(
+            entry(&l, OPENGL.section(), "GammaOffset").map(|e| e.now.clone()),
+            Some(None)
+        );
+    });
+}
+
+/// The look's part of the list, one line per row, setting, line and note.
+fn dump(l: &super::Listed) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for r in &l.rows {
+        let _ = writeln!(
+            out,
+            "row {} {} unit={} ticked={}",
+            r.id, r.label, r.unit, r.ticked
+        );
+        for e in &r.entries {
+            let _ = writeln!(
+                out,
+                "  {}|{}|{:?}|{:?}|{}",
+                e.section, e.key, e.now, e.old, e.yours
+            );
+        }
+        for x in &r.lines {
+            let _ = writeln!(out, "  line {x}");
+        }
+    }
+    if let Some(n) = &l.note {
+        let _ = writeln!(out, "note {n}");
+    }
+    for k in &l.kept {
+        let _ = writeln!(out, "kept {k}");
+    }
+    out
+}
+
+/// Old folders against this install on PG's preset: the folder itself, a
+/// brightness of its own, a key the game doesn't know, a value that isn't a
+/// number, Direct3D 9, and Direct3D 9 with a value its gamma doesn't use.
+fn folder_cases(dir: &Path, install: &Path) -> Vec<(&'static str, String)> {
+    let d3d9 = "[Engine.Engine]\r\nGameRenderDevice=D3D9Drv.D3D9RenderDevice\r\n\
+        ViewportManager=WinDrv.WindowsClient\r\n\r\n[WinDrv.WindowsClient]\r\nBrightness=0.700000\r\n\
+        StartupFullscreen=True\r\n\r\n[D3D9Drv.D3D9RenderDevice]\r\nGammaOffset=0.1\r\nUseAA=True\r\n\
+        NumAASamples=4\r\n";
+    let cases = [
+        ("self", PG_LOOK.to_string()),
+        (
+            "brightness",
+            with_value(PG_LOOK, "WinDrv.WindowsClient", "Brightness", "0.600000"),
+        ),
+        (
+            "unknown key",
+            with_value(
+                &with_value(PG_LOOK, D3D11.section(), "FancyNewKey", "7"),
+                D3D11.section(),
+                "AntialiasMode",
+                "MSAA_2x",
+            ),
+        ),
+        (
+            "not a number",
+            with_value(
+                &with_value(PG_LOOK, D3D11.section(), "GammaOffsetRed", "abc"),
+                D3D11.section(),
+                "AntialiasMode",
+                "MSAA_2x",
+            ),
+        ),
+        ("direct3d 9", d3d9.to_string()),
+        (
+            "unused value",
+            d3d9.replace(
+                "GammaOffset=0.1\r\n",
+                "GammaOffset=0.1\r\nUseFragmentProgram=False\r\nUseShaderGamma=Sometimes\r\n",
+            ),
+        ),
+    ];
+    with_table(
+        vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7), d3d9_dll()],
+        || {
+            cases
+                .iter()
+                .map(|(name, text)| {
+                    let old = old_ini(dir, &name.replace(' ', "-"), text);
+                    fs::write(old.join("System/D3D9Drv.dll"), BIN32).unwrap();
+                    (*name, dump(&listed(&old, install, PG_LOOK)))
+                })
+                .collect()
+        },
+    )
+}
+
+/// What `feat/pg-ut99` listed for [`folder_cases`] before export files got
+/// rules of their own (2c8f025): a folder is listed exactly so.
+const FOLDER_LISTED: &str = r#"=====CASE self
+row look:tone Brightness and colours unit=true ticked=true
+  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.158000")|None|0.166000
+  D3D9Drv.D3D9RenderDevice|Brightness|None|None|0
+  line OpenGL can't match this brightness exactly, so the closest it has is used.
+note These come from the Direct3D 11 settings in the folder you picked and are set for every renderer here. The renderer you play with stays the same.
+=====END
+=====CASE brightness
+row look:tone Brightness and colours unit=true ticked=true
+  WinDrv.WindowsClient|Brightness|Some("1.000000")|Some("0.600000")|0.600000
+  SDLDrv.SDLClient|Brightness|Some("1.000000")|Some("0.600000")|0.600000
+  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.158000")|None|0.064000
+  XOpenGLDrv.XOpenGLRenderDevice|GammaMultiplier|Some("1.818182")|None|1.714286
+  D3D9Drv.D3D9RenderDevice|GammaOffset|Some("-0.200000")|None|-0.120000
+  D3D9Drv.D3D9RenderDevice|Brightness|None|None|0
+  line OpenGL can't match this brightness exactly, so the closest it has is used.
+note These come from the Direct3D 11 settings in the folder you picked and are set for every renderer here. The renderer you play with stays the same.
+=====END
+=====CASE unknown key
+row look:tone Brightness and colours unit=true ticked=true
+  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.158000")|None|0.166000
+  D3D9Drv.D3D9RenderDevice|Brightness|None|None|0
+  line OpenGL can't match this brightness exactly, so the closest it has is used.
+row look:aa Anti-aliasing unit=true ticked=true
+  D3D11Drv.D3D11RenderDevice|AntialiasMode|Some("Off")|Some("MSAA_2x")|MSAA_2x
+  VulkanDrv.VulkanRenderDevice|AntialiasMode|Some("Off")|None|MSAA_2x
+  ICBINDx11Drv.ICBINDx11RenderDevice|NumAASamples|Some("1")|None|2
+  OpenGLDrv.OpenGLRenderDevice|AntiAliasingMode|Some("Disabled")|None|MSAA
+  OpenGLDrv.OpenGLRenderDevice|NumAASamples|Some("4")|None|2
+  XOpenGLDrv.XOpenGLRenderDevice|UseAA|Some("False")|None|True
+  XOpenGLDrv.XOpenGLRenderDevice|NumAASamples|Some("4")|None|2
+  D3D9Drv.D3D9RenderDevice|UseAA|Some("False")|None|True
+  D3D9Drv.D3D9RenderDevice|NumAASamples|Some("4")|None|2
+note These come from the Direct3D 11 settings in the folder you picked and are set for every renderer here. The renderer you play with stays the same.
+=====END
+=====CASE not a number
+row look:aa Anti-aliasing unit=true ticked=true
+  D3D11Drv.D3D11RenderDevice|AntialiasMode|Some("Off")|Some("MSAA_2x")|MSAA_2x
+  VulkanDrv.VulkanRenderDevice|AntialiasMode|Some("Off")|None|MSAA_2x
+  ICBINDx11Drv.ICBINDx11RenderDevice|NumAASamples|Some("1")|None|2
+  OpenGLDrv.OpenGLRenderDevice|AntiAliasingMode|Some("Disabled")|None|MSAA
+  OpenGLDrv.OpenGLRenderDevice|NumAASamples|Some("4")|None|2
+  XOpenGLDrv.XOpenGLRenderDevice|UseAA|Some("False")|None|True
+  XOpenGLDrv.XOpenGLRenderDevice|NumAASamples|Some("4")|None|2
+  D3D9Drv.D3D9RenderDevice|UseAA|Some("False")|None|True
+  D3D9Drv.D3D9RenderDevice|NumAASamples|Some("4")|None|2
+note These come from the Direct3D 11 settings in the folder you picked and are set for every renderer here. The renderer you play with stays the same.
+kept Brightness and colours stays as it is here: the launcher can't read it from the folder you picked.
+=====END
+=====CASE direct3d 9
+row look:tone Brightness and colours unit=true ticked=true
+  WinDrv.WindowsClient|Brightness|Some("1.000000")|Some("0.700000")|0.700000
+  SDLDrv.SDLClient|Brightness|Some("1.000000")|Some("0.700000")|0.700000
+  D3D11Drv.D3D11RenderDevice|GammaOffset|Some("0.000000")|None|0.600000
+  VulkanDrv.VulkanRenderDevice|GammaOffset|Some("0.000000")|None|0.600000
+  ICBINDx11Drv.ICBINDx11RenderDevice|GammaOffset|Some("0.0")|None|0.600000
+  OpenGLDrv.OpenGLRenderDevice|GammaOffset|Some("0.158000")|None|0.648000
+  XOpenGLDrv.XOpenGLRenderDevice|GammaMultiplier|Some("1.818182")|None|2.500000
+  D3D9Drv.D3D9RenderDevice|GammaOffset|Some("-0.200000")|Some("0.1")|0.100000
+  D3D9Drv.D3D9RenderDevice|Brightness|None|None|0
+  line OpenGL can't match this brightness exactly, so the closest it has is used.
+row look:aa Anti-aliasing unit=true ticked=true
+  D3D11Drv.D3D11RenderDevice|AntialiasMode|Some("Off")|None|MSAA_4x
+  VulkanDrv.VulkanRenderDevice|AntialiasMode|Some("Off")|None|MSAA_4x
+  ICBINDx11Drv.ICBINDx11RenderDevice|NumAASamples|Some("1")|None|4
+  OpenGLDrv.OpenGLRenderDevice|AntiAliasingMode|Some("Disabled")|None|MSAA
+  XOpenGLDrv.XOpenGLRenderDevice|UseAA|Some("False")|None|True
+  D3D9Drv.D3D9RenderDevice|UseAA|Some("False")|Some("True")|True
+row look:filter Texture filtering unit=true ticked=true
+  ICBINDx11Drv.ICBINDx11RenderDevice|NumAFSamples|Some("8")|None|1
+  OpenGLDrv.OpenGLRenderDevice|MaxAnisotropy|Some("8")|None|0
+  XOpenGLDrv.XOpenGLRenderDevice|MaxAnisotropy|Some("8.000000")|None|0.000000
+  XOpenGLDrv.XOpenGLRenderDevice|UseTrilinear|Some("True")|None|False
+  D3D9Drv.D3D9RenderDevice|MaxAnisotropy|Some("8")|None|0
+  D3D9Drv.D3D9RenderDevice|UseTrilinear|Some("True")|None|False
+  line ICBIND and OpenGL always blend between texture detail levels.
+note These come from the Direct3D 9 settings in the folder you picked and are set for every renderer here. The renderer you play with stays the same.
+=====END
+=====CASE unused value
+row look:aa Anti-aliasing unit=true ticked=true
+  D3D11Drv.D3D11RenderDevice|AntialiasMode|Some("Off")|None|MSAA_4x
+  VulkanDrv.VulkanRenderDevice|AntialiasMode|Some("Off")|None|MSAA_4x
+  ICBINDx11Drv.ICBINDx11RenderDevice|NumAASamples|Some("1")|None|4
+  OpenGLDrv.OpenGLRenderDevice|AntiAliasingMode|Some("Disabled")|None|MSAA
+  XOpenGLDrv.XOpenGLRenderDevice|UseAA|Some("False")|None|True
+  D3D9Drv.D3D9RenderDevice|UseAA|Some("False")|Some("True")|True
+row look:filter Texture filtering unit=true ticked=true
+  ICBINDx11Drv.ICBINDx11RenderDevice|NumAFSamples|Some("8")|None|1
+  OpenGLDrv.OpenGLRenderDevice|MaxAnisotropy|Some("8")|None|0
+  XOpenGLDrv.XOpenGLRenderDevice|MaxAnisotropy|Some("8.000000")|None|0.000000
+  XOpenGLDrv.XOpenGLRenderDevice|UseTrilinear|Some("True")|None|False
+  D3D9Drv.D3D9RenderDevice|MaxAnisotropy|Some("8")|None|0
+  D3D9Drv.D3D9RenderDevice|UseTrilinear|Some("True")|None|False
+  line ICBIND and OpenGL always blend between texture detail levels.
+note These come from the Direct3D 9 settings in the folder you picked and are set for every renderer here. The renderer you play with stays the same.
+kept Brightness and colours stays as it is here: the launcher can't read it from the folder you picked.
+=====END
+"#;
+
+#[test]
+fn a_folder_is_listed_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    let listed: String = folder_cases(dir.path(), &install)
+        .iter()
+        .map(|(name, out)| format!("=====CASE {name}\n{out}=====END\n"))
+        .collect();
+    assert_eq!(listed, FOLDER_LISTED);
+}
+
+#[test]
+fn an_export_s_settings_that_don_t_matter_here_are_passed_over_on_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    // A difference of its own: brightness and anti-aliasing.
+    let base = with_value(
+        &with_value(PG_LOOK, "WinDrv.WindowsClient", "Brightness", "0.600000"),
+        D3D11.section(),
+        "AntialiasMode",
+        "MSAA_2x",
+    );
+    let line = |key: &str| {
+        format!("1 setting in the file you picked was skipped because it doesn't matter for the renderers here: {key}.")
+    };
+    with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
+        for (name, section, key, value, named, ids) in [
+            // A key this build doesn't have (one it no longer reads alike).
+            (
+                "unknown",
+                D3D11.section(),
+                "FancyNewKey",
+                "7",
+                true,
+                vec![super::TONE, super::AA],
+            ),
+            // Another renderer's section, never read.
+            (
+                "other renderer",
+                "GlideDrv.GlideRenderDevice",
+                "Brightness",
+                "x",
+                false,
+                vec![super::TONE, super::AA],
+            ),
+            // A value Direct3D 11's tone needs: only that unit stays out.
+            (
+                "needed",
+                D3D11.section(),
+                "GammaOffsetRed",
+                "abc",
+                false,
+                vec![super::AA],
+            ),
+        ] {
+            let old = exported(dir.path(), name, &with_value(&base, section, key, value));
+            let l = listed(&old, &install, PG_LOOK);
+            let got: Vec<&str> = l.rows.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(got, ids, "{name}");
+            assert!(
+                l.rows
+                    .iter()
+                    .flat_map(|r| &r.entries)
+                    .all(|e| e.key != key || e.section != section),
+                "{name}"
+            );
+            assert_eq!(l.skipped, named.then(|| line(key)), "{name}");
+        }
+        let old = exported(
+            dir.path(),
+            "needed-line",
+            &with_value(&base, D3D11.section(), "GammaOffsetRed", "abc"),
+        );
+        assert_eq!(
+            listed(&old, &install, PG_LOOK).kept,
+            ["Brightness and colours stays as it is here: the launcher can't read it from the file you picked."]
+        );
+    });
+}
+
+#[test]
+fn an_export_s_value_its_renderer_s_formula_doesn_t_use_is_passed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    // Direct3D 9 without fragment programs: its gamma mode isn't used.
+    let text = "[Engine.Engine]\r\nGameRenderDevice=D3D9Drv.D3D9RenderDevice\r\n\
+        ViewportManager=WinDrv.WindowsClient\r\n\r\n[WinDrv.WindowsClient]\r\nBrightness=0.700000\r\n\
+        StartupFullscreen=True\r\n\r\n[D3D9Drv.D3D9RenderDevice]\r\nGammaOffset=0.1\r\n\
+        UseFragmentProgram=False\r\nUseShaderGamma=Sometimes\r\n";
+    with_table(vec![d3d9_dll()], || {
+        let old = exported(dir.path(), "Old", text);
+        fs::write(old.join("System/D3D9Drv.dll"), BIN32).unwrap();
+        let l = listed(&old, &install, PG_LOOK);
+        assert!(l.rows.iter().any(|r| r.id == super::TONE));
+        assert!(l.kept.is_empty(), "{:?}", l.kept);
+        assert!(l
+            .rows
+            .iter()
+            .flat_map(|r| &r.entries)
+            .all(|e| e.key != "UseShaderGamma"));
+        assert_eq!(
+            l.skipped.as_deref(),
+            Some("1 setting in the file you picked was skipped because it doesn't matter for the renderers here: UseShaderGamma.")
+        );
     });
 }
