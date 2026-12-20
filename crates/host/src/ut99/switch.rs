@@ -1880,6 +1880,11 @@ fn plan(
     };
     let mut kept = KeptFolders::new(kept_dir(root), &stem);
     let mut plan = Plan::default();
+    // The launcher's notes of what it placed, read once for the whole walk.
+    let noted = match scope {
+        Scope::SetAside => super::record::noted_in(current),
+        Scope::Everything | Scope::DemosAndScreenshots => Default::default(),
+    };
     for file in walk(current)?.files {
         if is_launcher_marker(&file.key) {
             continue;
@@ -1897,7 +1902,7 @@ fn plan(
             // exactly as the launcher placed it stays with its build.
             if scope == Scope::SetAside
                 && !is_demo_or_screenshot(&file.key)
-                && record.placed_as_is(current, &file.key)?
+                && record.placed_as_noted(&noted, current, &file.key)?
             {
                 continue;
             }

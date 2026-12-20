@@ -202,13 +202,28 @@ impl BuildRecord {
     ///
     /// A placed file that can't be read.
     pub fn placed_as_is(&self, tree: &Path, relative: &str) -> io::Result<bool> {
+        self.placed_as_noted(&noted_in(tree), tree, relative)
+    }
+
+    /// [`Self::placed_as_is`] with the tree's notes already read
+    /// ([`noted_in`]), for a caller that asks about many files.
+    ///
+    /// # Errors
+    ///
+    /// A placed file that can't be read.
+    pub fn placed_as_noted(
+        &self,
+        noted: &BTreeMap<String, FileHash>,
+        tree: &Path,
+        relative: &str,
+    ) -> io::Result<bool> {
         let find = |placed: &BTreeMap<String, FileHash>| {
             placed
                 .iter()
                 .find(|(p, _)| p.eq_ignore_ascii_case(relative))
                 .map(|(_, h)| *h)
         };
-        let Some(recorded) = find(&noted_in(tree)).or_else(|| find(&self.placed)) else {
+        let Some(recorded) = find(noted).or_else(|| find(&self.placed)) else {
             return Ok(false);
         };
         Self::as_recorded(&tree.join(relative), recorded)
@@ -329,20 +344,23 @@ impl BuildRecord {
 
 /// The notes of what the launcher placed in the tree at `tree` after it was
 /// built ([`PLACED_FILE`]); none when there are none. Notes that can't be
-/// read count as none: their files are then the player's, set aside, never
-/// lost.
+/// read, or that are not a plain file (a link is never followed), count as
+/// none: their files are then the player's, set aside, never lost.
 pub(crate) fn noted_in(tree: &Path) -> BTreeMap<String, FileHash> {
     let path = tree.join(PLACED_FILE);
+    let unread = |why: &dyn std::fmt::Display| {
+        tracing::warn!(path = %path.display(), error = %why, "the launcher's notes can't be read");
+        BTreeMap::new()
+    };
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(e) => return unread(&e),
+        Ok(meta) if !meta.file_type().is_file() => return unread(&"not a plain file"),
+        Ok(_) => {}
+    }
     match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            tracing::warn!(path = %path.display(), error = %e, "the launcher's notes can't be read");
-            BTreeMap::new()
-        }),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
-        Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "the launcher's notes can't be read");
-            BTreeMap::new()
-        }
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| unread(&e)),
+        Err(e) => unread(&e),
     }
 }
 
@@ -473,5 +491,32 @@ mod tests {
         std::fs::write(dir.path().join(RECORD_FILE), b"{").unwrap();
         let err = BuildRecord::load(dir.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// Notes that are a link are never followed: they say nothing, so the
+    /// file they name counts as the player's.
+    #[cfg(unix)]
+    #[test]
+    fn notes_that_are_a_link_say_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("game");
+        std::fs::create_dir_all(tree.join("System")).unwrap();
+        std::fs::write(tree.join("System/User.ini"), b"[binds] mine").unwrap();
+        let mut buffer = vec![0u8; 1024];
+        let hash =
+            crate::ut99::tree::hash_file(&tree.join("System/User.ini"), &mut buffer, &mut |_| {})
+                .unwrap();
+        let notes: BTreeMap<String, FileHash> = [("System/User.ini".to_string(), hash)].into();
+        let outside = dir.path().join("notes.json");
+        std::fs::write(&outside, serde_json::to_vec(&notes).unwrap()).unwrap();
+
+        // As a plain file the notes count.
+        std::fs::copy(&outside, tree.join(PLACED_FILE)).unwrap();
+        assert_eq!(noted_in(&tree), notes);
+
+        // As a link to the same bytes they don't.
+        std::fs::remove_file(tree.join(PLACED_FILE)).unwrap();
+        std::os::unix::fs::symlink(&outside, tree.join(PLACED_FILE)).unwrap();
+        assert!(noted_in(&tree).is_empty());
     }
 }
