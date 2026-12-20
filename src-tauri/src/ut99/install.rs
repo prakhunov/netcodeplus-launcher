@@ -1990,6 +1990,11 @@ fn previous_build_ours(root: &Path, reinstall: bool) -> Result<(), String> {
 const PREVIOUS_CHANGED: &str =
     "Your previous build changed, so Repair didn't replace it. Nothing was changed.";
 
+/// What an Update or Repair that would replace the previous build says when
+/// its folder can't be identified. Delete previous build does not need to
+/// identify it, so it is the way out.
+pub(super) const PREVIOUS_UNIDENTIFIED: &str = "The launcher can't identify the folder of your previous build (game.old), so it won't replace it. Nothing was changed. Click Delete previous build under Advanced options, then try again.";
+
 /// The previous build in `root` a switch would replace and the player has
 /// not agreed to replace (`agreed`, as they were shown it): `None` when
 /// there is none, or it is exactly the one agreed to. Only reads.
@@ -2000,6 +2005,19 @@ pub(super) fn unagreed_previous(
     previous_build_ours(root, false)?;
     let found = previous_build_now(root)
         .map_err(|e| format!("couldn't check the previous build: {e}. Nothing was changed."))?;
+    judge_previous(found, agreed)
+}
+
+/// [`unagreed_previous`] once the previous build there (`found`) is read:
+/// one whose folder can't be identified is refused outright, since asking
+/// the player again could never match it.
+fn judge_previous(
+    found: Option<PreviousBuild>,
+    agreed: Option<&PreviousBuild>,
+) -> Result<Option<PreviousBuild>, String> {
+    if found.as_ref().is_some_and(|found| found.tree.is_none()) {
+        return Err(PREVIOUS_UNIDENTIFIED.to_string());
+    }
     Ok(found.filter(|found| !agreed.is_some_and(|agreed| found.is_the_one(agreed))))
 }
 
@@ -2056,6 +2074,7 @@ fn build_and_switch(
     .map_err(|e| match e {
         SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
         SwitchError::NotAgreed { .. } => PREVIOUS_CHANGED.to_string(),
+        SwitchError::Unidentified { .. } => PREVIOUS_UNIDENTIFIED.to_string(),
         other => other.to_string(),
     })?;
     super::content::tree_changed();
@@ -6326,6 +6345,42 @@ mod tests {
         )
         .unwrap();
         check("a rebuild that switched in");
+    }
+
+    /// The previous build as Repair and an agreed Update read it: one whose
+    /// folder can't be identified is a refusal with what to do, never a
+    /// question (which no answer could settle); a readable one that differs
+    /// from what was shown is asked about again.
+    #[test]
+    fn an_unidentified_previous_build_is_refused_and_a_different_one_asked_about() {
+        let shown = PreviousBuild {
+            tag: "v469f-rc7".into(),
+            arch: Arch::WindowsAmd64,
+            sha256: digest(2),
+            set_aside_at: Some(1),
+            note: Some("1 nonce".into()),
+            tree: Some("1:2:3".into()),
+        };
+        let unidentified = PreviousBuild {
+            tree: None,
+            ..shown.clone()
+        };
+        for agreed in [None, Some(&shown), Some(&unidentified)] {
+            assert_eq!(
+                judge_previous(Some(unidentified.clone()), agreed),
+                Err(PREVIOUS_UNIDENTIFIED.to_string())
+            );
+        }
+        let other = PreviousBuild {
+            tree: Some("1:9:3".into()),
+            ..shown.clone()
+        };
+        assert_eq!(
+            judge_previous(Some(other.clone()), Some(&shown)),
+            Ok(Some(other))
+        );
+        assert_eq!(judge_previous(Some(shown.clone()), Some(&shown)), Ok(None));
+        assert_eq!(judge_previous(None, None), Ok(None));
     }
 
     /// Install, Update and Clean reinstall take only a concrete offer, a

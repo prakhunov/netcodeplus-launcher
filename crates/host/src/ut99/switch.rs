@@ -403,7 +403,7 @@ impl PreviousBuild {
             sha256: record.sha256,
             set_aside_at,
             note,
-            tree: tree_identity(&old_dir(root)),
+            tree: readable_identity(&old_dir(root)),
         }
     }
 
@@ -414,6 +414,21 @@ impl PreviousBuild {
     pub fn is_the_one(&self, shown: &PreviousBuild) -> bool {
         self.tree.is_some() && self == shown
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: every folder's identity reads as unreadable.
+    static UNREADABLE_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`tree_identity`], which tests can make unreadable.
+fn readable_identity(path: &Path) -> Option<String> {
+    #[cfg(test)]
+    if UNREADABLE_IDENTITY.with(std::cell::Cell::get) {
+        return None;
+    }
+    tree_identity(path)
 }
 
 /// What tells the folder at `path` from any other: on Unix its device and
@@ -509,6 +524,13 @@ fn agreed(
         return Ok(());
     };
     let found = PreviousBuild::of(root, record);
+    // A folder that can't be told from another is never replaced, and
+    // asking again would not help: the player has to clear it first.
+    if found.tree.is_none() {
+        return Err(SwitchError::Unidentified {
+            path: old_dir(root),
+        });
+    }
     if agreed.is_some_and(|agreed| found.is_the_one(agreed)) {
         Ok(())
     } else {
@@ -825,6 +847,15 @@ pub enum SwitchError {
     NotAgreed {
         /// The previous build there now.
         found: Box<PreviousBuild>,
+    },
+    /// The folder of the previous build at `game.old` can't be identified
+    /// ([`PreviousBuild::tree`]), so a switch that may replace only the one
+    /// the player agreed to won't replace it. Asking again can't help.
+    /// Nothing was changed; [`discard_old`] still deletes it.
+    #[error("the launcher can't identify the folder {}, so it won't replace it (nothing was changed)", .path.display())]
+    Unidentified {
+        /// The folder.
+        path: PathBuf,
     },
 }
 
@@ -3734,6 +3765,45 @@ mod tests {
         };
         assert!(!unreadable.is_the_one(&unreadable));
         assert!(!unreadable.is_the_one(&shown));
+    }
+
+    /// A previous build whose folder can't be identified is refused, not
+    /// asked about again: nothing moves, whatever was agreed. One whose
+    /// identity reads, but is another, is asked about again.
+    #[test]
+    fn a_previous_build_that_cant_be_identified_is_refused_not_asked_again() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let shown = previous_build_now(root).unwrap().unwrap();
+        let before = snapshot(root);
+        UNREADABLE_IDENTITY.with(|on| on.set(true));
+        let unreadable = previous_build_now(root).unwrap().unwrap();
+        for agreed in [None, Some(&shown), Some(&unreadable)] {
+            let err = switch_only(root, agreed).unwrap_err();
+            assert!(
+                matches!(&err, SwitchError::Unidentified { path } if path == &old_dir(root)),
+                "{err}"
+            );
+            assert_eq!(snapshot(root), before);
+            assert!(!journal_path(root).exists());
+        }
+        // Delete previous build still gets the player out.
+        let deleted = crate::ut99::boundary::testing::guarded(root, discard_old);
+        UNREADABLE_IDENTITY.with(|on| on.set(false));
+        deleted.unwrap();
+        assert!(!old_dir(root).exists());
+
+        // Readable but another tree: asked again.
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let other = PreviousBuild {
+            tree: Some("another folder".into()),
+            ..previous_build_now(root).unwrap().unwrap()
+        };
+        let err = switch_only(root, Some(&other)).unwrap_err();
+        assert!(matches!(err, SwitchError::NotAgreed { .. }), "{err}");
     }
 
     /// On Windows a folder made under the same name and given the same
