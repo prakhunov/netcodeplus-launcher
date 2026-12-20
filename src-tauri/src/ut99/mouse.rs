@@ -260,8 +260,10 @@ pub struct Ut99MouseChange {
 /// What to set the sensitivity from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Target {
-    /// A cm/360 at a DPI.
-    Cm360 { dpi: u32, cm360: f64 },
+    /// A cm/360 at a DPI; `None` keeps the turn `User.ini` gives at that DPI
+    /// when it is read (the distance box left as shown), which is not held
+    /// to the limits of a typed distance.
+    Cm360 { dpi: u32, cm360: Option<f64> },
     /// UT4's menu sensitivity at its field of view, with the DPI when the
     /// player typed one (only for the message: it cancels out).
     Ut4 {
@@ -296,7 +298,10 @@ impl Target {
     fn typed(self, shared: Ut99MouseShared) -> String {
         let or_none = |v: Option<f64>| v.map_or_else(|| "none".to_string(), |v| v.to_string());
         let way = match self {
-            Self::Cm360 { dpi, cm360 } => format!("dpi={dpi} distance={cm360}"),
+            Self::Cm360 { dpi, cm360 } => format!(
+                "dpi={dpi} distance={}",
+                cm360.map_or_else(|| "as_shown".to_string(), |v| v.to_string())
+            ),
             Self::Ut4 {
                 sensitivity,
                 fov,
@@ -318,13 +323,23 @@ impl Target {
         )
     }
 
-    /// Refuse what the row does not take. The game's own sensitivity needs
-    /// no DPI: one the row does not take only means no turn is shown (and
-    /// none is remembered).
+    /// Refuse what the row does not take. The game's own sensitivity and the
+    /// UT4 way need no DPI: one the row does not take only means no turn is
+    /// shown (and none is remembered). A distance kept from the file is not
+    /// held to the typed limits.
     fn check(self) -> Result<Self, String> {
         let checked = match self {
             Self::Game { sensitivity, dpi } => Self::Game {
                 sensitivity,
+                dpi: dpi.filter(|d| DPI.contains(d)),
+            },
+            Self::Ut4 {
+                sensitivity,
+                fov,
+                dpi,
+            } => Self::Ut4 {
+                sensitivity,
+                fov,
                 dpi: dpi.filter(|d| DPI.contains(d)),
             },
             other => other,
@@ -339,7 +354,9 @@ impl Target {
             }
         }
         match checked {
-            Self::Cm360 { cm360, .. } if !CM360.contains(&cm360) => Err(format!(
+            Self::Cm360 {
+                cm360: Some(cm360), ..
+            } if !CM360.contains(&cm360) => Err(format!(
                 "Type the centimetres for a full turn, from {} to {}.",
                 CM360.start(),
                 CM360.end()
@@ -478,7 +495,17 @@ impl Plan {
             ..now
         };
         let new = match target {
-            Target::Cm360 { dpi, cm360 } => at.sensitivity_for(cm360, f64::from(dpi)),
+            Target::Cm360 { dpi, cm360 } => {
+                let cm360 = match cm360 {
+                    Some(typed) => typed,
+                    None => now
+                        .cm360(f64::from(dpi))
+                        .ok()
+                        .flatten()
+                        .ok_or("Type the centimetres for a full turn.")?,
+                };
+                at.sensitivity_for(cm360, f64::from(dpi))
+            }
             Target::Ut4 {
                 sensitivity, fov, ..
             } => at.sensitivity_from_ut4(sensitivity, fov),
@@ -871,7 +898,7 @@ pub fn ut99_mouse(app: AppHandle, dpi: Option<u32>) -> Result<Ut99MouseStatus, S
 pub fn ut99_set_mouse(
     app: AppHandle,
     dpi: u32,
-    cm360: f64,
+    cm360: Option<f64>,
     shared: Ut99MouseShared,
     shown: Option<Ut99MouseBasis>,
 ) -> Result<Ut99MouseChange, String> {
@@ -929,7 +956,7 @@ pub fn ut99_set_game_sensitivity(
 pub fn ut99_preview_mouse(
     app: AppHandle,
     dpi: u32,
-    cm360: f64,
+    cm360: Option<f64>,
     shared: Ut99MouseShared,
 ) -> Result<Ut99MousePreview, String> {
     preview(&state::path(&app)?, Target::Cm360 { dpi, cm360 }, shared)
@@ -1024,7 +1051,15 @@ mod tests {
     }
 
     fn cm(dpi: u32, cm360: f64) -> Target {
-        Target::Cm360 { dpi, cm360 }
+        Target::Cm360 {
+            dpi,
+            cm360: Some(cm360),
+        }
+    }
+
+    /// The distance box left as shown: the turn the file gives at `dpi`.
+    fn shown_turn(dpi: u32) -> Target {
+        Target::Cm360 { dpi, cm360: None }
     }
 
     /// No shared box typed: the file's field of view and mouse speeds.
@@ -2084,7 +2119,7 @@ mod tests {
             let box_cm = untouched_turn(&before);
             set_mouse(
                 &state_file,
-                cm(1600, box_cm),
+                shown_turn(1600),
                 shared,
                 shown.basis.as_ref(),
                 |_| false,
@@ -2099,9 +2134,8 @@ mod tests {
         }
     }
 
-    /// What the distance box sends when the player did not type in it: the
-    /// turn the row's state gave, at full precision (the box rounds it for
-    /// display only).
+    /// The turn the row's state gave, at full precision (the box rounds it
+    /// for display only).
     fn untouched_turn(now: &Ut99MouseNow) -> f64 {
         now.cm360.unwrap()
     }
@@ -2117,15 +2151,14 @@ mod tests {
         ] {
             let (_dir, state_file, path) = installed_with(&ini);
             let shown = mouse_status(&state_file, Some(1600)).unwrap();
-            let turn = untouched_turn(shown.now.as_ref().unwrap());
-            let after = preview(&state_file, cm(1600, turn), KEEP)
+            let after = preview(&state_file, shown_turn(1600), KEEP)
                 .unwrap()
                 .after
                 .unwrap();
             assert!(after.unchanged, "{ini}");
             let msg = set_mouse(
                 &state_file,
-                cm(1600, turn),
+                shown_turn(1600),
                 KEEP,
                 shown.basis.as_ref(),
                 |_| panic!("looked for the game"),
@@ -2148,7 +2181,7 @@ mod tests {
             let turn = untouched_turn(shown.now.as_ref().unwrap());
             set_mouse(
                 &state_file,
-                cm(1600, turn),
+                shown_turn(1600),
                 at_fov(fov),
                 shown.basis.as_ref(),
                 |_| false,
@@ -2215,5 +2248,69 @@ mod tests {
                 format!("WARN {at}: mouse sensitivity not applied way=game_sensitivity typed=\"dpi=800 sensitivity=5 fov=90 speed_left_right=none speed_up_down=none\" error=\"{refused}\""),
             ]
         );
+    }
+
+    /// A turn read from the file just past a typed limit (1600 DPI, field of
+    /// view 106, speed 1: sensitivity 0.191717 gives 300.000446 cm, 57.6
+    /// about 0.9986 cm) is kept as it is: Apply with nothing typed, or with
+    /// only a field of view, is not refused. The same distance typed is.
+    #[test]
+    fn a_turn_from_the_file_past_the_typed_limit_is_kept() {
+        for (sensitivity, shared) in [
+            ("0.191717", KEEP),
+            ("0.191717", at_fov(110.0)),
+            ("57.600000", KEEP),
+            ("57.600000", at_fov(110.0)),
+        ] {
+            let start = user_ini_at("106.000000", sensitivity);
+            let (_dir, state_file, _ini) = installed_with(&start);
+            let shown = mouse_status(&state_file, Some(1600)).unwrap();
+            let before = shown.now.clone().unwrap().cm360.unwrap();
+            assert!(!CM360.contains(&before), "{before}");
+            let typed = set_mouse(
+                &state_file,
+                cm(1600, before),
+                shared,
+                shown.basis.as_ref(),
+                |_| panic!("looked for the game"),
+            )
+            .unwrap_err();
+            assert!(typed.starts_with("Type the centimetres"), "{typed}");
+            set_mouse(
+                &state_file,
+                shown_turn(1600),
+                shared,
+                shown.basis.as_ref(),
+                |_| false,
+            )
+            .unwrap();
+            let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
+            assert!((now.cm360.unwrap() - before).abs() < 0.01, "{shared:?}");
+        }
+    }
+
+    /// Match UT4 sends the DPI box's value only to name the turn: one out of
+    /// range (the box is not on that way's screen) neither stops the change
+    /// nor is remembered.
+    #[test]
+    fn match_ut4_ignores_a_dpi_out_of_range() {
+        let (_dir, state_file, ini) = installed_with(USER_INI);
+        let target = Target::Ut4 {
+            sensitivity: 0.557_251_9,
+            fov: 104.0,
+            dpi: Some(50),
+        };
+        let p = preview(&state_file, target, KEEP).unwrap();
+        assert_eq!(p.refused, None);
+        assert_eq!(p.after.unwrap().dpi, None);
+        let msg = set_mouse(&state_file, target, KEEP, None, |_| false).unwrap();
+        assert_eq!(
+            msg,
+            "Sensitivity set to 1.248845: the same turn as in UT4, mouse speed 1, field of view 110."
+        );
+        assert!(fs::read_to_string(&ini)
+            .unwrap()
+            .contains("MouseSensitivity=1.248845\r\n"));
+        assert_eq!(mouse_status(&state_file, None).unwrap().dpi, None);
     }
 }

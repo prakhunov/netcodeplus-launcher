@@ -7,16 +7,18 @@
 // the Game sensitivity box shows the sensitivity that gives it at the DPI,
 // field of view and left/right speed, so a new field of view or speed alone
 // keeps the turn and changes the sensitivity. Only once the player types in
-// the Game sensitivity box (and until they type a distance again) is that
-// value kept and sent, and the distance box shows the turn it gives. Both
-// filled-in values come from the backend's preview. "Match UT4" works the
-// sensitivity out from the player's UT4 sensitivity. The backend
-// (src-tauri ut99::mouse) reads the game's User.ini on every call;
-// this file only keeps what the player typed and does no turn maths of its
-// own. The field of view and the two mouse speed boxes (left/right and
-// up/down, each on its own) show the file's values until the player types
-// in them; Apply sends each only when the player typed it, and the backend
-// then writes it together with the sensitivity. A change that rests on a box
+// the Game sensitivity box (and until they type a distance again, or an
+// Apply goes through) is that value kept and sent, and the distance box
+// shows the turn it gives. Both filled-in values come from the backend's
+// preview. "Match UT4" works the sensitivity out from the player's UT4
+// sensitivity. The backend (src-tauri ut99::mouse) reads the game's
+// User.ini on every call; this file only keeps what the player typed and
+// does no turn maths of its own. The field of view and the two mouse speed
+// boxes (left/right and up/down, each on its own) show the file's values
+// until the player types in them; Apply sends each only when the player
+// typed it since the last Apply that went through, and the backend then
+// writes it together with the sensitivity; the rest it reads from the file
+// at that moment. A change that rests on a box
 // the player did not type in (a shared box, the game's sensitivity as shown,
 // or the box filled in from the other one) sends the basis that box was
 // filled from; the backend refuses it when User.ini changed since (in the
@@ -119,7 +121,8 @@ const mouse = {
   dpi: "",
   cm: "",
   // The turn the distance box shows when the player did not type in it, at
-  // full precision: the box shows it rounded, Apply sends this.
+  // full precision, to notice a new one the rounded box hides. Apply then
+  // sends no distance: the backend keeps the turn the file gives.
   cmExact: null as number | null,
   gameSens: "",
   ut4Sensitivity: "",
@@ -136,9 +139,11 @@ const mouse = {
   // Until either is typed, both show the game's values until a preview
   // fills the Game sensitivity box.
   last: null as "cm" | "sens" | null,
-  // The player has typed in that box. Until then the boxes show what the
-  // game has now (remembered DPI, field of view and mouse speeds); after
-  // it, nothing but the player changes them.
+  // The player has typed in that box since the last Apply that went
+  // through. Until then the boxes show what the game has now (remembered
+  // DPI, field of view and mouse speeds); after it, nothing but the player
+  // changes them. An Apply that went through retires them, so a value
+  // already written is never sent again over a newer one in the file.
   dpiTyped: false,
   fovTyped: false,
   turnSpeedTyped: false,
@@ -280,10 +285,12 @@ function request(way: Way): { command: Command; args: Record<string, unknown>; s
     return { command: "game", args: { sensitivity, dpi: typedDpi(), shared }, shown };
   }
   const dpi = typedDpi();
-  // An untouched distance box sends the exact turn it shows rounded.
-  const cm360 = mouse.last === "cm" ? typedNumber(mouse.cm) : mouse.cmExact;
+  // An untouched distance box sends no distance: the backend keeps the turn
+  // the file gives when it reads it, exactly, outside the typed limits too.
+  const typedCm = mouse.last === "cm";
+  const cm360 = typedCm ? typedNumber(mouse.cm) : null;
   if (dpi === null) return "Type your mouse DPI as a whole number.";
-  if (cm360 === null) return "Type the centimetres for a full turn.";
+  if (typedCm ? cm360 === null : mouse.cm.trim() === "") return "Type the centimetres for a full turn.";
   return { command: "cm", args: { dpi, cm360, shared }, shown };
 }
 
@@ -759,9 +766,11 @@ function drawMouseParts(): void {
 }
 
 // Send `way`'s Apply. A change that went through hides both After lines
-// (and drops previews still on their way) until the player types again. A
-// refused one reads the game's values again: it may have been refused
-// because the game changed them since they were shown.
+// (and drops previews still on their way) until the player types again,
+// and retires what was typed: every box then shows what the file holds now,
+// the one filled in from the other too. A refused one reads the game's
+// values again: it may have been refused because the game changed them
+// since they were shown.
 async function change(way: Way): Promise<void> {
   if (mouse.busy || mouse.refreshing) return;
   readBoxes();
@@ -777,6 +786,10 @@ async function change(way: Way): Promise<void> {
   let refused = false;
   try {
     const c = await invoke<Ut99MouseChange>(COMMANDS[req.command].set, { ...req.args, shown: req.shown });
+    mouse.last = null;
+    mouse.fovTyped = false;
+    mouse.turnSpeedTyped = false;
+    mouse.lookSpeedTyped = false;
     keep(c.status);
     flashResult("mouse", `<span class="ok">${escape(c.message)}</span>`);
     clearTimeout(timers.dpi);
