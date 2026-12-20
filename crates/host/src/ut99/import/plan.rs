@@ -591,9 +591,8 @@ fn is_true(value: &str) -> bool {
 }
 
 /// The two InstaGibPlus builds PG's servers run, by how they read the
-/// crosshair layers: the next-netcode build reads 32 layers and draws
-/// shapes; the newnet build (ictf-all and the iCTF cup) reads only the
-/// first ten and draws every layer as a picture.
+/// crosshair layers: the next-netcode build draws shapes; the newnet build
+/// (ictf-all and the iCTF cup) draws every layer as a picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
     Next,
@@ -601,12 +600,13 @@ enum Layout {
 }
 
 impl Layout {
-    /// How many layers the build reads.
+    /// How many layers the build reads: its `CrosshairLayers` elements.
     fn layers(self) -> usize {
-        match self {
-            Self::Next => 32,
-            Self::Newnet => 10,
-        }
+        let build = match self {
+            Self::Next => "next-netcode-",
+            Self::Newnet => "master-",
+        };
+        policy::igplus_len_in(build, "CrosshairLayers")
     }
 }
 
@@ -1313,7 +1313,7 @@ impl Builder<'_> {
                 policy::HIT_SOUND_UNIT => (
                     "sHitSound",
                     None,
-                    16,
+                    policy::igplus_len("sHitSound"),
                     &[
                         "SelectedHitSound",
                         "SelectedTeamHitSound",
