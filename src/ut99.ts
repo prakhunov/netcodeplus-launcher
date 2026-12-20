@@ -72,6 +72,11 @@ interface Ut99Status {
   // Nothing was done: the Repair would replace this previous build, which
   // the player has not agreed to replace. Sent back with the next Repair.
   confirm_previous: Ut99PreviousBuild | null;
+  // Nothing was done: what Install, Update or Clean reinstall would do now
+  // differs from what was offered. The check's answer for now.
+  offer_changed: Ut99ManifestStatus | null;
+  // The Update only put files back; the build was already current.
+  files_only: boolean;
 }
 
 // Mirrors ncp_host::ut99::switch::PreviousBuild: the previous build as the
@@ -130,6 +135,8 @@ interface Ut99ManifestStatus {
   selected: {
     tag: string;
     arch: Ut99Arch;
+    // The patch archive's digest, sent back with Install or Update.
+    sha256: string;
     size_bytes: number;
     // Older than 469f RC8 (decided by the backend from the tag).
     weak_frame_limiter: boolean;
@@ -837,6 +844,14 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   // Worked out now: the manifest answer is cleared while the install runs.
   // An Update whose build is current only puts back what is missing.
   const repairing = isUpdate && !reinstall && !!ut99.manifest?.up_to_date;
+  // What is offered goes with the click: the backend does nothing when the
+  // fresh manifest says otherwise, and sends back what is on offer now.
+  const sel = ut99.manifest?.selected;
+  const offer = repairing
+    ? { kind: "files" }
+    : sel ? { kind: "build", tag: sel.tag, arch: sel.arch, sha256: sel.sha256 } : null;
+  const button = reinstall ? "Clean reinstall" : !isUpdate ? "Install" : "Update";
+  let changed: Ut99ManifestStatus | null = null;
   const done = reinstall ? "Reinstalled" : !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
   const what = reinstall ? "Reinstall" : !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
   ut99.installing = true;
@@ -849,17 +864,25 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   drawUt99();
   try {
     const s = reinstall
-      ? await invoke<Ut99Status>("ut99_reinstall")
-      : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath });
+      ? await invoke<Ut99Status>("ut99_reinstall", { offer })
+      : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath, offer });
     keepRecovered(s);
-    if (!repairing) treeChanged();
-    const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
-    ut99.message = s.adopted
-      ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
-      : repairing
-      ? notes.length > 0 ? "" : `<span class="ok">✓ Updated.</span>`
-      : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
-    for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
+    changed = s.offer_changed;
+    if (changed) {
+      ut99.message = `<span class="warn">What's on offer changed since you last checked, so nothing was done. Look at it again, then click ${button} again.</span>`;
+    } else {
+      // Only files put back: the build is the same, but what Verify found
+      // may not be true any more.
+      if (s.files_only) resetUt99Verify();
+      else treeChanged();
+      const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
+      ut99.message = s.adopted
+        ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
+        : s.files_only
+        ? notes.length > 0 ? "" : `<span class="ok">✓ Updated.</span>`
+        : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
+      for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
+    }
   } catch (err) {
     // Only the backend's own "cancelled" is a cancel; any other error is
     // shown as it is, also after a Cancel click.
@@ -875,6 +898,13 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
     ut99.cancelRequested = false;
     ut99.progress = null;
     resetProgress();
+  }
+  if (changed) {
+    ut99.manifest = changed;
+    ut99.manifestError = null;
+    ut99.manifestLoading = false;
+    drawUt99();
+    return;
   }
   await refreshUt99();
 }

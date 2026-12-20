@@ -276,6 +276,9 @@ pub struct Ut99SelectedBuild {
     pub tag: String,
     /// Which architecture's archive was chosen.
     pub arch: Arch,
+    /// SHA-256 of that archive: with the tag and architecture, what the tab
+    /// sends back as the build it offered.
+    pub sha256: ncp_manifest::Sha256Digest,
     /// Download size in bytes of the patch archive.
     pub size_bytes: u64,
     /// The build's own frame rate limiter is the weak one of releases
@@ -374,6 +377,7 @@ fn status(
         selected: selected.map(|sel| Ut99SelectedBuild {
             tag: sel.build.tag.clone(),
             arch: sel.arch,
+            sha256: sel.artifact.sha256,
             size_bytes: sel.artifact.size_bytes,
             weak_frame_limiter: weak_frame_limiter(&sel.build.tag),
             downloads: Ut99FreshDownloads {
@@ -584,6 +588,7 @@ mod tests {
             Some(Ut99SelectedBuild {
                 tag: "v469e".to_string(),
                 arch: Arch::WindowsX86,
+                sha256: m.stable.windows_x86.as_ref().unwrap().sha256,
                 size_bytes: 106165760,
                 weak_frame_limiter: true,
                 downloads: Ut99FreshDownloads {

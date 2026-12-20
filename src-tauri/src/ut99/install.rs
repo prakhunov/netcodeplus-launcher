@@ -104,7 +104,7 @@ use ncp_host::ut99::verified;
 use ncp_host::{BuildOptions, InstalledBuild, Ut99State};
 use ncp_manifest::ut99::{Arch, Artifact, Ut99Manifest};
 use ncp_manifest::Sha256Digest;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use super::process::game_running_in;
@@ -369,6 +369,13 @@ pub struct Ut99Status {
     /// the player has not agreed to replace it. The tab asks, naming it,
     /// and sends it back with the next Repair.
     pub confirm_previous: Option<PreviousBuild>,
+    /// Nothing was done: what Install, Update or Clean reinstall would do
+    /// now differs from what the tab offered. The check's answer for now,
+    /// for the tab to show instead before the player clicks again.
+    pub offer_changed: Option<super::Ut99ManifestStatus>,
+    /// The Update just done only put files back (PG's files, the runtime
+    /// files): the game build was already the one on offer.
+    pub files_only: bool,
 }
 
 /// The settings the tab shows outside the advanced options, as the installed
@@ -980,6 +987,8 @@ fn build_status(
         last_import: None,
         game_running: false,
         confirm_previous: None,
+        offer_changed: None,
+        files_only: false,
     }
 }
 
@@ -1643,9 +1652,18 @@ pub fn ut99_cancel() -> bool {
 /// put there after the switch; if that fails, the install still stands and
 /// the status says so.
 /// Emits `ut99-progress` events.
+///
+/// `offer` is what the tab offered when it was clicked ([`Ut99Offer`]):
+/// when what the fresh manifest selects now differs, nothing is done and
+/// the status carries the check's answer for now
+/// ([`Ut99Status::offer_changed`]).
 #[tauri::command]
-pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99Status, String> {
-    install(app, path, false).await
+pub async fn ut99_install(
+    app: AppHandle,
+    path: Option<String>,
+    offer: Option<Ut99Offer>,
+) -> Result<Ut99Status, String> {
+    install(app, path, false, offer).await
 }
 
 /// Reinstall the build the manifest selects for this player: a complete new
@@ -1654,10 +1672,94 @@ pub async fn ut99_install(app: AppHandle, path: Option<String>) -> Result<Ut99St
 /// from the tree in use (not their settings, cache or downloaded maps). That
 /// tree is kept as the previous build, as after an update, so
 /// [`ut99_revert`] goes back to it as it was and [`ut99_discard_previous`]
-/// deletes it. Emits `ut99-progress` events.
+/// deletes it. Emits `ut99-progress` events. `offer` as for
+/// [`ut99_install`].
 #[tauri::command]
-pub async fn ut99_reinstall(app: AppHandle) -> Result<Ut99Status, String> {
-    install(app, None, true).await
+pub async fn ut99_reinstall(
+    app: AppHandle,
+    offer: Option<Ut99Offer>,
+) -> Result<Ut99Status, String> {
+    install(app, None, true, offer).await
+}
+
+/// What the tab offered when Install, Update or Clean reinstall was
+/// clicked.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Ut99Offer {
+    /// Only what is missing next to the current build: PG's files and the
+    /// runtime files.
+    Files,
+    /// This game build: release tag, architecture and patch archive.
+    Build {
+        tag: String,
+        arch: Arch,
+        sha256: Sha256Digest,
+    },
+}
+
+/// What an install would do now with `manifest` and `state`: only put
+/// files back when `files_only` ([`repair_only`]), else build the selected
+/// build (`None` when none fits this PC).
+fn would_do(manifest: &Ut99Manifest, state: &Ut99State, files_only: bool) -> Option<Ut99Offer> {
+    if files_only {
+        return Some(Ut99Offer::Files);
+    }
+    let sel = manifest.select_build(
+        state.testing_channel,
+        machine_64bit() && !state.prefer_32bit,
+    )?;
+    Some(Ut99Offer::Build {
+        tag: sel.build.tag.clone(),
+        arch: sel.arch,
+        sha256: sel.artifact.sha256,
+    })
+}
+
+/// Whether what was `offered` is still what an install would do. Nothing
+/// offered (an older tab) binds nothing.
+fn offer_holds(
+    offered: Option<&Ut99Offer>,
+    manifest: &Ut99Manifest,
+    state: &Ut99State,
+    files_only: bool,
+) -> bool {
+    offered.is_none_or(|offered| would_do(manifest, state, files_only).as_ref() == Some(offered))
+}
+
+/// The status of an install that did nothing because the offer changed,
+/// with the check's answer for now. The caller has released the install
+/// slot: PG's files are checked as the tab's check checks them.
+async fn offer_changed(state_file: &Path, manifest: &Ut99Manifest) -> Result<Ut99Status, String> {
+    let state = state::read(state_file)?;
+    tracing::info!("UT99 install: what is on offer changed since the check; nothing was done");
+    let (files, files_error) = if state.installed_build.is_some() {
+        match super::content::check_files(state_file, manifest.content.as_ref()).await {
+            Ok(files) => (files, None),
+            Err(e) => (None, Some(e)),
+        }
+    } else {
+        (None, None)
+    };
+    let selected = manifest.select_build(
+        state.testing_channel,
+        machine_64bit() && !state.prefer_32bit,
+    );
+    let runtime = selected
+        .filter(|sel| sel.arch == Arch::WindowsAmd64)
+        .and_then(|_| system_runtime());
+    let content = super::content::fresh_install_bytes(
+        manifest.content.as_ref(),
+        selected.is_some() && state.installed_build.is_none(),
+    )
+    .await;
+    let mut status = current_status(state_file, None)?;
+    status.offer_changed = Some(super::Ut99ManifestStatus {
+        files,
+        files_error,
+        ..super::status(manifest, &state, machine_64bit(), runtime, content)
+    });
+    Ok(status)
 }
 
 /// Where [`settle_root`] left an install.
@@ -2075,12 +2177,19 @@ async fn install(
     app: AppHandle,
     path: Option<String>,
     reinstall: bool,
+    offer: Option<Ut99Offer>,
 ) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
     let (manifest, state) = fetch_verify(&app).await?;
-    if !reinstall && repair_only(&state, &manifest) {
+    let files_only = !reinstall && repair_only(&state, &manifest);
+    if !offer_holds(offer.as_ref(), &manifest, &state, files_only) {
+        drop(installing);
+        drop(slot);
+        return offer_changed(&state_file, &manifest).await;
+    }
+    if files_only {
         let (runtime_note, files_note) = repair(&app, &state_file, &manifest, &slot).await?;
         // Released first: the status reports a running install as "busy".
         drop(installing);
@@ -2088,6 +2197,7 @@ async fn install(
         let mut status = current_status(&state_file, None)?;
         status.runtime_note = runtime_note;
         status.files_note = files_note;
+        status.files_only = true;
         return Ok(status);
     }
     // The image never changes: one with another digest is not even
@@ -2114,6 +2224,14 @@ async fn install(
         status.adopted = true;
         return Ok(status);
     };
+    // Putting an interrupted switch in order may have changed the build in
+    // use or the boxes: what was offered must still be what is done.
+    let files_only = !reinstall && repair_only(&state, &manifest);
+    if !offer_holds(offer.as_ref(), &manifest, &state, files_only) {
+        drop(installing);
+        drop(slot);
+        return offer_changed(&state_file, &manifest).await;
+    }
     let downloads = root.join(DOWNLOADS);
 
     // Taken from the same read that selects the build, so the tree records
@@ -5657,6 +5775,48 @@ mod tests {
             unagreed_previous(&root, None).unwrap().unwrap().note,
             shown.note
         );
+    }
+
+    /// What the tab offered binds the click: a files-only Update that would
+    /// now switch builds, another build, architecture or archive is refused
+    /// for a fresh offer; a refresh of the manifest that changes none of
+    /// that is not.
+    #[test]
+    fn an_install_does_only_what_the_tab_offered() {
+        let m = manifest_with_installer(None);
+        let state = Ut99State::default();
+        let rc7 = Ut99Offer::Build {
+            tag: "v469f-rc7".into(),
+            arch: Arch::WindowsAmd64,
+            sha256: digest(1),
+        };
+        assert!(offer_holds(Some(&rc7), &m, &state, false));
+        assert!(offer_holds(Some(&Ut99Offer::Files), &m, &state, true));
+        assert!(offer_holds(None, &m, &state, false));
+
+        // A metadata refresh: later sequence and expiry, same build.
+        let mut refreshed = m.clone();
+        refreshed.sequence = 2;
+        refreshed.expires_at += chrono::Duration::days(30);
+        assert!(offer_holds(Some(&rc7), &refreshed, &state, false));
+
+        // A new patch appeared: files only became a switch, and the build
+        // offered is not the one selected.
+        let mut newer = m.clone();
+        newer.stable.tag = "v469f-rc8".into();
+        newer.stable.windows_amd64.as_mut().unwrap().sha256 = digest(5);
+        assert!(!offer_holds(Some(&Ut99Offer::Files), &newer, &state, false));
+        assert!(!offer_holds(Some(&rc7), &newer, &state, false));
+        // The same release re-issued with another archive.
+        let mut reissued = m.clone();
+        reissued.stable.windows_amd64.as_mut().unwrap().sha256 = digest(6);
+        assert!(!offer_holds(Some(&rc7), &reissued, &state, false));
+        // Only the 32-bit build left for this PC.
+        let mut x86 = m.clone();
+        x86.stable.windows_x86 = x86.stable.windows_amd64.take();
+        assert!(!offer_holds(Some(&rc7), &x86, &state, false));
+        // A build was offered, but only files would be put back now.
+        assert!(!offer_holds(Some(&rc7), &m, &state, true));
     }
 
     /// The patch of the installed build is neither kept nor offered: Repair
