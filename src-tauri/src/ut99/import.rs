@@ -52,6 +52,52 @@ const NOT_PUBLISHED: &str =
 /// settings file. The host's error names the files already written.
 const PART_WAY: &str = "To put your settings files back as they were, click Undo the import.";
 
+/// What kind of refusal Import's error is, for the tab to act on without
+/// reading the sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ut99ImportRefusalKind {
+    /// The list changed since it was shown: it has to be read again.
+    Changed,
+    /// The only rows sent have a question with no answer.
+    Unanswered,
+    /// Anything else; the sentence says what.
+    Other,
+}
+
+/// Why Import did nothing or stopped: the sentence the tab shows and its
+/// kind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ut99ImportRefusal {
+    /// What kind of refusal.
+    pub kind: Ut99ImportRefusalKind,
+    /// The sentence for the tab.
+    pub message: String,
+}
+
+impl From<String> for Ut99ImportRefusal {
+    fn from(message: String) -> Self {
+        Self {
+            kind: Ut99ImportRefusalKind::Other,
+            message,
+        }
+    }
+}
+
+impl From<ImportError> for Ut99ImportRefusal {
+    fn from(e: ImportError) -> Self {
+        let kind = match e {
+            ImportError::Changed => Ut99ImportRefusalKind::Changed,
+            ImportError::Unanswered => Ut99ImportRefusalKind::Unanswered,
+            _ => Ut99ImportRefusalKind::Other,
+        };
+        Self {
+            kind,
+            message: e.to_string(),
+        }
+    }
+}
+
 /// The folder of the last list, for "Open that folder".
 static SCANNED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
@@ -230,9 +276,9 @@ fn apply_held(
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     reserved_for: impl FnOnce(&Path) -> Option<Reserved>,
     write: impl FnOnce(&Path, Request<'_>, &Context<'_>) -> Result<Applied, ImportError>,
-) -> Result<Applied, String> {
+) -> Result<Applied, Ut99ImportRefusal> {
     let (root, record) = installed_root(state_file)?;
-    let (_, index) = index_for(&record.tag).ok_or_else(|| ImportError::Changed.to_string())?;
+    let (_, index) = index_for(&record.tag).ok_or(ImportError::Changed)?;
     let game = game_dir(&root);
     let reserved = reserved_for(&game);
     let before = latest::folder(&game);
@@ -254,11 +300,14 @@ fn apply_held(
                     snapshot = %game.join(SNAPSHOTS).join(&folder).display(),
                     "settings import: stopped while writing the settings files, Undo is offered"
                 );
-                format!("{}. {PART_WAY}", e.to_string().trim_end_matches('.'))
+                Ut99ImportRefusal::from(format!(
+                    "{}. {PART_WAY}",
+                    e.to_string().trim_end_matches('.')
+                ))
             }
             None => {
                 tracing::warn!(error = %e, "settings import: no settings file changed");
-                e.to_string()
+                Ut99ImportRefusal::from(e)
             }
         }
     })?;
@@ -282,7 +331,7 @@ pub async fn ut99_import_apply(
     path: String,
     digest: String,
     rows: Vec<Pick>,
-) -> Result<Ut99ImportDone, String> {
+) -> Result<Ut99ImportDone, Ut99ImportRefusal> {
     let state_file = state::path(&app)?;
     let slot = claim(|| game_running_at(&state_file))?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
@@ -305,7 +354,7 @@ pub async fn ut99_import_apply(
         )
     })
     .await
-    .map_err(|e| format!("the import failed to run: {e}"))?;
+    .map_err(|e| Ut99ImportRefusal::from(format!("the import failed to run: {e}")))?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     let applied = applied?;
@@ -613,6 +662,7 @@ mod tests {
             |_| Some(Reserved::new([])),
             write,
         )
+        .map_err(|e| e.message)
     }
 
     fn import(
@@ -736,7 +786,65 @@ mod tests {
             plain(STAMP, &|| false),
         )
         .unwrap_err();
-        assert_eq!(err, ImportError::Changed.to_string());
+        assert_eq!(err.kind, Ut99ImportRefusalKind::Changed);
+        assert_eq!(err.message, ImportError::Changed.to_string());
+    }
+
+    #[test]
+    fn each_refusal_of_import_carries_its_kind() {
+        let fx = fixture();
+        let preview = list(&fx);
+        let picks = picks(&preview);
+        let refused = |e: ImportError| {
+            apply_held(
+                &fx.state,
+                Request {
+                    picked: &fx.old,
+                    digest: &preview.digest,
+                    picks: &picks,
+                },
+                session,
+                |_| Some(Reserved::new([])),
+                move |_: &Path, _: Request<'_>, _: &Context<'_>| Err(e),
+            )
+            .unwrap_err()
+        };
+        let changed = refused(ImportError::Changed);
+        assert_eq!(changed.kind, Ut99ImportRefusalKind::Changed);
+        let unanswered = refused(ImportError::Unanswered);
+        assert_eq!(unanswered.kind, Ut99ImportRefusalKind::Unanswered);
+        assert_eq!(
+            refused(ImportError::GameRunning).kind,
+            Ut99ImportRefusalKind::Other
+        );
+        // The tab reads the kind as a plain name beside the sentence.
+        assert_eq!(
+            serde_json::to_value(&unanswered).unwrap(),
+            serde_json::json!({
+                "kind": "unanswered",
+                "message": ImportError::Unanswered.to_string(),
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&changed).unwrap()["kind"],
+            serde_json::json!("changed")
+        );
+        // Stopped after a settings file may have changed: not a list to read
+        // again, Undo is offered.
+        let err = apply_held(
+            &fx.state,
+            Request {
+                picked: &fx.old,
+                digest: &preview.digest,
+                picks: &picks,
+            },
+            session,
+            |_| Some(Reserved::new([])),
+            failing(1, &|| {}),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, Ut99ImportRefusalKind::Other);
+        assert!(err.message.ends_with(PART_WAY), "{err:?}");
     }
 
     #[test]

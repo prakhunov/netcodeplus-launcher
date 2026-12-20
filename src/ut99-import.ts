@@ -13,6 +13,7 @@
 // Also reached from the message after a first install and from the old-ini
 // note; the tab may show its own Undo (data-ut99-import="undo") elsewhere.
 
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 
 import { groupBox, picksOf, rowEntries, setGroup } from "./ut99-import-pick";
@@ -97,9 +98,21 @@ interface Undone<S> {
   backups: string[];
 }
 
-// How Import's refusal for a list that changed since it was shown starts
-// (ncp_host::ut99::import::ImportError::Changed).
-const LIST_CHANGED = "Your settings changed since this list was made.";
+// Import's refusal (mirrors src-tauri ut99::import::Ut99ImportRefusal): the
+// sentence and what kind of refusal it is. `changed`: the list changed since
+// it was shown and is read again.
+interface Refusal {
+  kind: "changed" | "unanswered" | "other";
+  message: string;
+}
+
+// A refusal from Import, or any other failure as one of kind `other`.
+function refusal(err: unknown): Refusal {
+  if (typeof err === "object" && err !== null && "kind" in err && "message" in err) {
+    return { kind: (err as Refusal).kind, message: String((err as Refusal).message) };
+  }
+  return { kind: "other", message: String(err) };
+}
 
 
 const imp = {
@@ -250,12 +263,14 @@ function questionHtml(r: Row, disabled: string): string {
   const q = r.question;
   if (!q) return "";
   const answer = imp.answers.get(r.id);
+  const name = `ut99-import-q-${escape(r.id)}`;
   const radio = (yes: boolean, label: string): string =>
-    `<label><input type="radio" name="ut99-import-q-${escape(r.id)}" data-ut99-import-answer="${escape(r.id)}" value="${
+    `<label class="ut99-import-choice"><input type="radio" name="${name}" data-ut99-import-answer="${escape(r.id)}" value="${
       yes ? "yes" : "no"
-    }"${answer === yes ? " checked" : ""}${disabled} /> ${escape(label)}</label>`;
-  return `<div class="ut99-import-question" role="group"><div class="warn">${escape(q.text)}</div>
-    <div class="ut99-row">${radio(true, "Yes")}${radio(false, q.no_label)}</div></div>`;
+    }"${answer === yes ? " checked" : ""}${disabled} />${escape(label)}</label>`;
+  return `<div class="ut99-import-question" role="radiogroup" aria-labelledby="${name}-text">
+    <div class="ut99-import-ask" id="${name}-text">${escape(q.text)}</div>
+    <div class="ut99-import-choices">${radio(true, "Yes")}${radio(false, q.no_label)}</div></div>`;
 }
 
 function rowHtml(r: Row, disabled: string): string {
@@ -598,7 +613,8 @@ async function apply(): Promise<void> {
   imp.message = "";
   redraw();
   try {
-    const done = await invoke<Done<ImportStatus>>("ut99_import_apply", {
+    // Called directly: its refusal is an object, logged here by its sentence.
+    const done = await tauriInvoke<Done<ImportStatus>>("ut99_import_apply", {
       path: imp.path,
       digest: p.digest,
       rows: picks,
@@ -611,13 +627,18 @@ async function apply(): Promise<void> {
     imp.busy = false;
     onChanged(done.status);
   } catch (err) {
-    const text = String(err);
-    imp.message = `<span class="warn">${escape(text)}</span>`;
+    const refused = refusal(err);
+    void invoke("ut99_log_error", { command: "ut99_import_apply", error: refused.message }).catch(() => {});
+    imp.message = `<span class="warn">${escape(refused.message)}</span>`;
     // An import that stopped after it changed a settings file is the
     // latest now: the list is out of date and Undo is offered.
     const now = await refreshStatus();
     if (now !== undefined && (now?.folder ?? null) !== before) imp.preview = null;
-    else if (text.startsWith(LIST_CHANGED)) relist = true;
+    else if (refused.kind === "changed") relist = true;
+    // The unanswered question is shown: its group opens.
+    else if (refused.kind === "unanswered" && imp.preview) {
+      for (const g of imp.preview.groups) if (g.rows.some((r) => r.question)) imp.open.add(g.group);
+    }
     // User.ini may have changed before it stopped, as after a whole import.
     void refreshUt99Mouse();
   } finally {
