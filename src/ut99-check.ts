@@ -20,6 +20,7 @@ import { openUt99Help } from "./ut99-help";
 import { escape } from "./ut99-format";
 import { invoke } from "./ut99-log";
 import { resultHtml, showResult, startUt99Action } from "./ut99-result";
+import { refreshUt99Mouse } from "./ut99-sens";
 
 // Mirrors src-tauri ncp_host::ut99::check::Flag.
 type Flag =
@@ -50,8 +51,16 @@ export interface Ut99SettingsCheck {
   enforced: { count: number; reasons: string[] } | null;
   // What the flags were worked out for; sent back with "Use PG's value".
   basis: string | null;
-  // Why a "Use PG's value" wrote nothing.
+  // Why a "Use PG's value" wrote nothing, or not all of it.
   note: string | null;
+  // When the files began to be read; a later check has a higher one.
+  revision: number;
+}
+
+// Mirrors src-tauri ut99::check::Ut99LocalCheck.
+interface Ut99LocalCheck {
+  check: Ut99SettingsCheck | null;
+  enforced: Ut99SettingsCheck["enforced"];
 }
 
 const check = {
@@ -63,6 +72,9 @@ const check = {
   // settings list yet.
   unchecked: false,
 };
+// The revision of the answer on screen: an answer whose read began earlier
+// never replaces it.
+let shownRevision = 0;
 let asked = 0;
 let wired = false;
 // Our game runs: "Use PG's value" needs it closed, so it is shown off.
@@ -146,12 +158,9 @@ function redraw(): void {
   if (el) el.innerHTML = inner();
 }
 
-function take(r: Ut99SettingsCheck): void {
-  check.result = r;
-  check.error = null;
-  check.unchecked = false;
-  if (r.note) showResult("check", `<div class="warn">${escape(r.note)}</div>`);
-  const e = r.enforced;
+// What the launcher set to keep the required settings: shown whenever it
+// comes, with any answer, also one that is not drawn.
+function notice(e: Ut99SettingsCheck["enforced"]): void {
   if (e)
     showResult(
       "checkNotice",
@@ -159,14 +168,33 @@ function take(r: Ut99SettingsCheck): void {
     );
 }
 
+// The note and the notice an answer brings: shown whether or not the
+// answer itself is drawn.
+function messages(r: Ut99SettingsCheck): void {
+  if (r.note) showResult("check", `<div class="warn">${escape(r.note)}</div>`);
+  notice(r.enforced);
+}
+
+// Keep `r` unless the answer on screen was read later; false when it is
+// older.
+function take(r: Ut99SettingsCheck): boolean {
+  messages(r);
+  if (r.revision < shownRevision) return false;
+  shownRevision = r.revision;
+  check.result = r;
+  check.error = null;
+  check.unchecked = false;
+  return true;
+}
+
 // The answer that came with the tab's check for updates. Without one (that
 // check failed, or the settings list couldn't be read), the settings are
 // checked from the list this session already holds; with none held, `why`
-// is shown.
+// is shown. An answer older than the one on screen (the settings changed
+// while the check for updates ran) is checked again from disk.
 export async function showUt99SettingsCheck(r: Ut99SettingsCheck | null, why: string | null): Promise<void> {
   if (r === null) return checkLocal(why);
-  asked++;
-  take(r);
+  if (!take(r)) return checkLocal(null);
   redraw();
 }
 
@@ -181,14 +209,14 @@ export async function refreshUt99SettingsCheckLocal(): Promise<void> {
 async function checkLocal(why: string | null): Promise<void> {
   const mine = ++asked;
   try {
-    const r = await invoke<Ut99SettingsCheck | null>("ut99_settings_check_local");
-    if (mine !== asked) return;
-    if (r !== null) take(r);
+    const a = await invoke<Ut99LocalCheck>("ut99_settings_check_local");
+    notice(a.enforced);
+    if (mine !== asked) return redraw();
+    if (a.check !== null) take(a.check);
     else if (why !== null) {
       check.result = null;
       check.error = why;
     } else if (check.result === null && check.error === null) check.unchecked = true;
-    else return;
   } catch (err) {
     if (mine !== asked) return;
     check.result = null;
@@ -212,7 +240,8 @@ export function resetUt99SettingsCheck(): void {
 }
 
 // Writes PG's value for one flag, or for all of them; the answer is the
-// check after the write.
+// check after the write (with the error when only some went in). The mouse
+// summary is read again: a mouse smoothing setting changes its turn.
 async function usePg(command: string, args?: Record<string, string>): Promise<void> {
   if (check.writing) return;
   check.writing = true;
@@ -222,6 +251,8 @@ async function usePg(command: string, args?: Record<string, string>): Promise<vo
   try {
     const r = await invoke<Ut99SettingsCheck>(command, args);
     if (mine === asked) take(r);
+    else messages(r);
+    void refreshUt99Mouse();
   } catch (err) {
     showResult("check", `<div class="warn">${escape(String(err))}</div>`);
   } finally {
