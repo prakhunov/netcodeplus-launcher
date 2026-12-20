@@ -573,10 +573,20 @@ fn is_share_or_device(path: &Path) -> bool {
     }
 }
 
+/// Whether `path` names a whole drive (`C:\`, `C:`, `\\?\C:\`) or the root
+/// of the file system, not a folder on it. Read from the text, so every
+/// system gives the same answer.
+fn is_whole_drive(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let rest = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let rest = rest.trim_end_matches('\\');
+    rest.is_empty() || matches!(rest.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
+}
+
 /// Refuse a folder a fresh install must not go into: a network share or a
-/// device path, a relative path, a path inside a UT4 install, a file, or a
-/// folder that already holds anything other than what an earlier unfinished
-/// attempt left there.
+/// device path, a relative path, a whole drive, a path inside a UT4
+/// install, a file, or a folder that already holds anything other than
+/// what an earlier unfinished attempt left there.
 ///
 /// Such leftovers ([`is_own_leftover`]) count only in a root the launcher
 /// made, one whose `downloads` holds [`MARKER`]. Each must be a folder
@@ -591,6 +601,12 @@ fn check_fresh_root(root: &Path) -> Result<(), String> {
     }
     if !root.is_absolute() {
         return Err("pick a full folder path for UT99 (like C:\\UnrealTournament99)".into());
+    }
+    // A drive is never the launcher's to manage, empty or not.
+    if is_whole_drive(root) {
+        return Err(
+            "pick a folder for UT99, not a whole drive (like C:\\UnrealTournament99)".into(),
+        );
     }
     if ncp_host::check_install(root, PathBuf::new()).is_some() {
         return Err(
@@ -4452,6 +4468,26 @@ mod tests {
             assert!(err.contains("isn't empty"), "{err}");
             assert_eq!(snapshot(&root), before);
         }
+        assert!(!state_file.exists(), "no folder was recorded");
+    }
+
+    #[test]
+    fn a_whole_drive_is_never_the_install_folder() {
+        for drive in ["C:\\", "C:", "c:/", "\\\\?\\D:\\", "/"] {
+            assert!(is_whole_drive(Path::new(drive)), "{drive}");
+        }
+        for folder in [
+            "C:\\UnrealTournament99",
+            "C:\\Games\\",
+            "/home/me/ut99",
+            "\\\\?\\D:\\UT",
+        ] {
+            assert!(!is_whole_drive(Path::new(folder)), "{folder}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = abs(&dir, STATE_FILE);
+        let err = prepare_fresh_root(&state_file, Path::new("/")).unwrap_err();
+        assert!(err.contains("not a whole drive"), "{err}");
         assert!(!state_file.exists(), "no folder was recorded");
     }
 
