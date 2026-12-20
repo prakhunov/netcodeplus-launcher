@@ -4,6 +4,12 @@
 //! A key that is missing takes the default its renderer registers (in the
 //! 469f RC7 source); a unit whose key has no such default, or whose value
 //! is not one the setting takes, is not read.
+//!
+//! A value the unit's formula doesn't use ([`Section::unused`]): from a
+//! folder it still stops the unit, as it always did; from an export file it
+//! is passed over on its own and named ([`Look::skipped`]).
+
+use std::cell::RefCell;
 
 use super::model::{
     Aa, Bloom, Curve, Filter, Light, Look, Platform, Profile, Raw11, Renderer, Tone, Unit, World,
@@ -15,6 +21,10 @@ use crate::ut99::import::read::OldFile;
 struct Section<'a> {
     file: &'a OldFile,
     name: &'a str,
+    /// A value the formula doesn't use stops the unit when it can't be read.
+    strict: bool,
+    /// The keys passed over because their value couldn't be read.
+    skipped: &'a RefCell<Vec<&'static str>>,
 }
 
 /// A value that is there but not one the setting takes.
@@ -66,6 +76,25 @@ impl Section<'_> {
             .transpose()
     }
 
+    /// Keys this formula doesn't use, each checked with `check`. A value
+    /// that can't be read stops the unit when [`Self::strict`]; otherwise
+    /// the key is only noted in [`Self::skipped`].
+    fn unused<T>(
+        &self,
+        keys: &[&'static str],
+        check: impl Fn(&Self, &str) -> Got<T>,
+    ) -> Result<(), Bad> {
+        for key in keys {
+            if check(self, key).is_err() {
+                if self.strict {
+                    return Err(Bad);
+                }
+                self.skipped.borrow_mut().push(key);
+            }
+        }
+        Ok(())
+    }
+
     /// An enum by its registered names, or by number.
     fn choice(&self, key: &str, names: &[&str]) -> Got<usize> {
         self.raw(key)
@@ -103,26 +132,56 @@ pub fn active(file: &OldFile) -> Option<Result<Renderer, String>> {
 }
 
 /// The look of `renderer` (of the build `profile`, for `platform`) in the
-/// old `UnrealTournament.ini`.
+/// old `UnrealTournament.ini` of a folder.
 #[must_use]
 pub fn read(file: &OldFile, renderer: Renderer, profile: Profile, platform: Platform) -> Look {
+    read_with(file, renderer, profile, platform, true)
+}
+
+/// [`read`] for an export file: a value a formula doesn't use is passed over.
+#[must_use]
+pub fn read_export(
+    file: &OldFile,
+    renderer: Renderer,
+    profile: Profile,
+    platform: Platform,
+) -> Look {
+    read_with(file, renderer, profile, platform, false)
+}
+
+fn read_with(
+    file: &OldFile,
+    renderer: Renderer,
+    profile: Profile,
+    platform: Platform,
+    strict: bool,
+) -> Look {
+    let skipped = RefCell::new(Vec::new());
     let s = Section {
         file,
         name: renderer.section(),
+        strict,
+        skipped: &skipped,
     };
     let client = client_section(file, platform);
+    let tone = unit(tone(file, &s, &client, renderer, profile));
+    let light = unit(light(&s, renderer));
+    let aa = unit(aa(&s, renderer, profile));
+    let filter = unit(filter(&s, renderer, profile));
+    let bloom = match renderer {
+        Renderer::D3d11 | Renderer::Vulkan => unit(bloom(&s)),
+        _ => Unit::Absent,
+    };
     Look {
         renderer,
         profile,
-        tone: unit(tone(file, &s, &client, renderer, profile)),
-        light: unit(light(&s, renderer)),
-        aa: unit(aa(&s, renderer, profile)),
-        filter: unit(filter(&s, renderer, profile)),
-        bloom: match renderer {
-            Renderer::D3d11 | Renderer::Vulkan => unit(bloom(&s)),
-            _ => Unit::Absent,
-        },
+        tone,
+        light,
+        aa,
+        filter,
+        bloom,
         client,
+        skipped: skipped.into_inner(),
     }
 }
 
@@ -166,15 +225,32 @@ fn lift_exponent(s: f64) -> Result<f64, Bad> {
     }
 }
 
+const CHANNEL_OFFSETS: [&str; 3] = ["GammaOffsetRed", "GammaOffsetGreen", "GammaOffsetBlue"];
+
+fn offset(s: &Section<'_>) -> Result<f64, Bad> {
+    or(s.number("GammaOffset"), 0.0)
+}
+
+fn channel_offsets(s: &Section<'_>) -> Result<[f64; 3], Bad> {
+    Ok([
+        or(s.number(CHANNEL_OFFSETS[0]), 0.0)?,
+        or(s.number(CHANNEL_OFFSETS[1]), 0.0)?,
+        or(s.number(CHANNEL_OFFSETS[2]), 0.0)?,
+    ])
+}
+
 fn offsets(s: &Section<'_>) -> Result<(f64, [f64; 3]), Bad> {
-    Ok((
-        or(s.number("GammaOffset"), 0.0)?,
-        [
-            or(s.number("GammaOffsetRed"), 0.0)?,
-            or(s.number("GammaOffsetGreen"), 0.0)?,
-            or(s.number("GammaOffsetBlue"), 0.0)?,
-        ],
-    ))
+    Ok((offset(s)?, channel_offsets(s)?))
+}
+
+/// The offsets a formula doesn't use ([`Section::unused`]).
+fn unused_channels(s: &Section<'_>) -> Result<(), Bad> {
+    s.unused(&CHANNEL_OFFSETS, Section::number)
+}
+
+fn unused_offsets(s: &Section<'_>) -> Result<(), Bad> {
+    s.unused(&["GammaOffset"], Section::number)?;
+    unused_channels(s)
 }
 
 /// `client` is the client section (see [`client_section`]).
@@ -185,10 +261,14 @@ fn tone(
     renderer: Renderer,
     profile: Profile,
 ) -> Result<Tone, Bad> {
-    let client = Section { file, name: client };
+    let client = Section {
+        file,
+        name: client,
+        strict: s.strict,
+        skipped: s.skipped,
+    };
     let b = needed(client.number("Brightness"))?;
     let w = w_of(b);
-    let (o, oi) = offsets(s)?;
     let plain = |curve| Tone {
         b,
         contrast: 1.0,
@@ -198,6 +278,7 @@ fn tone(
     };
     match renderer {
         Renderer::D3d11 | Renderer::Vulkan => {
+            let (o, oi) = offsets(s)?;
             let xopengl = or(s.choice("GammaMode", &["D3D9", "XOpenGL"]), 0)? == 1;
             let byte =
                 |key, default| -> Result<u8, Bad> { Ok(or(s.int(key, 0, 255), default)? as u8) };
@@ -245,14 +326,25 @@ fn tone(
                 })
                 .unwrap_or(0);
             let k = match mode {
-                0 => [exponent(2.0 * b + o)?; 3],
-                1 => exponents(oi.map(|x| 1.25 * (2.0 * b + o + x)))?,
-                _ => [1.0; 3],
+                0 => {
+                    let o = offset(s)?;
+                    unused_channels(s)?;
+                    [exponent(2.0 * b + o)?; 3]
+                }
+                1 => {
+                    let (o, oi) = offsets(s)?;
+                    exponents(oi.map(|x| 1.25 * (2.0 * b + o + x)))?
+                }
+                _ => {
+                    unused_offsets(s)?;
+                    [1.0; 3]
+                }
             };
             Ok(plain(Curve::Power(k)))
         }
         Renderer::OpenGl => {
             if or(s.flag("UseShaderGamma"), false)? {
+                let (o, oi) = offsets(s)?;
                 // Green is drawn with GammaOffsetBlue, blue with GammaOffsetGreen.
                 Ok(plain(Curve::Lift {
                     w,
@@ -263,6 +355,7 @@ fn tone(
                     ],
                 }))
             } else {
+                unused_offsets(s)?;
                 Ok(plain(Curve::Lift {
                     w,
                     k: [exponent(1.0 / (1.05 - 0.25 * w))?; 3],
@@ -270,22 +363,25 @@ fn tone(
             }
         }
         Renderer::XOpenGl => {
+            unused_offsets(s)?;
             let gm = or(s.number("GammaMultiplier"), 1.75)?;
             Ok(plain(Curve::Power([exponent((b + 0.1) * gm)?; 3])))
         }
         Renderer::D3d9 => {
             // Shader gamma came with 469e; an older Direct3D 9 always uses
             // the ramp, whatever the file says, so its value isn't read.
+            let (o, oi) = offsets(s)?;
             let capable = profile != Profile::D3d9Pre469e;
-            let mode = if capable {
-                or(
-                    s.choice("UseShaderGamma", &["Never", "Non-fullscreen", "Always"]),
-                    0,
-                )?
+            let fragment = capable && or(s.flag("UseFragmentProgram"), false)?;
+            let modes = ["Never", "Non-fullscreen", "Always"];
+            let mode = if fragment {
+                or(s.choice("UseShaderGamma", &modes), 0)?
             } else {
+                if capable {
+                    s.unused(&["UseShaderGamma"], |s, k| s.choice(k, &modes))?;
+                }
                 0
             };
-            let fragment = capable && or(s.flag("UseFragmentProgram"), false)?;
             let shader = fragment
                 && match mode {
                     2 => true,
@@ -482,7 +578,12 @@ fn filter(s: &Section<'_>, renderer: Renderer, profile: Profile) -> Result<Filte
             Filter {
                 af,
                 // Anisotropic filtering turns blending on.
-                trilinear: flag("UseTrilinear", true)? || af > 0.0,
+                trilinear: if af > 0.0 {
+                    s.unused(&["UseTrilinear"], Section::flag)?;
+                    true
+                } else {
+                    flag("UseTrilinear", true)?
+                },
                 off: flag("NoFiltering", false)?,
             }
         }

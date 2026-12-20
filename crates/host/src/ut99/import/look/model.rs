@@ -260,4 +260,7 @@ pub struct Look {
     pub filter: Unit<Filter>,
     /// Bloom.
     pub bloom: Unit<Bloom>,
+    /// Keys of an export file passed over: their value can't be read and the
+    /// formula doesn't use them.
+    pub skipped: Vec<&'static str>,
 }
