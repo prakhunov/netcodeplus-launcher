@@ -494,6 +494,13 @@ function isSwitch(): boolean {
   return !ut99.manifest?.newer;
 }
 
+// Update moves the installed game to the 32-bit build, which needs no
+// Visual C++ runtime: neither the system's nor files next to the game.
+function to32bit(): boolean {
+  const m = ut99.manifest;
+  return !!m?.selected && !m.up_to_date && m.selected.arch === "windows-x86";
+}
+
 // The one answer of the check: the game build, PG's files and the runtime
 // files. "Up to date" only when all three are; otherwise what Update brings,
 // in plain words, with the Update button. Files that differ from PG's are
@@ -518,7 +525,9 @@ function updateHtml(s: Ut99Status): { available: boolean; html: string } {
     parts.push(m.files.bytes > 0 ? `${files}, ${size(m.files.bytes)}` : files);
   }
   if (m?.files_error) problems.push(m.files_error);
-  if (s.runtime_files_missing) parts.push("the Visual C++ runtime files");
+  // A switch to the 32-bit build needs no Visual C++ files: Update doesn't
+  // bring them then.
+  if (s.runtime_files_missing && !to32bit()) parts.push("the Visual C++ runtime files");
   const differ = m?.files?.differ ?? [];
   const more = m?.files?.differ_more ?? 0;
   const n = differ.length + more;
@@ -674,23 +683,33 @@ function drawUt99(): void {
           s.kept_files === 1 ? "it was" : "they were"
         } moved to the <code>kept</code> folder.</div>`
       : "";
-  const runtime = s.vc_runtime_missing
+  // The 64-bit build needs Visual C++; the 32-bit one does not. When Update
+  // switches to 32-bit, it is the main action and installing the runtime is
+  // offered beside the requirement instead.
+  const switch32 = to32bit();
+  // Everything that only works with the game closed is shown off meanwhile.
+  const busy = s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting;
+  const off = busy || gameOpen() ? " disabled" : "";
+  const runtime = s.vc_runtime_missing && switch32
+    ? `<div class="ut99-blocker">The 64-bit build needs Microsoft Visual C++ 14.44 or newer. The 32-bit build doesn't: click Update to switch to it.
+        <button type="button" class="link-btn" data-ut99="vcruntime"${off}>Install runtime</button></div>`
+    : s.vc_runtime_missing
     ? `<div class="ut99-blocker">UT99 needs Microsoft Visual C++ 14.44 or newer.</div>`
+    : s.runtime_files_missing && switch32
+    ? `<div class="ut99-blocker">The 64-bit build is missing its Visual C++ files. The 32-bit build doesn't need them: click Update to switch to it.</div>`
     : s.runtime_files_missing
     ? `<div class="ut99-blocker">Update to restore the missing Visual C++ files.</div>`
     : "";
   const blocked = s.vc_runtime_missing || s.runtime_files_missing;
   const open = gameOpen();
   const play = ut99.launching ? "Launching…" : s.game_running ? "Playing" : "Play";
-  // Everything that only works with the game closed is shown off meanwhile.
-  const busy = s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting;
   setUt99SettingsCheckLocked(open);
-  const title = ut99.launching ? "Launching…" : open ? "Game running" : blocked ? "Setup required"
+  const title = ut99.launching ? "Launching…" : open ? "Game running" : blocked && !switch32 ? "Setup required"
     : update.available ? "Update available" : "Ready to play";
-  const action = s.vc_runtime_missing
-    ? `<button type="button" class="ut99-primary" data-ut99="vcruntime"${busy || open ? " disabled" : ""}>Install runtime</button>`
+  const action = s.vc_runtime_missing && !switch32
+    ? `<button type="button" class="ut99-primary" data-ut99="vcruntime"${off}>Install runtime</button>`
     : update.available
-    ? `<button type="button" class="ut99-primary" data-ut99="update"${busy || open ? " disabled" : ""}>Update</button>` : "";
+    ? `<button type="button" class="ut99-primary" data-ut99="update"${off}>Update</button>` : "";
   panel.innerHTML = `
     ${noticesHtml(s, busy || open)}
     <div class="ut99-card ut99-overview">
