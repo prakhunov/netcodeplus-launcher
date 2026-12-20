@@ -7089,9 +7089,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn play_refuses_a_linked_game_program_or_system_folder_before_anything_changes() {
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = slot_turn();
         let outside = tempfile::tempdir().unwrap();
         let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
         let elsewhere = outside.path().join("UnrealTournament.exe");
@@ -7132,9 +7130,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn play_refuses_a_linked_settings_file_before_anything_changes() {
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = slot_turn();
         let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
         for file in SettingsFile::ALL {
             let outside = tempfile::tempdir().unwrap();
