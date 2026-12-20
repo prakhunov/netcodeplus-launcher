@@ -7094,41 +7094,33 @@ mod tests {
         assert_eq!(done, Err(EXE_MISSING.to_string()));
     }
 
-    /// [`start_placing`] for a test, the game closed throughout: waits while
-    /// another test holds the install slot, and says whether waiting PG
-    /// content was placed, `ready` ran and the game program was started.
+    /// [`start_placing`] for a test, the game closed throughout, in the
+    /// caller's turn at the install slot: says whether waiting PG content
+    /// was placed, `ready` ran and the game program was started.
     #[cfg(unix)]
     fn start_watched(state_file: &Path) -> (Result<(), String>, bool, bool, bool) {
         let closed = |_: &Path| false;
-        loop {
-            let (placed, readied, started) = (
-                std::cell::Cell::new(false),
-                std::cell::Cell::new(false),
-                std::cell::Cell::new(false),
-            );
-            let done = start_placing(
-                state_file,
-                &[],
-                None,
-                &closed,
-                |_, _, _| placed.set(true),
-                |_, _| {
-                    readied.set(true);
-                    Ok(())
-                },
-                |_, _, _, _| {
-                    started.set(true);
-                    Ok(())
-                },
-            );
-            if !done
-                .as_ref()
-                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
-            {
-                return (done, placed.get(), readied.get(), started.get());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let (placed, readied, started) = (
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(false),
+            std::cell::Cell::new(false),
+        );
+        let done = start_placing(
+            state_file,
+            &[],
+            None,
+            &closed,
+            |_, _, _| placed.set(true),
+            |_, _| {
+                readied.set(true);
+                Ok(())
+            },
+            |_, _, _, _| {
+                started.set(true);
+                Ok(())
+            },
+        );
+        (done, placed.get(), readied.get(), started.get())
     }
 
     /// The game program, or the `System` folder it is in, is a link to
@@ -7235,9 +7227,7 @@ mod tests {
     #[test]
     fn play_refuses_a_linked_runtime_file_without_reading_it() {
         use std::os::unix::fs::PermissionsExt;
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = slot_turn();
         let outside = tempfile::tempdir().unwrap();
         let (_dir, state_file, ini) = installed_with(GAME_INI);
         let system = ini.parent().unwrap().to_path_buf();
