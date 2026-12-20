@@ -202,9 +202,11 @@ const ut99 = {
   installingRuntime: false,
   // A renderer or 3D headphone audio change from this window is running.
   changingSetting: false,
-  // What the player typed in the frame rate limit box and has not set yet;
-  // null shows the ini's value.
+  // The frame rate limit editor is open (null: closed) and what its box
+  // holds. Until the player types in it (`fpsTyped`), the box shows the
+  // ini's value as read now, and Apply sends nothing.
   fpsLimitText: null as string | null,
+  fpsTyped: false,
   cancelRequested: false,
   progress: null as Ut99Progress | null,
   // The rarely needed choices (testing, 32-bit, previous build) are shown.
@@ -322,7 +324,8 @@ export async function initUt99(): Promise<void> {
     }
     if (action === "fps-focus") {
       if (ut99.fpsLimitText === null) {
-        ut99.fpsLimitText = document.getElementById("ut99-fps-current")?.dataset.limit ?? "";
+        ut99.fpsLimitText = "";
+        ut99.fpsTyped = false;
         clearResult("video");
         drawUt99();
       }
@@ -350,6 +353,7 @@ export async function initUt99(): Promise<void> {
     const t = ev.target as HTMLInputElement | null;
     if (t?.id === "ut99-fps-limit") {
       ut99.fpsLimitText = t.value;
+      ut99.fpsTyped = true;
       const apply = document.querySelector<HTMLButtonElement>('[data-ut99="fps-limit"]');
       if (apply) apply.textContent = fpsAction(apply.dataset.weak === "true", t.value);
       clearResult("video");
@@ -799,9 +803,10 @@ function settingsHtml(s: Ut99Status): string {
         )}</option>`,
     )
     .join("");
-  const limit = ut99.fpsLimitText;
   const weak = s.installed?.weak_frame_limiter ?? true;
   const current = set.frame_rate_limit;
+  // An open editor the player has not typed in shows the ini's value now.
+  const limit = ut99.fpsLimitText === null ? null : ut99.fpsTyped ? ut99.fpsLimitText : String(current ?? "");
   const advice = weak
     ? "Not recommended on this build. Use your graphics driver instead."
     : "Use the in-game limiter instead of a graphics driver cap.";
@@ -1292,12 +1297,18 @@ async function setUt99Hrtf(enabled: boolean): Promise<void> {
 
 // Sets the game's own frame rate limit from the box; empty is no limit. The
 // backend refuses what is out of range. A limit that went in shows the ini's
-// value again.
+// value again. A box the player has not typed in shows the ini's value, so
+// Apply has nothing to send and closes the editor.
 function fpsAction(weak: boolean, value: string): string {
   return weak && value !== "" ? "Apply anyway" : "Apply";
 }
 
 async function setUt99FrameRateLimit(): Promise<void> {
+  if (!ut99.fpsTyped) {
+    ut99.fpsLimitText = null;
+    drawUt99();
+    return;
+  }
   const box = document.getElementById("ut99-fps-limit") as HTMLInputElement | null;
   const text = (box?.value ?? ut99.fpsLimitText ?? "").trim();
   ut99.fpsLimitText = text;
