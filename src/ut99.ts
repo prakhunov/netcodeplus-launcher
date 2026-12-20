@@ -906,16 +906,24 @@ async function repairUt99(): Promise<void> {
   ut99.message = "";
   drawUt99();
   try {
-    const s = await invoke<Ut99Status>("ut99_repair");
+    // ut99::verify::Ut99Repair: the status, and whether everything was repaired.
+    const s = await invoke<Ut99Status & { finished: boolean }>("ut99_repair");
     keepRecovered(s);
     treeChanged();
     const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
-    ut99.message = `<span class="ok">✓ Repaired. Click Verify to check again.</span>`;
+    ut99.message = s.finished
+      ? `<span class="ok">✓ Repaired. Click Verify to check again.</span>`
+      : `<span class="warn">Repair didn't finish.</span>`;
     for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
   } catch (err) {
-    ut99.message = String(err) !== "cancelled"
-      ? `<span class="warn">${escape(String(err))}</span>`
-      : `<span class="warn">Repair cancelled. The game you have wasn't changed.</span>`;
+    // The Verify result was used up: the tab offers Verify again, not a
+    // Repair that can only say "Verify first". An error means nothing in
+    // the game folder changed.
+    resetUt99Verify();
+    const text = String(err);
+    ut99.message = text === "cancelled"
+      ? `<span class="warn">Repair cancelled. The game you have wasn't changed.</span>`
+      : `<span class="warn">${escape(text)}${text.includes("Verify") ? "" : " Click Verify to check again."}</span>`;
   } finally {
     ut99.installing = false;
     ut99.fixing = false;

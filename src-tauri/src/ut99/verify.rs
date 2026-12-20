@@ -39,9 +39,9 @@ use tauri::AppHandle;
 
 use super::content::{self, TreeKey, REPAIR_WHILE_OPEN};
 use super::install::{
-    cancel_requested, current_status, emit, fetch_tree_list, files_step_text, installed_root,
-    place_runtime_files, repair_game, repair_runtime, runtime_remedy, system_runtime, InstallSlot,
-    Installing, Ut99Status,
+    cancel_requested, current_status, emit, fetch_tree_list, installed_root, place_runtime_files,
+    repair_game, repair_runtime, runtime_remedy, system_runtime, InstallSlot, Installing,
+    Ut99Status,
 };
 use super::process::game_running_in;
 use super::state;
@@ -92,6 +92,9 @@ pub struct Ut99PgFiles {
     pub missing: Vec<String>,
     /// Files under a PG name with other bytes.
     pub differ: Vec<String>,
+    /// PG's names that are a link or junction in the game: not checked,
+    /// nothing read through them, and Repair leaves them as they are.
+    pub linked: Vec<String>,
     /// One sentence when they could not be checked, or `None`.
     pub note: Option<String>,
 }
@@ -102,6 +105,9 @@ pub struct Ut99RuntimeFiles {
     /// The runtime files that belong next to the game and are missing or
     /// not usable there.
     pub missing: Vec<String>,
+    /// The 64-bit game needs Microsoft's Visual C++ runtime installed in
+    /// Windows: its installer does that, not Repair.
+    pub installer_needed: bool,
 }
 
 /// The answer of Verify.
@@ -194,6 +200,20 @@ fn runtime_missing(
         .collect())
 }
 
+/// The runtime part of the answer for the game at `game`, a build of
+/// `arch` (`system` from [`system_runtime`]): the local files Repair puts
+/// back, and apart from them whether Windows needs Microsoft's installer.
+fn runtime_files(
+    game: &Path,
+    arch: Arch,
+    system: Option<RuntimeState>,
+) -> Result<Ut99RuntimeFiles, String> {
+    Ok(Ut99RuntimeFiles {
+        missing: runtime_missing(game, arch, system)?,
+        installer_needed: runtime_remedy(game, arch, system) == Remedy::Installer,
+    })
+}
+
 /// PG's file list for the installed build `record`, when the manifest
 /// offers one made from its exact patch archive, fetched through `fetch`.
 /// `Ok(None)` when it offers none for this build; `Err` with the sentence
@@ -267,7 +287,39 @@ fn pg_files(totals: &Totals) -> Ut99PgFiles {
             .map(|p| tree::windows_path(p))
             .collect(),
         differ: totals.other.iter().map(|p| tree::windows_path(p)).collect(),
+        linked: totals
+            .linked
+            .iter()
+            .map(|p| tree::windows_path(p))
+            .collect(),
         note: None,
+    }
+}
+
+/// What Verify says about PG's files when they were not checked because
+/// the signed manifest names no list of them.
+const PG_UNLISTED: &str = "Not checked: PG doesn't publish a list of its maps and files right now, so there was nothing to check them against.";
+
+/// PG's part of the answer from the survey of the installed tree
+/// (`Ok(None)`: no list to survey against, or no tree of the launcher's).
+/// Not checked is its own answer, never "all in place".
+fn pg_answer(surveyed: Result<Option<Totals>, String>) -> (Ut99PgFiles, Option<Totals>) {
+    match surveyed {
+        Ok(Some(t)) => (pg_files(&t), Some(t)),
+        Ok(None) => (
+            Ut99PgFiles {
+                note: Some(PG_UNLISTED.into()),
+                ..Ut99PgFiles::default()
+            },
+            None,
+        ),
+        Err(e) => (
+            Ut99PgFiles {
+                note: Some(e),
+                ..Ut99PgFiles::default()
+            },
+            None,
+        ),
     }
 }
 
@@ -310,16 +362,9 @@ pub async fn ut99_verify(app: AppHandle) -> Result<Ut99Verify, String> {
 
     emit(&app, "verify_files", 0, 0);
     let (pg, totals) = match &manifest {
-        Ok(m) => match content::survey_files(&state_file, m.content.as_ref()).await {
-            Ok(Some(t)) => (pg_files(&t), Some(t)),
-            Ok(None) => (Ut99PgFiles::default(), None),
-            Err(e) => (
-                Ut99PgFiles {
-                    note: Some(e),
-                    ..Ut99PgFiles::default()
-                },
-                None,
-            ),
+        Ok(m) => match m.content.as_ref() {
+            None => pg_answer(Ok(None)),
+            Some(entry) => pg_answer(content::survey_files(&state_file, Some(entry)).await),
         },
         Err(e) => (
             Ut99PgFiles {
@@ -329,9 +374,7 @@ pub async fn ut99_verify(app: AppHandle) -> Result<Ut99Verify, String> {
             None,
         ),
     };
-    let runtime = Ut99RuntimeFiles {
-        missing: runtime_missing(&game, record.arch, system_runtime())?,
-    };
+    let runtime = runtime_files(&game, record.arch, system_runtime())?;
     let found = Found {
         tree: content::tree_of_game(&game),
         game: !check.intact(),
@@ -375,12 +418,36 @@ fn take_found(now: &TreeKey) -> Result<Found, String> {
     Ok(found)
 }
 
+/// The answer of Repair: the tab's status, with what was and was not
+/// repaired in its notes.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ut99Repair {
+    /// The tab's status after the Repair.
+    #[serde(flatten)]
+    pub status: Ut99Status,
+    /// Everything Verify found was repaired. When `false`, the notes say
+    /// what was and was not.
+    pub finished: bool,
+}
+
+/// What Repair says when it stopped after something in the game folder
+/// changed, with the tab's text `error` of the step that stopped.
+fn stopped_after_changes(error: &str) -> String {
+    if error == "cancelled" {
+        "Repair was cancelled after it had changed files in the game folder. Click Verify to see what is still missing or different.".into()
+    } else {
+        format!("{error} Repair stopped after it had changed files in the game folder. Click Verify to see what is still missing or different.")
+    }
+}
+
 /// Repair what the last Verify found, as described in the [module
 /// documentation](self), then the tab's status with what could not be
 /// repaired in its notes. Reports `ut99-progress` events; the game's part
 /// can be cancelled ([`super::install::ut99_cancel`]) until its switch.
+/// An error means nothing in the game folder changed; once something did,
+/// a stop comes back as a note with `finished` false.
 #[tauri::command]
-pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
+pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Repair, String> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
@@ -404,48 +471,64 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
     } else {
         None
     };
-    let files_note = if found.pg_differ.is_empty() && found.pg_absent == 0 {
-        None
-    } else if game_running_in(&root) {
-        return Err(REPAIR_WHILE_OPEN.into());
-    } else {
-        emit(&app, "content", 0, 0);
-        let app_p = app.clone();
-        let done = content::repair_files(
-            &state_file,
-            &root,
-            &slot,
-            manifest.content.as_ref(),
-            &found.pg_differ,
-            move |p: &ncp_host::ut99::content::Progress| {
-                emit(&app_p, "content", p.bytes_done, p.bytes_total);
-            },
-            cancel_requested,
-        )
-        .await;
-        let (done, repair_note) = match done {
-            Ok((totals, note)) => (Ok(totals), note),
-            Err(e) => (Err(e), None),
+    // The game's files were made again and switched in: a later stop is a
+    // note, not "nothing changed".
+    let mut changed = found.game;
+    let mut finished = true;
+    let mut files_note = None;
+    if !found.pg_differ.is_empty() || found.pg_absent > 0 {
+        let done = if game_running_in(&root) {
+            Err(REPAIR_WHILE_OPEN.to_string())
+        } else {
+            emit(&app, "content", 0, 0);
+            let app_p = app.clone();
+            content::repair_files(
+                &state_file,
+                &root,
+                &slot,
+                manifest.content.as_ref(),
+                &found.pg_differ,
+                move |p: &ncp_host::ut99::content::Progress| {
+                    emit(&app_p, "content", p.bytes_done, p.bytes_total);
+                },
+                cancel_requested,
+            )
+            .await
         };
-        let rest = files_step_text(done)?;
-        match (repair_note, rest) {
-            (Some(a), Some(b)) => Some(format!("{a} {b}")),
-            (a, b) => a.or(b),
+        match done {
+            Ok(done) => {
+                changed = true;
+                finished = done.finished;
+                files_note = done.note;
+            }
+            Err(e) if changed => {
+                finished = false;
+                files_note = Some(stopped_after_changes(&e));
+            }
+            Err(e) => return Err(e),
         }
-    };
-    let runtime_note = if found.runtime {
+    }
+    let runtime_note = if !found.runtime {
+        None
+    } else if !finished && cancel_requested() {
+        Some("The Visual C++ runtime files weren't put back.".to_string())
+    } else {
         let downloads = root.join(ncp_host::ut99::owner::DOWNLOADS);
-        repair_runtime(&game, record.arch, system_runtime(), || async {
+        let placed = repair_runtime(&game, record.arch, system_runtime(), || async {
             super::install::make_downloads(&downloads)
                 .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
             let client =
                 super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
             place_runtime_files(&app, &manifest, &downloads, &client, &root, &slot).await
         })
-        .await?
-    } else {
-        None
+        .await;
+        match placed {
+            Ok(note) => note,
+            Err(e) if changed => Some(stopped_after_changes(&e)),
+            Err(e) => return Err(e),
+        }
     };
+    finished &= runtime_note.is_none();
     // Released first: the status reports a running install as "busy".
     drop(installing);
     drop(slot);
@@ -453,7 +536,7 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
     status.runtime_note = runtime_note;
     status.files_note = files_note;
     status.build_note = build_note;
-    Ok(status)
+    Ok(Ut99Repair { status, finished })
 }
 
 #[cfg(test)]
@@ -565,6 +648,7 @@ mod tests {
         let totals = Totals {
             other: vec!["Maps/CTF-Mine.unr".into()],
             absent: vec!["System/PGPack.u".into()],
+            linked: vec!["Maps/CTF-Linked.unr".into()],
             ..Totals::default()
         };
         assert_eq!(
@@ -572,9 +656,48 @@ mod tests {
             Ut99PgFiles {
                 missing: vec!["System\\PGPack.u".into()],
                 differ: vec!["Maps\\CTF-Mine.unr".into()],
+                linked: vec!["Maps\\CTF-Linked.unr".into()],
                 note: None,
             }
         );
+    }
+
+    /// Without PG's list, Verify says PG's files were not checked; with a
+    /// list and nothing missing, they are all in place (no note).
+    #[test]
+    fn pg_files_without_a_list_are_not_checked_rather_than_in_place() {
+        let (unlisted, totals) = pg_answer(Ok(None));
+        assert_eq!(unlisted.note.as_deref(), Some(PG_UNLISTED));
+        assert!(totals.is_none());
+        let (listed, totals) = pg_answer(Ok(Some(Totals::default())));
+        assert_eq!(listed, Ut99PgFiles::default());
+        assert!(totals.is_some());
+    }
+
+    /// A missing system runtime is its own finding: not one of the local
+    /// files Repair puts back, and not "nothing missing".
+    #[test]
+    fn a_needed_system_runtime_is_named_apart_from_the_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = game_dir(dir.path());
+        fs::create_dir_all(game.join("System")).unwrap();
+        let system = Some(RuntimeState::Missing);
+        let answer = runtime_files(&game, Arch::WindowsAmd64, system).unwrap();
+        assert!(answer.missing.is_empty(), "{answer:?}");
+        assert!(answer.installer_needed);
+        assert!(
+            !runtime_files(&game, Arch::WindowsAmd64, Some(RuntimeState::Ok))
+                .unwrap()
+                .installer_needed
+        );
+        let found = Found {
+            tree: content::tree_of_game(&game),
+            game: false,
+            pg_differ: vec![],
+            pg_absent: 0,
+            runtime: false,
+        };
+        assert_eq!(repair_sentence(&found), None, "Repair does not claim it");
     }
 
     #[test]
