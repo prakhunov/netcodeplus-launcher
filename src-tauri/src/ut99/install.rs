@@ -179,15 +179,14 @@ impl SlotHeld for InstallSlot {}
 ///   [`recover_before_play`] (Play, slot claimed at the start of
 ///   [`start_from`]), `ut99_revert` and [`discard_previous`] (their
 ///   commands claim it);
-/// - [`build_and_switch`] (called only from the install and update flow,
-///   which holds the slot for the whole operation) and
-///   [`clear_for_staging`] under it;
 /// - [`write_installed`] (its commands claim the slot in
 ///   [`edit_installed`] and `ut99_settings_use_pg*`), `enforce_held`
 ///   (`enforce_now` claims it) and the mouse row's `set_mouse`
 ///   (`ut99_set_mouse` claims it).
 ///
-/// Play passes the slot it holds itself.
+/// Play passes the slot it holds itself, and the build and switch of an
+/// install, update or repair runs on a thread with its own handle of the
+/// claim ([`on_worker`]).
 pub(super) struct CallerHolds;
 
 impl SlotHeld for CallerHolds {}
@@ -1073,6 +1072,15 @@ impl From<RecoverError> for String {
 /// when it closes. `game_running` is asked only while a journal is pending,
 /// so a root with nothing to put in order never looks for the game.
 fn recover_owned(root: &Path, game_running: impl Fn() -> bool) -> Result<Recovery, RecoverError> {
+    recover_owned_in(root, &CallerHolds, game_running)
+}
+
+/// [`recover_owned`] with `slot`, the install slot the caller holds.
+fn recover_owned_in(
+    root: &Path,
+    slot: &dyn SlotHeld,
+    game_running: impl Fn() -> bool,
+) -> Result<Recovery, RecoverError> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     // Anything at the journal's name counts as pending, a broken link
     // included: `recover` decides what it is, and only with the game closed.
@@ -1082,17 +1090,12 @@ fn recover_owned(root: &Path, game_running: impl Fn() -> bool) -> Result<Recover
         return Ok(Recovery::Nothing);
     }
     let probe = |_: &Path| game_running();
-    let recovery = match boundary::with_closed_owned_game(
-        root,
-        &CallerHolds,
-        &probe,
-        Ownership::Root,
-        recover,
-    ) {
-        Ok(done) => done,
-        Err(Refused::GameRunning) => Err(SwitchError::GameRunning),
-        Err(Refused::NotOurs(e)) => return Err(not_ours(root, &e).into()),
-    };
+    let recovery =
+        match boundary::with_closed_owned_game(root, slot, &probe, Ownership::Root, recover) {
+            Ok(done) => done,
+            Err(Refused::GameRunning) => Err(SwitchError::GameRunning),
+            Err(Refused::NotOurs(e)) => return Err(not_ours(root, &e).into()),
+        };
     let recovery = match recovery {
         Ok(recovery) => recovery,
         Err(SwitchError::GameRunning) => {
@@ -1909,7 +1912,9 @@ pub(super) fn unagreed_previous(
 /// wording) and one `may` allows to replace, clear the way for the new tree
 /// ([`clear_for_staging`]), `build` it into the folder it is given, then
 /// pass the point of no return ([`commit`]) and switch it in, calling
-/// `switching` with 0 before and 1 after.
+/// `switching` with 0 before and 1 after. `slot` is the install slot this
+/// thread holds itself ([`InstallSlot::share`]), so it stays held while the
+/// trees move even when the command that claimed it is gone.
 ///
 /// `game_running` is asked again right before the trees move, after the
 /// long download and build: before clearing (which moves an earlier build's
@@ -1922,11 +1927,12 @@ fn build_and_switch(
     root: &Path,
     reinstall: bool,
     may: MayReplace<'_>,
+    slot: &dyn SlotHeld,
     game_running: impl Fn() -> bool,
     build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
     switching: impl Fn(u64),
 ) -> Result<BuildRecord, String> {
-    recover_owned(root, &game_running)?;
+    recover_owned_in(root, slot, &game_running)?;
     if game_running() {
         return Err(STARTED_DURING_INSTALL.into());
     }
@@ -1937,7 +1943,7 @@ fn build_and_switch(
         }
     }
     let probe = |_: &Path| game_running();
-    clear_for_staging(root, &probe)?;
+    clear_for_staging(root, slot, &probe)?;
     let record = build(&staging_dir(root))?;
     if game_running() {
         return Err(STARTED_DURING_INSTALL.into());
@@ -1946,7 +1952,7 @@ fn build_and_switch(
     // is taken after it.
     commit()?;
     switching(0);
-    boundary::with_closed_owned_game(root, &CallerHolds, &probe, Ownership::Root, |inside| {
+    boundary::with_closed_owned_game(root, slot, &probe, Ownership::Root, |inside| {
         switch_replacing(inside, may)
     })
     .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
@@ -2268,6 +2274,7 @@ async fn install(
         &app,
         &state_file,
         &manifest,
+        &slot,
         Exact {
             root: &root,
             tag,
@@ -2608,6 +2615,7 @@ async fn make_and_switch(
     app: &AppHandle,
     state_file: &Path,
     manifest: &Ut99Manifest,
+    slot: &InstallSlot,
     exact: Exact<'_>,
 ) -> Result<Made, String> {
     let root = exact.root.to_path_buf();
@@ -2713,13 +2721,14 @@ async fn make_and_switch(
     let (reinstall, first_install, agreed) = (exact.reinstall, exact.first_install, exact.agreed);
     let app_bg = app.clone();
     let root_bg = root.clone();
-    let record = tauri::async_runtime::spawn_blocking(move || {
+    let record = on_worker(slot, move |held| {
         let root = root_bg;
         let open = || !first_install && game_running_in(&root);
         build_and_switch(
             &root,
             reinstall,
             agreed.may(),
+            held,
             open,
             |staging| build_tree(&app_bg, &root, staging, &inputs),
             |done| emit(&app_bg, "switch", done, 1),
@@ -2736,6 +2745,17 @@ async fn make_and_switch(
     tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), settings_from = ?record.settings_from, "UT99 build switched in");
     prune_downloads(&root, &downloads, patch_name);
     Ok(Made { downloads, client })
+}
+
+/// Run `work` on a blocking thread with its own handle of the install slot
+/// `slot` ([`InstallSlot::share`]): the slot stays held until `work`
+/// returns, even when the command that claimed it is gone.
+fn on_worker<T: Send + 'static>(
+    slot: &InstallSlot,
+    work: impl FnOnce(&dyn SlotHeld) -> T + Send + 'static,
+) -> tauri::async_runtime::JoinHandle<T> {
+    let held = slot.share();
+    tauri::async_runtime::spawn_blocking(move || work(&held))
 }
 
 /// What a Repair of the game's files did.
@@ -2785,6 +2805,7 @@ pub(super) async fn repair_game(
     app: &AppHandle,
     state_file: &Path,
     manifest: &Ut99Manifest,
+    slot: &InstallSlot,
     agreed: Option<&PreviousBuild>,
 ) -> Result<GameRepair, String> {
     let (root, record, unagreed) = repair_start(state_file, agreed)?;
@@ -2817,6 +2838,7 @@ pub(super) async fn repair_game(
         app,
         state_file,
         manifest,
+        slot,
         Exact {
             root: &root,
             tag: record.tag.clone(),
@@ -2856,9 +2878,14 @@ pub(super) async fn repair_game(
 /// with a demo or screenshot still in it; the same for a tree left waiting
 /// to be deleted. A folder of someone else's under either name stops the
 /// install with a message naming it, left as it is. From the note on, a
-/// build that stops part-way is still known as the launcher's.
-fn clear_for_staging(root: &Path, probe: &dyn GameProbe) -> Result<(), String> {
-    boundary::with_closed_owned_game(root, &CallerHolds, probe, Ownership::Root, discard_staged)
+/// build that stops part-way is still known as the launcher's. `slot` is
+/// the install slot the caller holds.
+fn clear_for_staging(
+    root: &Path,
+    slot: &dyn SlotHeld,
+    probe: &dyn GameProbe,
+) -> Result<(), String> {
+    boundary::with_closed_owned_game(root, slot, probe, Ownership::Root, discard_staged)
         .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
         .map_err(|e| match e {
             SwitchError::Refused { .. } => e.to_string(),
@@ -4595,6 +4622,35 @@ mod tests {
         drop(claim_for_reset(|| false).unwrap());
     }
 
+    /// The command that started a build worker is gone (its future dropped,
+    /// its handle of the slot with it) while the worker still runs: no other
+    /// command can claim the install slot until the worker is done.
+    #[test]
+    fn a_build_worker_keeps_the_install_slot_after_its_command_is_gone() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let claim = || loop {
+            match InstallSlot::claim() {
+                Ok(slot) => break slot,
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        };
+        let slot = claim();
+        let (started, is_started) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let worker = on_worker(&slot, move |_held| {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        is_started.recv().unwrap();
+        drop(slot);
+        assert!(InstallSlot::claim().is_err());
+        go.send(()).unwrap();
+        tauri::async_runtime::block_on(worker).unwrap();
+        drop(claim());
+    }
+
     #[test]
     fn reset_uses_the_preset_of_the_installed_builds_tag() {
         let artifact = |fill| Artifact {
@@ -5231,7 +5287,9 @@ mod tests {
             fs::write(theirs.join("MyBackup.dat"), b"backup").unwrap();
             fs::write(theirs.join("Demos").join("mine.dem"), b"demo").unwrap();
             let before = snapshot(&root);
-            let err = clear_for_staging(&root, &|_: &Path| false).unwrap_err();
+            let err =
+                clear_for_staging(&root, &crate::ut99::boundary_tests::Slot, &|_: &Path| false)
+                    .unwrap_err();
             assert!(err.contains(&theirs.display().to_string()), "{err}");
             assert!(err.contains("move or rename it"), "{err}");
             assert_eq!(snapshot(&root), before);
@@ -5256,7 +5314,7 @@ mod tests {
         demo(&retired_dir(&root), "retired.dem");
         fs::write(sentinel(&retired_dir(&root)), "nonce").unwrap();
         fs::write(retiring_mark(&root), "nonce").unwrap();
-        clear_for_staging(&root, &|_: &Path| false).unwrap();
+        clear_for_staging(&root, &crate::ut99::boundary_tests::Slot, &|_: &Path| false).unwrap();
         assert!(!retired_dir(&root).exists());
         assert!(!retiring_mark(&root).exists());
         // Only the new build's folder is left, holding its sentinel alone.
@@ -5277,7 +5335,7 @@ mod tests {
         fs::remove_file(sentinel(&staging_dir(&root))).unwrap();
         demo(&staging_dir(&root), "kept.dem");
         record(&[]).save(&staging_dir(&root)).unwrap();
-        clear_for_staging(&root, &|_: &Path| false).unwrap();
+        clear_for_staging(&root, &crate::ut99::boundary_tests::Slot, &|_: &Path| false).unwrap();
         assert!(!staging_dir(&root).join("Demos").exists());
         assert!(game.join("Demos/kept.dem").is_file());
     }
@@ -5421,6 +5479,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
             || true,
             |_| panic!("built under the game"),
             |_| panic!("switched under the game"),
@@ -5627,6 +5686,7 @@ mod tests {
                 &root,
                 false,
                 MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
                 || false,
                 |staging| {
                     let r = staged(staging, files);
@@ -5649,6 +5709,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| {
                 let r = staged(staging, &GAME_FILES);
@@ -5681,6 +5742,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| Ok(staged(staging, &GAME_FILES)),
             |_| {},
@@ -5724,6 +5786,7 @@ mod tests {
             &root,
             true,
             MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| {
                 let mut clean = staged(staging, &GAME_FILES);
@@ -5764,6 +5827,7 @@ mod tests {
                 &root,
                 false,
                 MayReplace::Only(agreed),
+                &crate::ut99::boundary_tests::Slot,
                 || false,
                 |_| panic!("built without the player's agreement"),
                 |_| panic!("switched without the player's agreement"),
@@ -5780,6 +5844,7 @@ mod tests {
             &root,
             false,
             MayReplace::Only(Some(&shown)),
+            &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| Ok(staged(staging, &GAME_FILES)),
             |_| {},
@@ -5989,6 +6054,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
             || running.get(),
             |staging| {
                 built(staging, &incoming);
@@ -6053,6 +6119,7 @@ mod tests {
                 &root,
                 reinstall,
                 MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
                 || false,
                 |_| panic!("built next to a foreign game.old"),
                 |_| panic!("switched next to a foreign game.old"),

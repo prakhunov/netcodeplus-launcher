@@ -406,7 +406,7 @@ pub async fn ut99_repair(
     );
 
     let build_note = if found.game {
-        match repair_game(&app, &state_file, &manifest, consent.as_ref()).await? {
+        match repair_game(&app, &state_file, &manifest, &slot, consent.as_ref()).await? {
             GameRepair::Done(note) => note,
             GameRepair::Confirm(previous) => {
                 *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
