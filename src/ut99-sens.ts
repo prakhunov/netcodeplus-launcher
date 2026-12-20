@@ -3,11 +3,15 @@
 // Sets the installed game's mouse sensitivity, at the field of view and the
 // two mouse speeds in the editor, in one of two ways. "Distance / 360°" has
 // a distance box (centimetres for a full turn at the player's DPI) and a
-// Game sensitivity box: the player types in either, the other one is filled
-// in from what the backend's preview works out, and Apply sends the box
-// typed last (until one is typed, the game's sensitivity as shown). "Match
-// UT4" works the sensitivity out from the player's UT4 sensitivity. The
-// backend (src-tauri ut99::mouse) reads the game's User.ini on every call;
+// Game sensitivity box. The distance (typed, or as shown) is what is kept:
+// the Game sensitivity box shows the sensitivity that gives it at the DPI,
+// field of view and left/right speed, so a new field of view or speed alone
+// keeps the turn and changes the sensitivity. Only once the player types in
+// the Game sensitivity box (and until they type a distance again) is that
+// value kept and sent, and the distance box shows the turn it gives. Both
+// filled-in values come from the backend's preview. "Match UT4" works the
+// sensitivity out from the player's UT4 sensitivity. The backend
+// (src-tauri ut99::mouse) reads the game's User.ini on every call;
 // this file only keeps what the player typed and does no turn maths of its
 // own. The field of view and the two mouse speed boxes (left/right and
 // up/down, each on its own) show the file's values until the player types
@@ -122,9 +126,11 @@ const mouse = {
   turnSpeed: "",
   lookSpeed: "",
   // Which of the distance and Game sensitivity boxes the player typed in
-  // last: Apply sends it, and the other one is filled in from it. Until
-  // either is typed, the Game sensitivity box shows the game's own and the
-  // distance box its turn.
+  // last. Unless it is the Game sensitivity box, the distance (typed, or the
+  // game's turn as shown) is sent and the Game sensitivity box is filled in
+  // from it; otherwise the sensitivity is sent and the distance filled in.
+  // Until either is typed, both show the game's values until a preview
+  // fills the Game sensitivity box.
   last: null as "cm" | "sens" | null,
   // The player has typed in that box. Until then the boxes show what the
   // game has now (remembered DPI, field of view and mouse speeds); after
@@ -228,10 +234,11 @@ function sharedValue(typed: boolean, text: string): number | null | "bad" {
 // What `way`'s Apply sends, or why it can't be sent. The preview uses the
 // same, so it refuses in the same words. The field of view and each mouse
 // speed go only when the player typed them: otherwise the game's own stay.
-// On the distance way the box typed last is sent (until one is typed, the
-// game's sensitivity as shown). `shown` is the basis of the boxes the
-// change rests on that the player did not type in, sent with the change
-// only.
+// The distance way sends the distance (typed, or as shown) unless the Game
+// sensitivity box was typed in last; then it sends that sensitivity.
+// `shown` is the basis of the boxes the change rests on that the player did
+// not type in, sent with the change only; with the distance as shown it
+// carries the DPI that distance was worked out at.
 function request(way: Way): { command: Command; args: Record<string, unknown>; shown: Ut99MouseBasis | null } | string {
   const fov = sharedValue(mouse.fovTyped, mouse.fov);
   const turnSpeed = sharedValue(mouse.turnSpeedTyped, mouse.turnSpeed);
@@ -244,14 +251,17 @@ function request(way: Way): { command: Command; args: Record<string, unknown>; s
   // in from it: the change rests on the basis. On the distance way that is
   // also the box not sent (filled in from the other one), when it shows a
   // value.
-  const other = mouse.last === "cm" ? mouse.gameSens : mouse.cm;
+  const sendsSens = mouse.last === "sens";
+  const other = sendsSens ? mouse.cm : mouse.gameSens;
   const rests =
     !mouse.fovTyped ||
     !mouse.turnSpeedTyped ||
     !mouse.lookSpeedTyped ||
     (way === "cm" && (mouse.last === null || other.trim() !== ""));
+  // The distance box left as shown is the turn at the DPI it was read at.
+  const shownTurn = way === "cm" && mouse.last === null;
   const basis = mouse.status?.basis ?? null;
-  const shown = basis && rests ? { values: basis.values, dpi: null } : null;
+  const shown = basis && rests ? { values: basis.values, dpi: shownTurn ? basis.dpi : null } : null;
   if (way === "ut4") {
     const sensitivity = typedNumber(mouse.ut4Sensitivity);
     const ut4Fov = typedNumber(mouse.ut4Fov) ?? (mouse.ut4Fov.trim() === "" ? 100 : null);
@@ -259,16 +269,16 @@ function request(way: Way): { command: Command; args: Record<string, unknown>; s
     if (ut4Fov === null) return "Type your UT4 field of view.";
     return { command: "ut4", args: { sensitivity, fov: ut4Fov, dpi: typedDpi(), shared }, shown };
   }
-  if (mouse.last === "cm") {
-    const dpi = typedDpi();
-    const cm360 = typedNumber(mouse.cm);
-    if (dpi === null) return "Type your mouse DPI as a whole number.";
-    if (cm360 === null) return "Type the centimetres for a full turn.";
-    return { command: "cm", args: { dpi, cm360, shared }, shown };
+  if (sendsSens) {
+    const sensitivity = typedNumber(mouse.gameSens);
+    if (sensitivity === null) return "Type the game's sensitivity.";
+    return { command: "game", args: { sensitivity, dpi: typedDpi(), shared }, shown };
   }
-  const sensitivity = typedNumber(mouse.gameSens);
-  if (sensitivity === null) return "Type the game's sensitivity.";
-  return { command: "game", args: { sensitivity, dpi: typedDpi(), shared }, shown };
+  const dpi = typedDpi();
+  const cm360 = typedNumber(mouse.cm);
+  if (dpi === null) return "Type your mouse DPI as a whole number.";
+  if (cm360 === null) return "Type the centimetres for a full turn.";
+  return { command: "cm", args: { dpi, cm360, shared }, shown };
 }
 
 // Run `fn` once typing in `key` has paused.
@@ -529,13 +539,15 @@ function keep(s: Ut99MouseStatus): void {
 }
 
 // Ask what `way`'s Apply would write now and show it as its After line; on
-// the distance way, also fill the box not typed last from the answer (the
-// distance from the sensitivity, or the sensitivity from the distance). An
-// empty box to send shows no line and fills nothing.
+// the distance way, also fill the box not sent from the answer (the
+// sensitivity for the distance, or the distance the typed sensitivity
+// gives). An empty box to send shows no line; then the Game sensitivity box
+// keeps the game's value until a box is typed in.
 async function preview(way: Way): Promise<void> {
   const mine = ++previewGen[way];
   const req = request(way);
-  const field = way === "ut4" ? mouse.ut4Sensitivity : mouse.last === "cm" ? mouse.cm : mouse.gameSens;
+  const sendsSens = mouse.last === "sens";
+  const field = way === "ut4" ? mouse.ut4Sensitivity : sendsSens ? mouse.gameSens : mouse.cm;
   let line = "";
   let answer: Ut99MousePreview | null = null;
   if (field.trim() === "") line = "";
@@ -550,15 +562,13 @@ async function preview(way: Way): Promise<void> {
   }
   if (mine !== previewGen[way]) return;
   mouse.after[way] = line;
-  if (way === "cm") {
-    const after = answer?.after ?? null;
-    if (mouse.last === "cm") {
-      mouse.gameSens = after?.sensitivity ?? "";
-      setBox("ut99-game-sens", mouse.gameSens);
-    } else {
-      mouse.cm = after?.cm360 != null ? after.cm360.toFixed(2) : "";
-      setBox("ut99-cm360", mouse.cm);
-    }
+  const after = answer?.after ?? null;
+  if (way === "cm" && sendsSens) {
+    mouse.cm = after?.cm360 != null ? after.cm360.toFixed(2) : "";
+    setBox("ut99-cm360", mouse.cm);
+  } else if (way === "cm" && (after !== null || mouse.last === "cm")) {
+    mouse.gameSens = after?.sensitivity ?? "";
+    setBox("ut99-game-sens", mouse.gameSens);
   }
   drawMouseParts();
 }
@@ -685,7 +695,7 @@ export function mouseHtml(disabled: boolean): string {
             ${box("cm / 360°", "ut99-cm360", `min="1" max="300" step="0.1"`, mouse.cm)}
             ${box("Game sensitivity", "ut99-game-sens", `min="0.000001" max="10000" step="0.01"`, mouse.gameSens)}
           </div>
-          <div class="src ut99-sens-hint">Type either the distance or the game sensitivity; the other one follows. Apply uses the one you typed last.</div>
+          <div class="src ut99-sens-hint">Type the distance or the game sensitivity; the other one follows. Apply keeps the distance, unless you typed the game sensitivity last.</div>
           <div id="ut99-mouse-after-cm" class="ut99-sens-after">${mouse.after.cm}</div>
         </div>
         <div id="ut99-sens-panel-ut4" role="tabpanel" aria-labelledby="ut99-sens-tab-ut4"${hide(mouse.mode !== "ut4")}>
