@@ -1760,7 +1760,7 @@ pub fn ut99_cancel() -> bool {
 pub async fn ut99_install(
     app: AppHandle,
     path: Option<String>,
-    offer: Option<Ut99Offer>,
+    offer: OfferArg,
 ) -> Result<Ut99Status, String> {
     install(app, path, false, offer).await
 }
@@ -1776,10 +1776,15 @@ pub async fn ut99_install(
 #[tauri::command]
 pub async fn ut99_reinstall(
     app: AppHandle,
-    offer: Option<Ut99Offer>,
+    offer: OfferArg,
 ) -> Result<Ut99Status, String> {
     install(app, None, true, offer).await
 }
+
+/// What Install, Update and Clean reinstall take as the tab's offer: always
+/// a build or files only. When the tab can't tell which, it shows Check for
+/// updates instead of the button.
+pub(super) type OfferArg = Ut99Offer;
 
 /// What the tab offered when Install, Update or Clean reinstall was
 /// clicked.
@@ -1815,15 +1820,14 @@ fn would_do(manifest: &Ut99Manifest, state: &Ut99State, files_only: bool) -> Opt
     })
 }
 
-/// Whether what was `offered` is still what an install would do. Nothing
-/// offered (an older tab) binds nothing.
+/// Whether what was `offered` is still what an install would do.
 fn offer_holds(
-    offered: Option<&Ut99Offer>,
+    offered: &Ut99Offer,
     manifest: &Ut99Manifest,
     state: &Ut99State,
     files_only: bool,
 ) -> bool {
-    offered.is_none_or(|offered| would_do(manifest, state, files_only).as_ref() == Some(offered))
+    would_do(manifest, state, files_only).as_ref() == Some(offered)
 }
 
 /// The status of an install that did nothing because the offer changed,
@@ -2279,7 +2283,7 @@ async fn install(
     app: AppHandle,
     path: Option<String>,
     reinstall: bool,
-    offer: Option<Ut99Offer>,
+    offer: Ut99Offer,
 ) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
@@ -2287,7 +2291,7 @@ async fn install(
     let kept = KeptBefore::count(&state_file);
     let (manifest, state) = fetch_verify(&app).await?;
     let files_only = !reinstall && repair_only(&state, &manifest);
-    if !offer_holds(offer.as_ref(), &manifest, &state, files_only) {
+    if !offer_holds(&offer, &manifest, &state, files_only) {
         drop(installing);
         drop(slot);
         return offer_changed(&state_file, &manifest).await;
@@ -2330,7 +2334,7 @@ async fn install(
     // Putting an interrupted switch in order may have changed the build in
     // use or the boxes: what was offered must still be what is done.
     let files_only = !reinstall && repair_only(&state, &manifest);
-    if !offer_holds(offer.as_ref(), &manifest, &state, files_only) {
+    if !offer_holds(&offer, &manifest, &state, files_only) {
         drop(installing);
         drop(slot);
         return offer_changed(&state_file, &manifest).await;
@@ -6324,6 +6328,16 @@ mod tests {
         check("a rebuild that switched in");
     }
 
+    /// Install, Update and Clean reinstall take only a concrete offer, a
+    /// build or files only: a click without one, which let an Update shown
+    /// for files switch builds after a failed check, is not a request they
+    /// accept.
+    #[test]
+    fn an_install_without_an_offer_is_not_a_request() {
+        assert!(serde_json::from_value::<OfferArg>(serde_json::Value::Null).is_err());
+        assert!(serde_json::from_str::<OfferArg>(r#"{"kind":"files"}"#).is_ok());
+    }
+
     /// What the tab offered binds the click: a files-only Update that would
     /// now switch builds, another build, architecture or archive is refused
     /// for a fresh offer; a refresh of the manifest that changes none of
@@ -6337,33 +6351,33 @@ mod tests {
             arch: Arch::WindowsAmd64,
             sha256: digest(1),
         };
-        assert!(offer_holds(Some(&rc7), &m, &state, false));
-        assert!(offer_holds(Some(&Ut99Offer::Files), &m, &state, true));
-        assert!(offer_holds(None, &m, &state, false));
-
-        // A metadata refresh: later sequence and expiry, same build.
+        assert!(offer_holds(&rc7, &m, &state, false));
+        assert!(offer_holds(&Ut99Offer::Files, &m, &state, true));
+        // A metadata refresh (later sequence and expiry, same build) changes
+        // neither offer, a files-only retry included.
         let mut refreshed = m.clone();
         refreshed.sequence = 2;
         refreshed.expires_at += chrono::Duration::days(30);
-        assert!(offer_holds(Some(&rc7), &refreshed, &state, false));
+        assert!(offer_holds(&rc7, &refreshed, &state, false));
+        assert!(offer_holds(&Ut99Offer::Files, &refreshed, &state, true));
 
         // A new patch appeared: files only became a switch, and the build
         // offered is not the one selected.
         let mut newer = m.clone();
         newer.stable.tag = "v469f-rc8".into();
         newer.stable.windows_amd64.as_mut().unwrap().sha256 = digest(5);
-        assert!(!offer_holds(Some(&Ut99Offer::Files), &newer, &state, false));
-        assert!(!offer_holds(Some(&rc7), &newer, &state, false));
+        assert!(!offer_holds(&Ut99Offer::Files, &newer, &state, false));
+        assert!(!offer_holds(&rc7, &newer, &state, false));
         // The same release re-issued with another archive.
         let mut reissued = m.clone();
         reissued.stable.windows_amd64.as_mut().unwrap().sha256 = digest(6);
-        assert!(!offer_holds(Some(&rc7), &reissued, &state, false));
+        assert!(!offer_holds(&rc7, &reissued, &state, false));
         // Only the 32-bit build left for this PC.
         let mut x86 = m.clone();
         x86.stable.windows_x86 = x86.stable.windows_amd64.take();
-        assert!(!offer_holds(Some(&rc7), &x86, &state, false));
+        assert!(!offer_holds(&rc7, &x86, &state, false));
         // A build was offered, but only files would be put back now.
-        assert!(!offer_holds(Some(&rc7), &m, &state, true));
+        assert!(!offer_holds(&rc7, &m, &state, true));
     }
 
     /// A Repair of the game's files stops at its start, before the

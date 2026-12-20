@@ -531,6 +531,19 @@ function to32bit(): boolean {
   return !!m?.selected && !m.up_to_date && m.selected.arch === "windows-x86";
 }
 
+// What an Install, Update or Clean reinstall click sends: the build the
+// check selected, or files only when the build is current (`filesOnly`).
+// null when the tab can't tell which (the check failed, or found no build
+// for this computer): then there is no button to click, only Check for
+// updates, because the backend takes no click without an offer.
+type Ut99Offer = { kind: "files" } | { kind: "build"; tag: string; arch: Ut99Arch; sha256: string };
+function ut99Offer(filesOnly: boolean): Ut99Offer | null {
+  const m = ut99.manifest;
+  if (!m || ut99.manifestError !== null) return null;
+  if (filesOnly) return m.up_to_date ? { kind: "files" } : null;
+  return m.selected ? { kind: "build", tag: m.selected.tag, arch: m.selected.arch, sha256: m.selected.sha256 } : null;
+}
+
 // The one answer of the check: the game build, PG's files and the runtime
 // files. "Up to date" only when all three are; otherwise what Update brings,
 // in plain words, with the Update button. Files that differ from PG's are
@@ -568,9 +581,13 @@ function updateHtml(s: Ut99Status): { available: boolean; html: string } {
     ut99.differOpen ? "Hide" : "Show"
   }</button>`;
   const clean = parts.length === 0 && problems.length === 0 && !!m?.up_to_date;
+  // Update is offered only when the click can say what it does.
+  const offer = ut99Offer(!!m?.up_to_date);
   const answer =
-    parts.length > 0
+    parts.length > 0 && offer
       ? `<div class="warn">Update available: ${escape(parts.join("; "))}.</div>`
+      : parts.length > 0
+      ? `<div class="warn">The launcher can't tell what Update would install right now. Click Check for updates.</div>`
       : !clean
       ? ""
       : n > 0
@@ -591,7 +608,7 @@ function updateHtml(s: Ut99Status): { available: boolean; html: string } {
       <div class="src">To get PG's copy of one, move or delete that file while the game is closed, then click Check for updates.</div>`
       : "";
   return {
-    available: parts.length > 0,
+    available: parts.length > 0 && !!offer,
     html: `<div class="ut99-update">${answer}${lines}${differLine}${list}</div>${check}`,
   };
 }
@@ -727,7 +744,9 @@ function drawUt99(): void {
     : s.runtime_files_missing && switch32
     ? `<div class="ut99-blocker">The 64-bit build is missing its Visual C++ files. The 32-bit build doesn't need them: click Update to switch to it.</div>`
     : s.runtime_files_missing
-    ? `<div class="ut99-blocker">Update to restore the missing Visual C++ files.</div>`
+    ? `<div class="ut99-blocker">${
+        update.available ? "Update to restore the missing Visual C++ files." : "Click Check for updates, then Update to restore the missing Visual C++ files."
+      }</div>`
     : "";
   const blocked = s.vc_runtime_missing || s.runtime_files_missing;
   const open = gameOpen();
@@ -888,12 +907,15 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   // An Update whose build is current only puts back what is missing.
   const repairing = isUpdate && !reinstall && !!ut99.manifest?.up_to_date;
   // What is offered goes with the click: the backend does nothing when the
-  // fresh manifest says otherwise, and sends back what is on offer now.
-  const sel = ut99.manifest?.selected;
-  const offer = repairing
-    ? { kind: "files" }
-    : sel ? { kind: "build", tag: sel.tag, arch: sel.arch, sha256: sel.sha256 } : null;
+  // fresh manifest says otherwise, and sends back what is on offer now. A
+  // click the tab can't name an offer for sends nothing.
+  const offer = ut99Offer(repairing);
   const button = reinstall ? "Clean reinstall" : !isUpdate ? "Install" : "Update";
+  if (!offer) {
+    showResult("tab", `<span class="warn">The launcher can't tell what ${button} would install right now, so nothing was done. Click Check for updates, then click ${button} again.</span>`);
+    drawUt99();
+    return;
+  }
   let changed: Ut99ManifestStatus | null = null;
   const done = reinstall ? "Reinstalled" : !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
   const what = reinstall ? "Reinstall" : !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
