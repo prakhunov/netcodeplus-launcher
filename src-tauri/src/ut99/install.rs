@@ -573,14 +573,33 @@ fn is_share_or_device(path: &Path) -> bool {
     }
 }
 
-/// Whether `path` names a whole drive (`C:\`, `C:`, `\\?\C:\`) or the root
-/// of the file system, not a folder on it. Read from the text, so every
-/// system gives the same answer.
-fn is_whole_drive(path: &Path) -> bool {
+/// The parts of `path` as text, split at either slash, without a `\\?\`
+/// prefix, empty parts and `.` steps. Read from the text, so every system
+/// gives the same answer.
+fn text_parts(path: &Path) -> Vec<String> {
     let text = path.to_string_lossy().replace('/', "\\");
-    let rest = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    let rest = rest.trim_end_matches('\\');
-    rest.is_empty() || matches!(rest.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic())
+    text.strip_prefix(r"\\?\")
+        .unwrap_or(&text)
+        .split('\\')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `path` names a whole drive (`C:\`, `C:`, `D:\.`, `\\?\C:\`) or
+/// the root of the file system, not a folder on it.
+fn is_whole_drive(path: &Path) -> bool {
+    match text_parts(path).as_slice() {
+        [] => true,
+        [only] => matches!(only.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()),
+        _ => false,
+    }
+}
+
+/// Whether `path` steps up to a parent folder (`..`) anywhere: such a path
+/// names another folder than it reads.
+fn steps_up(path: &Path) -> bool {
+    text_parts(path).iter().any(|part| part == "..")
 }
 
 /// Refuse a folder a fresh install must not go into: a network share or a
@@ -599,14 +618,19 @@ fn check_fresh_root(root: &Path) -> Result<(), String> {
                 .into(),
         );
     }
-    if !root.is_absolute() {
+    // Before anything on disk is looked at: a path that steps up names
+    // another folder than it reads, and a drive is never the launcher's to
+    // manage, empty or not.
+    if steps_up(root) {
         return Err("pick a full folder path for UT99 (like C:\\UnrealTournament99)".into());
     }
-    // A drive is never the launcher's to manage, empty or not.
     if is_whole_drive(root) {
         return Err(
             "pick a folder for UT99, not a whole drive (like C:\\UnrealTournament99)".into(),
         );
+    }
+    if !root.is_absolute() {
+        return Err("pick a full folder path for UT99 (like C:\\UnrealTournament99)".into());
     }
     if ncp_host::check_install(root, PathBuf::new()).is_some() {
         return Err(
@@ -4473,7 +4497,16 @@ mod tests {
 
     #[test]
     fn a_whole_drive_is_never_the_install_folder() {
-        for drive in ["C:\\", "C:", "c:/", "\\\\?\\D:\\", "/"] {
+        for drive in [
+            "C:\\",
+            "C:",
+            "c:/",
+            "\\\\?\\D:\\",
+            "/",
+            "D:\\.",
+            "D:\\.\\",
+            "\\",
+        ] {
             assert!(is_whole_drive(Path::new(drive)), "{drive}");
         }
         for folder in [
@@ -4484,10 +4517,24 @@ mod tests {
         ] {
             assert!(!is_whole_drive(Path::new(folder)), "{folder}");
         }
+        for up in ["C:\\Games\\..", "C:\\Games\\..\\UT", "/home/me/../ut99"] {
+            assert!(steps_up(Path::new(up)), "{up}");
+            let err = check_fresh_root(Path::new(up)).unwrap_err();
+            assert!(err.contains("full folder path"), "{up}: {err}");
+        }
+        assert!(!steps_up(Path::new("C:\\Games\\UT..99")));
         let dir = tempfile::tempdir().unwrap();
         let state_file = abs(&dir, STATE_FILE);
-        let err = prepare_fresh_root(&state_file, Path::new("/")).unwrap_err();
-        assert!(err.contains("not a whole drive"), "{err}");
+        // The drive the temp folder is on, as this system spells it.
+        let drive = dir.path().ancestors().last().unwrap().to_path_buf();
+        for root in [drive.as_path(), Path::new("/")] {
+            let err = prepare_fresh_root(&state_file, root).unwrap_err();
+            assert!(
+                err.contains("not a whole drive"),
+                "{}: {err}",
+                root.display()
+            );
+        }
         assert!(!state_file.exists(), "no folder was recorded");
     }
 
