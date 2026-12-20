@@ -1275,12 +1275,15 @@ fn a_setting_whose_value_can_t_be_told_refuses_the_export() {
     );
 
     // A setting the launcher keeps at PG's value, missing in a renderer's
-    // section where the launcher adds no key: that renderer doesn't read
-    // it, PG's own files lack it there too, and the export passes.
+    // section where the launcher adds no key: the renderer doesn't read it
+    // (MaxLogTextureSize outside Direct3D 9, LODBias in ICBIND) or starts
+    // it at PG's value itself (LODBias, 0 in every renderer that has it).
+    // PG's own files lack those lines, and the export passes.
     let source = source_install();
     remove_game(&source, "OpenGLDrv.OpenGLRenderDevice", "MaxLogTextureSize");
     remove_game(&source, "D3D11Drv.D3D11RenderDevice", "MaxLogTextureSize");
     remove_game(&source, "ICBINDx11Drv.ICBINDx11RenderDevice", "LODBias");
+    remove_game(&source, "D3D11Drv.D3D11RenderDevice", "LODBias");
     export::ready(&source.root, gate()).unwrap();
     let out = tempfile::tempdir().unwrap();
     export::export(

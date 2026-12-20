@@ -336,9 +336,14 @@ pub fn passes(files: &PlayerFiles, gate: Gate<'_>) -> Result<(), ExportError> {
 /// The settings `files` lack whose value without the key isn't known, by
 /// the name a refusal gives them: a checked one without a `game_default`
 /// for this build ([`check::unknown_in`]). A setting the launcher keeps at
-/// PG's value is never one of them: its rule adds the key wherever the game
-/// reads it ([`force::Rule::add_to`]), and a renderer the rule adds nothing
-/// to does not read the key, so a file without it there is as PG's own.
+/// PG's value is never one of them. Where its rule adds the key
+/// ([`force::Rule::add_to`]) the launcher writes it. Elsewhere a section
+/// without the key complies: `MaxLogTextureSize` is read by Direct3D 9
+/// only, ICBIND has no `LODBias`, and every renderer that reads `LODBias`
+/// starts it at 0 in its own code (469f sources: `D3D9.cpp` and `OpenGL.cpp`
+/// `SC_AddFloatConfigParam(…LODBias…, 0.0f)`, `UD3D11RenderDevice.cpp`,
+/// `UVulkanRenderDevice.cpp` and `XOpenGL.cpp` `LODBias = 0`), which keeps
+/// the "at most 0" rule. PG's own files lack those lines.
 fn unknown(files: &PlayerFiles, gate: Gate<'_>) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     for c in check::unknown_in(gate.checked, files, gate.client, Scope::Offered) {
