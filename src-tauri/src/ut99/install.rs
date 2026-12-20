@@ -2000,7 +2000,7 @@ pub(super) fn unagreed_previous(
     previous_build_ours(root, false)?;
     let found = previous_build_now(root)
         .map_err(|e| format!("couldn't check the previous build: {e}. Nothing was changed."))?;
-    Ok(found.filter(|found| agreed != Some(found)))
+    Ok(found.filter(|found| !agreed.is_some_and(|agreed| found.is_the_one(agreed))))
 }
 
 /// The build step of an install in `root`, on a thread of its own: put a

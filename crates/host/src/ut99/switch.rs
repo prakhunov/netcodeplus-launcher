@@ -406,11 +406,20 @@ impl PreviousBuild {
             tree: tree_identity(&old_dir(root)),
         }
     }
+
+    /// Whether this previous build, as found now, is the one `shown` to the
+    /// player. A folder whose identity can't be read is never the one shown:
+    /// the player is asked again rather than a tree replaced unproven.
+    #[must_use]
+    pub fn is_the_one(&self, shown: &PreviousBuild) -> bool {
+        self.tree.is_some() && self == shown
+    }
 }
 
-/// What tells the folder at `path` from any other: when it was created and,
-/// on Unix, its device and inode. Renaming keeps it; a folder made in its
-/// place, or a copy, gets another. `None` when none of it can be read.
+/// What tells the folder at `path` from any other: on Unix its device and
+/// inode, with when it was created. Renaming keeps it; a folder made in its
+/// place, or a copy, gets another. `None` when it can't be read.
+#[cfg(not(windows))]
 fn tree_identity(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     let created = meta
@@ -429,6 +438,39 @@ fn tree_identity(path: &Path) -> Option<String> {
         ))
     };
     created
+}
+
+/// What tells the folder at `path` from any other on Windows: its volume's
+/// serial number and its file ID, with its creation time, read from a
+/// handle to the folder itself (a reparse point is opened as itself, not
+/// followed). The creation time alone is no identity: NTFS carries it over
+/// to a name deleted and made again soon after, and tools can set it.
+/// `None` when it can't be read.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn tree_identity(path: &Path) -> Option<String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+    let folder = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    // SAFETY: all-zero bytes are a valid value of this plain C struct.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for as long as `folder` lives, and `info`
+    // is a valid place for the call to write its answer.
+    if unsafe { GetFileInformationByHandle(folder.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    Some(format!("{}:{id}:{created}", info.dwVolumeSerialNumber))
 }
 
 /// The previous build at [`old_dir`] now, `None` when there is none. Only
@@ -467,7 +509,7 @@ fn agreed(
         return Ok(());
     };
     let found = PreviousBuild::of(root, record);
-    if agreed == Some(&found) {
+    if agreed.is_some_and(|agreed| found.is_the_one(agreed)) {
         Ok(())
     } else {
         Err(SwitchError::NotAgreed {
@@ -3674,6 +3716,50 @@ mod tests {
         crate::ut99::boundary::testing::guarded(root, |inside| {
             switch_replacing(inside, MayReplace::Only(agreed))
         })
+    }
+
+    /// A previous build whose folder identity can't be read is never the
+    /// one agreed to, even when everything else matches what was shown.
+    #[test]
+    fn a_previous_build_without_a_readable_identity_is_never_the_one_agreed_to() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let shown = previous_build_now(root).unwrap().unwrap();
+        assert!(shown.tree.is_some());
+        assert!(shown.is_the_one(&shown));
+        let unreadable = PreviousBuild {
+            tree: None,
+            ..shown.clone()
+        };
+        assert!(!unreadable.is_the_one(&unreadable));
+        assert!(!unreadable.is_the_one(&shown));
+    }
+
+    /// On Windows a folder made under the same name and given the same
+    /// creation time is another tree: its file ID differs.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_put_in_place_with_the_same_creation_time_is_another_tree() {
+        use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("game.old");
+        fs::create_dir(&tree).unwrap();
+        let first = tree_identity(&tree).unwrap();
+        let created = fs::metadata(&tree).unwrap().created().unwrap();
+        // Kept, so its file ID can't be handed out again.
+        fs::rename(&tree, root.path().join("agreed")).unwrap();
+        fs::create_dir(&tree).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&tree)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_created(created))
+            .unwrap();
+        assert_eq!(fs::metadata(&tree).unwrap().created().unwrap(), created);
+        assert_ne!(tree_identity(&tree).unwrap(), first);
     }
 
     /// The previous build the player agreed to replace, swapped for another
