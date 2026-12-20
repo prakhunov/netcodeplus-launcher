@@ -101,7 +101,9 @@ impl From<ImportError> for Ut99ImportRefusal {
 /// The folder of the last list, for "Open that folder".
 static SCANNED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// The latest import, as the card shows it.
+/// The import Undo can take back now, as the card shows it. Only what is
+/// true while it can be undone: nothing that reports a past click (how many
+/// settings it wrote, that it was undone) comes back from its record.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Ut99LastImport {
     /// Its snapshot folder, sent back with Undo.
@@ -113,17 +115,11 @@ pub struct Ut99LastImport {
     pub source: String,
     /// When, as RFC 3339 in UTC.
     pub at: String,
-    /// How many settings it wrote.
-    pub settings: usize,
-    /// Undo can run.
-    pub can_undo: bool,
     /// It stopped part-way; Undo puts the files back.
     pub unfinished: bool,
     /// A file it wrote changed since (the game saves its settings when it
     /// closes).
     pub changed_since: bool,
-    /// It was undone: the settings are as they were before it.
-    pub undone: bool,
 }
 
 /// What Import did.
@@ -146,17 +142,16 @@ pub struct Ut99ImportUndone {
     pub backups: Vec<String>,
 }
 
-/// The latest import into the install at `root`, read from its game folder.
+/// The latest import into the install at `root`, read from its game folder,
+/// when Undo can take it back now; `None` when there is none, it was undone,
+/// or the build in use is another one.
 pub(super) fn last_import(root: &Path) -> Option<Ut99LastImport> {
-    let shown = undo::latest(root)?;
+    let shown = undo::latest(root).filter(|shown| shown.can_undo)?;
     Some(Ut99LastImport {
         source: shown.record.source.clone(),
         at: shown.record.at.to_rfc3339(),
-        settings: shown.record.settings,
-        can_undo: shown.can_undo,
         unfinished: shown.record.state == State::Writing,
         changed_since: shown.changed_since,
-        undone: shown.record.state == State::Undone,
         folder: shown.folder,
         basis: shown.basis,
     })
@@ -1128,8 +1123,7 @@ mod tests {
         assert_eq!(status(&fx), None);
         import(&fx, &list(&fx), &|| false).unwrap();
         let shown = status(&fx).unwrap();
-        assert!(shown.can_undo && !shown.unfinished && !shown.changed_since);
-        assert_eq!(shown.settings, 2);
+        assert!(!shown.unfinished && !shown.changed_since);
         assert_eq!(shown.source, fx.old.display().to_string());
         // Another root: not this install's import.
         assert_eq!(last_import(&fx.old), None);
@@ -1138,7 +1132,7 @@ mod tests {
         let mut record = BuildRecord::load(&game).unwrap();
         record.tag = "v469f-rc8".into();
         record.save(&game).unwrap();
-        assert!(!status(&fx).unwrap().can_undo);
+        assert_eq!(status(&fx), None);
     }
 
     #[test]
@@ -1162,7 +1156,18 @@ mod tests {
         // The file as imported is kept as a dated copy too.
         assert_eq!(undone.backups, ["User.backup-20261218-150000.ini"]);
         assert_eq!(user(&fx), USER);
-        let err = undo_shown(&fx, &status(&fx).unwrap(), "20261218-150001").unwrap_err();
+        // The tab offers no Undo now; one sent anyway for the record as it
+        // is now is refused.
+        assert_eq!(status(&fx), None);
+        let now = undo::latest(&fx.root).unwrap();
+        let err = undo_held(
+            &fx.state,
+            &now.folder,
+            &now.basis,
+            (&Slot, &|_: &Path| false),
+            "20261218-150001",
+        )
+        .unwrap_err();
         assert_eq!(err, ImportError::NoImport.to_string());
     }
 
@@ -1188,7 +1193,7 @@ mod tests {
         // game folder alone.
         new_state(&fx.state, &fx.root);
         let shown = status(&fx).unwrap();
-        assert!(shown.unfinished && shown.can_undo, "{shown:?}");
+        assert!(shown.unfinished, "{shown:?}");
         assert_eq!(shown.folder, STAMP);
         undo_shown(&fx, &shown, "20261218-150000").unwrap();
         // The original bytes, and the file that wasn't there is gone again
@@ -1197,8 +1202,8 @@ mod tests {
         assert!(system(&fx)
             .join("InstaGibPlus.backup-20261218-150000.ini")
             .is_file());
-        let shown = status(&fx).unwrap();
-        assert!(shown.undone && !shown.can_undo);
+        // Undone: nothing is offered, and nothing reports the Undo.
+        assert_eq!(status(&fx), None);
     }
 
     #[test]
@@ -1235,10 +1240,8 @@ mod tests {
         undo_shown(&fx, &shown, "20261218-150000").unwrap();
         // Back to the files as A left them, not as they were before A.
         assert_eq!(settings(&fx), after_a);
-        // A is not offered again after B was undone.
-        let shown = status(&fx).unwrap();
-        assert_eq!(shown.folder, STAMP);
-        assert!(shown.undone && !shown.can_undo);
+        // A is not offered again after B was undone, and B is not either.
+        assert_eq!(status(&fx), None);
     }
 
     #[test]
@@ -1279,7 +1282,7 @@ mod tests {
         assert_ne!(settings(&fx), before);
         new_state(&fx.state, &fx.root);
         let shown = status(&fx).unwrap();
-        assert!(shown.unfinished && shown.can_undo, "{shown:?}");
+        assert!(shown.unfinished, "{shown:?}");
         undo_shown(&fx, &shown, "20261218-150000").unwrap();
         assert_eq!(settings(&fx), before);
     }
@@ -1306,7 +1309,7 @@ mod tests {
         assert_eq!(user(&fx), after_a);
         let shown = status(&fx).unwrap();
         assert_eq!(shown.folder, "20261218-130000");
-        assert!(shown.can_undo);
+        assert_eq!(shown.source, fx.old.display().to_string());
         undo_shown(&fx, &shown, "20261218-150000").unwrap();
         assert_eq!(user(&fx), original);
     }
@@ -1328,7 +1331,7 @@ mod tests {
         assert_eq!(user(&fx), edited);
         // Asked again: the question now says the change goes too.
         let again = status(&fx).unwrap();
-        assert!(again.changed_since && again.can_undo);
+        assert!(again.changed_since);
         assert_ne!(again.basis, asked.basis);
         let undone = undo_shown(&fx, &again, "20261218-150000").unwrap();
         assert_eq!(user(&fx), USER);

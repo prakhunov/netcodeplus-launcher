@@ -34,6 +34,7 @@
 // and the summary says why.
 
 import { invoke } from "./ut99-log";
+import { flashResult, resultHtml, showResult, startUt99Action } from "./ut99-result";
 import "./ut99-sens.css";
 
 // Mirrors src-tauri ut99::mouse::Ut99MouseLook: up and down, when MouseY's
@@ -150,8 +151,9 @@ const mouse = {
   refreshing: false,
   // The tab disables its controls (an install or another change runs).
   tabBusy: false,
-  // One-line result of the last change (already escaped HTML).
-  message: "",
+  // Why the game's mouse values couldn't be read; "" when the last read
+  // worked.
+  readError: "",
   // The "After" line of each way (already escaped HTML); empty = none.
   after: { cm: "", ut4: "" } as Record<Way, string>,
   // The editor is open, showing `mode`'s fields; `opener` is the summary
@@ -449,7 +451,7 @@ export function resetUt99Mouse(): void {
   staleAfter("cm");
   staleAfter("ut4");
   mouse.status = null;
-  mouse.message = "";
+  mouse.readError = "";
   // The read that was on its way is dropped; Apply waits only for typing
   // in the DPI box, whose read comes later.
   mouse.refreshing = timers.dpi !== undefined;
@@ -484,9 +486,10 @@ async function readNow(): Promise<void> {
     const s = await invoke<Ut99MouseStatus>("ut99_mouse", { dpi: typedDpi() });
     if (mine !== mouseRead) return;
     keep(s);
+    mouse.readError = "";
   } catch (err) {
     if (mine !== mouseRead) return;
-    mouse.message = `<span class="warn">${escape(String(err))}</span>`;
+    mouse.readError = warn(String(err));
   }
   // Typing in the DPI box since this read asked for another one.
   mouse.refreshing = timers.dpi !== undefined;
@@ -730,7 +733,8 @@ export function mouseHtml(disabled: boolean): string {
           <button type="button" class="ut99-secondary" data-ut99-mouse-ui="done">Done</button>
         </div>
       </div>
-      <div id="ut99-mouse-msg" aria-live="polite">${mouse.message}</div>
+      <div id="ut99-mouse-error">${mouse.readError}</div>
+      ${resultHtml("mouse")}
     </div>`;
 }
 
@@ -742,7 +746,7 @@ function drawMouseParts(): void {
     ["ut99-mouse-now", nowHtml()],
     ["ut99-mouse-after-cm", mouse.after.cm],
     ["ut99-mouse-after-ut4", mouse.after.ut4],
-    ["ut99-mouse-msg", mouse.message],
+    ["ut99-mouse-error", mouse.readError],
   ];
   parts.forEach(([id, html]) => {
     const el = document.getElementById(id);
@@ -762,19 +766,19 @@ async function change(way: Way): Promise<void> {
   if (mouse.busy || mouse.refreshing) return;
   readBoxes();
   const req = request(way);
+  startUt99Action();
   if (typeof req === "string") {
-    mouse.message = `<span class="warn">${escape(req)}</span>`;
+    showResult("mouse", `<span class="warn">${escape(req)}</span>`);
     return drawMouseParts();
   }
   mouse.busy = true;
-  mouse.message = "";
   drawMouseParts();
   ++mouseRead;
   let refused = false;
   try {
     const c = await invoke<Ut99MouseChange>(COMMANDS[req.command].set, { ...req.args, shown: req.shown });
     keep(c.status);
-    mouse.message = `<span class="ok">${escape(c.message)}</span>`;
+    flashResult("mouse", `<span class="ok">${escape(c.message)}</span>`);
     clearTimeout(timers.dpi);
     timers.dpi = undefined;
     clearTimeout(timers.shared);
@@ -785,7 +789,7 @@ async function change(way: Way): Promise<void> {
     });
   } catch (err) {
     refused = true;
-    mouse.message = `<span class="warn">${escape(String(err))}</span>`;
+    showResult("mouse", `<span class="warn">${escape(String(err))}</span>`);
   } finally {
     mouse.busy = false;
   }

@@ -41,7 +41,7 @@ use super::content::{self, TreeKey, REPAIR_WHILE_OPEN};
 use super::install::{
     cancel_requested, current_status, emit, fetch_tree_list, installed_root, place_runtime_files,
     repair_game, repair_runtime, runtime_remedy, system_runtime, GameRepair, InstallSlot,
-    Installing, Ut99Status,
+    Installing, KeptBefore, Ut99Status,
 };
 use super::process::game_running_in;
 use super::state;
@@ -457,6 +457,7 @@ pub async fn ut99_repair(
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
+    let kept = KeptBefore::count(&state_file);
     let (root, record) = installed_root(&state_file)?;
     let game = game_dir(&root);
     let found = take_found(&content::tree_of_game(&game))?;
@@ -555,6 +556,7 @@ pub async fn ut99_repair(
     status.runtime_note = runtime_note;
     status.files_note = files_note;
     status.build_note = build_note;
+    status.kept_moved = kept.moved(&state_file);
     Ok(Ut99Repair { status, finished })
 }
 

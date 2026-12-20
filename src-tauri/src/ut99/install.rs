@@ -331,8 +331,12 @@ pub struct Ut99Status {
     pub busy: bool,
     /// The previous build is still kept, so [`ut99_revert`] can go back to it.
     pub can_revert: bool,
-    /// How many of the player's files are set aside in `<root>/kept`.
-    pub kept_files: u64,
+    /// How many of the player's files the call that answers moved into
+    /// `<root>/kept` (only ever set by Install, Update, Clean reinstall,
+    /// Repair, going back and Delete previous build; [`KeptBefore`]). A plain
+    /// status never counts the folder: the tab says it once, as the result
+    /// of that click, not for as long as the files sit there.
+    pub kept_moved: u64,
     /// The installed build is the 64-bit one and this PC lacks the Visual C++
     /// runtime it needs (or has an old one), so it cannot start until
     /// [`ut99_install_vc_runtime`] has run. Always `false` off Windows, and
@@ -972,7 +976,6 @@ fn build_status(
     default_install_path: &Path,
     busy: bool,
     can_revert: bool,
-    kept_files: u64,
     recovered: Option<String>,
     vc_runtime: Remedy,
 ) -> Ut99Status {
@@ -992,7 +995,7 @@ fn build_status(
         high_priority: state.high_priority,
         busy,
         can_revert,
-        kept_files,
+        kept_moved: 0,
         vc_runtime_missing: state.installed_build.is_some() && vc_runtime == Remedy::Installer,
         runtime_files_missing: state.installed_build.is_some() && vc_runtime == Remedy::GameFiles,
         runtime_note: None,
@@ -1028,6 +1031,32 @@ fn count_files(dir: &Path) -> u64 {
             Err(_) => 0,
         })
         .sum()
+}
+
+/// The number of files in the kept folder of the install the state file
+/// names, taken before an operation, so its answer can say how many of the
+/// player's files that operation moved there ([`Ut99Status::kept_moved`]).
+/// Nothing in the launcher takes files out of that folder.
+pub(super) struct KeptBefore(u64);
+
+impl KeptBefore {
+    /// The count now, for the install `state_file` names; 0 with none.
+    pub(super) fn count(state_file: &Path) -> Self {
+        Self(kept_count(state_file))
+    }
+
+    /// How many files came into the kept folder since [`Self::count`].
+    pub(super) fn moved(&self, state_file: &Path) -> u64 {
+        kept_count(state_file).saturating_sub(self.0)
+    }
+}
+
+/// Files in the kept folder of the install `state_file` names; 0 with none.
+fn kept_count(state_file: &Path) -> u64 {
+    state::read(state_file)
+        .ok()
+        .and_then(|s| s.install_path)
+        .map_or(0, |root| count_files(&kept_dir(&root)))
 }
 
 /// Bytes of the files under `dir`, recursively, without following links;
@@ -1327,7 +1356,6 @@ fn current_status_with(
     }
     let root = live.as_deref();
     let can_revert = root.is_some_and(|r| old_dir(r).join(RECORD_FILE).is_file());
-    let kept = root.map_or(0, |r| count_files(&kept_dir(r)));
     let vc_runtime = match (root, &state.installed_build) {
         (Some(root), Some(build)) => runtime_remedy(&game_dir(root), build.arch, system),
         _ => Remedy::Nothing,
@@ -1337,7 +1365,6 @@ fn current_status_with(
         &default,
         INSTALLING.load(Ordering::Acquire),
         can_revert,
-        kept,
         recovered,
         vc_runtime,
     );
@@ -2243,6 +2270,7 @@ async fn install(
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
+    let kept = KeptBefore::count(&state_file);
     let (manifest, state) = fetch_verify(&app).await?;
     let files_only = !reinstall && repair_only(&state, &manifest);
     if !offer_holds(offer.as_ref(), &manifest, &state, files_only) {
@@ -2400,6 +2428,7 @@ async fn install(
     status.runtime_note = runtime_note;
     status.files_note = files_note;
     status.build_note = build_note;
+    status.kept_moved = kept.moved(&state_file);
     Ok(status)
 }
 
@@ -3255,6 +3284,7 @@ pub async fn ut99_install_vc_runtime(app: AppHandle) -> Result<Ut99Status, Strin
 pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(&app)?;
+    let kept = KeptBefore::count(&path);
     let root = state::read(&path)?.install_path.ok_or(NOT_INSTALLED)?;
     if game_running_in(&root) {
         return Err(REVERT_WHILE_OPEN.into());
@@ -3272,7 +3302,9 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 went back to the previous build");
     // Released first: the status reports a held slot as "busy".
     drop(slot);
-    current_status(&path, None)
+    let mut status = current_status(&path, None)?;
+    status.kept_moved = kept.moved(&path);
+    Ok(status)
 }
 
 /// Delete the build kept from before the last update, to free its disk space.
@@ -3280,10 +3312,13 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
 pub fn ut99_discard_previous(app: AppHandle) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(&app)?;
+    let kept = KeptBefore::count(&path);
     discard_previous(&path, &slot, game_running_in)?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
-    current_status(&path, None)
+    let mut status = current_status(&path, None)?;
+    status.kept_moved = kept.moved(&path);
+    Ok(status)
 }
 
 /// What going back says while the game runs.
@@ -4732,7 +4767,6 @@ mod tests {
             Path::new("/d"),
             false,
             true,
-            3,
             recovered,
             Remedy::Nothing,
         );
@@ -4746,7 +4780,6 @@ mod tests {
             })
         );
         assert!(s.testing_channel && s.can_revert && !s.prefer_32bit && !s.busy);
-        assert_eq!(s.kept_files, 3);
         assert!(s.recovered.as_deref().unwrap().contains("finished"));
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["installed"]["arch"], "windows-amd64");
@@ -4821,7 +4854,7 @@ mod tests {
                 ..Ut99State::default()
             };
             let remedy = runtime_remedy(&game, arch, system);
-            build_status(&state, Path::new("/d"), false, false, 0, None, remedy)
+            build_status(&state, Path::new("/d"), false, false, None, remedy)
         };
         assert!(status(Arch::WindowsAmd64, Some(RuntimeState::Missing)).vc_runtime_missing);
         assert!(status(Arch::WindowsAmd64, Some(RuntimeState::TooOld)).vc_runtime_missing);
@@ -4835,7 +4868,6 @@ mod tests {
             Path::new("/d"),
             false,
             false,
-            0,
             None,
             Remedy::Installer,
         );
@@ -5786,6 +5818,32 @@ mod tests {
             fs::read(game_dir(&root).join("Demos").join("match.dem")).unwrap(),
             b"demo"
         );
+    }
+
+    /// A demo of the previous build whose name the game in use already has
+    /// goes into the kept folder when the previous build is deleted: that
+    /// answer says one file moved. A plain status afterwards, as after a
+    /// restart, says nothing about the folder, though the file is still
+    /// there.
+    #[test]
+    fn only_the_operation_that_moved_a_file_into_kept_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = interrupted_switch(&dir);
+        status_recovery(&state_file, &root, || false).unwrap();
+        for (tree, bytes) in [(old_dir(&root), b"old"), (game_dir(&root), b"new")] {
+            fs::create_dir_all(tree.join("Demos")).unwrap();
+            fs::write(tree.join("Demos").join("match.dem"), bytes).unwrap();
+        }
+        let kept = KeptBefore::count(&state_file);
+        discard_previous(&state_file, &crate::ut99::boundary_tests::Slot, |_| false).unwrap();
+        assert_eq!(kept.moved(&state_file), 1);
+        assert!(count_files(&kept_dir(&root)) >= 1);
+
+        let later = KeptBefore::count(&state_file);
+        assert_eq!(later.moved(&state_file), 0, "nothing moved since");
+        let status = serde_json::to_value(current_status(&state_file, None).unwrap()).unwrap();
+        assert_eq!(status["kept_moved"], 0);
+        assert!(status.get("kept_files").is_none(), "{status}");
     }
 
     // ---- PG's file list and the same-build repair ----

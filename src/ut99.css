@@ -135,7 +135,9 @@
 .ut99-launch > div:first-child { flex: 1 0 160px; }
 .ut99-launch > button { min-height: 48px; }
 #ut99-aimtrainer { text-align: center; max-width: 34%; }
-#ut99-aimtrainer:empty, #ut99-msg:empty { display: none; }
+/* A result holder with nothing in it takes no room; nor does the trainer's
+   place when all it holds is an empty one. */
+.ut99-result:empty, #ut99-aimtrainer:not(:has(> :not(:empty))) { display: none; }
 #ut99-aimtrainer button { min-width: 155px; min-height: 48px; }
 #ut99-aimtrainer .src { margin-top: 4px; font-size: 12px; }
 #ut99-msg, .ut99-blocker { margin-top: 12px; }
