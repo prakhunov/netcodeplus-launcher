@@ -3570,6 +3570,49 @@ const PLAY_WHILE_RUNNING: &str = "Unreal Tournament is already running from this
 /// What Play says when the game program is missing from the game in use.
 const EXE_MISSING: &str = "UnrealTournament.exe is missing from the game folder. Open Advanced options and click Verify, then Repair.";
 
+/// What Play says when the game program is a link or junction.
+const EXE_LINKED: &str = "UnrealTournament.exe in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link, or delete the link and then open Advanced options and click Verify, then Repair.";
+
+/// What Play says when the game's `System` folder is a link or junction.
+const SYSTEM_LINKED: &str = "The game's System folder is a link to a folder somewhere else. Put the folder itself there in place of the link.";
+
+/// What Play says when the game folder itself is a link or junction.
+const GAME_LINKED: &str = "The game folder is a link to a folder somewhere else. Put the folder itself there in place of the link.";
+
+/// The sentence for `at`, a link or junction found in the game at `game`
+/// on the way to a file Play starts or reads.
+pub(super) fn linked_sentence(game: &Path, at: &Path) -> String {
+    if at == game {
+        return GAME_LINKED.into();
+    }
+    if at.parent() == Some(game) {
+        return SYSTEM_LINKED.into();
+    }
+    let name = at
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    if name.eq_ignore_ascii_case("UnrealTournament.exe") {
+        return EXE_LINKED.into();
+    }
+    format!("{name} in the game's System folder is a link to a file somewhere else. Put the file itself there in place of the link.")
+}
+
+/// What Play must find before it places, writes or starts anything: the
+/// game program its record names, reached through the game folder and its
+/// `System` folder, each the thing itself and none a link or junction to
+/// somewhere else (looked at without following one), so no program
+/// outside the install is started. Only reads. Returns the program.
+fn play_preflight(game: &Path, record: &BuildRecord) -> Result<PathBuf, String> {
+    game_exe(game, record)?;
+    match tree::plain_file(game, GAME_EXE) {
+        Ok(Some(exe)) => Ok(exe),
+        Ok(None) => Err(EXE_MISSING.into()),
+        Err(tree::GameCheckError::Linked(at)) => Err(linked_sentence(game, &at)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// What Play does, with `args` for the game. `ready` is asked last, with
 /// the game folder and the boundary's guard (always given: the start is
 /// refused while the game runs from this install), after the files are
@@ -3613,6 +3656,28 @@ fn start_from_with(
     ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
     spawn: impl FnOnce(&Path, &Path, &[&str], bool) -> Result<(), String>,
 ) -> Result<(), String> {
+    start_placing(
+        state_file,
+        args,
+        system,
+        probe,
+        super::content::place_before_play,
+        ready,
+        spawn,
+    )
+}
+
+/// [`start_from_with`] with `place` putting in what an earlier Update
+/// downloaded and could not place yet ([`super::content::place_before_play`]).
+fn start_placing(
+    state_file: &Path,
+    args: &[&str],
+    system: Option<RuntimeState>,
+    probe: &dyn GameProbe,
+    place: impl FnOnce(&Path, &dyn SlotHeld, &dyn GameProbe),
+    ready: impl FnOnce(&Path, Option<&Closed<'_>>) -> Result<(), String>,
+    spawn: impl FnOnce(&Path, &Path, &[&str], bool) -> Result<(), String>,
+) -> Result<(), String> {
     // Held until the game has been started, so a settings reset can't
     // replace a file between this check and the start.
     let slot = InstallSlot::claim()
@@ -3633,14 +3698,13 @@ fn start_from_with(
     }
     let game = game_dir(&root);
     let record = owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
+    // Only reads, before anything is placed or written: what is started
+    // must be the install's own.
+    let exe = play_preflight(&game, &record)?;
     match runtime_remedy(&game, record.arch, system) {
         Remedy::Nothing => {}
         Remedy::Installer => return Err(RUNTIME_MISSING.into()),
         Remedy::GameFiles => return Err(RUNTIME_FILES_MISSING.into()),
-    }
-    let exe = game_exe(&game, &record)?;
-    if !exe.is_file() {
-        return Err(EXE_MISSING.into());
     }
     let work = exe
         .parent()
@@ -3648,7 +3712,7 @@ fn start_from_with(
         .to_path_buf();
     // What an earlier Update downloaded and could not place yet, from the
     // index it verified: no network. One boundary entry per file or set.
-    super::content::place_before_play(&root, &slot, probe);
+    place(&root, &slot, probe);
     // One entry for the rest: the `Demos` folder, the settings PG's servers
     // require and `ready`; the start itself comes after it, outside.
     let entered =
@@ -6942,6 +7006,83 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         assert_eq!(done, Err(EXE_MISSING.to_string()));
+    }
+
+    /// [`start_placing`] for a test, the game closed throughout: waits while
+    /// another test holds the install slot, and says whether waiting PG
+    /// content was placed, `ready` ran and the game program was started.
+    #[cfg(unix)]
+    fn start_watched(state_file: &Path) -> (Result<(), String>, bool, bool, bool) {
+        let closed = |_: &Path| false;
+        loop {
+            let (placed, readied, started) = (
+                std::cell::Cell::new(false),
+                std::cell::Cell::new(false),
+                std::cell::Cell::new(false),
+            );
+            let done = start_placing(
+                state_file,
+                &[],
+                None,
+                &closed,
+                |_, _, _| placed.set(true),
+                |_, _| {
+                    readied.set(true);
+                    Ok(())
+                },
+                |_, _, _, _| {
+                    started.set(true);
+                    Ok(())
+                },
+            );
+            if !done
+                .as_ref()
+                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
+            {
+                return (done, placed.get(), readied.get(), started.get());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The game program, or the `System` folder it is in, is a link to
+    /// somewhere else: Play refuses before anything changes. No waiting PG
+    /// content is placed, no `Demos` folder made, no settings file written,
+    /// and nothing is started.
+    #[cfg(unix)]
+    #[test]
+    fn play_refuses_a_linked_game_program_or_system_folder_before_anything_changes() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outside = tempfile::tempdir().unwrap();
+        let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
+        let elsewhere = outside.path().join("UnrealTournament.exe");
+        fs::write(&elsewhere, b"MZ somewhere else").unwrap();
+        let link_program = |system: &Path| {
+            std::os::unix::fs::symlink(&elsewhere, system.join("UnrealTournament.exe")).unwrap();
+        };
+        let link_system = |system: &Path| {
+            fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
+            let moved = outside.path().join("System");
+            fs::rename(system, &moved).unwrap();
+            std::os::unix::fs::symlink(&moved, system).unwrap();
+        };
+        type Link<'a> = &'a dyn Fn(&Path);
+        let cases: [(Link<'_>, &str); 2] =
+            [(&link_program, EXE_LINKED), (&link_system, SYSTEM_LINKED)];
+        for (link, refusal) in cases {
+            let (_dir, state_file, ini) = installed_with(&broken);
+            link(ini.parent().unwrap());
+            let root = state::read(&state_file).unwrap().install_path.unwrap();
+            let before = snapshot(&root);
+            let (done, placed, readied, started) = start_watched(&state_file);
+            assert_eq!(done, Err(refusal.to_string()));
+            assert!(!placed && !readied && !started, "{refusal}");
+            assert_eq!(snapshot(&root), before, "{refusal}");
+            assert_eq!(fs::read_to_string(&ini).unwrap(), broken);
+            assert!(!game_dir(&root).join("Demos").exists());
+        }
     }
 
     /// The launcher's `downloads` folder is a link to a folder elsewhere:
