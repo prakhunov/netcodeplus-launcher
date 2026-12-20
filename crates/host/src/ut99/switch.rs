@@ -2192,6 +2192,11 @@ where
         }
     }
 
+    // Looking at the whole journal takes time: the boundary's checks are
+    // asked again right before the first move, and a game started since
+    // stops the recovery with everything where it is.
+    still()?;
+
     if forward {
         let pending_displaced: Vec<PathBuf> = displaced
             .iter()
@@ -5929,5 +5934,39 @@ mod tests {
         let err = door.enter(discard_old).unwrap().unwrap_err();
         assert!(matches!(err, SwitchError::GameRunning), "{err:?}");
         assert_eq!(snapshot(root), before);
+    }
+
+    /// A game started while recovery reads the journal and looks at every
+    /// planned file: recovery stops before its first move, forward or back,
+    /// and leaves the journal for the next try.
+    #[test]
+    fn a_game_started_while_recovery_looks_stops_it_before_its_first_move() {
+        use crate::ut99::boundary::testing::Slot;
+        use crate::ut99::boundary::{Door, Ownership};
+        use std::cell::Cell;
+
+        // Killed before rename 4 is finished forward, before rename 2 undone.
+        for (crash_at, done) in [
+            (4, Recovery::Finished(Operation::Switch)),
+            (2, Recovery::RolledBack(Operation::Switch)),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            installed(root);
+            crash(root, Operation::Switch, crash_at);
+            let before = snapshot(root);
+            // Closed when the boundary is entered, running from the next look.
+            let asked = Cell::new(0);
+            let probe = |_: &Path| {
+                asked.set(asked.get() + 1);
+                asked.get() > 1
+            };
+            let door = Door::new(root, &Slot, &probe, Ownership::Root);
+            let err = door.enter(recover).unwrap().unwrap_err();
+            assert!(matches!(err, SwitchError::GameRunning), "{err:?}");
+            assert_eq!(snapshot(root), before, "killed before rename #{crash_at}");
+            assert!(journal_path(root).exists());
+            assert_eq!(recover_with(root, move_entry).unwrap(), done);
+        }
     }
 }

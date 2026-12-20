@@ -1081,13 +1081,36 @@ fn recover_owned_in(
     slot: &dyn SlotHeld,
     game_running: impl Fn() -> bool,
 ) -> Result<Recovery, RecoverError> {
+    recover_owned_looking(root, slot, game_running, |path| {
+        std::fs::symlink_metadata(path).map(drop)
+    })
+}
+
+/// What a command says when it can't tell whether a switch is pending.
+const JOURNAL_UNREADABLE: &str = "Couldn't check whether an earlier update of UT99 was interrupted, so nothing was changed. Try again in a moment.";
+
+/// [`recover_owned_in`] with `look` asked whether anything is at the
+/// journal's name.
+fn recover_owned_looking(
+    root: &Path,
+    slot: &dyn SlotHeld,
+    game_running: impl Fn() -> bool,
+    look: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Recovery, RecoverError> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     // Anything at the journal's name counts as pending, a broken link
     // included: `recover` decides what it is, and only with the game closed.
     // Without one there is nothing to put in order and the game is not
-    // looked for (the status asks this on every refresh).
-    if std::fs::symlink_metadata(journal_path(root)).is_err() {
-        return Ok(Recovery::Nothing);
+    // looked for (the status asks this on every refresh). One that can't be
+    // looked at may be pending: nothing goes ahead, and the journal and the
+    // trees stay for the next try.
+    match look(&journal_path(root)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Recovery::Nothing),
+        Err(e) => {
+            tracing::warn!(root = %root.display(), error = %e, "UT99 switch journal can't be looked at");
+            return Err(RecoverError::Failed(JOURNAL_UNREADABLE.into()));
+        }
     }
     let probe = |_: &Path| game_running();
     let recovery =
@@ -3679,6 +3702,7 @@ fn recover_before_play(
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     recover_and_sync_with(state_file, root, game_running).map_err(|e| match e {
         RecoverError::GameOpen => PLAY_WHILE_PENDING.to_string(),
+        RecoverError::Failed(e) if e == JOURNAL_UNREADABLE => e,
         RecoverError::Failed(e) => {
             format!("UT99 can't start: an update that was interrupted couldn't be finished. {e}")
         }
@@ -5445,6 +5469,34 @@ mod tests {
         );
         let state = state::read(&state_file).unwrap();
         assert_eq!(state.installed_build.unwrap().sha256, digest(1));
+    }
+
+    /// What is at the journal's name can't be looked at: that counts as an
+    /// interrupted switch not put in order, never as none. Nothing goes
+    /// ahead, and the journal and both trees stay for the next try, which
+    /// finishes the switch.
+    #[test]
+    fn a_journal_that_cant_be_looked_at_leaves_everything_for_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, _) = interrupted_switch(&dir);
+        let trees = snapshot(&root);
+        let slot = crate::ut99::boundary_tests::Slot;
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::Other] {
+            let err = recover_owned_looking(
+                &root,
+                &slot,
+                || panic!("the game is looked for only with a journal read"),
+                |_| Err(io::Error::from(kind)),
+            )
+            .unwrap_err();
+            assert_eq!(err, RecoverError::Failed(JOURNAL_UNREADABLE.into()));
+            assert_eq!(snapshot(&root), trees);
+        }
+        assert_eq!(
+            recover_owned_in(&root, &slot, || false).unwrap(),
+            Recovery::Finished(Operation::Switch)
+        );
+        assert!(!journal_path(&root).exists());
     }
 
     /// A game started by hand after a switch was interrupted: the status,
