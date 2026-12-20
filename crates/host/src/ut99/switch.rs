@@ -378,6 +378,11 @@ pub struct PreviousBuild {
     pub set_aside_at: Option<u64>,
     /// The whole note, new for every tree set aside; `None` as above.
     pub note: Option<String>,
+    /// The identity of the folder itself ([`tree_identity`]): a folder put
+    /// in its place, even one of the same build with the note left as it
+    /// was, has another. `None` when the file system can't tell.
+    #[serde(default)]
+    pub tree: Option<String>,
 }
 
 impl PreviousBuild {
@@ -395,8 +400,32 @@ impl PreviousBuild {
             sha256: record.sha256,
             set_aside_at,
             note,
+            tree: tree_identity(&old_dir(root)),
         }
     }
+}
+
+/// What tells the folder at `path` from any other: when it was created and,
+/// on Unix, its device and inode. Renaming keeps it; a folder made in its
+/// place, or a copy, gets another. `None` when none of it can be read.
+fn tree_identity(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let created = meta
+        .created()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|at| at.as_nanos().to_string());
+    #[cfg(unix)]
+    let created = {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            created.unwrap_or_default()
+        ))
+    };
+    created
 }
 
 /// The previous build at [`old_dir`] now, `None` when there is none. Only
@@ -3600,6 +3629,37 @@ mod tests {
         crate::ut99::boundary::testing::guarded(root, |inside| {
             switch_replacing(inside, MayReplace::Only(agreed))
         })
+    }
+
+    /// The previous build the player agreed to replace, swapped for another
+    /// tree of the same release, architecture and archive with the note left
+    /// as it was: that tree is not the one agreed to, and nothing moves.
+    #[test]
+    fn a_previous_build_swapped_for_an_identical_release_is_not_the_one_agreed_to() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let shown = previous_build_now(root).unwrap().unwrap();
+        // The agreed tree is moved out (kept, so nothing of it is reused)
+        // and a tree of the same build, with a file of its own, put there.
+        let aside = tempfile::tempdir().unwrap();
+        fs::rename(old_dir(root), aside.path().join("agreed")).unwrap();
+        build(&old_dir(root), "v469e", OLD_OWNED, &[]);
+        put(&old_dir(root), "Maps/OnlyHere.unr", "only in the other tree");
+        let replacement = previous_build_now(root).unwrap().unwrap();
+        assert_eq!(
+            (&replacement.tag, replacement.arch, replacement.sha256),
+            (&shown.tag, shown.arch, shown.sha256)
+        );
+        assert_eq!(replacement.note, shown.note);
+        let before = snapshot(root);
+        let err = switch_only(root, Some(&shown)).unwrap_err();
+        assert!(matches!(err, SwitchError::NotAgreed { .. }), "{err}");
+        assert_eq!(snapshot(root), before);
+        assert!(!journal_path(root).exists());
+        // The tree there now, as shown again, is replaced.
+        switch_only(root, Some(&replacement)).unwrap();
+        assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469g");
     }
 
     #[test]

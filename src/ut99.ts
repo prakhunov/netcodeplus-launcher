@@ -106,6 +106,8 @@ interface Ut99PreviousBuild {
   // Seconds since 1970 (UTC); null when it was not noted.
   set_aside_at: number | null;
   note: string | null;
+  // The folder's own identity; a folder put in its place has another.
+  tree: string | null;
 }
 
 // Mirrors src-tauri ut99::install::Ut99Settings: read from the installed
