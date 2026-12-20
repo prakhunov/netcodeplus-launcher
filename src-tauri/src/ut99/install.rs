@@ -1774,10 +1774,7 @@ pub async fn ut99_install(
 /// deletes it. Emits `ut99-progress` events. `offer` as for
 /// [`ut99_install`].
 #[tauri::command]
-pub async fn ut99_reinstall(
-    app: AppHandle,
-    offer: OfferArg,
-) -> Result<Ut99Status, String> {
+pub async fn ut99_reinstall(app: AppHandle, offer: OfferArg) -> Result<Ut99Status, String> {
     install(app, None, true, offer).await
 }
 
@@ -3308,18 +3305,13 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
         return Err(REVERT_WHILE_OPEN.into());
     }
     recover_owned(&root, || game_running_in(&root))?;
-    let summary = boundary::with_closed_owned_game(
-        &root,
-        &slot,
-        &game_running_in,
-        Ownership::Root,
-        revert,
-    )
-        .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
-        .map_err(|e| match e {
-            SwitchError::GameRunning => REVERT_WHILE_OPEN.to_string(),
-            other => other.to_string(),
-        })?;
+    let summary =
+        boundary::with_closed_owned_game(&root, &slot, &game_running_in, Ownership::Root, revert)
+            .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
+            .map_err(|e| match e {
+                SwitchError::GameRunning => REVERT_WHILE_OPEN.to_string(),
+                other => other.to_string(),
+            })?;
     super::content::tree_changed();
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     state::update(&path, |s| went_back_to(s, &record))?;
@@ -6270,10 +6262,18 @@ mod tests {
         assert_eq!(folder, kept_dir(&root).join("v469f-rc7-clean-reinstall-1"));
         let check = |context: &str| {
             for (path, bytes) in theirs {
-                assert_eq!(fs::read(folder.join(path)).unwrap(), bytes, "{context}: {path}");
+                assert_eq!(
+                    fs::read(folder.join(path)).unwrap(),
+                    bytes,
+                    "{context}: {path}"
+                );
             }
             for (path, bytes) in recorded {
-                assert_eq!(fs::read(game.join(path)).unwrap(), bytes, "{context}: {path}");
+                assert_eq!(
+                    fs::read(game.join(path)).unwrap(),
+                    bytes,
+                    "{context}: {path}"
+                );
             }
             assert_eq!(
                 fs::read(game.join("System/User.ini")).unwrap(),

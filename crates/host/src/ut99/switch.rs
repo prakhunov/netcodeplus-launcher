@@ -3690,7 +3690,11 @@ mod tests {
         let aside = tempfile::tempdir().unwrap();
         fs::rename(old_dir(root), aside.path().join("agreed")).unwrap();
         build(&old_dir(root), "v469e", OLD_OWNED, &[]);
-        put(&old_dir(root), "Maps/OnlyHere.unr", "only in the other tree");
+        put(
+            &old_dir(root),
+            "Maps/OnlyHere.unr",
+            "only in the other tree",
+        );
         let replacement = previous_build_now(root).unwrap().unwrap();
         assert_eq!(
             (&replacement.tag, replacement.arch, replacement.sha256),
