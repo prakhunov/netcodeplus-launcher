@@ -1274,11 +1274,23 @@ fn a_setting_whose_value_can_t_be_told_refuses_the_export() {
         err
     );
 
-    // A forced setting a renderer's section lacks, where the launcher
-    // doesn't add it: refused the same way.
+    // A setting the launcher keeps at PG's value, missing in a renderer's
+    // section where the launcher adds no key: that renderer doesn't read
+    // it, PG's own files lack it there too, and the export passes.
     let source = source_install();
     remove_game(&source, "OpenGLDrv.OpenGLRenderDevice", "MaxLogTextureSize");
-    assert!(refused_export(&source, gate()).contains("(OpenGL: MaxLogTextureSize)"));
+    remove_game(&source, "D3D11Drv.D3D11RenderDevice", "MaxLogTextureSize");
+    remove_game(&source, "ICBINDx11Drv.ICBINDx11RenderDevice", "LODBias");
+    export::ready(&source.root, gate()).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    export::export(
+        &source.root,
+        &out.path().join("s.zip"),
+        "1.2.3",
+        Utc::now(),
+        gate(),
+    )
+    .unwrap();
 
     // No User.ini: refused, not exported without it.
     let source = source_install();

@@ -335,34 +335,16 @@ pub fn passes(files: &PlayerFiles, gate: Gate<'_>) -> Result<(), ExportError> {
 
 /// The settings `files` lack whose value without the key isn't known, by
 /// the name a refusal gives them: a checked one without a `game_default`
-/// for this build ([`check::unknown_in`]), and a forced one in a renderer's
-/// section the file has, where the rule adds no key: there the game's own
-/// value applies, and for those renderers it is not established. The
-/// other forced rules are written for keys whose missing value is known
-/// (PG's, or added by the rule).
+/// for this build ([`check::unknown_in`]). A setting the launcher keeps at
+/// PG's value is never one of them: its rule adds the key wherever the game
+/// reads it ([`force::Rule::add_to`]), and a renderer the rule adds nothing
+/// to does not read the key, so a file without it there is as PG's own.
 fn unknown(files: &PlayerFiles, gate: Gate<'_>) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    let mut add = |name: String| {
+    for c in check::unknown_in(gate.checked, files, gate.client, Scope::Offered) {
+        let name = label(&c.section, &c.key);
         if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
             names.push(name);
-        }
-    };
-    for c in check::unknown_in(gate.checked, files, gate.client, Scope::Offered) {
-        add(label(&c.section, &c.key));
-    }
-    if let Some(doc) = files.doc(SettingsFile::UnrealTournament) {
-        for rule in force::RULES
-            .iter()
-            .filter(|r| r.file == SettingsFile::UnrealTournament)
-            .filter(|r| r.sections == force::Sections::Renderers)
-        {
-            for r in tune::RENDERERS {
-                let present = doc.section_names().any(|s| s.eq_ignore_ascii_case(r.id));
-                let added = rule.add_to.iter().any(|s| s.eq_ignore_ascii_case(r.id));
-                if present && !added && doc.get_all(r.id, rule.key).is_empty() {
-                    add(label(r.id, rule.key));
-                }
-            }
         }
     }
     names
