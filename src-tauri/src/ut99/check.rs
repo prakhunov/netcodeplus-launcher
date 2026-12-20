@@ -41,7 +41,9 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use super::fetch_verify;
-use super::install::{installed_root, write_installed, CallerHolds, InstallSlot, NOT_INSTALLED};
+use super::install::{
+    installed_root, linked_settings, write_installed, CallerHolds, InstallSlot, NOT_INSTALLED,
+};
 use super::process::game_running_in;
 use super::state;
 
@@ -312,10 +314,12 @@ fn damaged_text(file: &str, stops: &str) -> String {
 /// ([`force::enforce`]), read and written inside the boundary (`inside`):
 /// the root proved the launcher's and the game closed at the entry, and the
 /// game looked for again right before a file is replaced. A damaged file the
-/// rules cover is the one error: it would read as having nothing to change,
+/// rules cover is one error: it would read as having nothing to change,
 /// so the call fails with a message naming the file, and Play stops on it;
-/// the file keeps its bytes. Any other error is only logged, so Play goes
-/// on. `when` names the moment for the log.
+/// the file keeps its bytes. A settings file that is a link or junction is
+/// the other: nothing is read through it, and the call fails with the
+/// sentence naming it. Any other error is only logged, so Play goes on.
+/// `when` names the moment for the log.
 pub(super) fn enforce_installed(inside: &Closed<'_>, when: &'static str) -> Result<(), String> {
     let game = inside.game();
     match force::enforce(inside) {
@@ -350,7 +354,13 @@ pub(super) fn enforce_installed(inside: &Closed<'_>, when: &'static str) -> Resu
         Err(TuneError::Refused(Refused::GameRunning)) => {
             tracing::info!(when, "required settings not checked: the game is running");
         }
-        Err(e) => tracing::warn!(when, error = %e, "couldn't set the required settings"),
+        Err(e) => {
+            if let Some(why) = linked_settings(&game) {
+                tracing::warn!(when, error = %e, "required settings not kept: a settings file is a link");
+                return Err(why);
+            }
+            tracing::warn!(when, error = %e, "couldn't set the required settings");
+        }
     }
     Ok(())
 }
