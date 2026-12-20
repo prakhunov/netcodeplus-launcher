@@ -619,6 +619,45 @@ fn an_unknown_enum_member_is_never_written() {
 }
 
 #[test]
+fn values_an_old_next_netcode_install_wrote_come_over() {
+    // InstaGibPlus.ini of an install that played on next-netcode-246be8e7:
+    // members of its enums other than the default, and the last element of
+    // its arrays. This install's file has those keys at their defaults.
+    let fx = fixture();
+    fx.write(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nHeadshotSource=HDSRC_Server\r\nHitEffectSource=HESRC_Client\r\n\
+         FlipAnimationFix=FAF_FinishFlip\r\nHitSoundSource=HSSRC_Server\r\n\
+         HitMarkerSource=HMSRC_Server\r\nHitMarkerColorMode=HMCM_FriendOrFoe\r\n\
+         SkinEnemyIndexMap[15]=0\r\nSkinTeamIndexMap[15]=0\r\n",
+    );
+    fx.write_old(
+        "InstaGibPlus.ini",
+        "[ClientSettings]\r\nHeadshotSource=HDSRC_Client\r\nHitEffectSource=HESRC_Server\r\n\
+         FlipAnimationFix=FAF_Instant\r\nHitSoundSource=HSSRC_Client\r\n\
+         HitMarkerSource=HMSRC_Client\r\nHitMarkerColorMode=HMCM_TeamColor\r\n\
+         SkinEnemyIndexMap[15]=3\r\nSkinTeamIndexMap[15]=4\r\n",
+    );
+    let plan = plan_of(&fx);
+    for key in [
+        "HeadshotSource",
+        "HitEffectSource",
+        "FlipAnimationFix",
+        "HitSoundSource",
+        "HitMarkerSource",
+        "HitMarkerColorMode",
+    ] {
+        assert!(
+            row(&plan, &format!("InstaGibPlus.ini|ClientSettings|{key}")).is_some(),
+            "{key}"
+        );
+    }
+    for unit in ["unit:skin_enemy_map", "unit:skin_team_map"] {
+        assert!(row(&plan, unit).is_some(), "{unit}");
+    }
+}
+
+#[test]
 fn a_single_byte_file_brings_ascii_values_only() {
     let fx = fixture();
     fx.write_old("User.ini", b"[Botpack.ChallengeHUD]\r\n[DefaultPlayer]\r\nName=J\xF6rg\r\n[Engine.HUD]\r\nHudMode=3\r\n");

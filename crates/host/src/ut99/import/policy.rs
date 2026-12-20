@@ -7,13 +7,15 @@
 //!   is" list.
 //! - [`INPUT_KEYS`]: the key names of the game's `EInputKey`, the keys of
 //!   `[Engine.Input]` the game reads.
-//! - [`enum_members`]: the values InstaGibPlus's enum settings take in the
-//!   builds PG's servers run.
+//! - [`enum_members`], [`igplus_len`]: the values InstaGibPlus's enum
+//!   settings take and the size of its array settings in the builds PG's
+//!   servers run ([`igplus`]).
 //! - [`FIXED_IN_BINDS`]: settings PG keeps fixed that a key bind can change
 //!   while the game runs.
 
 use serde::Serialize;
 
+use super::igplus;
 use crate::ut99::force;
 use crate::ut99::preset::SettingsFile;
 
@@ -423,6 +425,12 @@ fn indexed(name: &str, count: usize) -> impl Iterator<Item = String> + '_ {
     (0..count).map(move |i| format!("{name}[{i}]"))
 }
 
+/// The keys of the InstaGibPlus array setting `name`, as many as the build
+/// with the most elements has.
+fn igplus_indexed(name: &str) -> impl Iterator<Item = String> + '_ {
+    indexed(name, igplus_len(name))
+}
+
 fn singles(group: Group, file: SettingsFile, section: &'static str, keys: &[&str]) -> Vec<Item> {
     keys.iter()
         .map(|k| Item {
@@ -552,7 +560,7 @@ pub fn list() -> Vec<Item> {
         ["bUseCrosshairFactory", "CrosshairPreset"]
             .into_iter()
             .map(str::to_string)
-            .chain(indexed("CrosshairLayers", 32))
+            .chain(igplus_indexed("CrosshairLayers"))
             .map(|k| Key::new(Igp, IGPLUS, k)),
     ));
 
@@ -626,7 +634,7 @@ pub fn list() -> Vec<Item> {
         Group::InstaGibPlus,
         HIT_SOUND_UNIT,
         "Your hit sound list and picks",
-        indexed("sHitSound", 16)
+        igplus_indexed("sHitSound")
             .chain(
                 [
                     "SelectedHitSound",
@@ -672,13 +680,13 @@ pub fn list() -> Vec<Item> {
         Group::InstaGibPlus,
         "skin_enemy_map",
         "Enemy skin map",
-        indexed("SkinEnemyIndexMap", 16).map(|k| Key::new(Igp, IGPLUS, k)),
+        igplus_indexed("SkinEnemyIndexMap").map(|k| Key::new(Igp, IGPLUS, k)),
     ));
     items.push(unit(
         Group::InstaGibPlus,
         "skin_team_map",
         "Team skin map",
-        indexed("SkinTeamIndexMap", 16).map(|k| Key::new(Igp, IGPLUS, k)),
+        igplus_indexed("SkinTeamIndexMap").map(|k| Key::new(Igp, IGPLUS, k)),
     ));
     items.extend(singles(
         Group::InstaGibPlus,
@@ -1013,74 +1021,12 @@ pub fn never(file: SettingsFile, section: &str, key: &str) -> Option<Never> {
     None
 }
 
-/// The InstaGibPlus builds PG's servers run, by package suffix and commit,
-/// as `launcher/ut99/preset/igplus-client-settings.txt` names them.
-pub const IGPLUS_BUILDS: [(&str, &str); 2] = [
-    (
-        "master-de5f9fd2",
-        "de5f9fd20e08ba8e123aac5a1cf8f24feeba4150",
-    ),
-    (
-        "next-netcode-246be8e7",
-        "246be8e797ec0ff2146d926112294b5a3b643c7e",
-    ),
-];
-
-/// The members one InstaGibPlus build declares for an enum setting: the
-/// build's package suffix, then its members in order.
-type BuildMembers = (&'static str, &'static [&'static str]);
-
-/// The enum settings of InstaGibPlus's `ClientSettings` (`Classes/ClientSettings.uc`
-/// at each commit of [`IGPLUS_BUILDS`]): per key, the members each build
-/// that has the key declares, in that build's order.
-const IGPLUS_ENUMS: [(&str, &[BuildMembers]); 7] = [
-    (
-        "HitSoundSource",
-        &[
-            ("master-de5f9fd2", &["HSSRC_Server", "HSSRC_Client"]),
-            ("next-netcode-246be8e7", &["HSSRC_Server", "HSSRC_Client"]),
-        ],
-    ),
-    (
-        "HitMarkerSource",
-        &[
-            ("master-de5f9fd2", &["HMSRC_Server", "HMSRC_Client"]),
-            ("next-netcode-246be8e7", &["HMSRC_Server", "HMSRC_Client"]),
-        ],
-    ),
-    (
-        "HitMarkerColorMode",
-        &[
-            ("master-de5f9fd2", &["HMCM_FriendOrFoe", "HMCM_TeamColor"]),
-            (
-                "next-netcode-246be8e7",
-                &["HMCM_FriendOrFoe", "HMCM_TeamColor"],
-            ),
-        ],
-    ),
-    (
-        "HeadshotSource",
-        &[("next-netcode-246be8e7", &["HDSRC_Server", "HDSRC_Client"])],
-    ),
-    (
-        "HitEffectSource",
-        &[("next-netcode-246be8e7", &["HESRC_Server", "HESRC_Client"])],
-    ),
-    (
-        "FlipAnimationFix",
-        &[(
-            "next-netcode-246be8e7",
-            &["FAF_Off", "FAF_Instant", "FAF_FinishFlip"],
-        )],
-    ),
-    (
-        "FraggerScopeChoice",
-        &[(
-            "master-de5f9fd2",
-            &["FSC_None", "FSC_Moveable", "FSC_Static"],
-        )],
-    ),
-];
+/// The variants of the InstaGibPlus client setting `key`, any case.
+fn igplus_settings(key: &str) -> impl Iterator<Item = &'static igplus::Setting> + '_ {
+    igplus::SETTINGS
+        .iter()
+        .filter(move |s| s.key.eq_ignore_ascii_case(key))
+}
 
 /// The values the InstaGibPlus enum setting `key` takes: the members every
 /// build that has the key declares. `None` when `key` is not an enum
@@ -1089,17 +1035,32 @@ const IGPLUS_ENUMS: [(&str, &[BuildMembers]); 7] = [
 /// read from the source, so it is not assumed.
 #[must_use]
 pub fn enum_members(key: &str) -> Option<Vec<&'static str>> {
-    let (_, builds) = IGPLUS_ENUMS
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(key))?;
-    let (_, first) = builds.first()?;
+    let variants: Vec<_> = igplus_settings(key).collect();
+    let first = variants.iter().find(|s| !s.members.is_empty())?;
     Some(
         first
+            .members
             .iter()
             .copied()
-            .filter(|m| builds.iter().all(|(_, members)| members.contains(m)))
+            .filter(|m| variants.iter().all(|s| s.members.contains(m)))
             .collect(),
     )
+}
+
+/// How many elements of the InstaGibPlus setting `key` the build with the
+/// most has: 1 for a setting that is not an array, 0 when no build has it.
+#[must_use]
+pub fn igplus_len(key: &str) -> usize {
+    igplus_settings(key).map(|s| s.len).max().unwrap_or(0)
+}
+
+/// How many elements of the InstaGibPlus setting `key` the build whose
+/// package suffix starts with `build` has; 0 when it has no such key.
+#[must_use]
+pub fn igplus_len_in(build: &str, key: &str) -> usize {
+    igplus_settings(key)
+        .find(|s| s.builds.iter().any(|b| b.starts_with(build)))
+        .map_or(0, |s| s.len)
 }
 
 /// Whether the bind text `value` names a setting PG keeps fixed
@@ -1269,14 +1230,52 @@ mod tests {
             ["FAF_Off", "FAF_Instant", "FAF_FinishFlip"]
         );
         assert_eq!(enum_members("bShowFPS"), None);
-        for (key, builds) in IGPLUS_ENUMS {
-            for (build, _) in builds {
+        for setting in igplus::SETTINGS {
+            for build in setting.builds {
                 assert!(
-                    IGPLUS_BUILDS.iter().any(|(b, _)| b == build),
-                    "{key}: {build}"
+                    igplus::BUILDS.iter().any(|b| b.name == *build),
+                    "{}: {build}",
+                    setting.key
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_instagibplus_key_the_import_names_is_a_client_setting_of_a_build() {
+        let named = offered_keys()
+            .into_iter()
+            .map(|k| (k.file, k.section.to_string(), k.key))
+            .chain(
+                CHECKED
+                    .iter()
+                    .chain(&NETWORK)
+                    .map(|(f, s, k)| (*f, (*s).to_string(), (*k).to_string())),
+            )
+            .filter(|(file, _, _)| *file == SettingsFile::InstaGibPlus);
+        let mut seen = 0;
+        for (_, section, key) in named {
+            seen += 1;
+            assert_eq!(section, IGPLUS);
+            let (name, element) = match key.strip_suffix(']').and_then(|k| k.split_once('[')) {
+                Some((name, n)) => (name, n.parse::<usize>().unwrap()),
+                None => (key.as_str(), 0),
+            };
+            assert!(element < igplus_len(name), "{key}");
+        }
+        assert!(seen > 100, "{seen}");
+    }
+
+    #[test]
+    fn array_settings_have_the_elements_of_the_build_with_the_most() {
+        let layers = |k: &Key| k.key.starts_with("CrosshairLayers[");
+        assert_eq!(offered_keys().iter().filter(|k| layers(k)).count(), 32);
+        assert_eq!(igplus_len_in("next-netcode-", "CrosshairLayers"), 32);
+        assert_eq!(igplus_len_in("master-", "CrosshairLayers"), 10);
+        assert_eq!(igplus_len_in("master-", "HeadshotSource"), 0);
+        assert_eq!(igplus_len("sHitSound"), 16);
+        assert_eq!(igplus_len("bShowFPS"), 1);
+        assert_eq!(igplus_len("NoSuchSetting"), 0);
     }
 
     #[test]
