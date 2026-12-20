@@ -5,7 +5,7 @@
 // files differs from PG's, each with a "Use PG's value" button, plus one
 // for all of them. The backend (src-tauri ut99::check) reads the files fresh
 // on every call and writes only when the player clicks, with the game
-// closed. It also keeps the settings PG's servers require; when it changed
+// closed. It also keeps the settings PG fixes at its value; when it changed
 // one, this part says so once. The tab's check for updates brings the
 // answer with it (one manifest request for both). After a settings import,
 // a renderer change, Play and when the game closes it is worked out from
@@ -56,7 +56,7 @@ export interface Ut99SettingsCheck {
 const check = {
   result: null as Ut99SettingsCheck | null,
   error: null as string | null,
-  // What the launcher set to keep the settings our servers require, shown
+  // What the launcher set to keep the settings PG fixes at its value, shown
   // with the answer it came with; the next answer drops it.
   notice: "",
   // A "Use PG's value" write is running.
@@ -157,7 +157,7 @@ function take(r: Ut99SettingsCheck): void {
   check.message = r.note ?? "";
   const e = r.enforced;
   check.notice = e
-    ? `The launcher set ${e.count} setting${e.count === 1 ? "" : "s"} our servers require: ${e.reasons.join(" ")}`
+    ? `The launcher set ${e.count} setting${e.count === 1 ? "" : "s"} to PG's value: ${e.reasons.join(" ")}`
     : "";
 }
 

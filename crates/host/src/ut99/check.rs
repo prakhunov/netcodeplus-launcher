@@ -201,7 +201,7 @@ struct IndexSetting {
     force: Option<String>,
 }
 
-/// A setting the index marks as one PG's servers require (`"force"`). For
+/// A setting the index marks as one the launcher keeps at PG's value (`"force"`). For
 /// display and for keeping the launcher's built-in rules
 /// ([`super::force::RULES`]) in step with the preset only: the launcher
 /// never writes a value because the index says so.
@@ -240,7 +240,7 @@ pub struct Known {
 pub struct Index {
     /// The settings the check compares.
     pub checked: Vec<Checked>,
-    /// The settings the index marks as required by PG's servers.
+    /// The settings the index marks as kept at PG's value by the launcher.
     pub forced: Vec<ForceMark>,
     /// Every setting the preset sets ([`Known`]).
     pub known: Vec<Known>,
@@ -259,7 +259,7 @@ impl Index {
     }
 }
 
-/// The settings PG checks and the ones it marks as required, read from a
+/// The settings PG checks and the ones it marks as forced, read from a
 /// verified index of the build `tag`. `preset` is the preset the manifest
 /// names with the index: the index must say it belongs to it. A file the
 /// launcher does not know is skipped, as is a commented-out setting line of

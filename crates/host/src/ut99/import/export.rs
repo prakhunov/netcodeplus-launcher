@@ -232,7 +232,7 @@ const NAMED: usize = 3;
 /// check, compared for every renderer the tab offers and not only the one
 /// in use ([`check::check_in`] with [`Scope::Offered`]: the zip carries
 /// every renderer's section and its receiver may switch renderer), and
-/// every required setting at its value ([`force::fixes`] empty). Compares
+/// every forced setting at its value ([`force::fixes`] empty). Compares
 /// only; writes nothing and fixes nothing.
 ///
 /// # Errors
@@ -306,7 +306,7 @@ pub fn passes(files: &PlayerFiles, gate: Gate<'_>) -> Result<(), ExportError> {
         text.push_str(" Choose a renderer in Video & audio.");
     }
     if !fixes.is_empty() {
-        text.push_str(" Click Check for updates: it sets the settings PG's servers require.");
+        text.push_str(" With the game closed, click Check for updates: it sets the settings the launcher keeps at PG's value.");
     }
     text.push_str(" Then click Export settings again.");
     Err(ExportError::NotPg(text))

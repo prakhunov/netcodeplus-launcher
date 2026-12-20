@@ -299,12 +299,10 @@ pub const INPUT_KEYS: [&str; 254] = [
 /// How many `Aliases[n]` the game keeps (`ALIAS_MAX`, `Engine/Inc/UnIn.h`).
 pub const ALIASES: usize = 40;
 
-/// Settings PG keeps fixed that a key bind can change while the game runs.
+/// Checked settings PG keeps fixed that a key bind can change while the
+/// game runs; the keys of [`force::RULES`] count too ([`bind_names_fixed`]).
 /// A bind whose text names one is offered unticked.
-pub const FIXED_IN_BINDS: [&str; 9] = [
-    "LODBias",
-    "MaxLogTextureSize",
-    "bUseOldMouseInput",
+pub const FIXED_IN_BINDS: [&str; 6] = [
     "bNoMouseSmoothing",
     "bMaxMouseSmoothing",
     "MouseSmoothThreshold",
@@ -609,7 +607,7 @@ pub fn list() -> Vec<Item> {
         ],
     ));
 
-    // InstaGibPlus: the player's own values. The forced setting, the
+    // InstaGibPlus: the player's own values. The forced settings, the
     // smoothing, net speed and netcode settings, bUnlitSkins and the paths
     // are on the never list instead.
     items.extend(singles(
@@ -752,8 +750,8 @@ pub fn list() -> Vec<Item> {
 /// Why a setting is never brought over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Never {
-    /// A setting PG's servers require ([`force::RULES`]); the rule's own
-    /// sentence.
+    /// A setting the launcher keeps at PG's value ([`force::RULES`]); the
+    /// rule's own sentence.
     Forced(&'static str),
     /// Mouse smoothing, acceleration, raw input and mouse look: the
     /// settings the check looks at.
@@ -838,8 +836,9 @@ pub const CHECKED: [(SettingsFile, &str, &str); 11] = [
     ),
 ];
 
-/// Network speed and InstaGibPlus netcode keys PG sets for its servers.
-const NETWORK: [(SettingsFile, &str, &str); 16] = [
+/// Network speed and InstaGibPlus netcode keys PG sets for its servers and
+/// no rule of [`force::RULES`] holds.
+const NETWORK: [(SettingsFile, &str, &str); 6] = [
     (
         SettingsFile::UnrealTournament,
         "Engine.Player",
@@ -855,35 +854,13 @@ const NETWORK: [(SettingsFile, &str, &str); 16] = [
         "IpDrv.TcpNetDriver",
         "MaxClientRate",
     ),
-    (SettingsFile::InstaGibPlus, IGPLUS, "DesiredNetspeed"),
     (SettingsFile::InstaGibPlus, IGPLUS, "DesiredNetUpdateRate"),
-    (SettingsFile::InstaGibPlus, IGPLUS, "FakeCAPInterval"),
     (SettingsFile::InstaGibPlus, IGPLUS, "SmoothVRController"),
-    (
-        SettingsFile::InstaGibPlus,
-        IGPLUS,
-        "bEnableLocationOffsetFix",
-    ),
-    (
-        SettingsFile::InstaGibPlus,
-        IGPLUS,
-        "bCameraCorrectionSmoothing",
-    ),
     (
         SettingsFile::InstaGibPlus,
         IGPLUS,
         "CameraCorrectionSmoothingTime",
     ),
-    (SettingsFile::InstaGibPlus, IGPLUS, "bSmoothLiftJump"),
-    (SettingsFile::InstaGibPlus, IGPLUS, "bPredictedSwitching"),
-    (
-        SettingsFile::InstaGibPlus,
-        IGPLUS,
-        "bPredictedTranslocation",
-    ),
-    (SettingsFile::InstaGibPlus, IGPLUS, "bPredictedDiscBoost"),
-    (SettingsFile::InstaGibPlus, IGPLUS, "bSmoothDiscCorrections"),
-    (SettingsFile::InstaGibPlus, IGPLUS, "bPredictiveShockCombos"),
 ];
 
 /// Whether `section` holds renderer, display or sound device settings.
@@ -1064,12 +1041,14 @@ pub fn igplus_len_in(build: &str, key: &str) -> usize {
 }
 
 /// Whether the bind text `value` names a setting PG keeps fixed
-/// ([`FIXED_IN_BINDS`]).
+/// ([`FIXED_IN_BINDS`], [`force::RULES`]).
 #[must_use]
 pub fn bind_names_fixed(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     FIXED_IN_BINDS
         .iter()
+        .copied()
+        .chain(force::RULES.iter().map(|r| r.key))
         .any(|k| lower.contains(&k.to_ascii_lowercase()))
 }
 
@@ -1131,24 +1110,46 @@ mod tests {
     #[test]
     fn every_kind_of_setting_kept_has_its_reason() {
         use SettingsFile::{InstaGibPlus as Igp, UnrealTournament as Game, User};
-        let cases: [(SettingsFile, &str, &str, Never); 23] = [
+        let forced = |key: &str| {
+            Never::Forced(
+                force::RULES
+                    .iter()
+                    .find(|r| r.key == key)
+                    .expect(key)
+                    .sentence,
+            )
+        };
+        let cases: [(SettingsFile, &str, &str, Never); 27] = [
             (
                 Game,
                 "D3D11Drv.D3D11RenderDevice",
                 "LODBias",
-                Never::Forced(force::RULES[0].sentence),
+                forced("LODBias"),
             ),
             (
                 Game,
                 "D3D9Drv.D3D9RenderDevice",
                 "MaxLogTextureSize",
-                Never::Forced(force::RULES[1].sentence),
+                forced("MaxLogTextureSize"),
+            ),
+            (
+                Game,
+                "D3D9Drv.D3D9RenderDevice",
+                "UseTripleBuffering",
+                forced("UseTripleBuffering"),
+            ),
+            // Another renderer's key of the same name is not held.
+            (
+                Game,
+                "D3DDrv.D3DRenderDevice",
+                "UseTripleBuffering",
+                Never::Device,
             ),
             (
                 Igp,
                 IGPLUS,
                 "bUseOldMouseInput",
-                Never::Forced(force::RULES[2].sentence),
+                forced("bUseOldMouseInput"),
             ),
             (User, PLAYER_PAWN, "bNoMouseSmoothing", Never::Mouse),
             (User, PLAYER_PAWN, "MouseSmoothThreshold", Never::Mouse),
@@ -1181,14 +1182,22 @@ mod tests {
                 Never::Network,
             ),
             (Game, "IpDrv.TcpNetDriver", "MaxClientRate", Never::Network),
-            (Igp, IGPLUS, "DesiredNetspeed", Never::Network),
-            (Igp, IGPLUS, "bEnableLocationOffsetFix", Never::Network),
+            (Igp, IGPLUS, "DesiredNetspeed", forced("DesiredNetspeed")),
+            (Igp, IGPLUS, "DesiredNetUpdateRate", Never::Network),
+            (
+                Igp,
+                IGPLUS,
+                "bEnableLocationOffsetFix",
+                forced("bEnableLocationOffsetFix"),
+            ),
             (
                 Igp,
                 IGPLUS,
                 "bShockBeamUseClientSideAnimations",
-                Never::Network,
+                forced("bShockBeamUseClientSideAnimations"),
             ),
+            // An older build's animation key no rule holds.
+            (Igp, IGPLUS, "bShockUseClientSideAnimations", Never::Network),
             (Igp, IGPLUS, "bUnlitSkins", Never::PgValue),
             (User, PLAYER_PAWN, "MyAutoAim", Never::AimHelp),
             (Game, AUDIO, "SpeechVolume", Never::Speech),
@@ -1284,6 +1293,7 @@ mod tests {
         assert!(bind_names_fixed(
             "mutate x | set input busemouseinput 1 | UseRawHIDInput"
         ));
+        assert!(bind_names_fixed("set ClientSettings desirednetspeed 20000"));
         assert!(!bind_names_fixed("Fire"));
         assert!(!bind_names_fixed("Say gg"));
     }

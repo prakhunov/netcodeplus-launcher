@@ -47,8 +47,8 @@
 //! - [`check`]: which settings PG checks (mouse handling, vertical sync)
 //!   differ in the player's own ini files from PG's preset, from the preset's
 //!   signed settings index.
-//! - [`force`]: the settings PG's servers require, built into the launcher
-//!   and kept by it with the game closed.
+//! - [`force`]: the settings the launcher keeps at PG's value, built into
+//!   the launcher and set by it with the game closed.
 //! - [`practice`]: the game type the game's Practice Session window opens
 //!   on, put back after the aim trainer.
 //! - [`import`]: bringing a player's settings over from another UT99
