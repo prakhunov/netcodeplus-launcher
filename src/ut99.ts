@@ -699,9 +699,11 @@ function drawUt99(): void {
   const update = updateHtml(s);
   const kept =
     s.kept_files > 0
-      ? `<div class="src">${s.kept_files} file${s.kept_files === 1 ? "" : "s"} of yours clashed with the new build, so ${
-          s.kept_files === 1 ? "it was" : "they were"
-        } moved to the <code>kept</code> folder.</div>`
+      ? `<div class="src">${s.kept_files} file${s.kept_files === 1 ? "" : "s"} of yours ${
+          s.kept_files === 1 ? "is" : "are"
+        } in the <code>kept</code> folder. The launcher moved ${
+          s.kept_files === 1 ? "it" : "them"
+        } there so nothing of yours was overwritten.</div>`
       : "";
   // The 64-bit build needs Visual C++; the 32-bit one does not. When Update
   // switches to 32-bit, it is the main action and installing the runtime is
