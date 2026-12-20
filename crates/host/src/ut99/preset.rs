@@ -157,6 +157,23 @@ pub enum PresetError {
     /// ([`tune::pc_edits`]).
     #[error("could not write this PC's settings: {0}")]
     Tune(#[from] TuneError),
+    /// The settings file in use is a link or junction: nothing is read
+    /// through it, backed up or replaced.
+    #[error("{file} in the game's System folder is a link to a file somewhere else, so nothing was changed. Put the file itself there in place of the link, then click Restore PG's {file} again.")]
+    Linked {
+        /// The settings file's name.
+        file: String,
+    },
+}
+
+/// Why a file is not read: its name is a link or junction.
+const LINKED: &str = "it is a link or junction, which the launcher does not read through";
+
+/// Whether `path` is a link or junction, looked at without following it.
+fn is_link(path: &Path) -> Result<bool, PresetError> {
+    super::links::kind(path)
+        .map(|kind| kind == super::links::Kind::Link)
+        .map_err(io_error("read", path))
 }
 
 /// What [`apply`] did, by `/`-separated paths relative to the tree's root,
@@ -418,14 +435,21 @@ pub fn commit_reset(
 ) -> Result<Reset, PresetError> {
     let tree = inside.game();
     let file = prepared.file;
-    let (placed, kept) = place_packages(inside, prepared.scratch.path(), &prepared.written)?;
-
     let system = Folder::open(&tree, 0)?;
     let existing = system
         .files
         .contains(&file.name().to_ascii_lowercase())
         .then(|| spelled_in(&system.path, file.name()))
         .transpose()?;
+    // A link in its place is refused before anything is read or placed.
+    if let Some(current) = &existing {
+        if is_link(current)? {
+            return Err(PresetError::Linked {
+                file: file.name().to_string(),
+            });
+        }
+    }
+    let (placed, kept) = place_packages(inside, prepared.scratch.path(), &prepared.written)?;
     let tmp = copy_to_temp(&prepared.source, &system.path)?;
     let backup = match &existing {
         Some(current) => Some(write_backup(inside, current, &system.path, file, stamp)?),
@@ -494,7 +518,8 @@ fn place_packages(
             }
         }
         let current = spelled_in(&folder.path, name)?;
-        if !same_bytes(&current, &source)? {
+        // A link there is the player's: kept, never read through.
+        if is_link(&current)? || !same_bytes(&current, &source)? {
             kept.push(
                 current
                     .file_name()
@@ -561,6 +586,10 @@ pub(super) fn write_backup(
     stamp: &str,
 ) -> Result<PathBuf, PresetError> {
     let stem = file.name().trim_end_matches(".ini");
+    // Looked at again right before it is opened: never read through a link.
+    if is_link(current)? {
+        return Err(io_error("read", current)(io::Error::other(LINKED)));
+    }
     let mut from = File::open(current).map_err(io_error("open", current))?;
     for n in 1u32.. {
         let name = if n == 1 {
@@ -1267,6 +1296,84 @@ mod tests {
 
     fn mine(game: &Path, name: &str) -> String {
         fs::read_to_string(game.join("System").join(name)).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// `User.ini` is a link to a file outside the install, which can't be
+    /// read (a read through the link would fail with another error):
+    /// Restore stops at the link before reading it. Nothing is placed or
+    /// backed up, and the link and the outside file stay as they were.
+    #[cfg(unix)]
+    #[test]
+    fn reset_refuses_a_settings_file_that_is_a_link_before_reading_it() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        let outside = dir.path().join("private-User.ini");
+        fs::write(&outside, "private settings").unwrap();
+        let at = game.join("System/User.ini");
+        fs::remove_file(&at).unwrap();
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        set_mode(&outside, 0o000);
+        let err = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &pc(2560, 1440),
+            STAMP,
+        )
+        .unwrap_err();
+        set_mode(&outside, 0o644);
+        assert_eq!(
+            err.to_string(),
+            "User.ini in the game's System folder is a link to a file somewhere else, so nothing \
+             was changed. Put the file itself there in place of the link, then click Restore \
+             PG's User.ini again."
+        );
+        assert_eq!(fs::read_link(&at).unwrap(), outside);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "private settings");
+        let system: Vec<String> = fs::read_dir(game.join("System"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("backup"))
+            .collect();
+        assert!(system.is_empty(), "no dated copy: {system:?}");
+        assert!(
+            !game.join("Textures/PGCross.utx").exists(),
+            "nothing placed"
+        );
+    }
+
+    /// A package of the preset's name that is a link in the game is the
+    /// player's: it is kept and not read through (its target can't be read).
+    #[cfg(unix)]
+    #[test]
+    fn reset_keeps_a_linked_package_without_reading_it() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        let outside = dir.path().join("crosshairs.utx");
+        fs::write(&outside, b"utx bytes").unwrap();
+        fs::create_dir_all(game.join("Textures")).unwrap();
+        let at = game.join("Textures/PGCross.utx");
+        std::os::unix::fs::symlink(&outside, &at).unwrap();
+        set_mode(&outside, 0o000);
+        let reset = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &pc(2560, 1440),
+            STAMP,
+        );
+        set_mode(&outside, 0o644);
+        let reset = reset.unwrap();
+        assert_eq!(reset.kept, ["PGCross.utx"]);
+        assert_eq!(fs::read_link(&at).unwrap(), outside);
     }
 
     #[test]
