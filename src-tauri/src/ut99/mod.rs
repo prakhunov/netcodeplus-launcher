@@ -174,6 +174,12 @@ pub(crate) async fn fetch_verify(app: &AppHandle) -> Result<(Ut99Manifest, Ut99S
         verified.0.expires_at,
     );
     check::note_manifest(&verified.0);
+    // One line per manifest the launcher fetched, so the log shows how
+    // many requests a click made.
+    tracing::info!(
+        sequence = verified.0.sequence,
+        "UT99 manifest fetched and verified"
+    );
     Ok(verified)
 }
 
@@ -335,6 +341,12 @@ pub struct Ut99ManifestStatus {
     pub files: Option<content::Ut99Files>,
     /// Why PG's files could not be checked, in plain words for the tab.
     pub files_error: Option<String>,
+    /// The settings check of the installed game, against this manifest's
+    /// settings index; `None` with no game installed or when it could not
+    /// be made ([`Self::settings_error`]).
+    pub settings_check: Option<check::Ut99SettingsCheck>,
+    /// Why the settings could not be checked, in plain words for the tab.
+    pub settings_error: Option<String>,
 }
 
 /// Build the UI summary from a verified manifest and the UT99 state.
@@ -390,6 +402,8 @@ fn status(
         newer,
         files: None,
         files_error: None,
+        settings_check: None,
+        settings_error: None,
     }
 }
 
@@ -437,15 +451,18 @@ pub(crate) fn machine_64bit() -> bool {
 
 /// The tab's one check: fetch and verify the signed UT99 manifest, summarise
 /// it for the UT99 tab and, with a game installed, survey PG's maps and
-/// files against the index it names ([`content::check_files`]). Runs only
-/// when the tab is opened or refreshed and on Check for updates; never on a
-/// timer.
+/// files against the index it names ([`content::check_files`]) and check
+/// the game's settings against the settings index it names
+/// ([`check::settings_check`]). Both use this one manifest: a refresh
+/// fetches it once. Runs only when the tab is opened or refreshed and on
+/// Check for updates; never on a timer.
 ///
 /// Any verification failure or transport error of the manifest is surfaced
 /// as a stringified error — the manifest is never partially trusted. PG's
-/// files failing to be checked is reported in
-/// [`Ut99ManifestStatus::files_error`] instead: the game build's answer
-/// stands without it.
+/// files or the settings failing to be checked is reported in
+/// [`Ut99ManifestStatus::files_error`] and
+/// [`Ut99ManifestStatus::settings_error`] instead: the game build's answer
+/// stands without them.
 ///
 /// The content part of the fresh-install sizes may fetch the content index,
 /// but only while nothing is installed (and the build has an archive here);
@@ -453,16 +470,32 @@ pub(crate) fn machine_64bit() -> bool {
 #[tauri::command]
 pub async fn ut99_manifest_status(app: AppHandle) -> Result<Ut99ManifestStatus, String> {
     let (manifest, state) = fetch_verify(&app).await?;
+    let state_file = state::path(&app)?;
     let machine_64bit = machine_64bit();
     let selected =
         manifest.select_build(state.testing_channel, machine_64bit && !state.prefer_32bit);
+    // The settings check runs beside the files check.
+    let settings = state.installed_build.is_some().then(|| {
+        let (state_file, manifest) = (state_file.clone(), manifest.clone());
+        tauri::async_runtime::spawn(log::scope(async move {
+            check::settings_check(&state_file, &manifest).await
+        }))
+    });
     let (files, files_error) = if state.installed_build.is_some() {
-        match content::check_files(&state::path(&app)?, manifest.content.as_ref()).await {
+        match content::check_files(&state_file, manifest.content.as_ref()).await {
             Ok(files) => (files, None),
             Err(e) => (None, Some(e)),
         }
     } else {
         (None, None)
+    };
+    let (settings_check, settings_error) = match settings {
+        None => (None, None),
+        Some(task) => match task.await {
+            Ok(Ok(checked)) => (Some(checked), None),
+            Ok(Err(e)) => (None, Some(e)),
+            Err(e) => (None, Some(format!("the settings check failed to run: {e}"))),
+        },
     };
     let may_fetch = selected.is_some() && state.installed_build.is_none();
     let content = content::fresh_install_bytes(manifest.content.as_ref(), may_fetch).await;
@@ -472,6 +505,8 @@ pub async fn ut99_manifest_status(app: AppHandle) -> Result<Ut99ManifestStatus, 
     Ok(Ut99ManifestStatus {
         files,
         files_error,
+        settings_check,
+        settings_error,
         ..status(&manifest, &state, machine_64bit, system_runtime, content)
     })
 }

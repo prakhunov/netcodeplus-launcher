@@ -14,12 +14,14 @@ import { initUt99Help } from "./ut99-help";
 import { aimTrainerHtml, initUt99AimTrainer, refreshUt99AimTrainer, resetUt99AimTrainer } from "./ut99-aimtrainer";
 import {
   initUt99SettingsCheck,
-  refreshUt99SettingsCheck,
   refreshUt99SettingsCheckLocal,
   resetUt99SettingsCheck,
   setUt99SettingsCheckLocked,
   settingsCheckHtml,
+  showUt99SettingsCheck,
+  type Ut99SettingsCheck,
 } from "./ut99-check";
+import { escape, size } from "./ut99-format";
 import { importHtml, initUt99Import, resetUt99Import, type Ut99LastImport } from "./ut99-import";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse, resetUt99Mouse } from "./ut99-sens";
 import { initUt99Scale } from "./ut99-scale";
@@ -129,6 +131,10 @@ interface Ut99ManifestStatus {
   // folder spells them (at most 20; `differ_more` counts the rest).
   files: { files: number; bytes: number; differ: string[]; differ_more: number } | null;
   files_error: string | null;
+  // The settings check of the installed game, made against this same
+  // manifest; null with none installed or when it failed (settings_error).
+  settings_check: Ut99SettingsCheck | null;
+  settings_error: string | null;
 }
 
 // OldUnreal's own installers show this notice and this link before they
@@ -194,21 +200,6 @@ let gamePoll: number | null = null;
 // When the last Launching began.
 let launchedAt = 0;
 
-function escape(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-// Same units as the UT4 download bars: GB for the big files, MB below that.
-function size(bytes: number): string {
-  if (bytes < 1e6) return bytes < 1000 ? `${bytes} B` : `${(bytes / 1000).toFixed(1)} KB`;
-  return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
-}
-
 function archLabel(arch: Ut99Arch): string {
   return arch === "windows-amd64" ? "64-bit" : "32-bit";
 }
@@ -233,11 +224,11 @@ export async function initUt99(): Promise<void> {
   initUt99AimTrainer({ starting: startLaunching, failed: stopLaunching });
   initUt99SettingsCheck();
   // After an Import or Undo: the tab's status, then the settings check and
-  // the mouse card read the files again.
+  // the mouse card read the files again, without the network.
   initUt99Import((status) => {
     keepRecovered(status as Ut99Status);
     resetUt99SettingsCheck();
-    void refreshUt99SettingsCheck();
+    void refreshUt99SettingsCheckLocal();
     void refreshUt99Mouse();
     drawUt99();
   });
@@ -428,7 +419,6 @@ async function refreshUt99(): Promise<void> {
     keepRecovered(s);
     void refreshUt99Mouse();
     void refreshUt99AimTrainer();
-    if (s.installed) void refreshUt99SettingsCheck();
     // A game started outside the launcher shows as Playing too.
     if (s.game_running) followGame();
   } catch (err) {
@@ -451,6 +441,10 @@ async function refreshUt99(): Promise<void> {
   // have just loaded: the answer asked above may predate it. Asked again
   // from disk, after a failed request too.
   void refreshUt99AimTrainer();
+  // The settings were checked against this same manifest; when that could
+  // not be done, from the list this session holds.
+  if (ut99.status?.installed)
+    void showUt99SettingsCheck(manifest?.settings_check ?? null, manifest?.settings_error ?? error);
   drawUt99();
 }
 
@@ -1120,6 +1114,7 @@ async function setUt99Options(): Promise<void> {
   await refreshUt99();
 }
 
+// The answer is the whole status: drawn as it is, nothing is asked again.
 async function setUt99Priority(on: boolean): Promise<void> {
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_set_high_priority", { on }));
@@ -1127,7 +1122,7 @@ async function setUt99Priority(on: boolean): Promise<void> {
   } catch (err) {
     ut99.optionFeedback = { group: "performance", html: `<span class="warn">${escape(String(err))}</span>` };
   }
-  await refreshUt99();
+  drawUt99();
 }
 
 // Writes one setting into the installed game's UnrealTournament.ini. The
@@ -1159,8 +1154,9 @@ async function changeUt99Setting(command: string, args: Record<string, unknown>)
   if (overtaken) await refreshUt99();
   else {
     drawUt99();
-    // The renderer picks which renderer's settings are checked.
-    void refreshUt99SettingsCheck();
+    // The renderer picks which renderer's settings are checked; the list
+    // this session holds has them all.
+    void refreshUt99SettingsCheckLocal();
   }
   return written;
 }

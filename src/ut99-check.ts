@@ -6,10 +6,10 @@
 // for all of them. The backend (src-tauri ut99::check) reads the files fresh
 // on every call and writes only when the player clicks, with the game
 // closed. It also keeps the settings PG's servers require; when it changed
-// one, this part says so once. Asked again when the tab refreshes and after
-// a settings reset or a renderer change. After Play and when the game
-// closes it is worked out from the settings list this session already
-// holds, without the network.
+// one, this part says so once. The tab's check for updates brings the
+// answer with it (one manifest request for both). After a settings import,
+// a renderer change, Play and when the game closes it is worked out from
+// the settings list this session already holds, without the network.
 //
 // Also the note about old ini files, shown where a player looks before and
 // after installing.
@@ -17,6 +17,7 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
 
 import { openUt99Help } from "./ut99-help";
+import { escape } from "./ut99-format";
 import { invoke } from "./ut99-log";
 
 // Mirrors src-tauri ncp_host::ut99::check::Flag.
@@ -42,7 +43,7 @@ type Flag =
   | { kind: "renderer"; game: string | null; windowed: string | null; render: string | null };
 
 // Mirrors src-tauri ut99::check::Ut99SettingsCheck.
-interface Ut99SettingsCheck {
+export interface Ut99SettingsCheck {
   flags: Flag[];
   unavailable: string | null;
   enforced: { count: number; reasons: string[] } | null;
@@ -62,20 +63,14 @@ const check = {
   writing: false,
   // A refused or failed write, for the player.
   message: "",
+  // Nothing was checked and no check is on its way: the session holds no
+  // settings list yet.
+  unchecked: false,
 };
 let asked = 0;
 let wired = false;
 // Our game runs: "Use PG's value" needs it closed, so it is shown off.
 let locked = false;
-
-function escape(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
 
 function where(file: string, section: string, key: string): string {
   return `<details class="src"><summary>INI details</summary>${escape(file)} [${escape(section)}] ${escape(key)}</details>`;
@@ -119,7 +114,10 @@ function fixable(r: Ut99SettingsCheck): number {
 function body(): string {
   if (check.error !== null) return `<div class="src">Couldn't check your settings: ${escape(check.error)}</div>`;
   const r = check.result;
-  if (!r) return `<div class="ut99-checking">Checking your settings…</div>`;
+  if (!r)
+    return check.unchecked
+      ? `<div class="src">Your settings weren't checked. Click Check for updates to check them.</div>`
+      : `<div class="ut99-checking">Checking your settings…</div>`;
   if (r.unavailable !== null) return `<div class="src">${escape(r.unavailable)}</div>`;
   if (r.flags.length === 0) return `<div class="ok">✓ Checked settings match PG</div>`;
   const n = r.flags.length;
@@ -155,6 +153,7 @@ function redraw(): void {
 function take(r: Ut99SettingsCheck): void {
   check.result = r;
   check.error = null;
+  check.unchecked = false;
   check.message = r.note ?? "";
   const e = r.enforced;
   check.notice = e
@@ -162,30 +161,36 @@ function take(r: Ut99SettingsCheck): void {
     : "";
 }
 
-// Check again. The last answer stays on screen until the new one arrives;
-// only the latest answer is drawn.
-export async function refreshUt99SettingsCheck(): Promise<void> {
-  const mine = ++asked;
-  try {
-    const r = await invoke<Ut99SettingsCheck>("ut99_settings_check");
-    if (mine !== asked) return;
-    take(r);
-  } catch (err) {
-    if (mine !== asked) return;
-    check.result = null;
-    check.error = String(err);
-  }
+// The answer that came with the tab's check for updates. Without one (that
+// check failed, or the settings list couldn't be read), the settings are
+// checked from the list this session already holds; with none held, `why`
+// is shown.
+export async function showUt99SettingsCheck(r: Ut99SettingsCheck | null, why: string | null): Promise<void> {
+  if (r === null) return checkLocal(why);
+  asked++;
+  take(r);
   redraw();
 }
 
 // Check again from the settings list this session already holds: no
 // network. With none held, the last answer stays on screen.
 export async function refreshUt99SettingsCheckLocal(): Promise<void> {
+  return checkLocal(null);
+}
+
+// The local check; `why` is shown when the session holds no list, else the
+// last answer stays (or, with none, that nothing was checked).
+async function checkLocal(why: string | null): Promise<void> {
   const mine = ++asked;
   try {
     const r = await invoke<Ut99SettingsCheck | null>("ut99_settings_check_local");
-    if (mine !== asked || r === null) return;
-    take(r);
+    if (mine !== asked) return;
+    if (r !== null) take(r);
+    else if (why !== null) {
+      check.result = null;
+      check.error = why;
+    } else if (check.result === null && check.error === null) check.unchecked = true;
+    else return;
   } catch (err) {
     if (mine !== asked) return;
     check.result = null;
@@ -204,6 +209,7 @@ export function resetUt99SettingsCheck(): void {
   asked++;
   check.result = null;
   check.error = null;
+  check.unchecked = false;
   check.notice = "";
   check.message = "";
   redraw();
