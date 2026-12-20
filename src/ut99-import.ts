@@ -359,6 +359,14 @@ function questionHtml(r: Row, disabled: string): string {
     <div class="ut99-import-choices">${choices}</div>${hint}</div>`;
 }
 
+// The four column names, as the head of a group and of each row that lists
+// several settings (a long row scrolls the group's own head out of view).
+function headCells(): string {
+  return `<span>Setting</span><span>This install</span><span>${
+    imp.zip ? "File you picked" : "Folder you picked"
+  }</span><span>After import</span>`;
+}
+
 function rowHtml(r: Row, disabled: string): string {
   const bind = r.group === "key_binds";
   const on = imp.ticked.has(r.id);
@@ -411,7 +419,7 @@ function rowHtml(r: Row, disabled: string): string {
     })
     .join("");
   return `<li class="${cls}"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
-    <span class="src">${changes(subs.length)}, together</span>${note}${held}${packs}<div class="ut99-import-subs">${inner}</div></li>`;
+    <span class="src">${changes(subs.length)}, together</span>${note}${held}${packs}<div class="ut99-import-subs"><div class="ut99-import-sub ut99-import-subhead src" aria-hidden="true">${headCells()}</div>${inner}</div></li>`;
 }
 
 // A group: its box ticks or clears every row; the rest of its header shows
@@ -430,9 +438,7 @@ function groupHtml(g: Preview["groups"][number], dis: string): string {
   const isOpen = imp.open.has(g.group);
   const id = `ut99-import-g-${escape(g.group)}`;
   const body = isOpen
-    ? `<div id="${id}"><div class="ut99-import-head src"><span>Setting</span><span>This install</span><span>${
-        imp.zip ? "File you picked" : "Folder you picked"
-      }</span><span>After import</span></div>
+    ? `<div id="${id}"><div class="ut99-import-head src">${headCells()}</div>
        <ul>${g.rows.map((r) => rowHtml(r, dis)).join("")}</ul></div>`
     : "";
   const notes = g.notes.map((n) => `<div class="src">${escape(n)}</div>`).join("");
