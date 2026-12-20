@@ -215,6 +215,9 @@ const ut99 = {
   statusError: null as string | null,
   // Play or Aim trainer was clicked and the game has not appeared yet.
   launching: false,
+  // The launcher couldn't find out whether the game runs: treated as
+  // running until a look succeeds.
+  gameUnknown: false,
   // The list of files that differ from PG's is shown.
   differOpen: false,
 };
@@ -396,6 +399,8 @@ export async function renderUt99(): Promise<void> {
 // Keep a status; a recovery it reports is a result of its own.
 function keepRecovered(s: Ut99Status): void {
   ut99.status = s;
+  // A status that was read says whether the game runs.
+  ut99.gameUnknown = false;
   if (s.recovered) {
     showResult("recovered", escape(s.recovered));
     treeChanged();
@@ -1129,7 +1134,7 @@ async function launchUt99(): Promise<void> {
 // Whether our game runs or is launching: Play, Aim trainer and everything
 // that only works with the game closed are off meanwhile.
 function gameOpen(): boolean {
-  return ut99.launching || !!ut99.status?.game_running;
+  return ut99.launching || ut99.gameUnknown || !!ut99.status?.game_running;
 }
 
 // Play or Aim trainer was clicked: the button reads "Launching…" until the
@@ -1161,11 +1166,14 @@ async function lookForGame(): Promise<void> {
     running = await invoke<boolean>("ut99_game_running");
   } catch {
     // No answer is not "not running": what the tab knew stays, and it looks
-    // again. The failure is in the log.
+    // again. The failure is in the log. After a few failures, or once the
+    // wait for a launch is over, the state is unknown: Play and everything
+    // that needs the game closed stay off until a look succeeds.
     lookFailures++;
     const waited = ut99.launching && Date.now() - launchedAt >= LAUNCH_WAIT_MS;
     if (waited) ut99.launching = false;
-    if (lookFailures === GAME_LOOK_TRIES || waited) {
+    if ((lookFailures >= GAME_LOOK_TRIES || waited) && !ut99.gameUnknown) {
+      ut99.gameUnknown = true;
       showResult("tab", `<span class="warn">The launcher can't tell whether Unreal Tournament is running. Click Check for updates to look again.</span>`);
       drawUt99();
     }
@@ -1173,9 +1181,12 @@ async function lookForGame(): Promise<void> {
     return;
   }
   lookFailures = 0;
+  // A look that worked ends the unknown state; the tab is drawn from it.
+  const wasUnknown = ut99.gameUnknown;
+  ut99.gameUnknown = false;
   const s = ut99.status;
   if (running) {
-    if (ut99.launching || (s && !s.game_running)) {
+    if (ut99.launching || wasUnknown || (s && !s.game_running)) {
       ut99.launching = false;
       if (s) ut99.status = { ...s, game_running: true };
       drawUt99();
@@ -1190,7 +1201,7 @@ async function lookForGame(): Promise<void> {
     drawUt99();
     return;
   }
-  if (s?.game_running) await refreshAfterGame();
+  if (s?.game_running || wasUnknown) await refreshAfterGame();
 }
 
 // The game closed: the tab reads again what is on disk. No network: the
