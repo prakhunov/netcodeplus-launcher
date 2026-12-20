@@ -2640,3 +2640,132 @@ fn an_export_s_value_its_renderer_s_formula_doesn_t_use_is_passed_over() {
         );
     });
 }
+
+/// [`exported`] whose marker names `ident` as the build of `package`.
+fn exported_naming(
+    dir: &Path,
+    name: &str,
+    text: &str,
+    package: &str,
+    ident: &str,
+) -> std::path::PathBuf {
+    let old = exported(dir, name, text);
+    fs::write(
+        old.join(crate::ut99::import::export::MARKER),
+        format!(
+            "{{\"format\":{},\"renderers\":{{\"{package}\":\"{ident}\"}}}}",
+            crate::ut99::import::export::FORMAT
+        ),
+    )
+    .unwrap();
+    old
+}
+
+/// The rows of `l` with their entries this install has a value for: the
+/// list before export files had rules of their own also listed settings
+/// this install doesn't have that already read as the value written.
+fn set_here(l: &super::Listed) -> Vec<(String, Vec<Written3>)> {
+    rows_of(l)
+        .into_iter()
+        .map(|(id, entries)| {
+            let kept = entries
+                .into_iter()
+                .filter(|(s, k, _)| {
+                    l.rows
+                        .iter()
+                        .flat_map(|r| &r.entries)
+                        .any(|e| &e.section == s && &e.key == k && e.now.is_some())
+                })
+                .collect();
+            (id, kept)
+        })
+        .collect()
+}
+
+#[test]
+fn a_unit_the_file_has_in_its_renderer_only_is_still_carried_to_every_renderer() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    // The file played with Direct3D 9 at PG's settings. This install plays
+    // with Direct3D 11 at a brightness of its own; its Direct3D 9 is PG's.
+    let file = PG_LOOK.replace(
+        "GameRenderDevice=D3D11Drv.D3D11RenderDevice",
+        "GameRenderDevice=D3D9Drv.D3D9RenderDevice",
+    );
+    let here = with_value(PG_LOOK, D3D11.section(), "GammaOffset", "0.200000");
+    with_table(vec![d3d9_dll()], || {
+        let zip = exported(dir.path(), "Zip", &file);
+        fs::write(zip.join("System/D3D9Drv.dll"), BIN32).unwrap();
+        let folder = old_ini(dir.path(), "Folder", &file);
+        fs::write(folder.join("System/D3D9Drv.dll"), BIN32).unwrap();
+        let from_zip = listed(&zip, &install, &here);
+        let ids: Vec<&str> = from_zip.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, [super::RENDERER, super::TONE]);
+        assert_eq!(
+            entry(&from_zip, D3D11.section(), "GammaOffset").map(|e| e.yours.as_str()),
+            Some("0.000000")
+        );
+        // The values the list plans for a folder of the same settings.
+        let from_folder = listed(&folder, &install, &here);
+        let tone =
+            |rows: Vec<(String, Vec<Written3>)>| rows.into_iter().find(|(id, _)| id == super::TONE);
+        assert_eq!(tone(set_here(&from_zip)), tone(set_here(&from_folder)));
+    });
+}
+
+#[test]
+fn texture_filtering_from_direct3d_11_comes_over_when_another_renderer_differs() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    let here = with_value(PG_LOOK, D3D9.section(), "MaxAnisotropy", "16");
+    with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
+        let zip = exported(dir.path(), "Zip", PG_LOOK);
+        let l = listed(&zip, &install, &here);
+        assert_eq!(
+            rows_of(&l),
+            [(
+                super::FILTER.to_string(),
+                vec![(
+                    D3D9.section().to_string(),
+                    "MaxAnisotropy".to_string(),
+                    "8".to_string()
+                )]
+            )]
+        );
+    });
+}
+
+#[test]
+fn another_renderer_is_compared_with_the_build_the_file_names_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    // The same OpenGL lines in both. A 469e OpenGL reads anti-aliasing from
+    // UseAA (off), 469f from AntiAliasingMode (on).
+    let text = with_value(
+        &with_value(PG_LOOK, OPENGL.section(), "AntiAliasingMode", "MSAA"),
+        OPENGL.section(),
+        "UseAA",
+        "False",
+    );
+    let opengl_469e = Build {
+        renderer: OPENGL,
+        file: "OPENGLDRV.DLL",
+        ..fake(BIN64, "UT v469e", Profile::OpenGlPre469f)
+    };
+    with_table(
+        vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7), opengl_469e],
+        || {
+            // No build named for OpenGL: read as 469f on both sides, the same.
+            let zip = exported(dir.path(), "Plain", &text);
+            assert_eq!(rows_of(&listed(&zip, &install, &text)), []);
+            // 469e named: its OpenGL drew without anti-aliasing, this one with
+            // it, so Direct3D 11's anti-aliasing (off) comes over.
+            let zip = exported_naming(dir.path(), "Named", &text, "OpenGLDrv", "UT v469e");
+            let ids: Vec<String> = rows_of(&listed(&zip, &install, &text))
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(ids, [super::AA]);
+        },
+    );
+}
