@@ -1535,15 +1535,21 @@ impl Download {
         let report = progress.clone();
         tracing::info!(phase, url, bytes = self.size, "download starts");
         self.plain()?;
-        let fetched = super::log::scope(ncp_net::download_resumable(
-            client,
-            url,
-            self.size,
-            &part,
-            &CANCEL,
-            move |d, t| report(phase, d, t),
-        ))
-        .await;
+        // A cancel ends the download at once, also while the server sends
+        // nothing; the partial stays for the next try.
+        let fetched = super::content::until_stopped(
+            super::log::scope(ncp_net::download_resumable(
+                client,
+                url,
+                self.size,
+                &part,
+                &CANCEL,
+                move |d, t| report(phase, d, t),
+            )),
+            || CANCEL.load(Ordering::Relaxed),
+        )
+        .await
+        .unwrap_or(Err(ncp_net::NetError::Cancelled));
         if let Err(e) = fetched {
             if matches!(
                 e,
@@ -4513,6 +4519,57 @@ mod tests {
         server.join().unwrap();
         assert!(!image.part().exists());
         assert!(!image.path.exists());
+    }
+
+    /// Cancel ends a game download at once while its server sends nothing,
+    /// before the headers and after the first bytes: the install slot is
+    /// free again right away, the bytes that came stay, and the next try
+    /// finishes from them.
+    #[test]
+    fn a_cancel_ends_a_stalled_download_at_once_and_the_next_try_finishes() {
+        use crate::ut99::stalled::{self, BODY};
+        use std::time::{Duration, Instant};
+        let _flags = flags();
+        let _turn = slot_turn();
+        for (stall, kept) in stalled::STALLS {
+            let dir = tempfile::tempdir().unwrap();
+            let image = image_download(dir.path(), BODY);
+            let part = image.part();
+            let (base, served) = stall();
+            let installing = Installing::start();
+            let waiting = stalled::started(move || {
+                let slot = InstallSlot::claim().unwrap();
+                let client = ncp_net::Client::new().unwrap();
+                let urls = [format!("{base}/image")];
+                let done = tauri::async_runtime::block_on(image.fetch_from_mirrors(
+                    &urls,
+                    &client,
+                    |_, _, _| {},
+                ));
+                drop(slot);
+                (done, image)
+            });
+            stalled::until_served(&served, 1, Duration::from_secs(10));
+            stalled::until_len(&part, kept, Duration::from_secs(10));
+            let asked = Instant::now();
+            assert!(ut99_cancel());
+            let ((done, image), _) = waiting
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the cancel did not end the download");
+            assert!(asked.elapsed() < Duration::from_secs(1));
+            assert_eq!(done, Err("cancelled".to_string()));
+            drop(installing);
+            drop(InstallSlot::claim().expect("the slot is free after the cancel"));
+            assert_eq!(fs::metadata(&part).map_or(0, |m| m.len()), kept);
+
+            let _retry = Installing::start();
+            let (base, _) = stalled::resuming(kept as usize);
+            let urls = [format!("{base}/image")];
+            let client = ncp_net::Client::new().unwrap();
+            tauri::async_runtime::block_on(image.fetch_from_mirrors(&urls, &client, |_, _, _| {}))
+                .unwrap();
+            assert_eq!(fs::read(&image.path).unwrap(), BODY);
+        }
     }
 
     #[test]

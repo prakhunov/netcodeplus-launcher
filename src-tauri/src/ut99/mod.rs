@@ -79,7 +79,8 @@ const MANIFEST_MINISIG_URL: &str = "https://launcher.ut.banko.gg/ut99/manifest.j
 const MANIFEST_SLH_DSA_URL: &str = "https://launcher.ut.banko.gg/ut99/manifest.json.slhdsa";
 
 /// How long one small metadata request (the manifest, either signature, the
-/// content index) may take, from connecting to the end of its body.
+/// content index, a tree list, the settings list, the help) may take, from
+/// connecting to the end of its body.
 ///
 /// These files are kilobytes; the largest, the SLH-DSA signature, is about
 /// 40 KB, which arrives in a few seconds even at 16 KB/s. A request still
@@ -1080,10 +1081,50 @@ pub(super) mod stalled {
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
 
+    /// The 40 body bytes the servers here promise; [`server`] sends the
+    /// first 9 of them.
+    pub(crate) const BODY: &[u8] = b"{\"partial\":\"the rest arrives on retry.\"}";
+
     /// Answers every request with a 200 whose headers promise 40 body
     /// bytes, sends the first few and then keeps the connection open without
     /// sending more. Returns the base URL and the count of requests answered.
     pub(crate) fn server() -> (String, Arc<AtomicUsize>) {
+        answering(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"partial".to_vec())
+    }
+
+    /// Reads every request and sends nothing back, not even headers, keeping
+    /// the connection open. Returns the base URL and the count of requests
+    /// read.
+    pub(crate) fn silent() -> (String, Arc<AtomicUsize>) {
+        answering(Vec::new())
+    }
+
+    /// A server that stalls, with the bytes of [`BODY`] it sends first.
+    pub(crate) type Stall = (fn() -> (String, Arc<AtomicUsize>), u64);
+
+    /// A stall before the headers ([`silent`]) and one after the first
+    /// bytes of the body ([`server`]).
+    pub(crate) const STALLS: [Stall; 2] = [(silent, 0), (server, 9)];
+
+    /// Answers every request with [`BODY`] from byte `from` on: all of it
+    /// with a 200 from 0, the rest with a 206 otherwise.
+    pub(crate) fn resuming(from: usize) -> (String, Arc<AtomicUsize>) {
+        let rest = &BODY[from..];
+        let head = if from == 0 {
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", rest.len())
+        } else {
+            format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {from}-{}/{}\r\n\r\n",
+                rest.len(),
+                BODY.len() - 1,
+                BODY.len()
+            )
+        };
+        answering([head.as_bytes(), rest].concat())
+    }
+
+    /// Sends `reply` to every request and keeps the connection open.
+    fn answering(reply: Vec<u8>) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let served = Arc::new(AtomicUsize::new(0));
@@ -1097,13 +1138,21 @@ pub(super) mod stalled {
                     request.push(byte[0]);
                 }
                 count.fetch_add(1, Ordering::SeqCst);
-                let _ =
-                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"partial");
+                let _ = stream.write_all(&reply);
                 let _ = stream.flush();
                 held.push(stream);
             }
         });
         (base, served)
+    }
+
+    /// Waits, at most `limit`, until the file at `path` holds `len` bytes.
+    pub(crate) fn until_len(path: &std::path::Path, len: u64, limit: Duration) {
+        let start = Instant::now();
+        while std::fs::metadata(path).map_or(0, |m| m.len()) != len {
+            assert!(start.elapsed() < limit, "the first bytes never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// `work` started on a thread of its own; the receiver gets its output
