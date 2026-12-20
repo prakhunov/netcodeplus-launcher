@@ -1,8 +1,10 @@
 // ---- UT99 tab: settings from another UT99 ---------------------------------
 //
 // "Import settings", a full-width card under "Game settings" in the
-// installed view. The player picks their other UT99 folder; the backend
-// (src-tauri ut99::import) reads its settings files, which it never
+// installed view. The player picks their other UT99 folder, or a .zip file
+// made with Export settings (the backend checks it and unpacks it into a
+// folder of the launcher's own, then reads that folder the same way); the
+// backend (src-tauri ut99::import) reads its settings files, which it never
 // changes, and answers with a grouped list: this install's value next to the
 // old one, with a box per group and per row. While the list is read and
 // shown, the card is the tab's only content (ut99-import.css hides the rest
@@ -10,11 +12,13 @@
 // leave it, focus goes back to what opened it. Import sends exactly the
 // ticked rows as they were shown; the backend refuses when anything changed
 // since. Undo puts the settings files back as they were before the import.
+// Export settings saves this install's settings files, without saved
+// passwords, and the crosshair and hit sound files they name into one .zip.
 // Also reached from the message after a first install and from the old-ini
 // note; the tab may show its own Undo (data-ut99-import="undo") elsewhere.
 
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
-import { confirm, open } from "@tauri-apps/plugin-dialog";
+import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 
 import { groupBox, picksOf, rowEntries, setGroup } from "./ut99-import-pick";
 import { invoke } from "./ut99-log";
@@ -98,6 +102,18 @@ interface Undone<S> {
   backups: string[];
 }
 
+// Mirrors src-tauri ut99::import::Ut99Exported.
+interface Exported {
+  name: string;
+  packs: number;
+}
+
+// Mirrors src-tauri ut99::import::Ut99Unpacked.
+interface Unpacked {
+  folder: string;
+  name: string;
+}
+
 // Import's refusal (mirrors src-tauri ut99::import::Ut99ImportRefusal): the
 // sentence and what kind of refusal it is. `changed`: the list changed since
 // it was shown and is read again.
@@ -119,12 +135,17 @@ const imp = {
   last: null as Ut99LastImport | null,
   // A list is being read.
   scanning: false,
-  // The folder being read, as the player picked it.
+  // The folder or file being read, as the player picked it.
   reading: "",
   // An Import or Undo from this window is running.
   busy: false,
-  // The folder the shown list was read from, as the player picked it.
+  // Export settings is running.
+  exporting: false,
+  // The folder the shown list was read from, as the player picked it, or
+  // the folder an export file was unpacked into.
   path: null as string | null,
+  // The export file's name when the shown list came from one.
+  zip: null as string | null,
   preview: null as Preview | null,
   // Ids of the ticked rows.
   ticked: new Set<string>(),
@@ -333,7 +354,9 @@ function groupHtml(g: Preview["groups"][number], dis: string): string {
   const isOpen = imp.open.has(g.group);
   const id = `ut99-import-g-${escape(g.group)}`;
   const body = isOpen
-    ? `<div id="${id}"><div class="ut99-import-head src"><span>Setting</span><span>This install</span><span>Folder you picked</span><span>After import</span></div>
+    ? `<div id="${id}"><div class="ut99-import-head src"><span>Setting</span><span>This install</span><span>${
+        imp.zip ? "File you picked" : "Folder you picked"
+      }</span><span>After import</span></div>
        <ul>${g.rows.map((r) => rowHtml(r, dis)).join("")}</ul></div>`
     : "";
   const notes = g.notes.map((n) => `<div class="src">${escape(n)}</div>`).join("");
@@ -367,19 +390,23 @@ function msgHtml(): string {
 
 function previewHtml(p: Preview): string {
   const dis = imp.busy || imp.tabBusy ? " disabled" : "";
+  const what = imp.zip ? "file" : "folder";
   const found = p.found.length
-    ? `Found ${list(p.found)}. That folder won't be changed.`
-    : "That folder won't be changed.";
+    ? `Found ${list(p.found)}. That ${what} won't be changed.`
+    : `That ${what} won't be changed.`;
+  const change = imp.zip
+    ? `<button type="button" class="link-btn" data-ut99-import="pickzip"${dis}>Change file…</button>`
+    : `<button type="button" class="link-btn" data-ut99-import="pick"${dis}>Change folder…</button>`;
   const from = `<div class="ut99-row ut99-import-from"><span class="src">From</span><code>${escape(p.source)}</code>
-      <button type="button" class="link-btn" data-ut99-import="pick"${dis}>Change folder…</button></div>
+      ${change}</div>
     <div class="src">${found}</div>`;
   const unread = p.unread.map((u) => `<div class="warn">${escape(u)}</div>`).join("");
   // "Already match" is only true when every file was read and nothing was
   // held back; otherwise the list is empty for another reason, named below.
   const nothingText =
     p.unread.length === 0 && p.kept.length === 0
-      ? "The settings in the folder you picked already match this install. Nothing to import."
-      : "There are no settings to import from the folder you picked.";
+      ? `The settings in the ${what} you picked already match this install. Nothing to import.`
+      : `There are no settings to import from the ${what} you picked.`;
   const nothing = p.groups.length === 0 ? `<div class="${p.unread.length ? "warn" : "ok"}">${nothingText}</div>` : "";
   const groups = p.groups.map((g) => groupHtml(g, dis)).join("");
   const kept = p.kept.length
@@ -412,7 +439,7 @@ function previewHtml(p: Preview): string {
 
 // The card's line and buttons when no list is open: the last import, if any.
 function idleState(last: Ut99LastImport | null, dis: string): [string, string] {
-  const choose = `<button type="button" class="ut99-secondary" data-ut99-import="pick"${dis}>Choose folder…</button>`;
+  const choose = `<button type="button" class="ut99-secondary" data-ut99-import="pick"${dis}>Choose folder…</button><button type="button" class="ut99-secondary" data-ut99-import="pickzip"${dis}>Import from export (.zip)</button>`;
   const undoBtn = `<button type="button" class="ut99-secondary ut99-import-undo" data-ut99-import="undo"${dis}>Undo the import</button>`;
   if (last?.unfinished && last.can_undo) {
     return [`<div class="warn">The last import didn't finish. Undo it to get your settings back as they were.</div>`, undoBtn];
@@ -435,11 +462,21 @@ function idleState(last: Ut99LastImport | null, dis: string): [string, string] {
   ];
 }
 
+// Said wherever the player picks what to import from: a folder or a file
+// can carry crosshair and hit sound files, which the game loads.
+const TRUST =
+  "Crosshair and hit sound files from what you import go into your game, so only import from your own UT99 folder or from a file made by someone you trust.";
+
 function idleHtml(): string {
   const dis = imp.busy || imp.tabBusy || imp.scanning ? " disabled" : "";
   const [line, buttons] = idleState(imp.last, dis);
-  return `<div class="ut99-import-idle"><div class="ut99-import-text"><h3>Import settings</h3>${line}</div>
-    <div class="ut99-row ut99-import-btns">${buttons}</div></div>${msgHtml()}`;
+  const exportBtn = `<button type="button" class="ut99-secondary" data-ut99-import="export"${dis}>${
+    imp.exporting ? "Exporting…" : "Export settings"
+  }</button>`;
+  return `<div class="ut99-import-idle"><div class="ut99-import-text"><h3>Import settings</h3>${line}<div class="src">${TRUST}</div></div>
+    <div class="ut99-row ut99-import-btns">${buttons}</div></div>
+    <div class="ut99-import-idle ut99-import-export"><div class="ut99-import-text"><div class="src">Export settings saves your settings and the crosshair and hit sound files they use into one .zip file, which Import from export (.zip) reads on another PC. Saved passwords are left out of the file.</div></div>
+    <div class="ut99-row ut99-import-btns">${exportBtn}</div></div>${msgHtml()}`;
 }
 
 function inner(): string {
@@ -571,18 +608,83 @@ export async function pickUt99ImportFolder(): Promise<void> {
   await scan(dir);
 }
 
-// Read the folder. A list already shown stays, with the folder it was read
-// from, when the new one can't be read.
-async function scan(dir: string): Promise<void> {
+// Ask for a .zip file made with Export settings; the backend checks it and
+// unpacks it into a folder of the launcher's own, which is then read like
+// a picked folder. Also called from Change file.
+async function pickUt99ImportZip(): Promise<void> {
+  if (imp.busy || imp.scanning) return;
+  if (!isOpen()) {
+    const a = document.activeElement;
+    imp.opener = a instanceof HTMLElement && a !== document.body ? a : null;
+  }
+  let file: string | string[] | null;
+  try {
+    file = await open({
+      directory: false,
+      multiple: false,
+      title: "Choose a .zip file made with Export settings",
+      filters: [{ name: "Settings export", extensions: ["zip"] }],
+    });
+  } catch (err) {
+    console.error("ut99 import file dialog failed:", err);
+    return;
+  }
+  if (typeof file !== "string" || imp.busy || imp.scanning) return;
+  // A list from another export file is replaced: its unpacked folder goes
+  // when the new file is unpacked.
+  if (imp.zip) {
+    imp.preview = null;
+    imp.zip = null;
+    imp.path = null;
+  }
   const seq = ++readSeq;
   imp.scanning = true;
-  imp.reading = dir;
+  imp.reading = file;
+  imp.message = "";
+  redraw();
+  let unpacked: Unpacked;
+  try {
+    unpacked = await invoke<Unpacked>("ut99_import_unpack", { path: file });
+  } catch (err) {
+    if (seq !== readSeq) return;
+    imp.scanning = false;
+    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    redraw();
+    return;
+  }
+  if (seq !== readSeq) {
+    void invoke("ut99_import_discard").catch(() => {});
+    return;
+  }
+  await scan(unpacked.folder, unpacked.name, file);
+}
+
+// The list is gone; the folder of an export file it came from goes too.
+function dropList(): void {
+  imp.preview = null;
+  if (imp.zip) {
+    imp.zip = null;
+    imp.path = null;
+    void invoke("ut99_import_discard").catch(() => {});
+  }
+}
+
+// Read the folder (`zip`: the name of the export file it was unpacked
+// from, `reading`: what the player picked). A list already shown stays,
+// with the folder it was read from, when the new one can't be read.
+async function scan(dir: string, zip: string | null = null, reading: string = dir): Promise<void> {
+  const seq = ++readSeq;
+  imp.scanning = true;
+  imp.reading = reading;
   imp.message = "";
   redraw();
   try {
     const p = await invoke<Preview>("ut99_import_scan", { path: dir });
     if (seq !== readSeq) return;
+    // A list from an export file is replaced by one from a folder.
+    if (imp.zip && !zip) dropList();
     imp.path = dir;
+    imp.zip = zip;
     imp.preview = p;
     imp.ticked = new Set(rows(p).filter((r) => r.ticked).map((r) => r.id));
     imp.answers = new Map();
@@ -592,6 +694,8 @@ async function scan(dir: string): Promise<void> {
   } catch (err) {
     if (seq !== readSeq) return;
     imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    // A file that unpacked but can't be read leaves nothing behind.
+    if (zip && imp.zip !== zip) void invoke("ut99_import_discard").catch(() => {});
   } finally {
     if (seq === readSeq) imp.scanning = false;
   }
@@ -604,8 +708,42 @@ function closeList(): void {
   if (imp.busy || !isOpen()) return;
   readSeq++;
   imp.scanning = false;
-  imp.preview = null;
+  dropList();
   imp.message = "";
+  redraw();
+}
+
+// Ask where to save, then save this install's settings into one .zip file.
+// The save dialog asks before it replaces a file of that name.
+async function exportSettings(): Promise<void> {
+  if (imp.busy || imp.scanning) return;
+  let dest: string | null;
+  try {
+    dest = await save({
+      title: "Save your settings as a .zip file",
+      defaultPath: "UT99 settings.zip",
+      filters: [{ name: "Settings export", extensions: ["zip"] }],
+    });
+  } catch (err) {
+    console.error("ut99 export dialog failed:", err);
+    return;
+  }
+  if (typeof dest !== "string" || imp.busy || imp.scanning) return;
+  imp.busy = true;
+  imp.exporting = true;
+  imp.message = "";
+  redraw();
+  try {
+    const r = await invoke<Exported>("ut99_settings_export", { path: dest });
+    const packs =
+      r.packs === 0 ? "" : r.packs === 1 ? " It also holds 1 crosshair or hit sound file." : ` It also holds ${r.packs} crosshair and hit sound files.`;
+    imp.message = `<span class="ok">✓ Saved your settings to <code>${escape(r.name)}</code>. Saved passwords were left out.${packs}</span>`;
+  } catch (err) {
+    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+  } finally {
+    imp.busy = false;
+    imp.exporting = false;
+  }
   redraw();
 }
 
@@ -626,7 +764,7 @@ async function apply(): Promise<void> {
       digest: p.digest,
       rows: picks,
     });
-    imp.preview = null;
+    dropList();
     imp.message = `<span class="ok">✓ Imported ${settings(done.settings)}. Start the game to try them. To go back to your settings from before, click <strong>Undo the import</strong>.</span>${done.lines
       .map((l) => `<div class="src">${escape(l)}</div>`)
       .join("")}`;
@@ -640,7 +778,7 @@ async function apply(): Promise<void> {
     // An import that stopped after it changed a settings file is the
     // latest now: the list is out of date and Undo is offered.
     const now = await refreshStatus();
-    if (now !== undefined && (now?.folder ?? null) !== before) imp.preview = null;
+    if (now !== undefined && (now?.folder ?? null) !== before) dropList();
     else if (refused.kind === "changed") relist = true;
     // The unanswered question is shown: its group opens.
     else if (refused.kind === "unanswered" && imp.preview) {
@@ -655,7 +793,7 @@ async function apply(): Promise<void> {
   // it is read again, with the reason kept above it.
   if (relist && imp.path) {
     const message = imp.message;
-    await scan(imp.path);
+    await scan(imp.path, imp.zip, imp.zip ?? imp.path);
     if (imp.message === "") imp.message = message;
   }
   redraw();
@@ -734,7 +872,7 @@ function toggleGroup(group: string, on: boolean): void {
 export function resetUt99Import(): void {
   readSeq++;
   imp.scanning = false;
-  imp.preview = null;
+  dropList();
   imp.message = "";
   redraw();
 }
@@ -751,6 +889,8 @@ export function initUt99Import(changed: (status: unknown) => void): void {
     if (!btn || btn.disabled) return;
     const action = btn.dataset.ut99Import;
     if (action === "pick") void pickUt99ImportFolder();
+    else if (action === "pickzip") void pickUt99ImportZip();
+    else if (action === "export") void exportSettings();
     else if (action === "apply") void apply();
     else if (action === "undo") void undo(!btn.closest("#ut99-import"));
     else if (action === "source") void invoke("ut99_import_open_source").catch(() => {});
