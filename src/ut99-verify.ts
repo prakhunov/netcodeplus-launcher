@@ -191,8 +191,7 @@ export function verifyHtml(closed: boolean): string {
           : ""
       }`
     : "";
-  return `<h3>Verify &amp; Repair</h3>
-    <div class="src">Check every file of this install.</div>
+  return `<div class="src">Check every file of this install.</div>
     <div class="ut99-advanced-row">${run}</div>
     ${progress}${error}${result}`;
 }

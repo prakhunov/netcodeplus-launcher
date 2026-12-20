@@ -2457,13 +2457,3 @@ body {
 :root[data-theme="light"] .ut99-old-ini strong {
   color: #b45309;
 }
-.ut99-old-ini.ut99-fps-cap {
-  border-color: #ef4444;
-  background: color-mix(in srgb, #ef4444 12%, transparent);
-}
-.ut99-old-ini.ut99-fps-cap strong {
-  color: #f87171;
-}
-:root[data-theme="light"] .ut99-old-ini.ut99-fps-cap strong {
-  color: #b91c1c;
-}

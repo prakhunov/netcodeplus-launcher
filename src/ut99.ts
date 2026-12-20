@@ -13,10 +13,7 @@ import { confirm, open } from "@tauri-apps/plugin-dialog";
 import { initUt99Help } from "./ut99-help";
 import { aimTrainerHtml, initUt99AimTrainer, refreshUt99AimTrainer, resetUt99AimTrainer } from "./ut99-aimtrainer";
 import {
-  fpsCapNoteHtml,
-  fpsSetHereNoteHtml,
   initUt99SettingsCheck,
-  oldIniNoteHtml,
   refreshUt99SettingsCheck,
   refreshUt99SettingsCheckLocal,
   resetUt99SettingsCheck,
@@ -27,6 +24,7 @@ import { importHtml, initUt99Import, resetUt99Import, type Ut99LastImport } from
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse, resetUt99Mouse } from "./ut99-sens";
 import { initUt99Scale } from "./ut99-scale";
 import { initUt99Verify, resetUt99Verify, verifyHtml } from "./ut99-verify";
+import { progressHtml, resetProgress, updateProgress, type Ut99Progress } from "./ut99-progress";
 import "./ut99.css";
 
 // Mirrors ncp_manifest::ut99::Arch (kebab-case).
@@ -103,7 +101,11 @@ interface Ut99Reset {
 
 // The settings files "Restore PG's settings" offers, one action each. There
 // is deliberately no "all of them": Reinstall is the clean start instead.
-const SETTINGS_FILES = ["InstaGibPlus.ini", "UnrealTournament.ini", "User.ini"];
+const SETTINGS_FILES = new Map([
+  ["UnrealTournament.ini", "Game, video &amp; audio"],
+  ["User.ini", "Controls &amp; player settings"],
+  ["InstaGibPlus.ini", "InstaGibPlus settings"],
+]);
 
 // Mirrors src-tauri ut99::Ut99ManifestStatus.
 interface Ut99ManifestStatus {
@@ -127,15 +129,6 @@ interface Ut99ManifestStatus {
   // folder spells them (at most 20; `differ_more` counts the rest).
   files: { files: number; bytes: number; differ: string[]; differ_more: number } | null;
   files_error: string | null;
-}
-
-interface Ut99Progress {
-  phase: string;
-  done: number;
-  total: number;
-  // A cancel can still stop the install: it is before its point of no
-  // return (the switch).
-  cancellable: boolean;
 }
 
 // OldUnreal's own installers show this notice and this link before they
@@ -173,10 +166,13 @@ const ut99 = {
   progress: null as Ut99Progress | null,
   // The rarely needed choices (testing, 32-bit, previous build) are shown.
   advancedOpen: false,
+  expanded: new Set<string>(),
   // The last `recovered` sentence, kept until the tab is opened again.
   recovered: null as string | null,
   // One-line result of the last action (already escaped HTML).
   message: "",
+  videoFeedback: "",
+  optionFeedback: null as { group: string; html: string } | null,
   // Play or Aim trainer was clicked and the game has not appeared yet.
   launching: false,
   // The list of files that differ from PG's is shown.
@@ -217,57 +213,6 @@ function archLabel(arch: Ut99Arch): string {
   return arch === "windows-amd64" ? "64-bit" : "32-bit";
 }
 
-function phaseLabel(phase: string): string {
-  switch (phase) {
-    case "download_image":
-      return "Downloading the game";
-    case "verify_image":
-      return "Checking the game download";
-    case "download_patch":
-      return "Downloading the patch";
-    case "verify_patch":
-      return "Checking the patch";
-    case "download_preset":
-      return "Downloading settings";
-    case "verify_preset":
-      return "Checking settings";
-    case "copy_image":
-      return "Copying the game files";
-    case "unpack_patch":
-      return "Unpacking the patch";
-    case "decompress_maps":
-      return "Unpacking the maps";
-    case "preset":
-      return "Writing settings";
-    case "hash_files":
-      return "Checking the new game files";
-    case "switch":
-      return "Finishing up";
-    case "runtime":
-      return "Downloading the Visual C++ runtime";
-    case "runtime_files":
-      return "Downloading the Visual C++ runtime files";
-    case "content":
-      return "Downloading PG's maps and files";
-    default:
-      return "Working";
-  }
-}
-
-// The runtime runs before the build (on a Windows without it) and after the
-// switch (its files next to the game): before the point of no return it is
-// part of setting up the game, after it part of finishing. PG's maps and
-// files are the last step.
-function progressSteps(p: Ut99Progress | null): string {
-  const phase = p?.phase ?? "";
-  const runtime = ["runtime", "runtime_files"].includes(phase);
-  const step = phase === "content" ? 3
-    : phase === "switch" || (runtime && p?.cancellable === false) ? 2
-    : runtime || ["copy_image", "unpack_patch", "decompress_maps", "hash_files", "preset"].includes(phase) ? 1 : 0;
-  return ["Download &amp; verify", "Set up game", "Finish", "PG maps &amp; files"].map((label, i) =>
-    `<span${step === i ? ' aria-current="step"' : ""}>${i + 1}. ${label}</span>`).join("");
-}
-
 // Cancel is offered only for an install started from this window, and only
 // until its point of no return.
 function cancelHtml(): string {
@@ -275,24 +220,6 @@ function cancelHtml(): string {
   return `<button type="button" class="link-btn" data-ut99="cancel"${ut99.cancelRequested ? " disabled" : ""}>${
     ut99.cancelRequested ? "Cancelling…" : "Cancel"
   }</button>`;
-}
-
-function progressText(p: Ut99Progress | null): string {
-  if (!p) return "Starting…";
-  // Sent with no total once the download is done and the installer runs.
-  if (p.phase === "runtime" && p.total <= 0)
-    return "Installing the Visual C++ runtime… Windows will ask for permission once.";
-  const label = phaseLabel(p.phase);
-  if (p.total <= 0) return `${label}…`;
-  const pct = Math.floor((p.done / p.total) * 100);
-  // decompress_maps counts files, every other phase counts bytes.
-  const amount =
-    p.phase === "decompress_maps" ? `${p.done} / ${p.total} files` : `${size(p.done)} / ${size(p.total)}`;
-  return `${label} ${pct}% — ${amount}`;
-}
-
-function progressPct(p: Ut99Progress | null): number {
-  return p && p.total > 0 ? Math.floor((p.done / p.total) * 100) : 0;
 }
 
 // Reveal the nav tab when this build has UT99, and listen for install
@@ -323,16 +250,7 @@ export async function initUt99(): Promise<void> {
   // attached and only touches them when they exist.
   await listen<Ut99Progress>("ut99-progress", (e) => {
     ut99.progress = e.payload;
-    const steps = document.getElementById("ut99-steps");
-    const key = `${e.payload.phase}:${e.payload.cancellable}`;
-    if (steps && steps.dataset.phase !== key) {
-      steps.dataset.phase = key;
-      steps.innerHTML = progressSteps(e.payload);
-    }
-    const bar = document.getElementById("ut99-progress-bar");
-    if (bar) bar.style.width = `${progressPct(e.payload)}%`;
-    const label = document.getElementById("ut99-progress-label");
-    if (label) label.textContent = progressText(e.payload);
+    updateProgress(e.payload);
     const cancel = document.getElementById("ut99-cancel");
     const html = cancelHtml();
     if (cancel && cancel.dataset.html !== html) {
@@ -340,6 +258,12 @@ export async function initUt99(): Promise<void> {
       cancel.innerHTML = html;
     }
   });
+  document.getElementById("view-ut99")?.addEventListener("toggle", (ev) => {
+    const group = ev.target;
+    if (!(group instanceof HTMLDetailsElement) || !group.dataset.option || !group.isConnected) return;
+    if (group.open) ut99.expanded.add(group.dataset.option);
+    else ut99.expanded.delete(group.dataset.option);
+  }, true);
   document.getElementById("view-ut99")?.addEventListener("click", (ev) => {
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ut99]");
     if (!btn || btn.disabled) return;
@@ -361,7 +285,19 @@ export async function initUt99(): Promise<void> {
     if (action === "reset") return void resetUt99Settings(btn.dataset.file ?? "");
     if (action === "reinstall") return void reinstallUt99();
     if (action === "fps-limit") return void setUt99FrameRateLimit();
+    if (action === "fps-cancel") {
+      ut99.fpsLimitText = null;
+      ut99.videoFeedback = "";
+      drawUt99();
+      document.querySelector<HTMLButtonElement>(".ut99-fps-open")?.focus();
+      return;
+    }
     if (action === "fps-focus") {
+      if (ut99.fpsLimitText === null) {
+        ut99.fpsLimitText = document.getElementById("ut99-fps-current")?.dataset.limit ?? "";
+        ut99.videoFeedback = "";
+        drawUt99();
+      }
       const box = document.getElementById("ut99-fps-limit");
       box?.scrollIntoView({ block: "center", behavior: "smooth" });
       box?.focus({ preventScroll: true });
@@ -384,10 +320,31 @@ export async function initUt99(): Promise<void> {
   });
   document.getElementById("view-ut99")?.addEventListener("input", (ev) => {
     const t = ev.target as HTMLInputElement | null;
-    if (t?.id === "ut99-fps-limit") ut99.fpsLimitText = t.value;
+    if (t?.id === "ut99-fps-limit") {
+      ut99.fpsLimitText = t.value;
+      const apply = document.querySelector<HTMLButtonElement>('[data-ut99="fps-limit"]');
+      if (apply) apply.textContent = fpsAction(apply.dataset.weak === "true", t.value);
+      ut99.videoFeedback = "";
+      document.getElementById("ut99-video-feedback")?.replaceChildren();
+    }
   });
   document.getElementById("view-ut99")?.addEventListener("keydown", (ev) => {
     const t = ev.target as HTMLInputElement | null;
+    if (ev.key === "Escape" && ut99.advancedOpen && t?.closest(".ut99-advanced")) {
+      const group = t.closest("details");
+      if (group?.open) {
+        group.open = false;
+        group.querySelector("summary")?.focus();
+      } else {
+        const toggle = document.querySelector<HTMLButtonElement>('[data-ut99="advanced"]');
+        toggle?.click();
+        toggle?.focus();
+      }
+      return;
+    }
+    if (ev.key === "Escape" && t?.closest(".ut99-fps-edit")) {
+      document.querySelector<HTMLButtonElement>('[data-ut99="fps-cancel"]')?.click();
+    }
     if (t?.id === "ut99-fps-limit" && ev.key === "Enter" && !t.disabled) {
       ev.preventDefault();
       void setUt99FrameRateLimit();
@@ -399,6 +356,8 @@ export async function initUt99(): Promise<void> {
 // network), then the manifest.
 export async function renderUt99(): Promise<void> {
   ut99.recovered = null;
+  ut99.videoFeedback = "";
+  ut99.optionFeedback = null;
   if (!ut99.installing && !ut99.installingRuntime && !ut99.resetting && !ut99.changingSetting) ut99.message = "";
   await refreshUt99();
 }
@@ -419,17 +378,32 @@ function treeChanged(): void {
   resetUt99Import();
   resetUt99Mouse();
   ut99.fpsLimitText = null;
+  ut99.videoFeedback = "";
+  ut99.optionFeedback = null;
   resetUt99Verify();
 }
 
-// The frame rate note at the top of the tab. Installed: the backend's pick.
-// Before an install: the driver note unless the build the install would get
-// is known to have a good limiter of its own.
-function frameNoteHtml(s: Ut99Status): string {
-  if (!s.installed) return ut99.manifest?.selected?.weak_frame_limiter === false ? "" : fpsCapNoteHtml();
-  if (s.frame_cap_note === "driver") return fpsCapNoteHtml();
-  if (s.frame_cap_note === "set_here") return fpsSetHereNoteHtml();
-  return "";
+function noticesHtml(s: Ut99Status, locked: boolean): string {
+  const cap = s.installed ? s.frame_cap_note : ut99.manifest?.selected?.weak_frame_limiter ? "driver" : null;
+  const frame = cap === "driver"
+    ? `<div>Cap your frame rate in your graphics driver on this build.
+        <button type="button" class="link-btn" data-ut99-open-help="cap-your-frame-rate">How to set it</button></div>`
+    : cap === "set_here"
+    ? `<div>Turn off your graphics driver's cap and set a frame rate limit here.
+        <button type="button" class="link-btn" data-ut99="fps-focus"${locked ? " disabled" : ""}>Set the limit</button></div>`
+    : "";
+  const bring = s.installed
+    ? `<button type="button" class="link-btn" data-ut99-import="pick"${locked ? " disabled" : ""}>Import settings</button>`
+    : "You can import your settings after installation.";
+  const interrupted = s.last_import?.unfinished && s.last_import.can_undo;
+  return `<aside class="ut99-old-ini" role="note">
+    ${s.installed ? "" : "<strong>Before you play</strong>"}
+    ${frame}
+    <div><span>Don't copy old INI files. <button type="button" class="link-btn" data-ut99-open-help>Read why</button></span>
+      ${interrupted ? "" : bring}</div>
+    ${interrupted ? `<div class="warn">Your last settings import didn't finish.
+      <button type="button" class="link-btn" data-ut99-import="undo"${locked ? " disabled" : ""}>Undo the import</button></div>` : ""}
+  </aside>`;
 }
 
 // Counts refreshes, so one that was overtaken by a newer one drops its
@@ -501,10 +475,10 @@ function downloadHtml(): string {
       ${row("OldUnreal patch", sel.size_bytes)}
       ${row("PG settings", preset)}
       ${row("Visual C++ files", runtime)}
-      ${row("PG maps &amp; add-ons", content)}
-      ${row(content === null ? "Before maps &amp; add-ons" : "Total", total)}
+      ${row("Community content", content)}
+      ${row(content === null ? "Before community content" : "Total", total)}
     </dl>
-    <div class="src">Cached files can reduce the download. PG's maps and add-ons are the last step of the install.</div>
+    <div class="src">Cached files reduce the download. PG maps and add-ons install last.</div>
   </section>`;
 }
 
@@ -520,10 +494,11 @@ function isSwitch(): boolean {
 // files. "Up to date" only when all three are; otherwise what Update brings,
 // in plain words, with the Update button. Files that differ from PG's are
 // never hidden behind a plain "Up to date". Check for updates asks again.
-function updateHtml(s: Ut99Status): string {
+function updateHtml(s: Ut99Status): { available: boolean; html: string } {
   const m = ut99.manifest;
   const check = `<button type="button" class="link-btn" data-ut99="check">Check for updates</button>`;
-  if (ut99.manifestLoading && !m) return `<div class="ut99-update ut99-checking">Checking for updates…</div>`;
+  if (ut99.manifestLoading && !m)
+    return { available: false, html: `<div class="ut99-checking">Checking for updates…</div>` };
   const parts: string[] = [];
   const problems: string[] = [];
   if (ut99.manifestError !== null) {
@@ -552,12 +527,11 @@ function updateHtml(s: Ut99Status): string {
   const clean = parts.length === 0 && problems.length === 0 && !!m?.up_to_date;
   const answer =
     parts.length > 0
-      ? `<div class="warn">Update available: ${escape(parts.join("; "))}.
-      <button type="button" data-ut99="update"${gameOpen() ? " disabled" : ""}>Update</button></div>`
+      ? `<div class="warn">Update available: ${escape(parts.join("; "))}.</div>`
       : !clean
       ? ""
       : n > 0
-      ? `<div class="ok">✓ Up to date, except ${files} in your game folder that ${one ? "differs" : "differ"} from PG's. ${leaves} ${toggle}</div>`
+      ? `<div class="warn">${files} in your game folder ${one ? "differs" : "differ"} from PG's. ${leaves} ${toggle}</div>`
       : `<div class="ok">✓ Up to date</div>`;
   const lines = problems.map((p) => `<div class="warn">${escape(p)}</div>`).join("");
   // After an update line or a problem, the files that differ follow as a
@@ -573,61 +547,41 @@ function updateHtml(s: Ut99Status): string {
         }</ul>
       <div class="src">To get PG's copy of one, move or delete that file while the game is closed, then click Check for updates.</div>`
       : "";
-  return `<div class="ut99-update">${answer}${lines}${differLine}${list}${check}</div>`;
+  return {
+    available: parts.length > 0,
+    html: `<div class="ut99-update">${answer}${lines}${differLine}${list}</div>${check}`,
+  };
 }
 
-// Almost nobody needs these: there is one approved build. They stay folded
-// away until asked for.
-function optionsHtml(s: Ut99Status, disabled: boolean): string {
-  const dis = disabled ? " disabled" : "";
-  // Shown but off while the game runs: each needs it closed.
-  const closed = gameOpen() ? " disabled" : "";
-  const toggle = `<button type="button" data-ut99="advanced" aria-controls="ut99-options"
-    aria-expanded="${ut99.advancedOpen}">Advanced options</button>`;
-  const previous =
-    s.can_revert && !disabled
-      ? `<div class="ut99-advanced-row">Previous build
-          <button type="button" class="link-btn" data-ut99="revert"${closed}>Restore previous build</button>
-          <button type="button" class="link-btn ut99-danger" data-ut99="discard"${closed}>Delete previous build</button></div>`
-      : "";
-  // Only for an installed game, and not while something else runs. Verify &
-  // Repair comes first: it is the thing to try before resetting anything.
-  const restore =
-    s.installed && !disabled
-      ? `${verifyHtml(!(ut99.resetting || gameOpen()))}
-        <h3>Restore PG settings</h3>
-        <div class="src">Reset one settings file to PG's defaults.</div>
-        <div class="ut99-advanced-row">${SETTINGS_FILES.map(
-          (f) =>
-            `<button type="button" class="ut99-secondary" data-ut99="reset" data-file="${f}"${
-              ut99.resetting || gameOpen() ? " disabled" : ""
-            }>${f}</button>`,
-        ).join(" ")}</div>
-        <h3>Installation</h3>
-        <div class="ut99-advanced-row"><code>${escape(s.install_path ?? s.default_install_path)}</code>
-          <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${
-            ut99.resetting || gameOpen() ? " disabled" : ""
-          }>Clean reinstall</button></div>`
-      : "";
-  return `
-    <div class="ut99-advanced">
-      ${toggle}
-      <div id="ut99-options"${ut99.advancedOpen ? "" : " hidden"}>
-      <h3>Game build</h3>
-      <label class="discord-rpc-toggle ut99-advanced-row"><input id="ut99-testing" type="checkbox"${
-        s.testing_channel ? " checked" : ""
-      }${dis} /> Testing builds (try the next build before it is approved for everyone${
-        ut99.manifest && !ut99.manifest.testing_tag ? "; none right now" : ""
-      })</label>
-      <label class="discord-rpc-toggle ut99-advanced-row"><input id="ut99-32bit" type="checkbox"${
-        s.prefer_32bit ? " checked" : ""
-      }${dis} /> Use the 32-bit build</label>
-      ${previous}
-      ${restore}
-      <h3>Troubleshooting</h3>
-      ${logHtml()}
-      </div>
-    </div>`;
+function optionsHtml(s: Ut99Status, busy: boolean): string {
+  const locked = busy || gameOpen();
+  const off = locked ? " disabled" : "";
+  const group = (key: string, title: string, summary: string, body: string) =>
+    `<details data-option="${key}"${ut99.expanded.has(key) ? " open" : ""}>
+      <summary>${title}<span class="src">${summary}</span></summary>${body}
+      ${ut99.optionFeedback?.group === key ? `<div role="status">${ut99.optionFeedback.html}</div>` : ""}</details>`;
+  const build = ut99.manifest?.selected ?? s.installed;
+  const choices = `<label class="ut99-advanced-row"><input id="ut99-testing" type="checkbox"${s.testing_channel ? " checked" : ""}${off} />
+      Try testing builds${ut99.manifest && !ut99.manifest.testing_tag ? " (none available)" : ""}</label>
+    <label class="ut99-advanced-row"><input id="ut99-32bit" type="checkbox"${s.prefer_32bit ? " checked" : ""}${off} /> Use the 32-bit build</label>
+    ${s.can_revert ? `<div class="ut99-advanced-row">
+      <button type="button" class="link-btn" data-ut99="revert"${off}>Restore previous build</button>
+      <button type="button" class="link-btn ut99-danger" data-ut99="discard"${off}>Delete previous build</button></div>` : ""}`;
+  const restore = s.installed ? `<div class="ut99-advanced-row">${Array.from(SETTINGS_FILES, ([file, name]) =>
+    `<button type="button" class="ut99-secondary" data-ut99="reset" data-file="${file}"${off}>
+       ${name}<span class="src">${file}</span></button>`).join("")}</div>` : "";
+  const path = escape(s.install_path ?? s.default_install_path);
+  const installation = s.installed ? `<div class="ut99-advanced-row"><code title="${path}">${path}</code>
+    <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${off}>Clean reinstall</button></div>` : "";
+  return `<div class="ut99-advanced">
+    <button type="button" data-ut99="advanced" aria-controls="ut99-options" aria-expanded="${ut99.advancedOpen}">Advanced options</button>
+    <div id="ut99-options"${ut99.advancedOpen ? "" : " hidden"}>
+      ${s.installed ? group("performance", "Performance", s.high_priority ? "High priority" : "Normal priority", priorityHtml(s, locked)) : ""}
+      ${group("build", "Game build", build ? `Selected: ${escape(build.tag)} · ${archLabel(build.arch)}` : "Testing and compatibility", choices)}
+      ${s.installed ? group("verify", "Verify &amp; Repair", "Check for missing or damaged files", verifyHtml(!locked)) : ""}
+      ${s.installed ? group("restore", "Restore PG settings", "Reset a file to PG's defaults", restore) : ""}
+      ${group("support", "Troubleshooting", s.installed ? "Folder, log and clean reinstall" : "Launcher log", installation + logHtml())}
+    </div></div>`;
 }
 
 async function discardUt99Previous(): Promise<void> {
@@ -640,9 +594,9 @@ async function discardUt99Previous(): Promise<void> {
   if (!ok) return;
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_discard_previous"));
-    ut99.message = `<span class="ok">✓ Previous build deleted.</span>`;
+    ut99.optionFeedback = { group: "build", html: `<span class="ok">✓ Previous build deleted.</span>` };
   } catch (err) {
-    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+    ut99.optionFeedback = { group: "build", html: `<span class="warn">${escape(String(err))}</span>` };
   }
   drawUt99();
 }
@@ -662,15 +616,10 @@ function drawUt99(): void {
     panel.innerHTML = `
       <div class="ut99-card">
         <h3>${ut99.fixing ? "Repairing UT99" : ut99.reinstalling ? "Reinstalling UT99" : s.installed ? "Updating UT99" : "Installing UT99"}</h3>
-        ${ut99.repairing ? "" : `<div id="ut99-steps">${progressSteps(ut99.progress)}</div>`}
-        <div class="game-progress"><div id="ut99-progress-bar" class="game-progress-bar" style="width:${progressPct(
-          ut99.progress,
-        )}%"></div></div>
-        <div class="ut99-row"><span id="ut99-progress-label">${escape(progressText(ut99.progress))}</span>
-          <span id="ut99-cancel">${cancelHtml()}</span></div>
+        ${progressHtml(ut99.progress, ut99.repairing || ut99.fixing)}
+        <div id="ut99-cancel">${cancelHtml()}</div>
       </div>
-      ${msg}
-      ${optionsHtml(s, true)}`;
+      ${msg}`;
     return;
   }
 
@@ -682,8 +631,7 @@ function drawUt99(): void {
     const canInstall = !!ut99.manifest?.selected && ut99.manifestError === null;
     const refused = s.refused ? `<div class="warn">${escape(s.refused)}</div>` : "";
     panel.innerHTML = `
-      ${frameNoteHtml(s)}
-      ${oldIniNoteHtml(false)}
+      ${noticesHtml(s, false)}
       <div class="ut99-card ut99-setup">
         ${refused}
         <div class="ut99-setup-grid">
@@ -691,12 +639,12 @@ function drawUt99(): void {
             <h3>Get ready to play</h3>
             <p>Install a fresh copy of UT99 with OldUnreal's patch and PG's competitive settings. Your existing game stays untouched.</p>
             <div class="ut99-row"><span class="src">Game version</span> ${selectedLine()}</div>
-            <div class="ut99-row"><span class="src">Install folder</span> <code>${escape(folder)}</code>${change}</div>
+            <div class="ut99-row"><span class="src">Install folder</span> <code title="${escape(folder)}">${escape(folder)}</code>${change}</div>
           </div>
           ${downloadHtml()}
         </div>
         <section class="ut99-community">
-          <h3>Included from our community</h3>
+          <h3>Made by our community</h3>
           <dl>
             <div><dt>Berserker</dt><dd>10 CrossDot crosshairs</dd></div>
             <div><dt>finalz</dt><dd>finalzje hit sounds</dd></div>
@@ -723,10 +671,9 @@ function drawUt99(): void {
         } moved to the <code>kept</code> folder.</div>`
       : "";
   const runtime = s.vc_runtime_missing
-    ? `<div class="ut99-blocker">UT99 needs Microsoft Visual C++ 14.44 or newer.
-      <button type="button" data-ut99="vcruntime"${ut99.installingRuntime ? " disabled" : ""}>Install runtime</button></div>`
+    ? `<div class="ut99-blocker">UT99 needs Microsoft Visual C++ 14.44 or newer.</div>`
     : s.runtime_files_missing
-    ? `<div class="ut99-blocker">The Visual C++ runtime files are missing from the game folder. Click Update to put them back.</div>`
+    ? `<div class="ut99-blocker">Update to restore the missing Visual C++ files.</div>`
     : "";
   const blocked = s.vc_runtime_missing || s.runtime_files_missing;
   const open = gameOpen();
@@ -734,23 +681,29 @@ function drawUt99(): void {
   // Everything that only works with the game closed is shown off meanwhile.
   const busy = s.busy || ut99.installing || ut99.resetting || ut99.installingRuntime || ut99.changingSetting;
   setUt99SettingsCheckLocked(open);
+  const title = ut99.launching ? "Launching…" : open ? "Game running" : blocked ? "Setup required"
+    : update.available ? "Update available" : "Ready to play";
+  const action = s.vc_runtime_missing
+    ? `<button type="button" class="ut99-primary" data-ut99="vcruntime"${busy || open ? " disabled" : ""}>Install runtime</button>`
+    : update.available
+    ? `<button type="button" class="ut99-primary" data-ut99="update"${busy || open ? " disabled" : ""}>Update</button>` : "";
   panel.innerHTML = `
-    ${frameNoteHtml(s)}
-    ${oldIniNoteHtml(true, open)}
+    ${noticesHtml(s, busy || open)}
     <div class="ut99-card ut99-overview">
       <div class="ut99-row ut99-launch">
         <div>
-          <h3>${blocked ? "Setup required" : "Ready to play"}</h3>
+          <h3>${title}</h3>
           <div class="src">OldUnreal ${escape(s.installed.tag)} · ${archLabel(s.installed.arch)}</div>
         </div>
         ${aimTrainerHtml(blocked || open)}
-        <button type="button" class="ut99-primary" data-ut99="play"${blocked || open ? " disabled" : ""}>${play}</button>
+        <button type="button" class="${action ? "ut99-secondary" : "ut99-primary"}" data-ut99="play"${blocked || open ? " disabled" : ""}>${play}</button>
+        ${action}
       </div>
-      ${priorityHtml(s, busy || open)}
+      ${open ? `<div class="src">Close UT99 to change settings, import files or install updates.</div>` : ""}
       ${runtime}
       ${msg}
       <div class="ut99-row ut99-health">
-        ${update}
+        ${update.html}
         <button type="button" class="link-btn" data-ut99="folder">Open folder</button>
         ${settingsCheckHtml()}
       </div>
@@ -763,11 +716,9 @@ function drawUt99(): void {
       ${mouseHtml(busy || open)}
       ${importHtml(s.last_import, busy || open)}
     </div>
-    ${optionsHtml(s, false)}`;
+    ${optionsHtml(s, busy)}`;
 }
 
-// The high priority box under Play. Off while the game runs: it counts from
-// the next start.
 function priorityHtml(s: Ut99Status, locked: boolean): string {
   return `<label class="discord-rpc-toggle ut99-advanced-row"><input id="ut99-priority" type="checkbox"${
     s.high_priority ? " checked" : ""
@@ -802,31 +753,35 @@ function settingsHtml(s: Ut99Status): string {
         )}</option>`,
     )
     .join("");
-  const limit = ut99.fpsLimitText ?? (set.frame_rate_limit !== null ? String(set.frame_rate_limit) : "");
+  const limit = ut99.fpsLimitText;
   const weak = s.installed?.weak_frame_limiter ?? true;
-  const fpsWarning = weak
-    ? `<div class="warn">⚠ Not recommended on this version of the game. Set the limit in your graphics driver instead.
-      <button type="button" class="link-btn" data-ut99-open-help="cap-your-frame-rate">How to set it</button></div>`
-    : "";
+  const current = set.frame_rate_limit;
+  const advice = weak
+    ? "Not recommended on this build. Use your graphics driver instead."
+    : "Use the in-game limiter instead of a graphics driver cap.";
   return `
     <div class="ut99-card ut99-settings">
       <h3>Video &amp; audio</h3>
       <div class="controls"><label>Renderer<select id="ut99-renderer"${dis}>${custom}${options}</select></label></div>
-      <div class="src">All renderers are tuned for low input lag. Direct3D 11 is the default.</div>
-      <label class="ut99-audio">3D headphone audio<input id="ut99-hrtf" type="checkbox"${
-        set.headphone_audio ? " checked" : ""
-      }${dis} /></label>
+      ${notice}
+      <label class="ut99-audio">3D headphone audio<input id="ut99-hrtf" type="checkbox"${set.headphone_audio ? " checked" : ""}${dis} /></label>
       <div class="src">Turn off Windows Sonic and other surround effects.</div>
       <div class="ut99-fps-limit">
-        <label for="ut99-fps-limit">Frame rate limit</label>
-        <input id="ut99-fps-limit" type="number" min="30" max="1000" step="1" inputmode="numeric" placeholder="Off" value="${escape(
-          limit,
-        )}"${dis} />
-        <button type="button" data-ut99="fps-limit"${dis}>Set</button>
+        <span>Frame rate limit</span>
+        <strong id="ut99-fps-current" data-limit="${current ?? ""}">${current === null ? "Off" : `${current} FPS`}</strong>
       </div>
-      <div class="src">Frames per second, from 30 to 1000. Leave it empty for no limit.</div>
-      ${fpsWarning}
-      ${notice}
+      <div id="ut99-fps-advice" class="${weak ? "warn" : "src"}">${advice}</div>
+      ${limit === null ? `
+        <button type="button" class="ut99-secondary ut99-fps-open${weak ? " ut99-caution" : ""}" data-ut99="fps-focus"
+          aria-describedby="ut99-fps-advice"${dis}>Set framerate limit</button>` : `
+        <div class="ut99-row ut99-fps-edit">
+          <input id="ut99-fps-limit" aria-label="Frame rate limit in FPS" aria-describedby="ut99-fps-advice ut99-fps-range"
+            type="number" min="30" max="1000" step="1" inputmode="numeric" placeholder="Off" value="${escape(limit)}"${dis} />
+          <span id="ut99-fps-range" class="src">30–1000 FPS. Leave blank to disable the limit.</span>
+          <button type="button" data-ut99="fps-limit" data-weak="${weak}"${dis}>${fpsAction(weak, limit)}</button>
+          <button type="button" class="ut99-secondary" data-ut99="fps-cancel">Cancel</button>
+        </div>`}
+      <div id="ut99-video-feedback" role="status">${ut99.videoFeedback}</div>
     </div>`;
 }
 
@@ -875,6 +830,7 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   ut99.repairing = repairing;
   ut99.cancelRequested = false;
   ut99.progress = null;
+  resetProgress();
   ut99.message = "";
   drawUt99();
   try {
@@ -889,9 +845,6 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
       : repairing
       ? notes.length > 0 ? "" : `<span class="ok">✓ Updated.</span>`
       : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
-    if (!isUpdate && !reinstall && !s.adopted && s.installed) {
-      ut99.message += ` Have settings in another UT99? <button type="button" class="link-btn" data-ut99-import="pick">Bring them over</button>`;
-    }
     for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
   } catch (err) {
     // Only the backend's own "cancelled" is a cancel; any other error is
@@ -907,6 +860,7 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
     ut99.repairing = false;
     ut99.cancelRequested = false;
     ut99.progress = null;
+    resetProgress();
   }
   await refreshUt99();
 }
@@ -931,6 +885,7 @@ async function repairUt99(): Promise<void> {
   ut99.fixing = true;
   ut99.cancelRequested = false;
   ut99.progress = null;
+  resetProgress();
   ut99.message = "";
   drawUt99();
   try {
@@ -949,13 +904,14 @@ async function repairUt99(): Promise<void> {
     ut99.fixing = false;
     ut99.cancelRequested = false;
     ut99.progress = null;
+    resetProgress();
   }
   await refreshUt99();
 }
 
 // Puts one settings file back to PG's, keeping a dated copy of the old one.
 async function resetUt99Settings(file: string): Promise<void> {
-  if (ut99.resetting || !SETTINGS_FILES.includes(file)) return;
+  if (ut99.resetting || !SETTINGS_FILES.has(file)) return;
   const stem = file.replace(/\.ini$/, "");
   const ok = await confirm(
     `Replace ${file} with PG's settings?\n\nYour current ${file} is kept next to it in the game's System folder as a dated copy (${stem}.backup-<date>-<time>.ini). Your other settings files are not changed.`,
@@ -963,19 +919,21 @@ async function resetUt99Settings(file: string): Promise<void> {
   );
   if (!ok) return;
   ut99.resetting = true;
-  ut99.message = `<span class="ut99-checking">Restoring PG's ${escape(file)}…</span>`;
+  ut99.optionFeedback = { group: "restore", html: `<span class="ut99-checking">Restoring PG's ${escape(file)}…</span>` };
   drawUt99();
   try {
     const r = await invoke<Ut99Reset>("ut99_reset_settings", { file });
     keepRecovered(r.status);
+    ut99.videoFeedback = "";
     const kept = r.kept.length
       ? ` Kept your own ${escape(r.kept.join(", "))}; PG's ${r.kept.length === 1 ? "copy was" : "copies were"} not placed.`
       : "";
-    ut99.message = r.backup
+    const html = r.backup
       ? `<span class="ok">✓ ${escape(file)} has PG's settings again; your old one is ${escape(r.backup)}.${kept}</span>`
       : `<span class="ok">✓ ${escape(file)} written with PG's settings.${kept}</span>`;
+    ut99.optionFeedback = { group: "restore", html };
   } catch (err) {
-    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+    ut99.optionFeedback = { group: "restore", html: `<span class="warn">${escape(String(err))}</span>` };
   } finally {
     ut99.resetting = false;
   }
@@ -1120,9 +1078,9 @@ async function revertUt99(): Promise<void> {
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_revert"));
     treeChanged();
-    ut99.message = `<span class="ok">✓ Back on ${escape(ut99.status?.installed?.tag ?? "the previous build")}.</span>`;
+    ut99.optionFeedback = { group: "build", html: `<span class="ok">✓ Back on ${escape(ut99.status?.installed?.tag ?? "the previous build")}.</span>` };
   } catch (err) {
-    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+    ut99.optionFeedback = { group: "build", html: `<span class="warn">${escape(String(err))}</span>` };
   }
   await refreshUt99();
 }
@@ -1132,9 +1090,9 @@ async function setUt99Options(): Promise<void> {
   const bit32 = (document.getElementById("ut99-32bit") as HTMLInputElement | null)?.checked ?? false;
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_set_options", { testingChannel: testing, prefer32bit: bit32 }));
-    ut99.message = "";
+    ut99.optionFeedback = null;
   } catch (err) {
-    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+    ut99.optionFeedback = { group: "build", html: `<span class="warn">${escape(String(err))}</span>` };
   }
   await refreshUt99();
 }
@@ -1142,9 +1100,9 @@ async function setUt99Options(): Promise<void> {
 async function setUt99Priority(on: boolean): Promise<void> {
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_set_high_priority", { on }));
-    ut99.message = "";
+    ut99.optionFeedback = { group: "performance", html: `<span class="ok">Priority saved for your next launch.</span>` };
   } catch (err) {
-    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+    ut99.optionFeedback = { group: "performance", html: `<span class="warn">${escape(String(err))}</span>` };
   }
   await refreshUt99();
 }
@@ -1157,6 +1115,7 @@ async function setUt99Priority(on: boolean): Promise<void> {
 async function changeUt99Setting(command: string, args: Record<string, unknown>): Promise<boolean> {
   if (ut99.changingSetting) return false;
   ut99.changingSetting = true;
+  ut99.videoFeedback = "";
   const mine = ut99Refresh;
   drawUt99();
   let overtaken = false;
@@ -1167,10 +1126,10 @@ async function changeUt99Setting(command: string, args: Record<string, unknown>)
     overtaken = mine !== ut99Refresh;
     if (!overtaken) {
       keepRecovered(s);
-      ut99.message = "";
+      ut99.videoFeedback = `<span class="ok">✓ Saved</span>`;
     }
   } catch (err) {
-    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+    ut99.videoFeedback = `<span class="warn">${escape(String(err))}</span>`;
   } finally {
     ut99.changingSetting = false;
   }
@@ -1194,16 +1153,20 @@ async function setUt99Hrtf(enabled: boolean): Promise<void> {
 // Sets the game's own frame rate limit from the box; empty is no limit. The
 // backend refuses what is out of range. A limit that went in shows the ini's
 // value again.
+function fpsAction(weak: boolean, value: string): string {
+  return weak && value !== "" ? "Apply anyway" : "Apply";
+}
+
 async function setUt99FrameRateLimit(): Promise<void> {
   const box = document.getElementById("ut99-fps-limit") as HTMLInputElement | null;
   const text = (box?.value ?? ut99.fpsLimitText ?? "").trim();
   ut99.fpsLimitText = text;
   // A number box gives "" for text that is no number; that must not read
   // as "no limit".
-  if (box?.validity.badInput) {
-    setMessage(
-      `<span class="warn">Type a frame rate limit from 30 to 1000, or leave it empty for no limit.</span>`,
-    );
+  if (box && !box.validity.valid) {
+    ut99.videoFeedback = `<span class="warn">Enter a whole number from 30 to 1000, or leave it empty for no limit.</span>`;
+    const feedback = document.getElementById("ut99-video-feedback");
+    if (feedback) feedback.innerHTML = ut99.videoFeedback;
     return;
   }
   const limit = text === "" ? null : Number(text);

@@ -78,7 +78,7 @@ function escape(value: string): string {
 }
 
 function where(file: string, section: string, key: string): string {
-  return `<div class="src">${escape(file)} [${escape(section)}] ${escape(key)}</div>`;
+  return `<details class="src"><summary>INI details</summary>${escape(file)} [${escape(section)}] ${escape(key)}</details>`;
 }
 
 function useButton(i: number): string {
@@ -101,13 +101,13 @@ function flagHtml(f: Flag, i: number): string {
     case "renderer": {
       const line = (key: string, value: string | null) => `${key}=${value ?? "(missing)"}`;
       return `<li><div>Your renderer settings couldn't be checked. Choose a renderer in Video &amp; audio below.</div>
-        <div class="src">UnrealTournament.ini [Engine.Engine] ${escape(
+        <details class="src"><summary>INI details</summary>UnrealTournament.ini [Engine.Engine] ${escape(
           [
             line("GameRenderDevice", f.game),
             line("WindowedRenderDevice", f.windowed),
             line("RenderDevice", f.render),
           ].join(", "),
-        )}</div></li>`;
+        )}</details></li>`;
     }
   }
 }
@@ -245,42 +245,6 @@ async function useAll(): Promise<void> {
     kind: "warning",
   });
   if (ok) await usePg("ut99_settings_use_pg_all", { basis });
-}
-
-// The note about old ini files, with a link into the Help view. It stands at
-// the top of the tab, before and after the install, where nobody misses it.
-// In the installed view "Import settings" opens the folder picker of the
-// "Settings from another UT99" card.
-export function oldIniNoteHtml(installed: boolean, disabled = false): string {
-  const importSettings = installed
-    ? `<button type="button" class="link-btn" data-ut99-import="pick"${disabled ? " disabled" : ""}>Import settings</button>`
-    : "Import settings";
-  return `<div class="ut99-old-ini" role="note">
-    <strong>Don't copy your old INI files into this install.</strong>
-    <span>Set your key binds in the game's controls menu, or bring your settings over with ${importSettings}.</span>
-    <button type="button" class="link-btn" data-ut99-open-help>Read why</button></div>`;
-}
-
-// The frame rate note, first thing in the tab while the game build's own
-// limiter is weak (before 469f RC8; the backend decides): PG's settings leave
-// the game's own cap off, so the cap has to be set in the graphics driver. It
-// reuses the old-ini note's layout and only changes the colours.
-export function fpsCapNoteHtml(): string {
-  return `<div class="ut99-old-ini ut99-fps-cap" role="note">
-    <strong>You must cap your frame rate in your graphics driver.</strong>
-    <span>Set a maximum frame rate in the NVIDIA app or NVIDIA Control Panel, in AMD Software, or in Intel Graphics Software. Our settings leave the game's own cap off.</span>
-    <button type="button" class="link-btn" data-ut99-open-help="cap-your-frame-rate">How to set it</button></div>`;
-}
-
-// Its place on a build with a good limiter of its own (469f RC8 or later)
-// while the game's own cap is off: set it in the tab instead. The old-ini
-// note's layout and colours (something to do, not an error); the button
-// moves to the frame rate limit box (ut99.ts, data-ut99="fps-focus").
-export function fpsSetHereNoteHtml(): string {
-  return `<div class="ut99-old-ini" role="note">
-    <strong>Set your frame rate limit here now.</strong>
-    <span>This version of the game has a better frame rate limit of its own. Turn off the cap in your graphics driver, then set a limit under Frame rate limit below.</span>
-    <button type="button" class="link-btn" data-ut99="fps-focus">Set the limit</button></div>`;
 }
 
 // Wires the buttons. Called once from initUt99.

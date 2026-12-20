@@ -1,11 +1,40 @@
-/* UT99 tab, "Settings from another UT99" card (src/ut99-import.ts). Scoped to
+/* UT99 tab, "Import settings" card (src/ut99-import.ts). Scoped to
    #ut99-import. The card frame, its h3, .ut99-secondary and .link-btn come
    from the tab's styles; colours come from the theme variables. */
 
-/* The list takes the grid's whole width while it is open. */
-#ut99-import.ut99-import-open {
+/* The card always takes the grid's whole width. */
+#ut99-import {
   grid-column: 1 / -1;
 }
+
+/* While a list is read or shown, the card is the tab's only content: the
+   tab's title stays, its Help button and everything else in the tab go
+   until the list is left. */
+#view-ut99:has(#ut99-import.ut99-import-open) #ut99-help-toggle,
+#view-ut99:has(#ut99-import.ut99-import-open) #ut99-panel > :not(.ut99-grid),
+#view-ut99:has(#ut99-import.ut99-import-open) .ut99-grid > :not(#ut99-import) {
+  display: none;
+}
+
+/* No list: one row, the title and one line on the left, the buttons on the
+   right. */
+.ut99-import-idle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+}
+.ut99-import-text {
+  flex: 1 1 360px;
+  min-width: 0;
+}
+#ut99-import .ut99-import-text h3 {
+  margin: 0;
+}
+.ut99-import-btns {
+  flex: 0 0 auto;
+}
+
 /* Undo stands apart from the card's other buttons: the launcher's warning
    orange as border and tint, the text in the theme's own colour so it reads
    in the light and the dark theme. */
@@ -37,14 +66,88 @@
   color: var(--txt);
   cursor: pointer;
 }
-.ut99-import-actions {
-  margin-top: 14px;
+
+/* The list's top: the way back, the title, the folder it was read from. */
+.ut99-import-top {
+  margin-bottom: 10px;
 }
+#ut99-import #ut99-import-title {
+  margin: 0 0 8px;
+  outline: none;
+}
+.ut99-import-from {
+  gap: 6px 10px;
+}
+#ut99-import .ut99-import-from .src {
+  margin: 0;
+}
+
+/* A group: the box, then a header that shows or hides the rows. */
 .ut99-import-group {
   border-top: 1px solid var(--line);
   margin-top: 12px;
-  padding-top: 12px;
+  padding-top: 8px;
 }
+.ut99-import-ghead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ut99-import-ghead > input {
+  flex: 0 0 auto;
+  margin: 0;
+  cursor: pointer;
+}
+#ut99-import .ut99-import-gtoggle {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+  margin: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--txt);
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+#ut99-import .ut99-import-gtoggle:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+#ut99-import .ut99-import-gtoggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+#ut99-import .ut99-import-gtoggle .src {
+  margin: 0;
+}
+.ut99-import-chev::before {
+  content: "▸";
+  display: inline-block;
+  width: 1em;
+  color: var(--txt-dim);
+  transition: transform 0.12s ease;
+}
+.ut99-import-gtoggle[aria-expanded="true"] .ut99-import-chev::before {
+  transform: rotate(90deg);
+}
+.ut99-import-count {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--txt-dim);
+  white-space: nowrap;
+}
+.ut99-import-count.ut99-import-some {
+  color: var(--orange);
+}
+.ut99-import-count.ut99-import-all {
+  color: var(--txt);
+}
+
 .ut99-import-group ul,
 .ut99-import-keptlist {
   list-style: none;
@@ -62,7 +165,7 @@
   align-items: baseline;
 }
 .ut99-import-head {
-  margin-top: 10px;
+  margin-top: 6px;
   padding-left: 25px;
 }
 .ut99-import-row {
@@ -71,6 +174,7 @@
 }
 .ut99-import-row > .warn,
 .ut99-import-row > .src:not(:nth-child(2)),
+.ut99-import-row > .ut99-import-skip,
 .ut99-import-subs {
   grid-column: 1 / -1;
 }
@@ -84,26 +188,93 @@
 .ut99-import-key {
   overflow-wrap: anywhere;
 }
-.ut99-import-kept {
+
+/* "After import": a value the import changes is marked; a row that is not
+   ticked shows this install's value, dimmed. */
+.ut99-import-changed {
+  justify-self: start;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  font-weight: 600;
+}
+.ut99-import-same,
+.ut99-import-off > label .ut99-import-key {
+  opacity: 0.6;
+}
+
+/* A setting of a row that keeps this install's value, with why. */
+.ut99-import-skip {
+  margin: 6px 0 0 25px;
+  padding-left: 8px;
+  border-left: 2px solid var(--line);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--txt-dim);
+}
+
+.ut99-import-kept,
+.ut99-import-demos {
   border-top: 1px solid var(--line);
   margin-top: 12px;
   padding-top: 12px;
 }
 .ut99-import-keptlist li {
-  padding: 3px 0;
+  padding: 3px 0 3px 10px;
+  border-left: 2px solid var(--line);
+  margin-top: 4px;
   font-size: 13px;
   color: var(--txt-dim);
 }
+
+/* The list's actions stay at the bottom of the window while it scrolls. */
+/* The shell's bottom padding otherwise leaves a strip of scrolling rows
+   visible below the sticky actions. Only the dedicated preview needs this. */
+.content:has(#view-ut99.active #ut99-import.ut99-import-open) {
+  padding-bottom: 0;
+}
+#ut99-import.ut99-import-open input { scroll-margin-bottom: 130px; }
+.ut99-import-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  margin: 16px -20px -20px;
+  padding: 12px 20px 14px;
+  border-top: 1px solid var(--line-blue);
+  border-radius: 0 0 10px 10px;
+  background: var(--panel-2);
+  box-shadow: 0 -10px 18px -14px rgb(0 0 0 / 0.55);
+}
+.ut99-import-footrow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+}
+.ut99-import-footrow > div:first-child { flex: 1 1 230px; }
+.ut99-import-total {
+  font-size: 14px;
+}
+.ut99-import-footbtns {
+  margin-left: auto;
+}
+
 #ut99-import-msg:empty {
   display: none;
 }
 #ut99-import-msg {
   margin-top: 12px;
 }
+.ut99-import-footer #ut99-import-msg {
+  margin: 0 0 10px;
+}
+
 @container (max-width: 760px) {
-  .ut99-import-head {
-    display: none;
-  }
+  .ut99-import-footer { margin-inline: -16px; margin-bottom: -16px; padding-inline: 16px; }
+  .ut99-import-head { grid-template-columns: repeat(3, minmax(0, 1fr)); padding-left: 0; }
+  .ut99-import-head > span:first-child { display: none; }
   .ut99-import-row,
   .ut99-import-sub {
     grid-template-columns: repeat(3, minmax(0, 1fr));
