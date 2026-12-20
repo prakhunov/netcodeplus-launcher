@@ -3722,7 +3722,7 @@ fn play_preflight(game: &Path, record: &BuildRecord) -> Result<PathBuf, String> 
 /// the game folder and the boundary's guard (always given: the start is
 /// refused while the game runs from this install), after the files are
 /// placed and right before the start, inside the same boundary entry as the
-/// settings PG's servers require; an error from it stops the start. A
+/// settings the launcher keeps at PG's value; an error from it stops the start. A
 /// switch that was interrupted is put in order first
 /// ([`recover_before_play`]). No network.
 pub(super) fn start_game(
@@ -3818,8 +3818,8 @@ fn start_placing(
     // What an earlier Update downloaded and could not place yet, from the
     // index it verified: no network. One boundary entry per file or set.
     place(&root, &slot, probe);
-    // One entry for the rest: the `Demos` folder, the settings PG's servers
-    // require and `ready`; the start itself comes after it, outside.
+    // One entry for the rest: the `Demos` folder, the settings the launcher
+    // keeps at PG's value and `ready`; the start itself comes after it, outside.
     let entered =
         boundary::with_closed_owned_game(&root, &slot, probe, Ownership::Installed, |inside| {
             demos_folder(inside);

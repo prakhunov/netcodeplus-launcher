@@ -1068,7 +1068,7 @@ async function launchUt99(): Promise<void> {
   startLaunching();
   try {
     await invoke("ut99_launch");
-    // Play may have set settings our servers require: say so, from the
+    // Play may have set settings the launcher keeps at PG's value: say so, from the
     // settings list this session already holds (no network).
     void refreshUt99SettingsCheckLocal();
   } catch (err) {
