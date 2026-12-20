@@ -282,9 +282,18 @@ impl Target {
         }
     }
 
-    /// Refuse what the row does not take.
+    /// Refuse what the row does not take. The game's own sensitivity needs
+    /// no DPI: one the row does not take only means no turn is shown (and
+    /// none is remembered).
     fn check(self) -> Result<Self, String> {
-        if let Some(dpi) = self.dpi() {
+        let checked = match self {
+            Self::Game { sensitivity, dpi } => Self::Game {
+                sensitivity,
+                dpi: dpi.filter(|d| DPI.contains(d)),
+            },
+            other => other,
+        };
+        if let Some(dpi) = checked.dpi() {
             if !DPI.contains(&dpi) {
                 return Err(format!(
                     "Type your mouse DPI, from {} to {}.",
@@ -293,7 +302,7 @@ impl Target {
                 ));
             }
         }
-        match self {
+        match checked {
             Self::Cm360 { cm360, .. } if !CM360.contains(&cm360) => Err(format!(
                 "Type the centimetres for a full turn, from {} to {}.",
                 CM360.start(),
@@ -318,7 +327,7 @@ impl Target {
                     UT99_SENSITIVITY.end()
                 ))
             }
-            _ => Ok(self),
+            _ => Ok(checked),
         }
     }
 }
@@ -801,9 +810,9 @@ pub fn ut99_mouse_from_ut4(
 }
 
 /// Set the installed game's `MouseSensitivity` to `sensitivity` as typed,
-/// with `shared` as for [`ut99_set_mouse`]. `dpi`, when given, is
-/// remembered and gives the turn in the message. `shown` as for
-/// [`ut99_set_mouse`].
+/// with `shared` as for [`ut99_set_mouse`]. `dpi`, when it is one the row
+/// takes, is remembered and gives the turn in the message; another one is
+/// left out. `shown` as for [`ut99_set_mouse`].
 #[tauri::command]
 pub fn ut99_set_game_sensitivity(
     app: AppHandle,
@@ -1938,5 +1947,28 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, why);
         assert_eq!(fs::read_to_string(&ini).unwrap(), neg);
+    }
+
+    /// The game's sensitivity works without a usable DPI: a DPI the row does
+    /// not take only means no turn is shown, and it is not remembered.
+    #[test]
+    fn the_game_s_sensitivity_needs_no_usable_dpi() {
+        let (_dir, state_file, ini) = installed_with(USER_INI);
+        for dpi in [None, Some(5), Some(64_001)] {
+            let p = preview(&state_file, game(2.5, dpi), KEEP).unwrap();
+            assert_eq!(p.refused, None, "{dpi:?}");
+            let after = p.after.unwrap();
+            assert_eq!((after.cm360, after.dpi), (None, None), "{dpi:?}");
+        }
+        let msg = set_mouse(&state_file, game(2.5, Some(5)), KEEP, None, |_| false).unwrap();
+        assert_eq!(
+            msg,
+            "Sensitivity set to 2.500000: mouse speed 1, field of view 110."
+        );
+        assert_eq!(
+            fs::read_to_string(&ini).unwrap(),
+            USER_INI.replace("MouseSensitivity=6.000000", "MouseSensitivity=2.500000")
+        );
+        assert_eq!(mouse_status(&state_file, None).unwrap().dpi, None);
     }
 }
