@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{Local, Utc};
 use ncp_host::ut99::boundary::{Door, GameProbe, Ownership, SlotHeld};
-use ncp_host::ut99::check::Index;
+use ncp_host::ut99::check::{Client, Index};
 use ncp_host::ut99::import::apply::{self, Applied, Pick, Request};
 use ncp_host::ut99::import::plan::{self, Context, Preview, Reserved, Target};
 use ncp_host::ut99::import::undo::{self, Undone};
@@ -437,6 +437,15 @@ pub fn ut99_import_open_source(app: AppHandle) -> Result<(), String> {
 /// the game keeps its settings in memory and saves them when it closes.
 const EXPORT_GAME_RUNNING: &str = "Close Unreal Tournament first. It saves your settings when it closes, so the file would miss your latest changes.";
 
+/// What the tab says when the export can't check the settings: the
+/// settings list of the installed build isn't in this session and can't be
+/// downloaded.
+const EXPORT_NO_LIST: &str = "Export settings checks your settings against PG's settings list first. Connect to the internet, click Check for updates, then click Export settings again.";
+
+/// What the tab says when the manifest names no settings list for the
+/// installed build.
+const EXPORT_NOT_PUBLISHED: &str = "PG's settings list for your game version isn't out yet, so your settings can't be checked or exported.";
+
 /// The folder the export file of the shown list was unpacked into; removed
 /// when that list is closed or replaced.
 static UNPACKED: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -494,18 +503,80 @@ pub struct Ut99Exported {
     pub binds: usize,
 }
 
-/// Export with the slot held: the install proved the launcher's and the
-/// game closed, then the host's export.
-fn export_held(
+/// Make sure this session holds the settings list of the build installed
+/// at `state_file` (downloaded when it doesn't), or the sentence why the
+/// export can't check the settings.
+async fn export_list(app: &AppHandle, state_file: &Path) -> Result<(), String> {
+    let (_, tag) = installed_tree(state_file)?;
+    if check::session_index(&tag).is_some() {
+        return Ok(());
+    }
+    match check::index_for_build(app, &tag).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(EXPORT_NOT_PUBLISHED.into()),
+        Err(e) if e == super::check::OVERTAKEN => Err(e),
+        Err(e) => {
+            tracing::warn!(error = %e, "settings export: no settings list");
+            Err(EXPORT_NO_LIST.into())
+        }
+    }
+}
+
+/// The installed root, proved the launcher's and with the game closed, and
+/// the session's settings list for its build (`index_for`), or why the
+/// export can't go on.
+fn export_ready_at(
     state_file: &Path,
-    dest: &Path,
+    index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     game_running: impl FnOnce(&Path) -> bool,
-) -> Result<export::Exported, String> {
-    let (root, _) = installed_tree(state_file)?;
+) -> Result<(PathBuf, Arc<Index>), String> {
+    let (root, tag) = installed_tree(state_file)?;
     if game_running(&root) {
         return Err(EXPORT_GAME_RUNNING.into());
     }
-    export::export(&root, dest, env!("CARGO_PKG_VERSION"), Utc::now()).map_err(|e| e.to_string())
+    let (_, index) = index_for(&tag).ok_or(EXPORT_NO_LIST)?;
+    Ok((root, index))
+}
+
+/// Export with the slot held: the install proved the launcher's and the
+/// game closed, then the host's export, which checks the settings it reads
+/// against the session's settings list for the build (`index_for`) before
+/// it writes anything.
+fn export_held(
+    state_file: &Path,
+    dest: &Path,
+    index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
+    game_running: impl FnOnce(&Path) -> bool,
+) -> Result<export::Exported, String> {
+    let (root, index) = export_ready_at(state_file, index_for, game_running)?;
+    let gate = export::Gate {
+        checked: &index.checked,
+        client: Client::this_system(),
+    };
+    export::export(&root, dest, env!("CARGO_PKG_VERSION"), Utc::now(), gate)
+        .map_err(|e| e.to_string())
+}
+
+/// Whether Export settings can go on: the settings as they are now pass PG's
+/// settings check. Asked when the button is clicked, before the save
+/// dialog; reads only. The export checks again on the files it writes.
+#[tauri::command]
+pub async fn ut99_settings_export_ready(app: AppHandle) -> Result<(), String> {
+    let state_file = state::path(&app)?;
+    export_list(&app, &state_file).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (root, index) = export_ready_at(&state_file, check::session_index, game_running_in)?;
+        export::ready(
+            &root,
+            export::Gate {
+                checked: &index.checked,
+                client: Client::this_system(),
+            },
+        )
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("the check failed to run: {e}"))?
 }
 
 /// Save this install's settings files (saved passwords left out) and the
@@ -515,6 +586,7 @@ fn export_held(
 #[tauri::command]
 pub async fn ut99_settings_export(app: AppHandle, path: String) -> Result<Ut99Exported, String> {
     let state_file = state::path(&app)?;
+    export_list(&app, &state_file).await?;
     let slot = InstallSlot::claim()?;
     if game_running_at(&state_file) {
         return Err(EXPORT_GAME_RUNNING.into());
@@ -522,10 +594,11 @@ pub async fn ut99_settings_export(app: AppHandle, path: String) -> Result<Ut99Ex
     let dest = PathBuf::from(path);
     let file = state_file.clone();
     let to = dest.clone();
-    let done =
-        tauri::async_runtime::spawn_blocking(move || export_held(&file, &to, game_running_in))
-            .await
-            .map_err(|e| format!("the export failed to run: {e}"))?;
+    let done = tauri::async_runtime::spawn_blocking(move || {
+        export_held(&file, &to, check::session_index, game_running_in)
+    })
+    .await
+    .map_err(|e| format!("the export failed to run: {e}"))?;
     drop(slot);
     let done =
         done.inspect_err(|e| tracing::warn!(error = %e, "settings export: refused or failed"))?;
@@ -1289,13 +1362,52 @@ mod tests {
     #[test]
     fn export_waits_for_the_game_to_close_and_writes_outside_the_install() {
         let fx = fixture();
+        // A game set as PG checks it: one offered renderer, vertical sync off.
+        let game = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
+            WindowedRenderDevice=D3D11Drv.D3D11RenderDevice\r\nRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\r\n\
+            [D3D11Drv.D3D11RenderDevice]\r\nUseVSync=False\r\n";
+        fs::write(game_dir(&fx.root).join("System/UnrealTournament.ini"), game).unwrap();
+        let index = Arc::new(Index {
+            checked: vec![ncp_host::ut99::check::Checked {
+                file: SettingsFile::UnrealTournament,
+                section: "D3D11Drv.D3D11RenderDevice".into(),
+                key: "UseVSync".into(),
+                value: "False".into(),
+                comment: vec!["Vertical sync off.".into()],
+                game_default: None,
+            }],
+            ..Index::default()
+        });
+        let list = |_: &str| Some((Sha256Digest::from_bytes([3; 32]), index.clone()));
         let dest = fx.dir.path().join("settings.zip");
-        let err = export_held(&fx.state, &dest, |_| true).unwrap_err();
+        let err = export_held(&fx.state, &dest, list, |_| true).unwrap_err();
         assert_eq!(err, EXPORT_GAME_RUNNING);
         assert!(!dest.exists());
+        // No settings list in this session: refused, nothing written.
+        let err = export_held(&fx.state, &dest, |_| None, |_| false).unwrap_err();
+        assert_eq!(err, EXPORT_NO_LIST);
+        assert!(!dest.exists());
+        // A list that names nothing to check: refused too.
+        let empty = Arc::new(Index::default());
+        let err = export_held(
+            &fx.state,
+            &dest,
+            |_| Some((Sha256Digest::from_bytes([3; 32]), empty)),
+            |_| false,
+        )
+        .unwrap_err();
+        assert_eq!(err, export::ExportError::NoCheck.to_string());
+        assert!(!dest.exists());
 
-        let done = export_held(&fx.state, &dest, |_| false).unwrap();
-        assert_eq!(done.files, [export::MARKER, "System/User.ini"]);
+        let done = export_held(&fx.state, &dest, list, |_| false).unwrap();
+        assert_eq!(
+            done.files,
+            [
+                export::MARKER,
+                "System/UnrealTournament.ini",
+                "System/User.ini"
+            ]
+        );
         assert!(dest.is_file());
     }
 }
