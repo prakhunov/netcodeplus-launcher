@@ -708,7 +708,7 @@ export function mouseHtml(disabled: boolean): string {
             ${box("cm / 360°", "ut99-cm360", `min="1" max="300" step="0.1"`, mouse.cm)}
             ${box("Game sensitivity", "ut99-game-sens", `min="0.000001" max="10000" step="0.01"`, mouse.gameSens)}
           </div>
-          <div class="src ut99-sens-hint">Type the distance or the game sensitivity; the other one follows. Apply keeps the distance, unless you typed the game sensitivity last.</div>
+          <div class="src ut99-sens-hint">Type the distance or the game sensitivity; the other one follows.</div>
           <div id="ut99-mouse-after-cm" class="ut99-sens-after">${mouse.after.cm}</div>
         </div>
         <div id="ut99-sens-panel-ut4" role="tabpanel" aria-labelledby="ut99-sens-tab-ut4"${hide(mouse.mode !== "ut4")}>
