@@ -337,6 +337,10 @@ pub struct Ut99Status {
     /// status never counts the folder: the tab says it once, as the result
     /// of that click, not for as long as the files sit there.
     pub kept_moved: u64,
+    /// Set only by going back from a clean reinstall that had files of the
+    /// player's other than demos and screenshots: the folder they were moved
+    /// to, relative to the install folder (`kept/<tag>-clean-reinstall-<n>`).
+    pub set_aside: Option<String>,
     /// The installed build is the 64-bit one and this PC lacks the Visual C++
     /// runtime it needs (or has an old one), so it cannot start until
     /// [`ut99_install_vc_runtime`] has run. Always `false` off Windows, and
@@ -894,9 +898,10 @@ fn check_space(free: Option<u64>, needed: u64, doing: &str) -> Result<(), String
 }
 
 /// One plain sentence for what [`recover`] did, or `None` when it did nothing.
-/// `clean` is whether the tree in use now is a Reinstall's clean tree
-/// ([`BuildRecord::clean_install`]), into which a finished switch carried
-/// only the player's demos and screenshots.
+/// `clean` is whether a Reinstall's clean tree ([`BuildRecord::clean_install`])
+/// took part: for a finished switch the tree in use now, into which only the
+/// player's demos and screenshots were carried; for a finished going back
+/// the tree left, whose other files of the player's were moved into `kept`.
 fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
     let text = match recovery {
         Recovery::Nothing => return None,
@@ -905,6 +910,9 @@ fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
         }
         Recovery::Finished(Operation::Switch) => {
             "An update that was interrupted has been finished. Your files were carried over to the new build; any that clashed with it are in the kept folder."
+        }
+        Recovery::Finished(Operation::Revert) if clean => {
+            "Going back to the previous build was interrupted and has now been finished. Your settings, maps and other files from the clean reinstall are in the kept folder in your install folder, and its demos and screenshots are in the game. Click Open folder to find them."
         }
         Recovery::Finished(Operation::Revert) => {
             "Going back to the previous build was interrupted and has now been finished."
@@ -996,6 +1004,7 @@ fn build_status(
         busy,
         can_revert,
         kept_moved: 0,
+        set_aside: None,
         vc_runtime_missing: state.installed_build.is_some() && vc_runtime == Remedy::Installer,
         runtime_files_missing: state.installed_build.is_some() && vc_runtime == Remedy::GameFiles,
         runtime_note: None,
@@ -1204,7 +1213,12 @@ fn recover_and_sync_with(
             }
         })?;
     }
-    let clean = live.is_some_and(|live| live.clean_install);
+    let clean = match recovery {
+        Recovery::Finished(Operation::Revert) => {
+            BuildRecord::load(&staging_dir(root)).is_ok_and(|left| left.clean_install)
+        }
+        _ => live.is_some_and(|live| live.clean_install),
+    };
     Ok(recovery_sentence(recovery, clean))
 }
 
@@ -3290,7 +3304,13 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
         return Err(REVERT_WHILE_OPEN.into());
     }
     recover_owned(&root, || game_running_in(&root))?;
-    boundary::with_closed_owned_game(&root, &slot, &game_running_in, Ownership::Root, revert)
+    let summary = boundary::with_closed_owned_game(
+        &root,
+        &slot,
+        &game_running_in,
+        Ownership::Root,
+        revert,
+    )
         .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
         .map_err(|e| match e {
             SwitchError::GameRunning => REVERT_WHILE_OPEN.to_string(),
@@ -3304,6 +3324,13 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
     drop(slot);
     let mut status = current_status(&path, None)?;
     status.kept_moved = kept.moved(&path);
+    status.set_aside = summary.set_aside.map(|folder| {
+        folder
+            .strip_prefix(&root)
+            .unwrap_or(&folder)
+            .display()
+            .to_string()
+    });
     Ok(status)
 }
 
@@ -6190,6 +6217,111 @@ mod tests {
             unagreed_previous(&root, None).unwrap().unwrap().note,
             shown.note
         );
+    }
+
+    /// Install A, Clean reinstall B, play on B (a unique bind, a mod, a
+    /// demo, a screenshot), Restore previous build: A is back with its own
+    /// settings, B's demo and screenshot with it, and B's other files in one
+    /// folder of `kept`. A rebuild that fails, one that is cancelled and one
+    /// that switches in all leave them there byte for byte.
+    #[test]
+    fn files_made_on_a_clean_reinstall_outlive_restore_and_every_rebuild_after() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let game = game_dir(&root);
+        staged(&game, &GAME_FILES);
+        fs::write(game.join("System/User.ini"), b"[binds] A").unwrap();
+        let slot = crate::ut99::boundary_tests::Slot;
+        let clean = |staging: &Path| {
+            let mut clean = staged(staging, &GAME_FILES);
+            clean.clean_install = true;
+            clean.save(staging).map_err(|e| e.to_string())?;
+            Ok(clean)
+        };
+        build_and_switch(&root, true, MayReplace::Any, &slot, || false, clean, |_| {}).unwrap();
+        let theirs: [(&str, &[u8]); 2] = [
+            ("System/User.ini", b"[binds] F5=unique-bind"),
+            ("System/MyMod.u", b"unique-mod"),
+        ];
+        let recorded: [(&str, &[u8]); 2] = [
+            ("Demos/on-b.dem", b"unique-demo"),
+            ("System/Screenshots/Shot00001.png", b"unique-shot"),
+        ];
+        for (path, bytes) in theirs.iter().chain(&recorded) {
+            fs::create_dir_all(game.join(path).parent().unwrap()).unwrap();
+            fs::write(game.join(path), bytes).unwrap();
+        }
+
+        let summary = boundary::with_closed_owned_game(
+            &root,
+            &slot,
+            &|_: &Path| false,
+            Ownership::Root,
+            revert,
+        )
+        .unwrap()
+        .unwrap();
+        let folder = summary.set_aside.unwrap();
+        assert_eq!(folder, kept_dir(&root).join("v469f-rc7-clean-reinstall-1"));
+        let check = |context: &str| {
+            for (path, bytes) in theirs {
+                assert_eq!(fs::read(folder.join(path)).unwrap(), bytes, "{context}: {path}");
+            }
+            for (path, bytes) in recorded {
+                assert_eq!(fs::read(game.join(path)).unwrap(), bytes, "{context}: {path}");
+            }
+            assert_eq!(
+                fs::read(game.join("System/User.ini")).unwrap(),
+                b"[binds] A",
+                "{context}"
+            );
+        };
+        check("restored");
+
+        let failed = build_and_switch(
+            &root,
+            false,
+            MayReplace::Any,
+            &slot,
+            || false,
+            |staging| {
+                staged(staging, &GAME_FILES[..1]);
+                Err("the build failed".to_string())
+            },
+            |_| {},
+        );
+        assert_eq!(failed.unwrap_err(), "the build failed");
+        check("a rebuild that failed");
+
+        let cancelled = build_and_switch(
+            &root,
+            false,
+            MayReplace::Any,
+            &slot,
+            || false,
+            |staging| {
+                let record = staged(staging, &GAME_FILES);
+                CANCEL.store(true, Ordering::Relaxed);
+                Ok(record)
+            },
+            |_| {},
+        );
+        assert_eq!(cancelled.unwrap_err(), "cancelled");
+        CANCEL.store(false, Ordering::Relaxed);
+        check("a rebuild that was cancelled");
+
+        build_and_switch(
+            &root,
+            false,
+            MayReplace::Any,
+            &slot,
+            || false,
+            |staging| Ok(staged(staging, &GAME_FILES)),
+            |_| {},
+        )
+        .unwrap();
+        check("a rebuild that switched in");
     }
 
     /// What the tab offered binds the click: a files-only Update that would

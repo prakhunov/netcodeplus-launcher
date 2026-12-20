@@ -56,6 +56,9 @@ interface Ut99Status {
   // How many of the player's files this answer's operation moved into the
   // kept folder; 0 on every other answer.
   kept_moved: number;
+  // Going back from a clean reinstall: where the player's files from it
+  // went, relative to the install folder; null otherwise.
+  set_aside: string | null;
   vc_runtime_missing: boolean;
   // The Visual C++ runtime files next to the game (Wine) are not all there:
   // Play refuses until Update puts them there. Read fresh.
@@ -1214,10 +1217,15 @@ async function revertUt99(): Promise<void> {
     const s = await invoke<Ut99Status>("ut99_revert");
     keepRecovered(s);
     treeChanged();
-    showResult(
-      "build",
-      `<span class="ok">✓ Back on ${escape(s.installed?.tag ?? "the previous build")}.</span>${keptHtml(s.kept_moved, "Going back")}`,
-    );
+    // From a clean reinstall, the player's files from it went into a folder
+    // of their own in kept: say where, not that the game had files by those
+    // names.
+    const kept = s.set_aside
+      ? `<div class="src">Your other files from the clean reinstall, such as settings and maps, were moved to <code>${escape(
+          s.set_aside,
+        )}</code> in your install folder, so the build you went back to keeps its own settings. Click Open folder to find them.</div>`
+      : keptHtml(s.kept_moved, "Going back");
+    showResult("build", `<span class="ok">✓ Back on ${escape(s.installed?.tag ?? "the previous build")}.</span>${kept}`);
   } catch (err) {
     showResult("build", `<span class="warn">${escape(String(err))}</span>`);
   }
