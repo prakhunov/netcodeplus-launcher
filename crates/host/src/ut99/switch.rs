@@ -444,28 +444,49 @@ fn agreed(
     }
 }
 
-/// Note that a switch sets the tree in use aside now ([`OLD_NOTE`]), and
-/// return the note that was there, to put back when the switch is undone.
-fn note_set_aside(root: &Path) -> io::Result<Option<String>> {
-    let path = root.join(OLD_NOTE);
-    let before = read_nonce(&path);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    write_nonce(&path, &format!("{now} {}", nonce()))?;
-    Ok(before)
+/// The note about the previous build ([`OLD_NOTE`]) before an operation and
+/// after it, `None` for no note. Kept in the journal, so the note changes
+/// only once the journal is on disk, and undoing the operation (in the
+/// process or by [`recover`]) puts the one before back, finishing it the
+/// one after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteChange {
+    before: Option<String>,
+    after: Option<String>,
 }
 
-/// Put back the note `before` ([`note_set_aside`]) of a switch undone.
-fn restore_note(root: &Path, before: Option<&str>) {
-    let path = root.join(OLD_NOTE);
-    match before {
-        Some(text) => {
-            if let Err(e) = write_nonce(&path, text) {
-                tracing::warn!("{e}");
+impl NoteChange {
+    /// The change `operation` makes in `root`: a switch sets the tree in
+    /// use aside as `game.old` (a new note: now and a random nonce, so that
+    /// tree is told apart from every tree set aside before); going back
+    /// leaves no `game.old` (no note).
+    fn of(root: &Path, operation: Operation) -> Self {
+        let after = match operation {
+            Operation::Switch => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                Some(format!("{now} {}", nonce()))
             }
+            Operation::Revert => None,
+        };
+        Self {
+            before: read_nonce(&root.join(OLD_NOTE)),
+            after,
         }
-        None => remove_mark(&path),
+    }
+}
+
+/// Make the note about the previous build `text`, or none.
+fn set_note(root: &Path, text: Option<&str>) -> io::Result<()> {
+    let path = root.join(OLD_NOTE);
+    match text {
+        Some(text) => write_nonce(&path, text),
+        None => match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(annotate(e, "remove mark", &path)),
+            _ => Ok(()),
+        },
     }
 }
 
@@ -1369,24 +1390,26 @@ where
     };
     let plan = plan(root, game, Some(&old_record), Some(incoming), scope)
         .map_err(SwitchError::NotStarted)?;
-    let journal = Journal::new(operation, leftover, &plan.moves, &plan.displaced)
+    let note = NoteChange::of(root, operation);
+    let mut journal = Journal::new(operation, leftover, &plan.moves, &plan.displaced)
         .map_err(SwitchError::NotStarted)?;
+    journal.note = Some(note.clone());
     // The walk and the deletions above take time: the boundary's checks are
     // asked again right before the first move.
     still()?;
-    // A switch sets the tree in use aside as `game.old`: noted now, so that
-    // whichever tree is there once the trees are whole again is told apart
-    // from every tree set aside before.
-    let noted = match operation {
-        Operation::Switch => Some(note_set_aside(root).map_err(SwitchError::NotStarted)?),
-        Operation::Revert => None,
-    };
     // From here until the trees are whole again, done or undone, the journal
     // lets the next start put them in order. Nothing has moved yet.
     if let Err(e) = save(&journal, root) {
         drop_journal(root);
-        if let Some(before) = &noted {
-            restore_note(root, before.as_deref());
+        return Err(SwitchError::NotStarted(e));
+    }
+    // The note says now what it says once the operation is done; undoing it
+    // puts the one before back. One that can't be put back keeps the
+    // journal, and the next start puts it back.
+    if let Err(e) = set_note(root, note.after.as_deref()) {
+        match set_note(root, note.before.as_deref()) {
+            Ok(()) => drop_journal(root),
+            Err(back) => tracing::warn!("{back}"),
         }
         return Err(SwitchError::NotStarted(e));
     }
@@ -1406,11 +1429,6 @@ where
             // Any build staged before is gone or in use, or is the tree just
             // moved aside, which has its record.
             remove_mark(&staging_mark(root));
-            // Gone back: the tree that was `game.old` is in use, so the note
-            // about it says nothing any more.
-            if operation == Operation::Revert {
-                remove_mark(&root.join(OLD_NOTE));
-            }
             let kept_root = kept_dir(root);
             let kept: Vec<KeptFile> = plan
                 .moves
@@ -1443,15 +1461,18 @@ where
                 error,
                 SwitchError::NotStarted(_) | SwitchError::RolledBack(_)
             ) {
-                drop_journal(root);
-                // Undone, the launcher's folder for displaced copies holds
-                // nothing any more.
-                if let Err(e) = clear_displaced(root) {
-                    tracing::warn!("{e}");
-                }
-                // And `game.old` is the tree the note was about before.
-                if let Some(before) = &noted {
-                    restore_note(root, before.as_deref());
+                // Undone, the note about the previous build is the one before
+                // again; until it is, the journal stays for the next start.
+                match set_note(root, note.before.as_deref()) {
+                    Ok(()) => {
+                        drop_journal(root);
+                        // Undone, the launcher's folder for displaced copies
+                        // holds nothing any more.
+                        if let Err(e) = clear_displaced(root) {
+                            tracing::warn!("{e}");
+                        }
+                    }
+                    Err(e) => tracing::warn!("{e}"),
                 }
             }
             Err(error)
@@ -2286,11 +2307,19 @@ where
                 .map_err(|e| failed(annotate(e, "move the previous build back", &trees.retired)))?;
         }
     }
-    remove_journal(root).map_err(failed)?;
-    // A finished going back left no `game.old`: the note about it goes.
-    if forward && operation == Operation::Revert {
-        remove_mark(&root.join(OLD_NOTE));
+    // The note about the previous build, as the operation leaves it, or as
+    // it was before. A journal from before it carried the note says nothing
+    // of it: then only a finished going back, which leaves no `game.old`,
+    // removes it.
+    match &journal.note {
+        Some(note) => {
+            let text = if forward { &note.after } else { &note.before };
+            set_note(root, text.as_deref()).map_err(failed)?;
+        }
+        None if forward && operation == Operation::Revert => remove_mark(&root.join(OLD_NOTE)),
+        None => {}
     }
+    remove_journal(root).map_err(failed)?;
     // Done or undone, nothing displaced is needed any more: done, they are
     // the launcher's copies; undone, only their empty folders are left.
     if let Err(e) = clear_displaced(root) {
@@ -2596,6 +2625,10 @@ struct Journal {
     /// this was, which displaces none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     displaced: Vec<String>,
+    /// The note about the previous build before the operation and after
+    /// it ([`NoteChange`]). Missing in a journal written before this was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<NoteChange>,
 }
 
 /// One of the player's files to carry or keep, by `/`-separated relative
@@ -2643,6 +2676,7 @@ impl Journal {
             retired,
             moves,
             displaced,
+            note: None,
         })
     }
 
@@ -3552,6 +3586,33 @@ mod tests {
         assert_eq!(previous_build_now(root).unwrap().unwrap().tag, "v469e");
     }
 
+    /// The journal of a switch can't be saved: the note about the previous
+    /// build is byte for byte the one before, as is everything else.
+    #[test]
+    fn a_switch_whose_journal_cant_be_saved_leaves_the_previous_build_s_note() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        installed(root);
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
+        let noted = fs::read(root.join(OLD_NOTE)).unwrap();
+        let before = snapshot(root);
+        let fail = |_: &Journal, _: &Path| Err(io::Error::other("injected failure"));
+        let err = replace_with(
+            root,
+            Operation::Switch,
+            MayReplace::Any,
+            move_entry,
+            fail,
+            &unchecked,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SwitchError::NotStarted(_)), "{err}");
+        assert_eq!(fs::read(root.join(OLD_NOTE)).unwrap(), noted);
+        assert_eq!(snapshot(root), before);
+        assert!(!journal_path(root).exists());
+    }
+
     #[test]
     fn the_note_of_the_previous_build_follows_it() {
         let root = tempfile::tempdir().unwrap();
@@ -4086,11 +4147,22 @@ mod tests {
         }
     }
 
+    /// The note about a previous build set aside before the operation under
+    /// test ([`OLD_NOTE`]): when and its nonce.
+    const BEFORE_NOTE: &str = "1700000000 the-previous-build-before";
+
+    /// Write [`BEFORE_NOTE`] into `root`.
+    fn noted(root: &Path) {
+        fs::write(root.join(OLD_NOTE), BEFORE_NOTE).unwrap();
+    }
+
     /// Recover `root` after a crash and check it went the `expected` way, left
     /// exactly `want` behind with every one of `files` in the game once and
     /// each of `kept` once (back in the game when rolled back, in
-    /// [`kept_dir`] when finished), and that the trees can move again
-    /// (re-staging the new build if needed).
+    /// [`kept_dir`] when finished), that the note about the previous build
+    /// ([`BEFORE_NOTE`] before the operation) is the one before when undone
+    /// and the operation's own when finished, and that the trees can move
+    /// again (re-staging the new build if needed).
     fn check_recovery(
         root: &Path,
         context: &str,
@@ -4100,12 +4172,37 @@ mod tests {
         kept: &[(String, String)],
     ) {
         assert!(journal_path(root).is_file(), "{context}: no journal");
+        let planned = Journal::load(&journal_path(root))
+            .unwrap()
+            .unwrap()
+            .note
+            .unwrap_or_else(|| panic!("{context}: the journal has no note"));
+        assert_eq!(planned.before.as_deref(), Some(BEFORE_NOTE), "{context}");
         assert_eq!(
             crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
             expected,
             "{context}"
         );
         assert!(!journal_path(root).exists(), "{context}");
+        let note = match expected {
+            Recovery::Finished(_) => planned.after.clone(),
+            _ => planned.before.clone(),
+        };
+        if expected == Recovery::Finished(Operation::Switch) {
+            assert!(
+                note.as_deref().is_some_and(|n| n != BEFORE_NOTE),
+                "{context}"
+            );
+        }
+        assert_eq!(read_nonce(&root.join(OLD_NOTE)), note, "{context}: note");
+        if old_dir(root).exists() {
+            let previous = previous_build_now(root).unwrap().unwrap();
+            assert_eq!(previous.note, note, "{context}: previous build");
+            let at = note
+                .as_deref()
+                .and_then(|n| n.split_once(' ')?.0.parse().ok());
+            assert_eq!(previous.set_aside_at, at, "{context}: set aside at");
+        }
         BuildRecord::load(&game_dir(root)).unwrap();
         assert_in_game_once(root, files, context);
         let finished = matches!(expected, Recovery::Finished(_));
@@ -4153,6 +4250,7 @@ mod tests {
         for crash_at in 1..=moves + 2 {
             let root = tempfile::tempdir().unwrap();
             setup(root.path());
+            noted(root.path());
             crash(root.path(), operation, crash_at);
             if crash_at == 1 {
                 let journal = Journal::load(&journal_path(root.path())).unwrap().unwrap();
@@ -4170,6 +4268,7 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         setup(root.path());
+        noted(root.path());
         crash_before_removing_the_journal(root.path(), operation);
         let context = format!("{operation:?} killed after the last carry");
         let expected = Recovery::Finished(operation);
@@ -4209,6 +4308,7 @@ mod tests {
         ] {
             let root = tempfile::tempdir().unwrap();
             installed(root.path());
+            noted(root.path());
             crash_with(root.path(), Operation::Switch, crash_at, failing_on(&[5]));
             let context = format!("roll back killed before rename #{crash_at}");
             check_recovery(
