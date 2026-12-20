@@ -16,7 +16,7 @@ import { invoke } from "./ut99-log";
 interface Ut99Verify {
   game: { checked: number; against_list: boolean; missing: string[]; changed: string[]; note: string | null };
   pg: { missing: string[]; differ: string[]; linked: string[]; note: string | null };
-  runtime: { missing: string[] };
+  runtime: { missing: string[]; installer_needed: boolean };
   repair: string | null;
 }
 
@@ -165,12 +165,17 @@ function pgLine(r: Ut99Verify): string {
 }
 
 function runtimeLine(r: Ut99Verify): string {
-  const { missing } = r.runtime;
-  if (missing.length === 0) return `<div class="ok">✓ <b>Visual C++ runtime files</b>: nothing missing.</div>`;
+  const { missing, installer_needed } = r.runtime;
+  // Windows' own runtime is a separate finding: Repair does not install it.
+  const system = installer_needed
+    ? `<div class="warn"><b>Visual C++ runtime</b>: the 64-bit game needs Microsoft's Visual C++ runtime installed in Windows. Repair doesn't install it. Click Install runtime; Windows asks for permission.</div>`
+    : "";
+  if (missing.length === 0)
+    return installer_needed ? system : `<div class="ok">✓ <b>Visual C++ runtime files</b>: nothing missing.</div>`;
   return `<div class="warn"><b>Visual C++ runtime files</b>: ${plural(missing.length, "file is", "files are")} missing or can't be used.${listHtml(
     "runtime",
     [["", missing]],
-  )}</div>`;
+  )}</div>${system}`;
 }
 
 // The Verify & Repair part of Advanced options. `closed` is false while the

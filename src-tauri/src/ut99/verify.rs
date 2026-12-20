@@ -105,6 +105,9 @@ pub struct Ut99RuntimeFiles {
     /// The runtime files that belong next to the game and are missing or
     /// not usable there.
     pub missing: Vec<String>,
+    /// The 64-bit game needs Microsoft's Visual C++ runtime installed in
+    /// Windows: its installer does that, not Repair.
+    pub installer_needed: bool,
 }
 
 /// The answer of Verify.
@@ -197,6 +200,20 @@ fn runtime_missing(
         .collect())
 }
 
+/// The runtime part of the answer for the game at `game`, a build of
+/// `arch` (`system` from [`system_runtime`]): the local files Repair puts
+/// back, and apart from them whether Windows needs Microsoft's installer.
+fn runtime_files(
+    game: &Path,
+    arch: Arch,
+    system: Option<RuntimeState>,
+) -> Result<Ut99RuntimeFiles, String> {
+    Ok(Ut99RuntimeFiles {
+        missing: runtime_missing(game, arch, system)?,
+        installer_needed: runtime_remedy(game, arch, system) == Remedy::Installer,
+    })
+}
+
 /// PG's file list for the installed build `record`, when the manifest
 /// offers one made from its exact patch archive, fetched through `fetch`.
 /// `Ok(None)` when it offers none for this build; `Err` with the sentence
@@ -279,6 +296,33 @@ fn pg_files(totals: &Totals) -> Ut99PgFiles {
     }
 }
 
+/// What Verify says about PG's files when they were not checked because
+/// the signed manifest names no list of them.
+const PG_UNLISTED: &str = "Not checked: PG doesn't publish a list of its maps and files right now, so there was nothing to check them against.";
+
+/// PG's part of the answer from the survey of the installed tree
+/// (`Ok(None)`: no list to survey against, or no tree of the launcher's).
+/// Not checked is its own answer, never "all in place".
+fn pg_answer(surveyed: Result<Option<Totals>, String>) -> (Ut99PgFiles, Option<Totals>) {
+    match surveyed {
+        Ok(Some(t)) => (pg_files(&t), Some(t)),
+        Ok(None) => (
+            Ut99PgFiles {
+                note: Some(PG_UNLISTED.into()),
+                ..Ut99PgFiles::default()
+            },
+            None,
+        ),
+        Err(e) => (
+            Ut99PgFiles {
+                note: Some(e),
+                ..Ut99PgFiles::default()
+            },
+            None,
+        ),
+    }
+}
+
 /// Check every file of the installed game, as described in the [module
 /// documentation](self). Reports `ut99-progress` events (`verify_game` in
 /// bytes, then `verify_files`). Changes nothing; a Repair may follow.
@@ -318,16 +362,9 @@ pub async fn ut99_verify(app: AppHandle) -> Result<Ut99Verify, String> {
 
     emit(&app, "verify_files", 0, 0);
     let (pg, totals) = match &manifest {
-        Ok(m) => match content::survey_files(&state_file, m.content.as_ref()).await {
-            Ok(Some(t)) => (pg_files(&t), Some(t)),
-            Ok(None) => (Ut99PgFiles::default(), None),
-            Err(e) => (
-                Ut99PgFiles {
-                    note: Some(e),
-                    ..Ut99PgFiles::default()
-                },
-                None,
-            ),
+        Ok(m) => match m.content.as_ref() {
+            None => pg_answer(Ok(None)),
+            Some(entry) => pg_answer(content::survey_files(&state_file, Some(entry)).await),
         },
         Err(e) => (
             Ut99PgFiles {
@@ -337,9 +374,7 @@ pub async fn ut99_verify(app: AppHandle) -> Result<Ut99Verify, String> {
             None,
         ),
     };
-    let runtime = Ut99RuntimeFiles {
-        missing: runtime_missing(&game, record.arch, system_runtime())?,
-    };
+    let runtime = runtime_files(&game, record.arch, system_runtime())?;
     let found = Found {
         tree: content::tree_of_game(&game),
         game: !check.intact(),
@@ -625,6 +660,44 @@ mod tests {
                 note: None,
             }
         );
+    }
+
+    /// Without PG's list, Verify says PG's files were not checked; with a
+    /// list and nothing missing, they are all in place (no note).
+    #[test]
+    fn pg_files_without_a_list_are_not_checked_rather_than_in_place() {
+        let (unlisted, totals) = pg_answer(Ok(None));
+        assert_eq!(unlisted.note.as_deref(), Some(PG_UNLISTED));
+        assert!(totals.is_none());
+        let (listed, totals) = pg_answer(Ok(Some(Totals::default())));
+        assert_eq!(listed, Ut99PgFiles::default());
+        assert!(totals.is_some());
+    }
+
+    /// A missing system runtime is its own finding: not one of the local
+    /// files Repair puts back, and not "nothing missing".
+    #[test]
+    fn a_needed_system_runtime_is_named_apart_from_the_local_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = game_dir(dir.path());
+        fs::create_dir_all(game.join("System")).unwrap();
+        let system = Some(RuntimeState::Missing);
+        let answer = runtime_files(&game, Arch::WindowsAmd64, system).unwrap();
+        assert!(answer.missing.is_empty(), "{answer:?}");
+        assert!(answer.installer_needed);
+        assert!(
+            !runtime_files(&game, Arch::WindowsAmd64, Some(RuntimeState::Ok))
+                .unwrap()
+                .installer_needed
+        );
+        let found = Found {
+            tree: content::tree_of_game(&game),
+            game: false,
+            pg_differ: vec![],
+            pg_absent: 0,
+            runtime: false,
+        };
+        assert_eq!(repair_sentence(&found), None, "Repair does not claim it");
     }
 
     #[test]
