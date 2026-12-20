@@ -1971,4 +1971,36 @@ mod tests {
         );
         assert_eq!(mouse_status(&state_file, None).unwrap().dpi, None);
     }
+
+    /// The distance way with the distance left as shown (two decimals) and
+    /// only a field of view or a mouse speed typed keeps the turn: the
+    /// sensitivity is worked out for it at the new values, and the file then
+    /// gives the same distance.
+    #[test]
+    fn only_a_field_of_view_or_speed_typed_keeps_the_shown_turn() {
+        for shared in [
+            at_fov(100.0),
+            speeds(Some(2.0), None),
+            speeds(None, Some(0.5)),
+        ] {
+            let (_dir, state_file, _ini) = installed_with(USER_INI);
+            let shown = mouse_status(&state_file, Some(1600)).unwrap();
+            let before = shown.now.clone().unwrap();
+            let box_cm: f64 = format!("{:.2}", before.cm360.unwrap()).parse().unwrap();
+            set_mouse(
+                &state_file,
+                cm(1600, box_cm),
+                shared,
+                shown.basis.as_ref(),
+                |_| false,
+            )
+            .unwrap();
+            let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
+            assert!((now.cm360.unwrap() - box_cm).abs() < 0.001, "{shared:?}");
+            // Up and down do not enter the left and right turn: only the
+            // field of view and the left/right speed move the sensitivity.
+            let moved = (now.sensitivity.unwrap() - 6.0).abs() > 0.01;
+            assert_eq!(moved, shared.look_speed.is_none(), "{shared:?}");
+        }
+    }
 }
