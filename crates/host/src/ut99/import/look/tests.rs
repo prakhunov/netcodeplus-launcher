@@ -2570,6 +2570,23 @@ fn an_export_s_settings_that_don_t_matter_here_are_passed_over_on_their_own() {
                 true,
                 vec![super::TONE, super::AA],
             ),
+            // The game's own data about the renderer is not a setting.
+            (
+                "renderer data",
+                D3D11.section(),
+                "descflags",
+                "1",
+                false,
+                vec![super::TONE, super::AA],
+            ),
+            (
+                "renderer name",
+                D3D11.section(),
+                "Description",
+                "Direct3D 11",
+                false,
+                vec![super::TONE, super::AA],
+            ),
             // Another renderer's section, never read.
             (
                 "other renderer",

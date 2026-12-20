@@ -705,15 +705,21 @@ fn list_export(prepared: &Prepared, old: &OldFolder, target: &Target, index: &In
     listed
 }
 
+/// Keys in a renderer's section that are the game's own data about the
+/// renderer (its name and flags in the renderer list), not settings: they
+/// are never named as passed over.
+const RENDERER_DATA: [&str; 2] = ["DescFlags", "Description"];
+
 /// The keys of the old active renderer's section passed over: those this
 /// build's settings don't have, and those whose value can't be read where
-/// the look doesn't use it.
+/// the look doesn't use it. The renderer's own data is left out.
 fn passed_over(look: &Look, old: &OldFolder, index: &Index) -> Vec<String> {
     let section = look.renderer.section();
     let unknown = old
         .file(SettingsFile::UnrealTournament)
         .into_iter()
         .flat_map(|f| f.doc.entries(section).map(|(k, _)| k.trim().to_string()))
+        .filter(|key| !RENDERER_DATA.iter().any(|k| k.eq_ignore_ascii_case(key)))
         .filter(|key| {
             !index.known.iter().any(|k| {
                 k.file == SettingsFile::UnrealTournament
