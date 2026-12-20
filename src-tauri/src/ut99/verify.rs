@@ -30,7 +30,7 @@ use std::sync::{Mutex, PoisonError};
 
 use ncp_host::ut99::content::Totals;
 use ncp_host::ut99::record::BuildRecord;
-use ncp_host::ut99::switch::game_dir;
+use ncp_host::ut99::switch::{game_dir, PreviousBuild};
 use ncp_host::ut99::tree::{self, GameCheck, ListedBuild, TreeList};
 use ncp_host::ut99::vcruntime::{self, Remedy, RuntimeState};
 use ncp_manifest::ut99::{Arch, Ut99Manifest};
@@ -40,8 +40,8 @@ use tauri::AppHandle;
 use super::content::{self, TreeKey, REPAIR_WHILE_OPEN};
 use super::install::{
     cancel_requested, current_status, emit, fetch_tree_list, files_step_text, installed_root,
-    place_runtime_files, repair_game, repair_runtime, runtime_remedy, system_runtime, InstallSlot,
-    Installing, Ut99Status,
+    place_runtime_files, repair_game, repair_runtime, runtime_remedy, system_runtime, GameRepair,
+    InstallSlot, Installing, Ut99Status,
 };
 use super::process::game_running_in;
 use super::state;
@@ -379,8 +379,14 @@ fn take_found(now: &TreeKey) -> Result<Found, String> {
 /// documentation](self), then the tab's status with what could not be
 /// repaired in its notes. Reports `ut99-progress` events; the game's part
 /// can be cancelled ([`super::install::ut99_cancel`]) until its switch.
+/// `consent` is the previous build the player agreed to replace; when the
+/// game's part would replace another, nothing is done, the Verify still
+/// stands and the status names that build ([`Ut99Status::confirm_previous`]).
 #[tauri::command]
-pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
+pub async fn ut99_repair(
+    app: AppHandle,
+    consent: Option<PreviousBuild>,
+) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
@@ -400,7 +406,17 @@ pub async fn ut99_repair(app: AppHandle) -> Result<Ut99Status, String> {
     );
 
     let build_note = if found.game {
-        repair_game(&app, &state_file, &manifest).await?
+        match repair_game(&app, &state_file, &manifest, consent.as_ref()).await? {
+            GameRepair::Done(note) => note,
+            GameRepair::Confirm(previous) => {
+                *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+                drop(installing);
+                drop(slot);
+                let mut status = current_status(&state_file, None)?;
+                status.confirm_previous = Some(*previous);
+                return Ok(status);
+            }
+        }
     } else {
         None
     };

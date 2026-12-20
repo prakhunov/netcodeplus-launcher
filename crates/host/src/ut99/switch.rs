@@ -89,6 +89,8 @@ use crate::ut99::commit;
 use crate::ut99::links;
 use crate::ut99::no_replace;
 use crate::ut99::record::{is_rewritten, BuildRecord, RECORD_FILE};
+use ncp_manifest::ut99::Arch;
+use ncp_manifest::Sha256Digest;
 
 /// Folder names of the three trees under the install root.
 const GAME: &str = "game";
@@ -109,6 +111,13 @@ const DISPLACED: &str = "game.displaced";
 /// [`DISPLACED`]: a random nonce, the same as in that folder's [`sentinel`].
 /// Removed once the folder is deleted.
 const DISPLACED_MARK: &str = "game.displaced.made-by-the-launcher";
+
+/// The note the launcher writes into the install root each time a switch
+/// sets the tree in use aside as `game.old`: when (seconds since 1970, UTC)
+/// and a random nonce. A player agrees to replace the previous build by
+/// naming it with this note ([`PreviousBuild`]), so an agreement for one tree
+/// never matches another set aside later, even of the same build.
+const OLD_NOTE: &str = "game.old.set-aside-by-the-launcher";
 
 /// File name of the journal in the install root.
 const JOURNAL_FILE: &str = "switch-journal.json";
@@ -343,17 +352,121 @@ pub(crate) fn unfinished_build(root: &Path) -> bool {
 
 /// Refuse to delete the tree at `tree` (`game.old`) unless it is a previous
 /// build of the launcher's: a valid [`BuildRecord`], without which its files
-/// can't be told from anyone else's.
-fn previous_build(tree: &Path) -> Result<(), SwitchError> {
-    BuildRecord::load(tree)
-        .map(drop)
-        .map_err(|e| SwitchError::Refused {
-            path: tree.to_path_buf(),
-            reason: format!(
-                "it is not a game build the launcher made ({e}), so it was left as it is; move or \
-                 rename it, then try again"
-            ),
+/// can't be told from anyone else's. Returns that record.
+fn previous_build(tree: &Path) -> Result<BuildRecord, SwitchError> {
+    BuildRecord::load(tree).map_err(|e| SwitchError::Refused {
+        path: tree.to_path_buf(),
+        reason: format!(
+            "it is not a game build the launcher made ({e}), so it was left as it is; move or \
+             rename it, then try again"
+        ),
+    })
+}
+
+/// The previous build at [`old_dir`], as a player agrees to replace it: the
+/// build its record names, and when [`OLD_NOTE`] says it was set aside.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousBuild {
+    /// OldUnreal's release tag of its patch.
+    pub tag: String,
+    /// Architecture of its patch archive.
+    pub arch: Arch,
+    /// SHA-256 of its patch archive.
+    pub sha256: Sha256Digest,
+    /// When a switch set it aside, in seconds since 1970 (UTC); `None` when
+    /// that was not noted (an earlier launcher set it aside).
+    pub set_aside_at: Option<u64>,
+    /// The whole note, new for every tree set aside; `None` as above.
+    pub note: Option<String>,
+}
+
+impl PreviousBuild {
+    /// The tree at [`old_dir`] under `root` with `record`, as [`OLD_NOTE`]
+    /// describes it.
+    fn of(root: &Path, record: BuildRecord) -> Self {
+        let note = read_nonce(&root.join(OLD_NOTE));
+        let set_aside_at = note
+            .as_deref()
+            .and_then(|n| n.split_once(' '))
+            .and_then(|(at, _)| at.parse().ok());
+        Self {
+            tag: record.tag,
+            arch: record.arch,
+            sha256: record.sha256,
+            set_aside_at,
+            note,
+        }
+    }
+}
+
+/// The previous build at [`old_dir`] now, `None` when there is none. Only
+/// reads.
+///
+/// # Errors
+///
+/// As [`check_previous_build`].
+pub fn previous_build_now(root: &Path) -> Result<Option<PreviousBuild>, SwitchError> {
+    let old = old_dir(root);
+    if !exists(&old).map_err(SwitchError::NotStarted)? {
+        return Ok(None);
+    }
+    plain_dir(&old)?;
+    previous_build(&old).map(|record| Some(PreviousBuild::of(root, record)))
+}
+
+/// Which previous build a [`switch_replacing`] may replace.
+#[derive(Debug, Clone, Copy)]
+pub enum MayReplace<'a> {
+    /// Whatever previous build is there: the action said it replaces it.
+    Any,
+    /// Only this one, exactly as the player was shown it; `None`: none. With
+    /// no previous build there, nothing is replaced and the switch goes on.
+    Only(Option<&'a PreviousBuild>),
+}
+
+/// Refuse a switch that would replace the previous build `replaced` (its
+/// record, `None` when there is none) under `root` unless `may` allows it.
+fn agreed(
+    root: &Path,
+    replaced: Option<BuildRecord>,
+    may: MayReplace<'_>,
+) -> Result<(), SwitchError> {
+    let (MayReplace::Only(agreed), Some(record)) = (may, replaced) else {
+        return Ok(());
+    };
+    let found = PreviousBuild::of(root, record);
+    if agreed == Some(&found) {
+        Ok(())
+    } else {
+        Err(SwitchError::NotAgreed {
+            found: Box::new(found),
         })
+    }
+}
+
+/// Note that a switch sets the tree in use aside now ([`OLD_NOTE`]), and
+/// return the note that was there, to put back when the switch is undone.
+fn note_set_aside(root: &Path) -> io::Result<Option<String>> {
+    let path = root.join(OLD_NOTE);
+    let before = read_nonce(&path);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    write_nonce(&path, &format!("{now} {}", nonce()))?;
+    Ok(before)
+}
+
+/// Put back the note `before` ([`note_set_aside`]) of a switch undone.
+fn restore_note(root: &Path, before: Option<&str>) {
+    let path = root.join(OLD_NOTE);
+    match before {
+        Some(text) => {
+            if let Err(e) = write_nonce(&path, text) {
+                tracing::warn!("{e}");
+            }
+        }
+        None => remove_mark(&path),
+    }
 }
 
 /// Delete the tree at `tree`, which a note vouches for: everything but the
@@ -604,6 +717,14 @@ pub enum SwitchError {
     /// this one and the ones after it are where they were.
     #[error("couldn't move your file into the kept folder: {0}")]
     Keep(io::Error),
+    /// The switch would replace a previous build at `game.old` other than
+    /// the one the player agreed to replace (or they agreed to none). Nothing
+    /// was changed.
+    #[error("the previous build is not the one you agreed to replace (nothing was changed)")]
+    NotAgreed {
+        /// The previous build there now.
+        found: Box<PreviousBuild>,
+    },
 }
 
 /// Move the freshly built tree at [`staging_dir`] into place at
@@ -649,10 +770,26 @@ pub enum SwitchError {
 /// undone; [`SwitchError::NotRestored`] when undoing failed too, in which
 /// case the journal is kept for [`recover`].
 pub fn switch(inside: &Closed<'_>) -> Result<SwitchSummary, SwitchError> {
+    switch_replacing(inside, MayReplace::Any)
+}
+
+/// [`switch`], replacing the previous build at [`old_dir`] only as `may`
+/// allows, checked before anything changes, the previous build's demos and
+/// screenshots included.
+///
+/// # Errors
+///
+/// As [`switch`]; [`SwitchError::NotAgreed`] when `may` does not allow
+/// replacing the previous build there.
+pub fn switch_replacing(
+    inside: &Closed<'_>,
+    may: MayReplace<'_>,
+) -> Result<SwitchSummary, SwitchError> {
     let still = || recheck(inside);
     replace_with(
         inside.root(),
         Operation::Switch,
+        may,
         move_entry,
         Journal::save,
         &still,
@@ -688,6 +825,7 @@ pub fn revert(inside: &Closed<'_>) -> Result<SwitchSummary, SwitchError> {
     replace_with(
         inside.root(),
         Operation::Revert,
+        MayReplace::Any,
         move_entry,
         Journal::save,
         &still,
@@ -731,7 +869,7 @@ pub fn check_previous_build(root: &Path) -> Result<(), SwitchError> {
         return Ok(());
     }
     plain_dir(&old)?;
-    previous_build(&old)
+    previous_build(&old).map(drop)
 }
 
 /// Delete the tree at [`old_dir`] once the new build has run. A missing
@@ -779,7 +917,10 @@ where
     }
     plain_dir(&old)?;
     previous_build(&old)?;
-    retire(root, &old, Some(game.as_path()), &mut rename, still)
+    retire(root, &old, Some(game.as_path()), &mut rename, still)?;
+    // No previous build any more: its note says nothing.
+    remove_mark(&root.join(OLD_NOTE));
+    Ok(())
 }
 
 /// Delete the tree at [`staging_dir`] (an unfinished build, or one kept there
@@ -1111,14 +1252,22 @@ fn replace<F>(root: &Path, operation: Operation, rename: F) -> Result<SwitchSumm
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    replace_with(root, operation, rename, Journal::save, &unchecked)
+    replace_with(
+        root,
+        operation,
+        MayReplace::Any,
+        rename,
+        Journal::save,
+        &unchecked,
+    )
 }
 
 /// [`replace`], with `save` writing the journal so tests can make that fail
-/// too.
+/// too, and `may` saying which previous build a switch may replace.
 fn replace_with<F, S>(
     root: &Path,
     operation: Operation,
+    may: MayReplace<'_>,
     mut rename: F,
     save: S,
     still: Still<'_>,
@@ -1183,13 +1332,17 @@ where
     // build has its record; a build staged since, which going back retires,
     // has its record or the launcher's note.
     let leftover = exists(outgoing).map_err(SwitchError::NotStarted)?;
+    let mut replaced = None;
     if leftover {
         plain_dir(outgoing)?;
         match operation {
-            Operation::Switch => previous_build(outgoing)?,
+            Operation::Switch => replaced = Some(previous_build(outgoing)?),
             Operation::Revert => staged_by_launcher(root, outgoing)?,
         }
     }
+    // The previous build a switch replaces is the one the player agreed to,
+    // asked before its demos and screenshots move or anything else changes.
+    agreed(root, replaced, may)?;
     // A tree moving into place has its record, which is all the proof of it
     // needed from here on.
     if operation == Operation::Switch {
@@ -1221,10 +1374,20 @@ where
     // The walk and the deletions above take time: the boundary's checks are
     // asked again right before the first move.
     still()?;
+    // A switch sets the tree in use aside as `game.old`: noted now, so that
+    // whichever tree is there once the trees are whole again is told apart
+    // from every tree set aside before.
+    let noted = match operation {
+        Operation::Switch => Some(note_set_aside(root).map_err(SwitchError::NotStarted)?),
+        Operation::Revert => None,
+    };
     // From here until the trees are whole again, done or undone, the journal
     // lets the next start put them in order. Nothing has moved yet.
     if let Err(e) = save(&journal, root) {
         drop_journal(root);
+        if let Some(before) = &noted {
+            restore_note(root, before.as_deref());
+        }
         return Err(SwitchError::NotStarted(e));
     }
 
@@ -1243,6 +1406,11 @@ where
             // Any build staged before is gone or in use, or is the tree just
             // moved aside, which has its record.
             remove_mark(&staging_mark(root));
+            // Gone back: the tree that was `game.old` is in use, so the note
+            // about it says nothing any more.
+            if operation == Operation::Revert {
+                remove_mark(&root.join(OLD_NOTE));
+            }
             let kept_root = kept_dir(root);
             let kept: Vec<KeptFile> = plan
                 .moves
@@ -1280,6 +1448,10 @@ where
                 // nothing any more.
                 if let Err(e) = clear_displaced(root) {
                     tracing::warn!("{e}");
+                }
+                // And `game.old` is the tree the note was about before.
+                if let Some(before) = &noted {
+                    restore_note(root, before.as_deref());
                 }
             }
             Err(error)
@@ -2085,6 +2257,10 @@ where
         }
     }
     remove_journal(root).map_err(failed)?;
+    // A finished going back left no `game.old`: the note about it goes.
+    if forward && operation == Operation::Revert {
+        remove_mark(&root.join(OLD_NOTE));
+    }
     // Done or undone, nothing displaced is needed any more: done, they are
     // the launcher's copies; undone, only their empty folders are left.
     if let Err(e) = clear_displaced(root) {
@@ -2639,7 +2815,9 @@ mod tests {
         fs::read_to_string(path).unwrap()
     }
 
-    /// Every path under `root`, with file contents (`None` for folders).
+    /// Every path under `root`, with file contents (`None` for folders),
+    /// but the note of when `game.old` was set aside: new every switch, so
+    /// two runs of one operation never agree on it (its own tests read it).
     fn snapshot(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
         let mut out = BTreeMap::new();
         let mut pending = vec![root.to_path_buf()];
@@ -2651,6 +2829,9 @@ mod tests {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
+                if key == OLD_NOTE {
+                    continue;
+                }
                 if path.is_dir() {
                     out.insert(key, None);
                     pending.push(path);
@@ -2900,7 +3081,15 @@ mod tests {
         edited_with_stock_previous(root);
         let before = snapshot(root);
         let fail = |_: &Journal, _: &Path| Err(io::Error::other("injected failure"));
-        let err = replace_with(root, Operation::Revert, move_entry, fail, &unchecked).unwrap_err();
+        let err = replace_with(
+            root,
+            Operation::Revert,
+            MayReplace::Any,
+            move_entry,
+            fail,
+            &unchecked,
+        )
+        .unwrap_err();
         assert!(matches!(err, SwitchError::NotStarted(_)), "{err}");
         assert_eq!(snapshot(root), before);
     }
@@ -3211,6 +3400,104 @@ mod tests {
         assert!(!retiring_mark(root).exists());
         assert_in_game_once(root, &recorded, "replaced");
         assert_moved_aside_holds_only_its_build(root, Operation::Switch);
+    }
+
+    /// A previous build (v469e, with a demo on it) set aside by a switch,
+    /// the game in use (v469f) and another build staged: a second switch
+    /// would replace the previous build.
+    fn previous_and_staged(root: &Path) {
+        installed(root);
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        put(
+            &old_dir(root),
+            "Demos/kept-back.dem",
+            "demo on the previous build",
+        );
+        build(&staging_dir(root), "v469g", NEW_OWNED, &[]);
+    }
+
+    fn switch_only(
+        root: &Path,
+        agreed: Option<&PreviousBuild>,
+    ) -> Result<SwitchSummary, SwitchError> {
+        crate::ut99::boundary::testing::guarded(root, |inside| {
+            switch_replacing(inside, MayReplace::Only(agreed))
+        })
+    }
+
+    #[test]
+    fn a_switch_replaces_only_the_previous_build_agreed_to() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let shown = previous_build_now(root).unwrap().unwrap();
+        assert_eq!(
+            (shown.tag.as_str(), shown.arch),
+            ("v469e", Arch::WindowsAmd64)
+        );
+        let noted = fs::read(root.join(OLD_NOTE)).unwrap();
+        assert!(shown.set_aside_at.is_some_and(|at| at > 1_700_000_000));
+
+        // None agreed to, or another tree of the same build: nothing moves,
+        // the demo on the previous build included, and the note stays.
+        let before = snapshot(root);
+        let other = PreviousBuild {
+            note: Some("1 another tree".into()),
+            set_aside_at: Some(1),
+            ..shown.clone()
+        };
+        for agreed in [None, Some(&other)] {
+            let err = switch_only(root, agreed).unwrap_err();
+            assert!(
+                matches!(&err, SwitchError::NotAgreed { found } if **found == shown),
+                "{err}"
+            );
+            assert_eq!(snapshot(root), before);
+            assert_eq!(fs::read(root.join(OLD_NOTE)).unwrap(), noted);
+            assert!(!journal_path(root).exists());
+        }
+
+        // The one shown: replaced, and the tree set aside now is told apart.
+        switch_only(root, Some(&shown)).unwrap();
+        let now = previous_build_now(root).unwrap().unwrap();
+        assert_eq!(now.tag, "v469f");
+        assert_ne!(now.note, shown.note);
+        assert_eq!(
+            read(&game_dir(root).join("Demos/kept-back.dem")),
+            "demo on the previous build"
+        );
+    }
+
+    #[test]
+    fn with_no_previous_build_an_agreement_for_none_switches() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        installed(root);
+        switch_only(root, None).unwrap();
+        assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469f");
+        assert_eq!(previous_build_now(root).unwrap().unwrap().tag, "v469e");
+    }
+
+    #[test]
+    fn the_note_of_the_previous_build_follows_it() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let noted = fs::read(root.join(OLD_NOTE)).unwrap();
+        // A switch undone: the previous build is the one noted before.
+        let err = replace(root, Operation::Switch, failing_on(&[4])).unwrap_err();
+        assert!(matches!(err, SwitchError::RolledBack(_)), "{err}");
+        assert_eq!(fs::read(root.join(OLD_NOTE)).unwrap(), noted);
+        // Gone back: no previous build, no note.
+        discard_staged_with(root, move_entry).unwrap();
+        crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        assert!(previous_build_now(root).unwrap().is_none());
+        assert!(!root.join(OLD_NOTE).exists());
+        // Switched again, then the previous build deleted.
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        assert!(root.join(OLD_NOTE).is_file());
+        discard_old_with(root, move_entry).unwrap();
+        assert!(!root.join(OLD_NOTE).exists());
     }
 
     /// A `game.old` the launcher can't show it made: a copy of a game, a
@@ -4921,7 +5208,15 @@ mod tests {
         update_after_a_reinstall(root);
         let before = snapshot(root);
         let fail = |_: &Journal, _: &Path| Err(io::Error::other("injected failure"));
-        let err = replace_with(root, Operation::Switch, move_entry, fail, &unchecked).unwrap_err();
+        let err = replace_with(
+            root,
+            Operation::Switch,
+            MayReplace::Any,
+            move_entry,
+            fail,
+            &unchecked,
+        )
+        .unwrap_err();
         assert!(matches!(err, SwitchError::NotStarted(_)), "{err}");
         assert_eq!(snapshot(root), before);
     }

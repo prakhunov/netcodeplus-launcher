@@ -69,6 +69,20 @@ interface Ut99Status {
   // Our copy of the game runs now (from this install folder); looked for on
   // every status, no network.
   game_running: boolean;
+  // Nothing was done: the Repair would replace this previous build, which
+  // the player has not agreed to replace. Sent back with the next Repair.
+  confirm_previous: Ut99PreviousBuild | null;
+}
+
+// Mirrors ncp_host::ut99::switch::PreviousBuild: the previous build as the
+// player agrees to replace it, sent back exactly as received.
+interface Ut99PreviousBuild {
+  tag: string;
+  arch: Ut99Arch;
+  sha256: string;
+  // Seconds since 1970 (UTC); null when it was not noted.
+  set_aside_at: number | null;
+  note: string | null;
 }
 
 // Mirrors src-tauri ut99::install::Ut99Settings: read from the installed
@@ -877,10 +891,37 @@ async function reinstallUt99(): Promise<void> {
 }
 
 // Repairs what the last Verify found: the game's files (the same build made
-// again), PG's files and the runtime files. Shown like an install, with its
-// progress and Cancel until the new files are put in place.
+// again), PG's files and the runtime files. When the game's part would
+// replace the previous build, asks first, naming it; the answer goes with
+// the request, and a previous build that changed meanwhile is asked about
+// again.
 async function repairUt99(): Promise<void> {
-  if (ut99.installing) return;
+  let consent: Ut99PreviousBuild | null = null;
+  for (;;) {
+    const ask = await runRepair(consent);
+    if (!ask) return;
+    if (!(await replacePrevious(ask))) {
+      setMessage(`<span class="warn">Repair didn't start. Nothing was changed.</span>`);
+      return;
+    }
+    consent = ask;
+  }
+}
+
+// The question before a Repair replaces the previous build `p`.
+function replacePrevious(p: Ut99PreviousBuild): Promise<boolean> {
+  const when = p.set_aside_at === null ? "" : `, set aside on ${new Date(p.set_aside_at * 1000).toLocaleString()}`;
+  return confirm(
+    `Repair makes the game's files again, and your current install becomes the previous build. That deletes the previous build you have now: OldUnreal ${p.tag}, ${archLabel(p.arch)}${when}. Its demos and screenshots are kept.\n\nAfter that, Restore previous build can't bring back that build's settings, maps and mods. To keep any of them, click Cancel and copy them out of the game.old folder in your install folder first.`,
+    { title: "Replace the previous build?", kind: "warning", okLabel: "Repair", cancelLabel: "Cancel" },
+  );
+}
+
+// One Repair request with `consent`; shown like an install, with its
+// progress and Cancel until the new files are put in place. Returns the
+// previous build to ask about when nothing was done.
+async function runRepair(consent: Ut99PreviousBuild | null): Promise<Ut99PreviousBuild | null> {
+  if (ut99.installing) return null;
   ut99.installing = true;
   ut99.fixing = true;
   ut99.cancelRequested = false;
@@ -889,8 +930,9 @@ async function repairUt99(): Promise<void> {
   ut99.message = "";
   drawUt99();
   try {
-    const s = await invoke<Ut99Status>("ut99_repair");
+    const s = await invoke<Ut99Status>("ut99_repair", { consent });
     keepRecovered(s);
+    if (s.confirm_previous) return s.confirm_previous;
     treeChanged();
     const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
     ut99.message = `<span class="ok">✓ Repaired. Click Verify to check again.</span>`;
@@ -907,6 +949,7 @@ async function repairUt99(): Promise<void> {
     resetProgress();
   }
   await refreshUt99();
+  return null;
 }
 
 // Puts one settings file back to PG's, keeping a dated copy of the old one.

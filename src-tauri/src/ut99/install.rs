@@ -93,8 +93,9 @@ use ncp_host::ut99::stage::{
 };
 use ncp_host::ut99::switch::{
     begin_staging, check_previous_build, discard_old, discard_staged, game_dir, journal_path,
-    kept_dir, old_dir, recover, retired_dir, retiring_mark, revert, staging_dir, staging_mark,
-    switch, Operation, Recovery, SwitchError,
+    kept_dir, old_dir, previous_build_now, recover, retired_dir, retiring_mark, revert,
+    staging_dir, staging_mark, switch_replacing, MayReplace, Operation, PreviousBuild, Recovery,
+    SwitchError,
 };
 use ncp_host::ut99::tree::{self, ListedBuild, TreeList, TreeListError};
 use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
@@ -364,6 +365,10 @@ pub struct Ut99Status {
     /// ([`game_running_in`]), started by the launcher or by hand. Looked for
     /// on every status; no network.
     pub game_running: bool,
+    /// Nothing was done: the Repair would replace this previous build, and
+    /// the player has not agreed to replace it. The tab asks, naming it,
+    /// and sends it back with the next Repair.
+    pub confirm_previous: Option<PreviousBuild>,
 }
 
 /// The settings the tab shows outside the advanced options, as the installed
@@ -974,6 +979,7 @@ fn build_status(
         adopted: false,
         last_import: None,
         game_running: false,
+        confirm_previous: None,
     }
 }
 
@@ -1777,23 +1783,43 @@ fn previous_build_ours(root: &Path, reinstall: bool) -> Result<(), String> {
     })
 }
 
+/// What a Repair says when the previous build changed after the player
+/// agreed to replace it, found right before the switch.
+const PREVIOUS_CHANGED: &str =
+    "Your previous build changed, so Repair didn't replace it. Nothing was changed.";
+
+/// The previous build in `root` a switch would replace and the player has
+/// not agreed to replace (`agreed`, as they were shown it): `None` when
+/// there is none, or it is exactly the one agreed to. Only reads.
+pub(super) fn unagreed_previous(
+    root: &Path,
+    agreed: Option<&PreviousBuild>,
+) -> Result<Option<PreviousBuild>, String> {
+    previous_build_ours(root, false)?;
+    let found = previous_build_now(root)
+        .map_err(|e| format!("couldn't check the previous build: {e}. Nothing was changed."))?;
+    Ok(found.filter(|found| agreed != Some(found)))
+}
+
 /// The build step of an install in `root`, on a thread of its own: put a
 /// pending switch in order ([`recover_owned`]), check that a previous build
 /// there is the launcher's ([`previous_build_ours`]; `reinstall` picks the
-/// wording), clear the way for the new tree ([`clear_for_staging`]), `build`
-/// it into the folder it is given, then pass the point of no return
-/// ([`commit`]) and switch it in, calling `switching` with 0 before and 1
-/// after.
+/// wording) and one `may` allows to replace, clear the way for the new tree
+/// ([`clear_for_staging`]), `build` it into the folder it is given, then
+/// pass the point of no return ([`commit`]) and switch it in, calling
+/// `switching` with 0 before and 1 after.
 ///
 /// `game_running` is asked again right before the trees move, after the
 /// long download and build: before clearing (which moves an earlier build's
 /// demos and screenshots into the game in use) and at the switch's boundary
 /// entry. While it runs nothing is switched; a built tree waits in
 /// `game.new`, and the next attempt clears it. The previous build is checked
-/// again here too: the folder can change during the download.
+/// again here too, and by the switch itself: the folder can change during
+/// the download.
 fn build_and_switch(
     root: &Path,
     reinstall: bool,
+    may: MayReplace<'_>,
     game_running: impl Fn() -> bool,
     build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
     switching: impl Fn(u64),
@@ -1803,6 +1829,11 @@ fn build_and_switch(
         return Err(STARTED_DURING_INSTALL.into());
     }
     previous_build_ours(root, reinstall)?;
+    if let MayReplace::Only(agreed) = may {
+        if unagreed_previous(root, agreed)?.is_some() {
+            return Err(PREVIOUS_CHANGED.into());
+        }
+    }
     let probe = |_: &Path| game_running();
     clear_for_staging(root, &probe)?;
     let record = build(&staging_dir(root))?;
@@ -1813,12 +1844,15 @@ fn build_and_switch(
     // is taken after it.
     commit()?;
     switching(0);
-    boundary::with_closed_owned_game(root, &CallerHolds, &probe, Ownership::Root, switch)
-        .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
-        .map_err(|e| match e {
-            SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
-            other => other.to_string(),
-        })?;
+    boundary::with_closed_owned_game(root, &CallerHolds, &probe, Ownership::Root, |inside| {
+        switch_replacing(inside, may)
+    })
+    .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
+    .map_err(|e| match e {
+        SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
+        SwitchError::NotAgreed { .. } => PREVIOUS_CHANGED.to_string(),
+        other => other.to_string(),
+    })?;
     super::content::tree_changed();
     switching(1);
     Ok(record)
@@ -2235,6 +2269,7 @@ async fn install(
         build_and_switch(
             &root,
             reinstall,
+            MayReplace::Any,
             open,
             |staging| build_tree(&app_bg, &root, staging, &inputs),
             |done| emit(&app_bg, "switch", done, 1),
@@ -2494,6 +2529,17 @@ fn repair_patch(cached: bool, offered: Option<&Artifact>) -> Result<Option<&Arti
     offered.map(Some).ok_or_else(|| PATCH_GONE.to_string())
 }
 
+/// What a Repair of the game's files did.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum GameRepair {
+    /// The build was made again and switched in; the tab's sentence for a
+    /// reference build.
+    Done(Option<String>),
+    /// Nothing was changed: the switch would replace this previous build,
+    /// which the player has not agreed to replace.
+    Confirm(Box<PreviousBuild>),
+}
+
 /// Rebuild the installed build exactly as it was made (same release tag,
 /// architecture and patch archive digest, from its record) and switch it in
 /// as an update is switched in: the player's settings and own files are
@@ -2501,17 +2547,26 @@ fn repair_patch(cached: bool, offered: Option<&Artifact>) -> Result<Option<&Arti
 /// previous build. The caller holds the install slot and an [`Installing`]
 /// mark, so a cancel stops it until the switch.
 ///
+/// The previous build that switch replaces must be `agreed`, the one the
+/// player was shown and agreed to replace: asked before anything is
+/// downloaded and again by the switch itself. Otherwise nothing is changed
+/// and the answer names the previous build there now.
+///
 /// The patch is the one kept in the downloads folder, else downloaded from
 /// the manifest when it still offers that exact archive; else nothing is
 /// changed ([`PATCH_GONE`]). PG's file list of the build is required as for
-/// an install ([`tree_list_for`]). Returns the tab's sentence for a
-/// reference build. Errors are the tab's text; "cancelled" for a cancel.
+/// an install ([`tree_list_for`]). Errors are the tab's text; "cancelled"
+/// for a cancel.
 pub(super) async fn repair_game(
     app: &AppHandle,
     state_file: &Path,
     manifest: &Ut99Manifest,
-) -> Result<Option<String>, String> {
+    agreed: Option<&PreviousBuild>,
+) -> Result<GameRepair, String> {
     let (root, record) = installed_root(state_file)?;
+    if let Some(found) = unagreed_previous(&root, agreed)? {
+        return Ok(GameRepair::Confirm(Box::new(found)));
+    }
     let state = state::read(state_file)?;
     if !image_approved(&manifest.base_game.sha256) {
         return Err(UNKNOWN_IMAGE.into());
@@ -2606,25 +2661,38 @@ pub(super) async fn repair_game(
     };
     let app_bg = app.clone();
     let root_bg = root.clone();
+    let agreed_bg = agreed.cloned();
     let rebuilt = tauri::async_runtime::spawn_blocking(move || {
         let root = root_bg;
         build_and_switch(
             &root,
             false,
+            MayReplace::Only(agreed_bg.as_ref()),
             || game_running_in(&root),
             |staging| build_tree(&app_bg, &root, staging, &inputs),
             |done| emit(&app_bg, "switch", done, 1),
         )
     })
     .await
-    .map_err(|e| format!("the repair step failed to run: {e}"))??;
+    .map_err(|e| format!("the repair step failed to run: {e}"))?;
+    let rebuilt = match rebuilt {
+        Ok(rebuilt) => rebuilt,
+        // The previous build changed meanwhile: the tab asks again.
+        Err(e) if e == PREVIOUS_CHANGED => {
+            return match unagreed_previous(&root, agreed)? {
+                Some(found) => Ok(GameRepair::Confirm(Box::new(found))),
+                None => Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     state::update(state_file, |s| {
         s.installed_build = Some(installed_from(&rebuilt));
         take_settings_origin(s, &rebuilt);
     })?;
     tracing::info!(tag = %rebuilt.tag, arch = ?rebuilt.arch, "UT99 repair: the game's files were made again");
     prune_downloads(&root, &downloads, patch_name);
-    Ok(build_note)
+    Ok(GameRepair::Done(build_note))
 }
 
 /// Clear the way for a new build at `game.new` in `root` and note that the
@@ -3547,7 +3615,7 @@ mod tests {
     use std::fs;
 
     use ncp_host::ut99::state::STATE_FILE;
-    use ncp_host::ut99::switch::sentinel;
+    use ncp_host::ut99::switch::{sentinel, switch};
 
     use super::*;
 
@@ -5197,6 +5265,7 @@ mod tests {
         let built_anyway = build_and_switch(
             &root,
             false,
+            MayReplace::Any,
             || true,
             |_| panic!("built under the game"),
             |_| panic!("switched under the game"),
@@ -5402,6 +5471,7 @@ mod tests {
             let err = build_and_switch(
                 &root,
                 false,
+                MayReplace::Any,
                 || false,
                 |staging| {
                     let r = staged(staging, files);
@@ -5423,6 +5493,7 @@ mod tests {
         let switched = build_and_switch(
             &root,
             false,
+            MayReplace::Any,
             || false,
             |staging| {
                 let r = staged(staging, &GAME_FILES);
@@ -5454,6 +5525,7 @@ mod tests {
         let rebuilt = build_and_switch(
             &root,
             false,
+            MayReplace::Any,
             || false,
             |staging| Ok(staged(staging, &GAME_FILES)),
             |_| {},
@@ -5473,6 +5545,117 @@ mod tests {
         assert_eq!(
             fs::read(old_dir(&root).join("System/Core.dll")).unwrap(),
             b"broken"
+        );
+    }
+
+    /// A Clean reinstall of the same release keeps the player's tree (a
+    /// unique bind, a mod and a demo) as the previous build; a Repair of
+    /// the game's files would replace it. Without the player's agreement to
+    /// replace exactly that tree, nothing changes; with it, the Repair does
+    /// what the question says: the damaged install becomes the previous
+    /// build, the one before is gone but for its demo, which is kept.
+    #[test]
+    fn a_repair_replaces_the_previous_build_only_when_agreed() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let game = game_dir(&root);
+        staged(&game, &GAME_FILES);
+        fs::write(game.join("System/User.ini"), b"[binds] F5=unique-bind").unwrap();
+        fs::write(game.join("System/MyMod.u"), b"unique-mod").unwrap();
+        fs::create_dir_all(game.join("Demos")).unwrap();
+        fs::write(game.join("Demos/before.dem"), b"unique-demo").unwrap();
+        build_and_switch(
+            &root,
+            true,
+            MayReplace::Any,
+            || false,
+            |staging| {
+                let mut clean = staged(staging, &GAME_FILES);
+                clean.clean_install = true;
+                clean.save(staging).map_err(|e| e.to_string())?;
+                Ok(clean)
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(old_dir(&root).join("System/MyMod.u")).unwrap(),
+            b"unique-mod"
+        );
+        // A demo recorded on the previous build after it was set aside.
+        fs::create_dir_all(old_dir(&root).join("Demos")).unwrap();
+        fs::write(old_dir(&root).join("Demos/later.dem"), b"later-demo").unwrap();
+        // The clean tree is damaged since.
+        fs::write(game.join("System/Core.dll"), b"broken").unwrap();
+        let shown = unagreed_previous(&root, None).unwrap().unwrap();
+        assert_eq!(
+            (shown.tag.as_str(), shown.arch),
+            ("v469f-rc7", Arch::WindowsAmd64)
+        );
+        assert!(shown.set_aside_at.is_some());
+        assert_eq!(unagreed_previous(&root, Some(&shown)).unwrap(), None);
+
+        // Not agreed, or agreed for another tree of the same build: both
+        // trees stay byte for byte, and the previous build is still the one
+        // Restore previous build goes back to.
+        let before = snapshot(&root);
+        let other = PreviousBuild {
+            note: Some("1 another tree".into()),
+            ..shown.clone()
+        };
+        for agreed in [None, Some(&other)] {
+            let err = build_and_switch(
+                &root,
+                false,
+                MayReplace::Only(agreed),
+                || false,
+                |_| panic!("built without the player's agreement"),
+                |_| panic!("switched without the player's agreement"),
+            )
+            .unwrap_err();
+            assert_eq!(err, PREVIOUS_CHANGED);
+            assert_eq!(snapshot(&root), before);
+            assert_eq!(unagreed_previous(&root, None).unwrap(), Some(shown.clone()));
+        }
+
+        // Agreed to the one shown.
+        COMMITTED.store(false, Ordering::Release);
+        build_and_switch(
+            &root,
+            false,
+            MayReplace::Only(Some(&shown)),
+            || false,
+            |staging| Ok(staged(staging, &GAME_FILES)),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(game.join("System/Core.dll")).unwrap(), b"core");
+        assert_eq!(
+            fs::read(old_dir(&root).join("System/Core.dll")).unwrap(),
+            b"broken"
+        );
+        assert_eq!(
+            fs::read(game.join("Demos/before.dem")).unwrap(),
+            b"unique-demo"
+        );
+        assert_eq!(
+            fs::read(game.join("Demos/later.dem")).unwrap(),
+            b"later-demo"
+        );
+        let everything = snapshot(&root);
+        for gone in [&b"[binds] F5=unique-bind"[..], b"unique-mod"] {
+            assert!(
+                !everything
+                    .iter()
+                    .any(|(_, bytes)| bytes.as_deref() == Some(gone)),
+                "{}",
+                String::from_utf8_lossy(gone)
+            );
+        }
+        assert_ne!(
+            unagreed_previous(&root, None).unwrap().unwrap().note,
+            shown.note
         );
     }
 
@@ -5574,6 +5757,7 @@ mod tests {
         let err = build_and_switch(
             &root,
             false,
+            MayReplace::Any,
             || running.get(),
             |staging| {
                 built(staging, &incoming);
@@ -5637,6 +5821,7 @@ mod tests {
             let err = build_and_switch(
                 &root,
                 reinstall,
+                MayReplace::Any,
                 || false,
                 |_| panic!("built next to a foreign game.old"),
                 |_| panic!("switched next to a foreign game.old"),
