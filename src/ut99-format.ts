@@ -15,3 +15,9 @@ export function size(bytes: number): string {
   if (bytes < 1e6) return bytes < 1000 ? `${bytes} B` : `${(bytes / 1000).toFixed(1)} KB`;
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
 }
+
+// A command's error as a sentence: the backend's text, or the `message` of
+// a refusal sent as an object ({ kind, message }).
+export function errorText(err: unknown): string {
+  return typeof err === "object" && err !== null && "message" in err ? String(err.message) : String(err);
+}

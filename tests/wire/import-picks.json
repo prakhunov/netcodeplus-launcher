@@ -1,0 +1,61 @@
+[
+  {
+    "name": "yes",
+    "ticked": ["Engine.HUD/Crosshair", "Botpack.ChallengeHUD/Opacity"],
+    "answers": { "Engine.HUD/Crosshair": true },
+    "picks": [
+      {
+        "id": "Engine.HUD/Crosshair",
+        "entries": [{ "file": "User.ini", "section": "Engine.HUD", "key": "Crosshair", "now": "9", "old": "4", "yours": "4" }],
+        "answer": { "question": "crosshair-question-key-1", "yes": true }
+      },
+      {
+        "id": "Botpack.ChallengeHUD/Opacity",
+        "entries": [{ "file": "User.ini", "section": "Botpack.ChallengeHUD", "key": "Opacity", "now": "16", "old": "12", "yours": "12" }]
+      }
+    ]
+  },
+  {
+    "name": "no",
+    "ticked": ["Engine.HUD/Crosshair", "Botpack.ChallengeHUD/Opacity"],
+    "answers": { "Engine.HUD/Crosshair": false },
+    "picks": [
+      {
+        "id": "Engine.HUD/Crosshair",
+        "entries": [{ "file": "User.ini", "section": "Engine.HUD", "key": "Crosshair", "now": "9", "old": "9", "yours": "9" }],
+        "answer": { "question": "crosshair-question-key-1", "yes": false }
+      },
+      {
+        "id": "Botpack.ChallengeHUD/Opacity",
+        "entries": [{ "file": "User.ini", "section": "Botpack.ChallengeHUD", "key": "Opacity", "now": "16", "old": "12", "yours": "12" }]
+      }
+    ]
+  },
+  {
+    "name": "unanswered",
+    "ticked": ["Engine.HUD/Crosshair", "Botpack.ChallengeHUD/Opacity"],
+    "answers": {},
+    "picks": [
+      {
+        "id": "Engine.HUD/Crosshair",
+        "entries": [{ "file": "User.ini", "section": "Engine.HUD", "key": "Crosshair", "now": "9", "old": "4", "yours": "4" }],
+        "answer": { "question": "crosshair-question-key-1", "yes": null }
+      },
+      {
+        "id": "Botpack.ChallengeHUD/Opacity",
+        "entries": [{ "file": "User.ini", "section": "Botpack.ChallengeHUD", "key": "Opacity", "now": "16", "old": "12", "yours": "12" }]
+      }
+    ]
+  },
+  {
+    "name": "no question",
+    "ticked": ["Botpack.ChallengeHUD/Opacity"],
+    "answers": {},
+    "picks": [
+      {
+        "id": "Botpack.ChallengeHUD/Opacity",
+        "entries": [{ "file": "User.ini", "section": "Botpack.ChallengeHUD", "key": "Opacity", "now": "16", "old": "12", "yours": "12" }]
+      }
+    ]
+  }
+]

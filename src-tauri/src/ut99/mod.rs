@@ -59,6 +59,8 @@ pub mod verify;
 
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod tests_wire;
 
 /// The UT99 manifest's minisign (Ed25519) public key, base64: the second line
 /// of the `.pub` file.

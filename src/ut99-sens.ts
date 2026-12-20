@@ -37,6 +37,7 @@
 
 import { invoke } from "./ut99-log";
 import { flashResult, resultHtml, showResult, startUt99Action } from "./ut99-result";
+import { applyCall, COMMANDS, dpiOf, mouseRequest, type Command, type Ut99MouseBasis, type Way } from "./ut99-sens-wire";
 import "./ut99-sens.css";
 
 // Mirrors src-tauri ut99::mouse::Ut99MouseLook: up and down, when MouseY's
@@ -57,13 +58,6 @@ interface Ut99MouseNow {
   look: Ut99MouseLook | null;
   // Why the turn is only approximate, one sentence each; empty when exact.
   inexact: string[];
-}
-
-// Mirrors src-tauri ut99::mouse::Ut99MouseBasis: what the boxes the player
-// did not type in were filled from. Opaque; sent back with a change.
-interface Ut99MouseBasis {
-  values: string;
-  dpi: number | null;
 }
 
 // Mirrors src-tauri ut99::mouse::Ut99MouseStatus.
@@ -95,25 +89,6 @@ interface Ut99MousePreview {
   } | null;
   refused: string | null;
 }
-
-// Mirrors src-tauri ut99::mouse::Ut99MouseShared: the shared boxes the
-// player typed in; null keeps the file's value.
-interface Ut99MouseShared {
-  fov: number | null;
-  turnSpeed: number | null;
-  lookSpeed: number | null;
-}
-
-// The editor's two ways: the distance (or the game's sensitivity), or UT4.
-type Way = "cm" | "ut4";
-// What Apply sends: a distance, a UT4 sensitivity, or the game's own
-// sensitivity.
-type Command = "cm" | "ut4" | "game";
-const COMMANDS: Record<Command, { set: string; preview: string }> = {
-  cm: { set: "ut99_set_mouse", preview: "ut99_preview_mouse" },
-  ut4: { set: "ut99_mouse_from_ut4", preview: "ut99_preview_mouse_from_ut4" },
-  game: { set: "ut99_set_game_sensitivity", preview: "ut99_preview_game_sensitivity" },
-};
 
 const mouse = {
   status: null as Ut99MouseStatus | null,
@@ -220,78 +195,6 @@ function staleAfter(way: Way): void {
 
 function warn(text: string): string {
   return `<div class="warn">${escape(text)}</div>`;
-}
-
-// The typed DPI as a whole number, or null.
-function typedDpi(): number | null {
-  const n = Number(mouse.dpi.trim());
-  return mouse.dpi.trim() !== "" && Number.isInteger(n) && n > 0 ? n : null;
-}
-
-function typedNumber(text: string): number | null {
-  const n = Number(text.trim());
-  return text.trim() !== "" && Number.isFinite(n) ? n : null;
-}
-
-// A shared box's value to send: null when the player did not type in it or
-// emptied it (the game's own stays), else the number, or `bad` when it is
-// not one.
-function sharedValue(typed: boolean, text: string): number | null | "bad" {
-  if (!typed || text.trim() === "") return null;
-  return typedNumber(text) ?? "bad";
-}
-
-// What `way`'s Apply sends, or why it can't be sent. The preview uses the
-// same, so it refuses in the same words. The field of view and each mouse
-// speed go only when the player typed them: otherwise the game's own stay.
-// The distance way sends the distance (typed, or as shown) unless the Game
-// sensitivity box was typed in last; then it sends that sensitivity.
-// `shown` is the basis of the boxes the change rests on that the player did
-// not type in, sent with the change only; with the distance as shown it
-// carries the DPI that distance was worked out at.
-function request(way: Way): { command: Command; args: Record<string, unknown>; shown: Ut99MouseBasis | null } | string {
-  const fov = sharedValue(mouse.fovTyped, mouse.fov);
-  const turnSpeed = sharedValue(mouse.turnSpeedTyped, mouse.turnSpeed);
-  const lookSpeed = sharedValue(mouse.lookSpeedTyped, mouse.lookSpeed);
-  if (fov === "bad") return "Type your field of view.";
-  if (turnSpeed === "bad") return "Type your mouse speed left/right.";
-  if (lookSpeed === "bad") return "Type your mouse speed up/down.";
-  const shared: Ut99MouseShared = { fov, turnSpeed, lookSpeed };
-  // A box the player did not type in shows the file's value, or one filled
-  // in from it: the change rests on the basis. On the distance way that is
-  // also the box not sent (filled in from the other one), when it shows a
-  // value.
-  const sendsSens = mouse.last === "sens";
-  const other = sendsSens ? mouse.cm : mouse.gameSens;
-  const rests =
-    !mouse.fovTyped ||
-    !mouse.turnSpeedTyped ||
-    !mouse.lookSpeedTyped ||
-    (way === "cm" && (mouse.last === null || other.trim() !== ""));
-  // The distance box left as shown is the turn at the DPI it was read at.
-  const shownTurn = way === "cm" && mouse.last === null;
-  const basis = mouse.status?.basis ?? null;
-  const shown = basis && rests ? { values: basis.values, dpi: shownTurn ? basis.dpi : null } : null;
-  if (way === "ut4") {
-    const sensitivity = typedNumber(mouse.ut4Sensitivity);
-    const ut4Fov = typedNumber(mouse.ut4Fov) ?? (mouse.ut4Fov.trim() === "" ? 100 : null);
-    if (sensitivity === null) return "Type your UT4 sensitivity.";
-    if (ut4Fov === null) return "Type your UT4 field of view.";
-    return { command: "ut4", args: { sensitivity, fov: ut4Fov, dpi: typedDpi(), shared }, shown };
-  }
-  if (sendsSens) {
-    const sensitivity = typedNumber(mouse.gameSens);
-    if (sensitivity === null) return "Type the game's sensitivity.";
-    return { command: "game", args: { sensitivity, dpi: typedDpi(), shared }, shown };
-  }
-  const dpi = typedDpi();
-  // An untouched distance box sends no distance: the backend keeps the turn
-  // the file gives when it reads it, exactly, outside the typed limits too.
-  const typedCm = mouse.last === "cm";
-  const cm360 = typedCm ? typedNumber(mouse.cm) : null;
-  if (dpi === null) return "Type your mouse DPI as a whole number.";
-  if (typedCm ? cm360 === null : mouse.cm.trim() === "") return "Type the centimetres for a full turn.";
-  return { command: "cm", args: { dpi, cm360, shared }, shown };
 }
 
 // Run `fn` once typing in `key` has paused.
@@ -490,7 +393,7 @@ async function readNow(): Promise<void> {
   mouse.refreshing = true;
   drawMouseParts();
   try {
-    const s = await invoke<Ut99MouseStatus>("ut99_mouse", { dpi: typedDpi() });
+    const s = await invoke<Ut99MouseStatus>("ut99_mouse", { dpi: dpiOf(mouse.dpi) });
     if (mine !== mouseRead) return;
     keep(s);
     mouse.readError = "";
@@ -565,7 +468,7 @@ function keep(s: Ut99MouseStatus): void {
 // keeps the game's value until a box is typed in.
 async function preview(way: Way): Promise<void> {
   const mine = ++previewGen[way];
-  const req = request(way);
+  const req = mouseRequest(way, mouse, mouse.status?.basis ?? null);
   const sendsSens = mouse.last === "sens";
   const field = way === "ut4" ? mouse.ut4Sensitivity : sendsSens ? mouse.gameSens : mouse.cm;
   let line = "";
@@ -774,7 +677,7 @@ function drawMouseParts(): void {
 async function change(way: Way): Promise<void> {
   if (mouse.busy || mouse.refreshing) return;
   readBoxes();
-  const req = request(way);
+  const req = mouseRequest(way, mouse, mouse.status?.basis ?? null);
   startUt99Action();
   if (typeof req === "string") {
     showResult("mouse", `<span class="warn">${escape(req)}</span>`);
@@ -785,7 +688,8 @@ async function change(way: Way): Promise<void> {
   ++mouseRead;
   let refused = false;
   try {
-    const c = await invoke<Ut99MouseChange>(COMMANDS[req.command].set, { ...req.args, shown: req.shown });
+    const call = applyCall(req);
+    const c = await invoke<Ut99MouseChange>(call.command, call.args);
     mouse.last = null;
     mouse.fovTyped = false;
     mouse.turnSpeedTyped = false;
