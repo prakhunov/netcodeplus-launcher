@@ -715,6 +715,7 @@ mod tests {
 
     #[test]
     fn the_game_running_refuses_before_and_after_the_checks() {
+        let _turn = crate::ut99::install::slot_turn();
         let fx = fixture();
         // Before: while the slot is claimed.
         let err = claim(|| true).err().unwrap();
@@ -740,15 +741,49 @@ mod tests {
 
     #[test]
     fn a_busy_slot_refuses_and_the_game_is_not_looked_for() {
-        let held = loop {
-            if let Ok(slot) = InstallSlot::claim() {
-                break slot;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
+        let _turn = crate::ut99::install::slot_turn();
+        let held = InstallSlot::claim().unwrap();
         let err = claim(|| panic!("looked for the game")).err().unwrap();
         assert!(err.contains("busy with UT99"), "{err}");
         drop(held);
+    }
+
+    /// Some rows of a group ticked and some not: only the ticked rows'
+    /// settings are written, the others keep this install's values.
+    #[test]
+    fn only_the_ticked_rows_of_a_group_are_written() {
+        let fx = fixture3();
+        let preview = list(&fx);
+        let group = preview.groups.iter().find(|g| g.rows.len() >= 2).unwrap();
+        let left_out = &group.rows[1];
+        let mut picked = picks(&preview);
+        picked.retain(|p| p.id != left_out.id);
+        apply_held(
+            &fx.state,
+            Request {
+                picked: &fx.old,
+                digest: &preview.digest,
+                picks: &picked,
+            },
+            session,
+            |_| Some(Reserved::new([])),
+            plain(STAMP, &|| false),
+        )
+        .unwrap();
+        let has = |e: &plan::Entry, value: &str| {
+            fs::read_to_string(system(&fx).join(&e.file))
+                .unwrap_or_default()
+                .contains(&format!("{}={value}", e.key))
+        };
+        for row in preview.rows() {
+            let ticked = row.id != left_out.id;
+            for e in &row.entries {
+                assert_eq!(has(e, &e.yours), ticked, "{} {}", row.id, e.key);
+                if !ticked {
+                    assert!(e.now.as_ref().is_none_or(|now| has(e, now)), "{}", e.key);
+                }
+            }
+        }
     }
 
     #[test]

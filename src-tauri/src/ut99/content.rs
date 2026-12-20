@@ -231,7 +231,10 @@ impl Drop for WaitSlot {
 /// `work` is polled and again whenever a stop wakes the wait, so a request
 /// that receives nothing more still ends at once. `work` is dropped then,
 /// which ends its request.
-async fn until_stopped<T>(work: impl Future<Output = T>, stopped: impl Fn() -> bool) -> Option<T> {
+pub(super) async fn until_stopped<T>(
+    work: impl Future<Output = T>,
+    stopped: impl Fn() -> bool,
+) -> Option<T> {
     let slot = WaitSlot(WAIT_IDS.fetch_add(1, Ordering::Relaxed));
     let mut work = std::pin::pin!(work);
     std::future::poll_fn(|cx| {
@@ -451,7 +454,8 @@ fn enter_with(
 }
 
 /// Downloads through the app's resumable downloader, from a blocking thread.
-/// Stops on [`STEP_STOP`].
+/// Stops on [`STEP_STOP`], at once also while the server sends nothing (the
+/// partial download is kept).
 struct NetFetch {
     client: ncp_net::Client,
 }
@@ -473,7 +477,8 @@ impl content::Fetch for NetFetch {
             &STEP_STOP,
             |d, _| (on_bytes.borrow_mut())(d),
         ));
-        match tauri::async_runtime::block_on(run) {
+        let run = until_stopped(run, || STEP_STOP.load(Ordering::SeqCst));
+        match tauri::async_runtime::block_on(run).unwrap_or(Err(ncp_net::NetError::Cancelled)) {
             Ok(()) => Ok(()),
             Err(ncp_net::NetError::Cancelled) => Err(FetchError::Cancelled),
             Err(e) => Err(FetchError::Failed(e.to_string())),
@@ -1381,6 +1386,56 @@ mod tests {
 
     /// Serialises the tests that use the module's statics.
     static GLOBALS: Mutex<()> = Mutex::new(());
+
+    /// A stop (Cancel) ends a file download at once while its server sends
+    /// nothing, before the headers and after the first bytes: the install
+    /// slot the step holds is free again right away, the bytes that came
+    /// stay, and the next try finishes from them.
+    #[test]
+    fn a_stop_ends_a_stalled_file_download_at_once_and_the_next_try_finishes() {
+        use crate::ut99::install::InstallSlot;
+        use content::Fetch as _;
+        use stalled::BODY;
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let _turn = crate::ut99::install::slot_turn();
+        for (stall, kept) in stalled::STALLS {
+            let dir = tempfile::TempDir::new().unwrap();
+            let part = dir.path().join("CTF-Test.unr.part");
+            let (base, served) = stall();
+            STEP_STOP.store(false, Ordering::SeqCst);
+            let into = part.clone();
+            let waiting = stalled::started(move || {
+                let slot = InstallSlot::claim().unwrap();
+                let mut fetch = NetFetch {
+                    client: ncp_net::Client::new().unwrap(),
+                };
+                let done = fetch.fetch(&format!("{base}/CTF-Test.unr"), 40, &into, &mut |_| {});
+                drop(slot);
+                done
+            });
+            stalled::until_served(&served, 1, Duration::from_secs(10));
+            stalled::until_len(&part, kept, Duration::from_secs(10));
+            let asked = Instant::now();
+            stop_step();
+            let (done, _) = waiting
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the stop did not end the download");
+            assert!(asked.elapsed() < Duration::from_secs(1));
+            assert!(matches!(done, Err(FetchError::Cancelled)));
+            drop(InstallSlot::claim().expect("the slot is free after the stop"));
+            assert_eq!(std::fs::metadata(&part).map_or(0, |m| m.len()), kept);
+
+            STEP_STOP.store(false, Ordering::SeqCst);
+            let (base, _) = stalled::resuming(kept as usize);
+            let mut fetch = NetFetch {
+                client: ncp_net::Client::new().unwrap(),
+            };
+            fetch
+                .fetch(&format!("{base}/CTF-Test.unr"), 40, &part, &mut |_| {})
+                .unwrap();
+            assert_eq!(std::fs::read(&part).unwrap(), BODY);
+        }
+    }
 
     /// SHA-256 of `bytes`, through the downloader's own hasher.
     fn digest_of(dir: &Path, bytes: &[u8]) -> Sha256Digest {

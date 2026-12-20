@@ -162,6 +162,23 @@ impl InstallSlot {
 
 impl SlotHeld for InstallSlot {}
 
+/// A turn at the process-wide install slot for one test: the tests that
+/// claim it, here and in the other files of the tab, take turns through
+/// this, so each finds the slot free and any contention is the scenario's
+/// own.
+#[cfg(test)]
+pub(super) fn slot_turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = TURN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        !ACTIVE.load(Ordering::Acquire),
+        "the install slot is claimed outside a turn"
+    );
+    turn
+}
+
 /// The install slot as the functions that document "the caller holds the
 /// install slot" see it: held by their caller, which does not pass it down.
 ///
@@ -1527,15 +1544,21 @@ impl Download {
         let report = progress.clone();
         tracing::info!(phase, url, bytes = self.size, "download starts");
         self.plain()?;
-        let fetched = super::log::scope(ncp_net::download_resumable(
-            client,
-            url,
-            self.size,
-            &part,
-            &CANCEL,
-            move |d, t| report(phase, d, t),
-        ))
-        .await;
+        // A cancel ends the download at once, also while the server sends
+        // nothing; the partial stays for the next try.
+        let fetched = super::content::until_stopped(
+            super::log::scope(ncp_net::download_resumable(
+                client,
+                url,
+                self.size,
+                &part,
+                &CANCEL,
+                move |d, t| report(phase, d, t),
+            )),
+            || CANCEL.load(Ordering::Relaxed),
+        )
+        .await
+        .unwrap_or(Err(ncp_net::NetError::Cancelled));
         if let Err(e) = fetched {
             if matches!(
                 e,
@@ -3989,21 +4012,14 @@ mod tests {
         }
     }
 
-    /// [`set_high_priority_with`], waiting while another test holds the
-    /// install slot.
+    /// [`set_high_priority_with`] with the game running or not.
     fn set_priority(state_file: &Path, on: bool, running: bool) -> Result<(), String> {
-        loop {
-            match set_high_priority_with(state_file, on, |_| running) {
-                Err(e) if e == SLOT_TAKEN => {
-                    std::thread::sleep(std::time::Duration::from_millis(10))
-                }
-                other => return other,
-            }
-        }
+        set_high_priority_with(state_file, on, |_| running)
     }
 
     #[test]
     fn the_priority_box_is_saved_only_while_the_game_is_closed() {
+        let _turn = slot_turn();
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
         state::update(&state_file, |s| {
@@ -4023,17 +4039,10 @@ mod tests {
 
     #[test]
     fn the_priority_box_waits_for_a_start_in_progress() {
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = slot_turn();
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
-        let held = loop {
-            if let Ok(slot) = InstallSlot::claim() {
-                break slot;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
+        let held = InstallSlot::claim().unwrap();
         // A start holds the slot: the change is refused, not saved.
         assert_eq!(
             set_high_priority_with(&state_file, false, |_| false),
@@ -4045,13 +4054,14 @@ mod tests {
 
     #[test]
     fn a_start_after_the_box_is_changed_uses_the_new_value() {
+        let _turn = slot_turn();
         let (_dir, state_file, ini) = installed_with(GAME_INI);
         fs::write(ini.parent().unwrap().join("UnrealTournament.exe"), b"MZ").unwrap();
         let closed = |_: &Path| false;
         for on in [false, true] {
             set_priority(&state_file, on, false).unwrap();
             let asked = std::cell::Cell::new(None);
-            while let Err(e) = start_from_with(
+            start_from_with(
                 &state_file,
                 &[],
                 None,
@@ -4061,10 +4071,8 @@ mod tests {
                     asked.set(Some(high));
                     Ok(())
                 },
-            ) {
-                assert!(e.starts_with("wait for the UT99 install"), "{e}");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
+            )
+            .unwrap();
             assert_eq!(asked.get(), Some(on));
         }
     }
@@ -4610,6 +4618,57 @@ mod tests {
         assert!(!image.path.exists());
     }
 
+    /// Cancel ends a game download at once while its server sends nothing,
+    /// before the headers and after the first bytes: the install slot is
+    /// free again right away, the bytes that came stay, and the next try
+    /// finishes from them.
+    #[test]
+    fn a_cancel_ends_a_stalled_download_at_once_and_the_next_try_finishes() {
+        use crate::ut99::stalled::{self, BODY};
+        use std::time::{Duration, Instant};
+        let _flags = flags();
+        let _turn = slot_turn();
+        for (stall, kept) in stalled::STALLS {
+            let dir = tempfile::tempdir().unwrap();
+            let image = image_download(dir.path(), BODY);
+            let part = image.part();
+            let (base, served) = stall();
+            let installing = Installing::start();
+            let waiting = stalled::started(move || {
+                let slot = InstallSlot::claim().unwrap();
+                let client = ncp_net::Client::new().unwrap();
+                let urls = [format!("{base}/image")];
+                let done = tauri::async_runtime::block_on(image.fetch_from_mirrors(
+                    &urls,
+                    &client,
+                    |_, _, _| {},
+                ));
+                drop(slot);
+                (done, image)
+            });
+            stalled::until_served(&served, 1, Duration::from_secs(10));
+            stalled::until_len(&part, kept, Duration::from_secs(10));
+            let asked = Instant::now();
+            assert!(ut99_cancel());
+            let ((done, image), _) = waiting
+                .recv_timeout(Duration::from_secs(1))
+                .expect("the cancel did not end the download");
+            assert!(asked.elapsed() < Duration::from_secs(1));
+            assert_eq!(done, Err("cancelled".to_string()));
+            drop(installing);
+            drop(InstallSlot::claim().expect("the slot is free after the cancel"));
+            assert_eq!(fs::metadata(&part).map_or(0, |m| m.len()), kept);
+
+            let _retry = Installing::start();
+            let (base, _) = stalled::resuming(kept as usize);
+            let urls = [format!("{base}/image")];
+            let client = ncp_net::Client::new().unwrap();
+            tauri::async_runtime::block_on(image.fetch_from_mirrors(&urls, &client, |_, _, _| {}))
+                .unwrap();
+            assert_eq!(fs::read(&image.path).unwrap(), BODY);
+        }
+    }
+
     #[test]
     fn status_reflects_state_and_recovery() {
         let state = Ut99State {
@@ -4734,14 +4793,9 @@ mod tests {
         assert!(!none.vc_runtime_missing);
     }
 
-    /// Serialises the tests here that take the install slot themselves.
-    static SLOT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn reset_is_refused_while_the_install_slot_is_taken_or_the_game_runs() {
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = slot_turn();
         let held = InstallSlot::claim().unwrap();
         let err = claim_for_reset(|| false).err().unwrap();
         assert!(err.contains("busy with UT99"), "{err}");
@@ -4759,16 +4813,8 @@ mod tests {
     /// command can claim the install slot until the worker is done.
     #[test]
     fn a_build_worker_keeps_the_install_slot_after_its_command_is_gone() {
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let claim = || loop {
-            match InstallSlot::claim() {
-                Ok(slot) => break slot,
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
-            }
-        };
-        let slot = claim();
+        let _turn = slot_turn();
+        let slot = InstallSlot::claim().unwrap();
         let (started, is_started) = std::sync::mpsc::channel();
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let worker = on_worker(&slot, move |_held| {
@@ -4780,7 +4826,7 @@ mod tests {
         assert!(InstallSlot::claim().is_err());
         go.send(()).unwrap();
         tauri::async_runtime::block_on(worker).unwrap();
-        drop(claim());
+        drop(InstallSlot::claim().unwrap());
     }
 
     #[test]
@@ -6638,30 +6684,21 @@ mod tests {
         bytes
     }
 
-    /// [`start_from`] for a test: waits while another test holds the
-    /// install slot, and says whether the game program was started.
+    /// [`start_from`] for a test: says whether the game program was
+    /// started.
     fn play(state_file: &Path, system: Option<RuntimeState>) -> (Result<(), String>, bool) {
-        loop {
-            let started = std::cell::Cell::new(false);
-            let done = start_from(
-                state_file,
-                &[],
-                system,
-                |_, _| Ok(()),
-                |_, _, _, _| {
-                    started.set(true);
-                    Ok(())
-                },
-            );
-            if done
-                .as_ref()
-                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                continue;
-            }
-            return (done, started.get());
-        }
+        let started = std::cell::Cell::new(false);
+        let done = start_from(
+            state_file,
+            &[],
+            system,
+            |_, _| Ok(()),
+            |_, _, _, _| {
+                started.set(true);
+                Ok(())
+            },
+        );
+        (done, started.get())
     }
 
     /// Under Wine the 64-bit build needs Microsoft's runtime files next to
@@ -6671,9 +6708,7 @@ mod tests {
     /// without any network call.
     #[test]
     fn missing_runtime_files_are_reported_refused_by_play_and_repaired_by_update() {
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = slot_turn();
         use super::super::net_count;
         let wine = Some(RuntimeState::WineBuiltin);
         let dir = tempfile::tempdir().unwrap();
@@ -6743,6 +6778,9 @@ mod tests {
     fn launching_playing_and_closing_make_no_network_call() {
         use super::super::net_count;
         use super::super::process::{running_in, Running};
+        // The settings check below keeps the required settings under the
+        // install slot.
+        let _turn = slot_turn();
         let (dir, state_file, _) = installed_with(GAME_INI);
         let root = abs(&dir, "UnrealTournament99");
         state::update(&state_file, |s| {
@@ -6888,9 +6926,7 @@ mod tests {
     /// second game.
     #[test]
     fn a_game_started_inside_plays_entry_gets_nothing_written() {
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = slot_turn();
         let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
         let (_dir, state_file, ini) = installed_with(&broken);
         let system = ini.parent().unwrap().to_path_buf();
@@ -6904,31 +6940,20 @@ mod tests {
         };
         let guarded = std::cell::Cell::new(None);
         let started = std::cell::Cell::new(false);
-        let played = loop {
-            // Another test may hold the install slot for a moment.
-            looks.set(0);
-            let played = start_from_with(
-                &state_file,
-                &[],
-                None,
-                &probe,
-                |_, inside| {
-                    guarded.set(Some(inside.is_some()));
-                    Ok(())
-                },
-                |_, _, _, _| {
-                    started.set(true);
-                    Ok(())
-                },
-            );
-            if !played
-                .as_ref()
-                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
-            {
-                break played;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
+        let played = start_from_with(
+            &state_file,
+            &[],
+            None,
+            &probe,
+            |_, inside| {
+                guarded.set(Some(inside.is_some()));
+                Ok(())
+            },
+            |_, _, _, _| {
+                started.set(true);
+                Ok(())
+            },
+        );
         assert_eq!(played, Err(PLAY_WHILE_RUNNING.to_string()));
         assert!(!started.get());
         assert_eq!(guarded.get(), Some(true), "ready ran inside the entry");
@@ -6946,17 +6971,15 @@ mod tests {
         // Closed throughout: the required setting is written in the same
         // entry, before the start.
         let closed = |_: &Path| false;
-        while let Err(e) = start_from_with(
+        start_from_with(
             &state_file,
             &[],
             None,
             &closed,
             |_, _| Ok(()),
             |_, _, _, _| Ok(()),
-        ) {
-            assert!(e.starts_with("wait for the UT99 install"), "{e}");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        )
+        .unwrap();
         assert!(!fs::read_to_string(&ini).unwrap().contains("LODBias=2\r\n"));
     }
 
@@ -6965,14 +6988,12 @@ mod tests {
     /// check. A game running from another folder does not stop them.
     #[test]
     fn play_and_the_trainer_refuse_while_this_install_s_game_runs() {
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = slot_turn();
         let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
         let (_dir, state_file, ini) = installed_with(&broken);
         fs::write(ini.with_file_name("UnrealTournament.exe"), b"MZ").unwrap();
         let root = state::read(&state_file).unwrap().install_path.unwrap();
-        let start = |probe: &dyn GameProbe, args: &[&str]| loop {
+        let start = |probe: &dyn GameProbe, args: &[&str]| {
             let started = std::cell::Cell::new(false);
             let readied = std::cell::Cell::new(false);
             let done = start_from_with(
@@ -6989,13 +7010,7 @@ mod tests {
                     Ok(())
                 },
             );
-            if !done
-                .as_ref()
-                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
-            {
-                break (done, readied.get(), started.get());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            (done, readied.get(), started.get())
         };
         let here = |p: &Path| p == root.as_path();
         for args in [&[][..], &["DM-AimRange?game=AimTrainer.ATGame"][..]] {
@@ -7016,28 +7031,17 @@ mod tests {
     /// build already current.
     #[test]
     fn a_missing_game_program_points_to_verify_and_repair() {
-        let _serial = SLOT_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = slot_turn();
         let (_dir, state_file, _) = installed_with(GAME_INI);
         let closed = |_: &Path| false;
-        let done = loop {
-            let done = start_from_with(
-                &state_file,
-                &[],
-                None,
-                &closed,
-                |_, _| Ok(()),
-                |_, _, _, _| panic!("started without its program"),
-            );
-            if !done
-                .as_ref()
-                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
-            {
-                break done;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        };
+        let done = start_from_with(
+            &state_file,
+            &[],
+            None,
+            &closed,
+            |_, _| Ok(()),
+            |_, _, _, _| panic!("started without its program"),
+        );
         assert_eq!(done, Err(EXE_MISSING.to_string()));
     }
 
