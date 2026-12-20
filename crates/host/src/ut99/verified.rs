@@ -65,6 +65,31 @@ pub fn open_no_follow(
     checked(file, expected)
 }
 
+/// The bytes of the plain file at `path` itself, read through one handle
+/// opened as [`open_no_follow`] opens it: a link, junction or folder there
+/// is refused. `Ok(None)` when nothing is at `path`.
+///
+/// # Errors
+///
+/// The file can't be opened or read, or `path` is not a plain file.
+pub(crate) fn read_here(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let not_plain = || io::Error::other(format!("{} is not a plain file", path.display()));
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.file_type().is_file() => return Err(not_plain()),
+        Ok(_) => {}
+    }
+    let mut file = open_here(path)?;
+    // What the handle holds decides, not the look before it.
+    if !file.metadata()?.file_type().is_file() {
+        return Err(not_plain());
+    }
+    let mut bytes = Vec::new();
+    io::Read::read_to_end(&mut file, &mut bytes)?;
+    Ok(Some(bytes))
+}
+
 /// Check the SHA-256 of `file` against `expected`, and return it at its
 /// start; the inner error is the digest it has instead.
 fn checked(mut file: File, expected: &Sha256Digest) -> io::Result<Result<File, Sha256Digest>> {

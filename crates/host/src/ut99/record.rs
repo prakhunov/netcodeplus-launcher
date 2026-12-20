@@ -344,22 +344,18 @@ impl BuildRecord {
 
 /// The notes of what the launcher placed in the tree at `tree` after it was
 /// built ([`PLACED_FILE`]); none when there are none. Notes that can't be
-/// read, or that are not a plain file (a link is never followed), count as
-/// none: their files are then the player's, set aside, never lost.
+/// read, or that are not a plain file ([`super::verified::read_here`]: a
+/// link there is refused, on Windows also one put there after the look),
+/// count as none: their files are then the player's, set aside, never lost.
 pub(crate) fn noted_in(tree: &Path) -> BTreeMap<String, FileHash> {
     let path = tree.join(PLACED_FILE);
     let unread = |why: &dyn std::fmt::Display| {
         tracing::warn!(path = %path.display(), error = %why, "the launcher's notes can't be read");
         BTreeMap::new()
     };
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
-        Err(e) => return unread(&e),
-        Ok(meta) if !meta.file_type().is_file() => return unread(&"not a plain file"),
-        Ok(_) => {}
-    }
-    match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| unread(&e)),
+    match super::verified::read_here(&path) {
+        Ok(None) => BTreeMap::new(),
+        Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_else(|e| unread(&e)),
         Err(e) => unread(&e),
     }
 }
