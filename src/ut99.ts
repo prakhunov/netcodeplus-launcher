@@ -251,7 +251,9 @@ export async function initUt99(): Promise<void> {
   ut99Wired = true;
   initUt99Scale();
   initUt99Mouse();
-  initUt99AimTrainer({ starting: startLaunching, failed: stopLaunching });
+  // A refused start re-reads the local status: a game started outside the
+  // launcher then shows as Playing.
+  initUt99AimTrainer({ starting: startLaunching, failed: () => { stopLaunching(); void refreshAfterGame(); } });
   initUt99SettingsCheck();
   // After an Import or Undo: the tab's status, then the settings check and
   // the mouse card read the files again.
@@ -1041,6 +1043,7 @@ async function launchUt99(): Promise<void> {
   } catch (err) {
     stopLaunching();
     setMessage(`<span class="warn">Launch failed: ${escape(String(err))}</span>`);
+    void refreshAfterGame();
   }
 }
 

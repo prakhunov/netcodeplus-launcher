@@ -3563,11 +3563,19 @@ const RUNTIME_MISSING: &str =
 /// game are missing.
 const RUNTIME_FILES_MISSING: &str = "The Visual C++ runtime files are missing from the game folder. Click Update in the UT99 tab to put them back.";
 
+/// What Play and Aim trainer say while the game already runs from this
+/// install, started outside the launcher.
+const PLAY_WHILE_RUNNING: &str = "Unreal Tournament is already running from this install.";
+
+/// What Play says when the game program is missing from the game in use.
+const EXE_MISSING: &str = "UnrealTournament.exe is missing from the game folder. Open Advanced options and click Verify, then Repair.";
+
 /// What Play does, with `args` for the game. `ready` is asked last, with
-/// the game folder and the boundary's guard (`None` while the game runs),
-/// after the files are placed and right before the start, inside the same
-/// boundary entry as the settings PG's servers require; an error from it
-/// stops the start. A switch that was interrupted is put in order first
+/// the game folder and the boundary's guard (always given: the start is
+/// refused while the game runs from this install), after the files are
+/// placed and right before the start, inside the same boundary entry as the
+/// settings PG's servers require; an error from it stops the start. A
+/// switch that was interrupted is put in order first
 /// ([`recover_before_play`]). No network.
 pub(super) fn start_game(
     app: &AppHandle,
@@ -3617,6 +3625,12 @@ fn start_from_with(
         .install_path
         .ok_or("install UT99 first — there's nothing to launch")?;
     recover_before_play(state_file, &root, || probe.running_in(&root))?;
+    // The game already runs from this install (started outside the
+    // launcher): no second one, and nothing is written under it. A game
+    // running from another folder is not this one.
+    if probe.running_in(&root) {
+        return Err(PLAY_WHILE_RUNNING.into());
+    }
     let game = game_dir(&root);
     let record = owner::installed(&root).map_err(|e| not_ours(&root, &e))?;
     match runtime_remedy(&game, record.arch, system) {
@@ -3626,7 +3640,7 @@ fn start_from_with(
     }
     let exe = game_exe(&game, &record)?;
     if !exe.is_file() {
-        return Err("UnrealTournament.exe is missing — update UT99 again".into());
+        return Err(EXE_MISSING.into());
     }
     let work = exe
         .parent()
@@ -3637,26 +3651,23 @@ fn start_from_with(
     super::content::place_before_play(&root, &slot, probe);
     // One entry for the rest: the `Demos` folder, the settings PG's servers
     // require and `ready`; the start itself comes after it, outside.
-    let mut ready = Some(ready);
     let entered =
         boundary::with_closed_owned_game(&root, &slot, probe, Ownership::Installed, |inside| {
             demos_folder(inside);
             // A damaged settings file stops the start: its forced settings
             // can't be kept.
             super::check::enforce_installed(inside, "before Play")?;
-            ready
-                .take()
-                .map_or(Ok(()), |ready| ready(&game, Some(inside)))
+            ready(&game, Some(inside))
         });
     match entered {
         Ok(done) => done?,
-        Err(Refused::GameRunning) => {
-            tracing::info!("required settings not checked: the game is running");
-            if let Some(ready) = ready.take() {
-                ready(&game, None)?;
-            }
-        }
+        // Started meanwhile: still no second one.
+        Err(Refused::GameRunning) => return Err(PLAY_WHILE_RUNNING.into()),
         Err(Refused::NotOurs(e)) => return Err(not_ours(&root, &e)),
+    }
+    // Started while the entry ran: the last look, right before the start.
+    if probe.running_in(&root) {
+        return Err(PLAY_WHILE_RUNNING.into());
     }
     tracing::info!(command = %super::log::command_line(&exe, args), "Play starts the game");
     // Requested only: Windows (or Wine) may accept the flag and change nothing.
@@ -6773,10 +6784,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&ini).unwrap(), GAME_INI);
     }
 
-    /// Play's one boundary entry: the game is closed when it is entered and
-    /// starts after the required settings are read. The look again right
-    /// before the write sees it: no settings file changes. Play itself never
-    /// refused a running game, so the start still happens.
+    /// Play's one boundary entry: the game is closed when Play looks first
+    /// and when the entry is entered, and starts after the required
+    /// settings are read. The look again right before the write sees it: no
+    /// settings file changes, and the last look before the start refuses a
+    /// second game.
     #[test]
     fn a_game_started_inside_plays_entry_gets_nothing_written() {
         let _serial = SLOT_TESTS
@@ -6787,10 +6799,11 @@ mod tests {
         let system = ini.parent().unwrap().to_path_buf();
         fs::write(system.join("UnrealTournament.exe"), b"MZ").unwrap();
         let looks = std::cell::Cell::new(0);
-        // The first look is the entry's; every later one sees the game.
+        // Play's first look and the entry's see it closed; every later one
+        // sees the game.
         let probe = |_: &Path| {
             looks.set(looks.get() + 1);
-            looks.get() > 1
+            looks.get() > 2
         };
         let guarded = std::cell::Cell::new(None);
         let started = std::cell::Cell::new(false);
@@ -6819,8 +6832,8 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        assert_eq!(played, Ok(()));
-        assert!(started.get());
+        assert_eq!(played, Err(PLAY_WHILE_RUNNING.to_string()));
+        assert!(!started.get());
         assert_eq!(guarded.get(), Some(true), "ready ran inside the entry");
         assert_eq!(fs::read_to_string(&ini).unwrap(), broken);
         assert!(game_dir(
@@ -6848,6 +6861,87 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!fs::read_to_string(&ini).unwrap().contains("LODBias=2\r\n"));
+    }
+
+    /// This install's game was started outside the launcher: Play and the
+    /// aim trainer's start refuse a second one, write nothing and run no
+    /// check. A game running from another folder does not stop them.
+    #[test]
+    fn play_and_the_trainer_refuse_while_this_install_s_game_runs() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
+        let (_dir, state_file, ini) = installed_with(&broken);
+        fs::write(ini.with_file_name("UnrealTournament.exe"), b"MZ").unwrap();
+        let root = state::read(&state_file).unwrap().install_path.unwrap();
+        let start = |probe: &dyn GameProbe, args: &[&str]| loop {
+            let started = std::cell::Cell::new(false);
+            let readied = std::cell::Cell::new(false);
+            let done = start_from_with(
+                &state_file,
+                args,
+                None,
+                probe,
+                |_, _| {
+                    readied.set(true);
+                    Ok(())
+                },
+                |_, _, _, _| {
+                    started.set(true);
+                    Ok(())
+                },
+            );
+            if !done
+                .as_ref()
+                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
+            {
+                break (done, readied.get(), started.get());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        let here = |p: &Path| p == root.as_path();
+        for args in [&[][..], &["DM-AimRange?game=AimTrainer.ATGame"][..]] {
+            assert_eq!(
+                start(&here, args),
+                (Err(PLAY_WHILE_RUNNING.to_string()), false, false),
+                "{args:?}"
+            );
+            assert_eq!(fs::read_to_string(&ini).unwrap(), broken);
+            assert!(!game_dir(&root).join("Demos").exists());
+        }
+        let elsewhere = |p: &Path| p != root.as_path();
+        assert_eq!(start(&elsewhere, &[]), (Ok(()), true, true));
+    }
+
+    /// The game program is gone from the game in use: Play points to Verify
+    /// & Repair, which makes the same build again, not to an Update of the
+    /// build already current.
+    #[test]
+    fn a_missing_game_program_points_to_verify_and_repair() {
+        let _serial = SLOT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_dir, state_file, _) = installed_with(GAME_INI);
+        let closed = |_: &Path| false;
+        let done = loop {
+            let done = start_from_with(
+                &state_file,
+                &[],
+                None,
+                &closed,
+                |_, _| Ok(()),
+                |_, _, _, _| panic!("started without its program"),
+            );
+            if !done
+                .as_ref()
+                .is_err_and(|e| e.starts_with("wait for the UT99 install"))
+            {
+                break done;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(done, Err(EXE_MISSING.to_string()));
     }
 
     /// The launcher's `downloads` folder is a link to a folder elsewhere:
