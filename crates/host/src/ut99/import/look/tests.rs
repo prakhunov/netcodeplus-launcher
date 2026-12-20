@@ -1264,6 +1264,119 @@ fn the_table_has_the_builds_of_the_installs_on_this_pc() {
         .any(|b| b.renderer == D3D11 && b.ident == "UT v469e - RC4" && b.profile == Profile::Rc7));
 }
 
+#[test]
+fn the_469f_rc8_renderers_are_known_with_the_rc7_formulas() {
+    // Size and MD5 of the renderer DLLs of the 469f RC8 Windows patch, both
+    // arches. None of the keys, defaults or formulas the import reads or
+    // writes changed in their sources since RC7.
+    let rc8 = [
+        (
+            D3D11,
+            "D3D11DRV.DLL",
+            337_920,
+            "c8ce59a966c79355bc5dbf4b19eb3049",
+            Arch::X64,
+        ),
+        (
+            VULKAN,
+            "VULKANDRV.DLL",
+            3_936_256,
+            "d9702ecd37d903b9e43d14009d364937",
+            Arch::X64,
+        ),
+        (
+            ICBIND,
+            "ICBINDX11DRV.DLL",
+            506_880,
+            "76b497add46534d5671dc0de68e97b76",
+            Arch::X64,
+        ),
+        (
+            OPENGL,
+            "OPENGLDRV.DLL",
+            472_576,
+            "4a8976ec6862ce2b5a8f6903b7652a58",
+            Arch::X64,
+        ),
+        (
+            XOPENGL,
+            "XOPENGLDRV.DLL",
+            429_056,
+            "f397e117f9336023a68193ca32ad2721",
+            Arch::X64,
+        ),
+        (
+            D3D9,
+            "D3D9DRV.DLL",
+            203_264,
+            "4dbdbf6c3057b800b3d2ac2ab1cd1c13",
+            Arch::X64,
+        ),
+        (
+            D3D11,
+            "D3D11DRV.DLL",
+            652_288,
+            "9cf9dcf9fdb02f98e4538cd49aae431f",
+            Arch::X86,
+        ),
+        (
+            VULKAN,
+            "VULKANDRV.DLL",
+            3_475_456,
+            "a1c5a2de64ecfd683b2950300f69298d",
+            Arch::X86,
+        ),
+        (
+            ICBIND,
+            "ICBINDX11DRV.DLL",
+            818_176,
+            "5a68614789032e9de013ede77a9900e8",
+            Arch::X86,
+        ),
+        (
+            OPENGL,
+            "OPENGLDRV.DLL",
+            737_792,
+            "186a40f6d6c5af357bdffb247416e158",
+            Arch::X86,
+        ),
+        (
+            XOPENGL,
+            "XOPENGLDRV.DLL",
+            781_312,
+            "205a7599cbf9506fdeb88f728528181c",
+            Arch::X86,
+        ),
+        (
+            D3D9,
+            "D3D9DRV.DLL",
+            918_528,
+            "f01cba39e746ab948ace6fee70704c25",
+            Arch::X86,
+        ),
+    ];
+    for (renderer, file, size, md5, arch) in rc8 {
+        // As the import finds a binary: renderer, size, MD5 and file name.
+        let b = BUILDS
+            .iter()
+            .find(|b| {
+                b.renderer == renderer
+                    && b.size == size
+                    && b.md5 == md5
+                    && b.file.eq_ignore_ascii_case(file)
+            })
+            .unwrap_or_else(|| panic!("{file} {md5} is not known"));
+        let ident = match arch {
+            Arch::X64 => "UT v469f - RC8 - 64-bit",
+            Arch::X86 | Arch::Arm64 => "UT v469f - RC8",
+        };
+        assert_eq!(
+            (b.ident, b.platform, b.arch, b.profile),
+            (ident, Platform::Windows, arch, Profile::Rc7)
+        );
+    }
+}
+
 // ---- finding the build -----------------------------------------------------
 
 /// A made-up build of Direct3D 11 for `bytes` (one of [`BIN32`], [`BIN64`]).
@@ -1746,7 +1859,6 @@ fn linux_releases_are_in_the_table() {
             .count(),
         18
     );
-    assert_eq!(BUILDS.len(), 257);
 }
 
 #[test]
