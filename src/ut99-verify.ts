@@ -11,6 +11,7 @@
 import { listen } from "@tauri-apps/api/event";
 
 import { invoke } from "./ut99-log";
+import { resultHtml, showResult, startUt99Action } from "./ut99-result";
 
 // Mirrors src-tauri ut99::verify::Ut99Verify.
 interface Ut99Verify {
@@ -30,7 +31,6 @@ const state = {
   running: false,
   progress: null as Progress | null,
   result: null as Ut99Verify | null,
-  error: "",
   // Which class's paths are shown.
   open: { game: false, pg: false, runtime: false } as Record<"game" | "pg" | "runtime", boolean>,
 };
@@ -94,7 +94,6 @@ export function initUt99Verify(h: { redraw: () => void; repair: () => Promise<vo
 export function resetUt99Verify(): void {
   if (state.running) return;
   state.result = null;
-  state.error = "";
   state.open = { game: false, pg: false, runtime: false };
 }
 
@@ -103,12 +102,12 @@ async function runVerify(): Promise<void> {
   state.running = true;
   state.progress = null;
   state.result = null;
-  state.error = "";
+  startUt99Action();
   hooks?.redraw();
   try {
     state.result = await invoke<Ut99Verify>("ut99_verify");
   } catch (err) {
-    state.error = String(err);
+    showResult("verify", `<div class="warn">${escape(String(err))}</div>`);
   } finally {
     state.running = false;
     state.progress = null;
@@ -191,7 +190,7 @@ export function verifyHtml(closed: boolean): string {
       )}%"></div></div>
       <div class="src" id="ut99-verify-label">${escape(progressText(state.progress))}</div>`
     : "";
-  const error = state.error ? `<div class="warn">${escape(state.error)}</div>` : "";
+  const error = resultHtml("verify");
   const r = state.result;
   const result = r
     ? `${gameLine(r)}${pgLine(r)}${runtimeLine(r)}${

@@ -19,6 +19,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { openUt99Help } from "./ut99-help";
 import { escape } from "./ut99-format";
 import { invoke } from "./ut99-log";
+import { resultHtml, showResult, startUt99Action } from "./ut99-result";
 
 // Mirrors src-tauri ncp_host::ut99::check::Flag.
 type Flag =
@@ -56,13 +57,8 @@ export interface Ut99SettingsCheck {
 const check = {
   result: null as Ut99SettingsCheck | null,
   error: null as string | null,
-  // What the launcher set to keep the settings PG fixes at its value, shown
-  // with the answer it came with; the next answer drops it.
-  notice: "",
   // A "Use PG's value" write is running.
   writing: false,
-  // A refused or failed write, for the player.
-  message: "",
   // Nothing was checked and no check is on its way: the session holds no
   // settings list yet.
   unchecked: false,
@@ -134,10 +130,10 @@ function body(): string {
     <div class="src">These recommendations are optional. You can still play.</div></div>`;
 }
 
+// The notice of what the launcher set is the result of the Play that set
+// it; a refused write is the result of its click (ut99-result).
 function inner(): string {
-  const notice = check.notice ? `<div class="ok">${escape(check.notice)}</div>` : "";
-  const message = check.message ? `<div class="warn">${escape(check.message)}</div>` : "";
-  return notice + body() + message;
+  return resultHtml("checkNotice") + body() + resultHtml("check");
 }
 
 // The part, inside a holder that is refreshed in place.
@@ -154,11 +150,13 @@ function take(r: Ut99SettingsCheck): void {
   check.result = r;
   check.error = null;
   check.unchecked = false;
-  check.message = r.note ?? "";
+  if (r.note) showResult("check", `<div class="warn">${escape(r.note)}</div>`);
   const e = r.enforced;
-  check.notice = e
-    ? `The launcher set ${e.count} setting${e.count === 1 ? "" : "s"} to PG's value: ${e.reasons.join(" ")}`
-    : "";
+  if (e)
+    showResult(
+      "checkNotice",
+      `<div class="ok">${escape(`The launcher set ${e.count} setting${e.count === 1 ? "" : "s"} to PG's value: ${e.reasons.join(" ")}`)}</div>`,
+    );
 }
 
 // The answer that came with the tab's check for updates. Without one (that
@@ -210,8 +208,6 @@ export function resetUt99SettingsCheck(): void {
   check.result = null;
   check.error = null;
   check.unchecked = false;
-  check.notice = "";
-  check.message = "";
   redraw();
 }
 
@@ -220,14 +216,14 @@ export function resetUt99SettingsCheck(): void {
 async function usePg(command: string, args?: Record<string, string>): Promise<void> {
   if (check.writing) return;
   check.writing = true;
-  check.message = "";
+  startUt99Action();
   redraw();
   const mine = ++asked;
   try {
     const r = await invoke<Ut99SettingsCheck>(command, args);
     if (mine === asked) take(r);
   } catch (err) {
-    check.message = String(err);
+    showResult("check", `<div class="warn">${escape(String(err))}</div>`);
   } finally {
     check.writing = false;
   }

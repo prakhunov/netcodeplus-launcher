@@ -22,6 +22,7 @@ import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 
 import { groupBox, picksOf, rowEntries, setGroup } from "./ut99-import-pick";
 import { invoke } from "./ut99-log";
+import { clearResult, resultHtml, resultOf, showResult, startUt99Action } from "./ut99-result";
 import { refreshUt99Mouse } from "./ut99-sens";
 import "./ut99-import.css";
 
@@ -69,7 +70,8 @@ interface Preview {
   demos: boolean;
 }
 
-// Mirrors src-tauri ut99::import::Ut99LastImport, part of the tab's status.
+// Mirrors src-tauri ut99::import::Ut99LastImport, part of the tab's status:
+// the import Undo can take back now.
 export interface Ut99LastImport {
   // Sent back with Undo: it refuses when the import or its files differ
   // from what the question was asked about.
@@ -77,11 +79,8 @@ export interface Ut99LastImport {
   basis: string;
   source: string;
   at: string;
-  settings: number;
-  can_undo: boolean;
   unfinished: boolean;
   changed_since: boolean;
-  undone: boolean;
 }
 
 // The part of the tab's status this card reads. Returned whole by Import
@@ -158,8 +157,6 @@ const imp = {
   // Groups whose rows are shown.
   open: new Set<string>(),
   keptOpen: false,
-  // One-line result (already escaped HTML).
-  message: "",
   // The tab disables its controls (an install or another change runs).
   tabBusy: false,
   // The Renderer list's choices, to name the renderer row's values as it does.
@@ -407,7 +404,7 @@ function readingHtml(): string {
 }
 
 function msgHtml(): string {
-  return `<div id="ut99-import-msg" role="status">${imp.message}</div>`;
+  return resultHtml("import");
 }
 
 function previewHtml(p: Preview): string {
@@ -459,29 +456,23 @@ function previewHtml(p: Preview): string {
     <div class="ut99-import-footer">${msgHtml()}${footer}</div>`;
 }
 
-// The card's line and buttons when no list is open: the last import, if any.
+// The card's line and buttons when no list is open. Only states: what the
+// card is for and, while an import can be undone, what Undo puts back. What
+// an Import or Undo did is that click's result (the store), never this.
 function idleState(last: Ut99LastImport | null, dis: string): [string, string] {
   const choose = `<button type="button" class="ut99-secondary" data-ut99-import="pick"${dis}>Choose folder…</button><button type="button" class="ut99-secondary" data-ut99-import="pickzip"${dis}>Import from export (.zip)</button>`;
   const undoBtn = `<button type="button" class="ut99-secondary ut99-import-undo" data-ut99-import="undo"${dis}>Undo the import</button>`;
-  if (last?.unfinished && last.can_undo) {
+  if (last?.unfinished) {
     return [`<div class="warn">The last import didn't finish. Undo it to get your settings back as they were.</div>`, undoBtn];
   }
-  if (last?.undone) {
-    return [
-      `<div class="src">You undid the import from <code>${escape(last.source)}</code>. Your settings are as they were before it.</div>`,
-      choose,
-    ];
-  }
+  const what = `<div class="src">Choose the UT99 folder containing System to review your binds, mouse, HUD and IG+ settings. Your old files won't change.</div>`;
   if (last) {
     return [
-      `<div class="src">Imported ${settings(last.settings)} from <code>${escape(last.source)}</code> on ${escape(when(last.at))}.</div>`,
-      (last.can_undo ? undoBtn : "") + choose,
+      `${what}<div class="src"><strong>Undo the import</strong> puts back the settings you had before you imported from <code>${escape(last.source)}</code> on ${escape(when(last.at))}.</div>`,
+      undoBtn + choose,
     ];
   }
-  return [
-    `<div class="src">Choose the UT99 folder containing System to review your binds, mouse, HUD and IG+ settings. Your old files won't change.</div>`,
-    choose,
-  ];
+  return [what, choose];
 }
 
 // Said wherever the player picks what to import from: a folder or a file
@@ -568,7 +559,7 @@ function leave(card: HTMLElement, content: HTMLElement | null): void {
   const opener = imp.opener;
   imp.opener = null;
   const pick = card.querySelector<HTMLElement>('[data-ut99-import="pick"]:not(:disabled)');
-  if (imp.message) {
+  if (resultOf("import")) {
     card.scrollIntoView({ block: "nearest" });
     (pick ?? card.querySelector<HTMLElement>("button:not(:disabled)"))?.focus({ preventScroll: true });
     return;
@@ -667,7 +658,7 @@ async function pickUt99ImportZip(): Promise<void> {
   const seq = ++readSeq;
   imp.scanning = true;
   imp.reading = file;
-  imp.message = "";
+  startUt99Action();
   redraw();
   let unpacked: Unpacked;
   try {
@@ -675,7 +666,7 @@ async function pickUt99ImportZip(): Promise<void> {
   } catch (err) {
     if (seq !== readSeq) return;
     imp.scanning = false;
-    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    showResult("import", `<span class="warn">${escape(String(err))}</span>`);
     redraw();
     return;
   }
@@ -703,7 +694,7 @@ async function scan(dir: string, zip: string | null = null, reading: string = di
   const seq = ++readSeq;
   imp.scanning = true;
   imp.reading = reading;
-  imp.message = "";
+  startUt99Action();
   redraw();
   try {
     const p = await invoke<Preview>("ut99_import_scan", { path: dir });
@@ -720,7 +711,7 @@ async function scan(dir: string, zip: string | null = null, reading: string = di
     imp.keptOpen = false;
   } catch (err) {
     if (seq !== readSeq) return;
-    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    showResult("import", `<span class="warn">${escape(String(err))}</span>`);
     // A file that unpacked but can't be read leaves nothing behind.
     if (zip && imp.zip !== zip) void invoke("ut99_import_discard").catch(() => {});
   } finally {
@@ -736,7 +727,7 @@ function closeList(): void {
   readSeq++;
   imp.scanning = false;
   dropList();
-  imp.message = "";
+  clearResult("import");
   redraw();
 }
 
@@ -750,14 +741,14 @@ async function exportSettings(): Promise<void> {
   // files it writes.
   imp.busy = true;
   imp.exporting = true;
-  imp.message = "";
+  startUt99Action();
   redraw();
   let ready = true;
   try {
     await invoke("ut99_settings_export_ready");
   } catch (err) {
     ready = false;
-    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    showResult("import", `<span class="warn">${escape(String(err))}</span>`);
   } finally {
     imp.busy = false;
     imp.exporting = false;
@@ -778,7 +769,6 @@ async function exportSettings(): Promise<void> {
   if (typeof dest !== "string" || imp.busy || imp.scanning) return;
   imp.busy = true;
   imp.exporting = true;
-  imp.message = "";
   redraw();
   try {
     const r = await invoke<Exported>("ut99_settings_export", { path: dest });
@@ -797,9 +787,9 @@ async function exportSettings(): Promise<void> {
         : r.binds === 1
           ? " 1 key bind that holds a password was left out."
           : ` ${r.binds} key binds that hold a password were left out.`;
-    imp.message = `<span class="ok">✓ Saved your settings to <code>${escape(r.name)}</code>. Saved passwords were left out.${binds}${packs}</span>${left}`;
+    showResult("import", `<span class="ok">✓ Saved your settings to <code>${escape(r.name)}</code>. Saved passwords were left out.${binds}${packs}</span>${left}`);
   } catch (err) {
-    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    showResult("import", `<span class="warn">${escape(String(err))}</span>`);
   } finally {
     imp.busy = false;
     imp.exporting = false;
@@ -815,7 +805,7 @@ async function apply(): Promise<void> {
   const before = imp.last?.folder ?? null;
   let relist = false;
   imp.busy = true;
-  imp.message = "";
+  startUt99Action();
   redraw();
   try {
     // Called directly: its refusal is an object, logged here by its sentence.
@@ -825,16 +815,19 @@ async function apply(): Promise<void> {
       rows: picks,
     });
     dropList();
-    imp.message = `<span class="ok">✓ Imported ${settings(done.settings)}. Start the game to try them. To go back to your settings from before, click <strong>Undo the import</strong>.</span>${done.lines
-      .map((l) => `<div class="src">${escape(l)}</div>`)
-      .join("")}`;
+    showResult(
+      "import",
+      `<span class="ok">✓ Imported ${settings(done.settings)}. Start the game to try them. To go back to your settings from before, click <strong>Undo the import</strong>.</span>${done.lines
+        .map((l) => `<div class="src">${escape(l)}</div>`)
+        .join("")}`,
+    );
     imp.last = done.status.last_import;
     imp.busy = false;
     onChanged(done.status);
   } catch (err) {
     const refused = refusal(err);
     void invoke("ut99_log_error", { command: "ut99_import_apply", error: refused.message }).catch(() => {});
-    imp.message = `<span class="warn">${escape(refused.message)}</span>`;
+    showResult("import", `<span class="warn">${escape(refused.message)}</span>`);
     // An import that stopped after it changed a settings file is the
     // latest now: the list is out of date and Undo is offered.
     const now = await refreshStatus();
@@ -852,9 +845,9 @@ async function apply(): Promise<void> {
   // The list changed since it was shown (a question may be new or gone):
   // it is read again, with the reason kept above it.
   if (relist && imp.path) {
-    const message = imp.message;
+    const message = resultOf("import");
     await scan(imp.path, imp.zip, imp.zip ?? imp.path);
-    if (imp.message === "") imp.message = message;
+    if (!resultOf("import")) showResult("import", message);
   }
   redraw();
 }
@@ -865,7 +858,6 @@ async function apply(): Promise<void> {
 async function undo(outside: boolean): Promise<void> {
   if (!imp.last || imp.busy) return;
   imp.busy = true;
-  imp.message = "";
   redraw();
   const done = (): void => {
     redraw();
@@ -874,12 +866,15 @@ async function undo(outside: boolean): Promise<void> {
   // The question is about the files as they are now, not as the tab last
   // saw them: a change made since in this window goes too.
   const last = await refreshStatus();
-  if (!last?.can_undo) {
+  if (!last) {
     imp.busy = false;
-    imp.message =
+    startUt99Action();
+    showResult(
+      "import",
       last === undefined
         ? `<span class="warn">Couldn't check your settings files. Click <strong>Undo the import</strong> again.</span>`
-        : `<span class="warn">There's no import to undo.</span>`;
+        : `<span class="warn">There's no import to undo.</span>`,
+    );
     done();
     return;
   }
@@ -897,18 +892,19 @@ async function undo(outside: boolean): Promise<void> {
     redraw();
     return;
   }
+  startUt99Action();
   try {
     // Refused when the import or its files changed after the question.
     const r = await invoke<Undone<ImportStatus>>("ut99_import_undo", { folder: last.folder, basis: last.basis });
     const kept = r.backups.length
       ? ` Your current files were kept as ${list(r.backups.map((b) => `<code>${escape(b)}</code>`))}.`
       : "";
-    imp.message = `<span class="ok">✓ Your settings are back as they were before the import.${kept}</span>`;
+    showResult("import", `<span class="ok">✓ Your settings are back as they were before the import.${kept}</span>`);
     imp.last = r.status.last_import;
     imp.busy = false;
     onChanged(r.status);
   } catch (err) {
-    imp.message = `<span class="warn">${escape(String(err))}</span>`;
+    showResult("import", `<span class="warn">${escape(String(err))}</span>`);
     await refreshStatus();
   } finally {
     imp.busy = false;
@@ -933,7 +929,6 @@ export function resetUt99Import(): void {
   readSeq++;
   imp.scanning = false;
   dropList();
-  imp.message = "";
   redraw();
 }
 

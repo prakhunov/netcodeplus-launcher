@@ -27,6 +27,15 @@ import { initUt99Mouse, mouseHtml, refreshUt99Mouse, resetUt99Mouse } from "./ut
 import { initUt99Scale } from "./ut99-scale";
 import { initUt99Verify, resetUt99Verify, verifyHtml } from "./ut99-verify";
 import { progressHtml, resetProgress, updateProgress, type Ut99Progress } from "./ut99-progress";
+import {
+  clearResult,
+  flashResult,
+  initUt99Results,
+  resultHtml,
+  showResult,
+  startUt99Action,
+  type Ut99ResultPlace,
+} from "./ut99-result";
 import "./ut99.css";
 
 // Mirrors ncp_manifest::ut99::Arch (kebab-case).
@@ -44,7 +53,9 @@ interface Ut99Status {
   high_priority: boolean;
   busy: boolean;
   can_revert: boolean;
-  kept_files: number;
+  // How many of the player's files this answer's operation moved into the
+  // kept folder; 0 on every other answer.
+  kept_moved: number;
   vc_runtime_missing: boolean;
   // The Visual C++ runtime files next to the game (Wine) are not all there:
   // Play refuses until Update puts them there. Read fresh.
@@ -55,6 +66,8 @@ interface Ut99Status {
   // Set only by the install or Repair that built a tree without PG's file
   // list to check it against (an operator's reference build).
   build_note: string | null;
+  // Set only by the status call that finished or undid an interrupted
+  // switch.
   recovered: string | null;
   settings: Ut99Settings | null;
   // The frame rate note at the top for the installed game: cap it in the
@@ -66,7 +79,7 @@ interface Ut99Status {
   refused: string | null;
   // The install call took over a folder an earlier install made.
   adopted: boolean;
-  // The latest settings import into this install; null before one.
+  // The import Undo can take back now; null when there is none.
   last_import: Ut99LastImport | null;
   // Our copy of the game runs now (from this install folder); looked for on
   // every status, no network.
@@ -197,12 +210,8 @@ const ut99 = {
   // The rarely needed choices (testing, 32-bit, previous build) are shown.
   advancedOpen: false,
   expanded: new Set<string>(),
-  // The last `recovered` sentence, kept until the tab is opened again.
-  recovered: null as string | null,
-  // One-line result of the last action (already escaped HTML).
-  message: "",
-  videoFeedback: "",
-  optionFeedback: null as { group: string; html: string } | null,
+  // Why the tab's status couldn't be read; null when the last read worked.
+  statusError: null as string | null,
   // Play or Aim trainer was clicked and the game has not appeared yet.
   launching: false,
   // The list of files that differ from PG's is shown.
@@ -245,6 +254,8 @@ export async function initUt99(): Promise<void> {
   ut99Wired = true;
   initUt99Scale();
   initUt99Mouse();
+  const view = document.getElementById("view-ut99");
+  if (view) initUt99Results(view);
   // A refused start re-reads the local status: a game started outside the
   // launcher then shows as Playing.
   initUt99AimTrainer({ starting: startLaunching, failed: () => { stopLaunching(); void refreshAfterGame(); } });
@@ -304,7 +315,7 @@ export async function initUt99(): Promise<void> {
     if (action === "fps-limit") return void setUt99FrameRateLimit();
     if (action === "fps-cancel") {
       ut99.fpsLimitText = null;
-      ut99.videoFeedback = "";
+      clearResult("video");
       drawUt99();
       document.querySelector<HTMLButtonElement>(".ut99-fps-open")?.focus();
       return;
@@ -312,7 +323,7 @@ export async function initUt99(): Promise<void> {
     if (action === "fps-focus") {
       if (ut99.fpsLimitText === null) {
         ut99.fpsLimitText = document.getElementById("ut99-fps-current")?.dataset.limit ?? "";
-        ut99.videoFeedback = "";
+        clearResult("video");
         drawUt99();
       }
       const box = document.getElementById("ut99-fps-limit");
@@ -341,8 +352,7 @@ export async function initUt99(): Promise<void> {
       ut99.fpsLimitText = t.value;
       const apply = document.querySelector<HTMLButtonElement>('[data-ut99="fps-limit"]');
       if (apply) apply.textContent = fpsAction(apply.dataset.weak === "true", t.value);
-      ut99.videoFeedback = "";
-      document.getElementById("ut99-video-feedback")?.replaceChildren();
+      clearResult("video");
     }
   });
   document.getElementById("view-ut99")?.addEventListener("keydown", (ev) => {
@@ -370,19 +380,16 @@ export async function initUt99(): Promise<void> {
 }
 
 // Called whenever the UT99 tab is opened: re-read the install state (no
-// network), then the manifest.
+// network), then the manifest. Results stay until the next action.
 export async function renderUt99(): Promise<void> {
-  ut99.recovered = null;
-  ut99.videoFeedback = "";
-  ut99.optionFeedback = null;
-  if (!ut99.installing && !ut99.installingRuntime && !ut99.resetting && !ut99.changingSetting) ut99.message = "";
   await refreshUt99();
 }
 
+// Keep a status; a recovery it reports is a result of its own.
 function keepRecovered(s: Ut99Status): void {
   ut99.status = s;
   if (s.recovered) {
-    ut99.recovered = s.recovered;
+    showResult("recovered", escape(s.recovered));
     treeChanged();
   }
 }
@@ -395,8 +402,6 @@ function treeChanged(): void {
   resetUt99Import();
   resetUt99Mouse();
   ut99.fpsLimitText = null;
-  ut99.videoFeedback = "";
-  ut99.optionFeedback = null;
   resetUt99Verify();
 }
 
@@ -412,7 +417,7 @@ function noticesHtml(s: Ut99Status, locked: boolean): string {
   const bring = s.installed
     ? `<button type="button" class="link-btn" data-ut99-import="pick"${locked ? " disabled" : ""}>Import settings</button>`
     : "You can import your settings after installation.";
-  const interrupted = s.last_import?.unfinished && s.last_import.can_undo;
+  const interrupted = s.last_import?.unfinished;
   return `<aside class="ut99-old-ini" role="note">
     ${s.installed ? "" : "<strong>Before you play</strong>"}
     ${frame}
@@ -445,11 +450,11 @@ async function refreshUt99(): Promise<void> {
     keepRecovered(s);
     void refreshUt99Mouse();
     void refreshUt99AimTrainer();
-    // A game started outside the launcher shows as Playing too.
     if (s.game_running) followGame();
+    ut99.statusError = null;
   } catch (err) {
     if (mine !== ut99Refresh) return;
-    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+    ut99.statusError = String(err);
   }
   drawUt99();
   let manifest: Ut99ManifestStatus | null = null;
@@ -589,10 +594,10 @@ function updateHtml(s: Ut99Status): { available: boolean; html: string } {
 function optionsHtml(s: Ut99Status, busy: boolean): string {
   const locked = busy || gameOpen();
   const off = locked ? " disabled" : "";
-  const group = (key: string, title: string, summary: string, body: string) =>
+  const group = (key: string, title: string, summary: string, body: string, result?: Ut99ResultPlace) =>
     `<details data-option="${key}"${ut99.expanded.has(key) ? " open" : ""}>
       <summary>${title}<span class="src">${summary}</span></summary>${body}
-      ${ut99.optionFeedback?.group === key ? `<div role="status">${ut99.optionFeedback.html}</div>` : ""}</details>`;
+      ${result ? resultHtml(result) : ""}</details>`;
   const build = ut99.manifest?.selected ?? s.installed;
   const choices = `<label class="ut99-advanced-row"><input id="ut99-testing" type="checkbox"${s.testing_channel ? " checked" : ""}${off} />
       Try testing builds${ut99.manifest && !ut99.manifest.testing_tag ? " (none available)" : ""}</label>
@@ -609,10 +614,10 @@ function optionsHtml(s: Ut99Status, busy: boolean): string {
   return `<div class="ut99-advanced">
     <button type="button" data-ut99="advanced" aria-controls="ut99-options" aria-expanded="${ut99.advancedOpen}">Advanced options</button>
     <div id="ut99-options"${ut99.advancedOpen ? "" : " hidden"}>
-      ${s.installed ? group("performance", "Performance", s.high_priority ? "High priority" : "Normal priority", priorityHtml(s, locked)) : ""}
-      ${group("build", "Game build", build ? `Selected: ${escape(build.tag)} · ${archLabel(build.arch)}` : "Testing and compatibility", choices)}
+      ${s.installed ? group("performance", "Performance", s.high_priority ? "High priority" : "Normal priority", priorityHtml(s, locked), "performance") : ""}
+      ${group("build", "Game build", build ? `Selected: ${escape(build.tag)} · ${archLabel(build.arch)}` : "Testing and compatibility", choices, "build")}
       ${s.installed ? group("verify", "Verify &amp; Repair", "Check for missing or damaged files", verifyHtml(!locked)) : ""}
-      ${s.installed ? group("restore", "Restore PG settings", "Reset a file to PG's defaults", restore) : ""}
+      ${s.installed ? group("restore", "Restore PG settings", "Reset a file to PG's defaults", restore, "restore") : ""}
       ${group("support", "Troubleshooting", s.installed ? "Folder, log and clean reinstall" : "Launcher log", installation + logHtml())}
     </div></div>`;
 }
@@ -625,11 +630,13 @@ async function discardUt99Previous(): Promise<void> {
     cancelLabel: "Cancel",
   });
   if (!ok) return;
+  startUt99Action();
   try {
-    keepRecovered(await invoke<Ut99Status>("ut99_discard_previous"));
-    ut99.optionFeedback = { group: "build", html: `<span class="ok">✓ Previous build deleted.</span>` };
+    const s = await invoke<Ut99Status>("ut99_discard_previous");
+    keepRecovered(s);
+    showResult("build", `<span class="ok">✓ Previous build deleted.</span>${keptHtml(s.kept_moved, "Deleting the previous build")}`);
   } catch (err) {
-    ut99.optionFeedback = { group: "build", html: `<span class="warn">${escape(String(err))}</span>` };
+    showResult("build", `<span class="warn">${escape(String(err))}</span>`);
   }
   drawUt99();
 }
@@ -639,11 +646,14 @@ function drawUt99(): void {
   if (!panel) return;
   const s = ut99.status;
   if (!s) {
-    panel.innerHTML = ut99.message || `<span class="ut99-checking">Loading…</span>`;
+    panel.innerHTML = ut99.statusError
+      ? `<span class="warn">${escape(ut99.statusError)}</span>`
+      : `<span class="ut99-checking">Loading…</span>`;
     return;
   }
-  const msg = `<div id="ut99-msg" role="status">${ut99.message}</div>`;
-  const recovered = ut99.recovered ? `<div class="src">${escape(ut99.recovered)}</div>` : "";
+  const statusError = ut99.statusError ? `<div class="warn">${escape(ut99.statusError)}</div>` : "";
+  const msg = `${statusError}${resultHtml("tab")}`;
+  const recovered = resultHtml("recovered", "src");
 
   if (ut99.installing || s.busy) {
     panel.innerHTML = `
@@ -697,14 +707,6 @@ function drawUt99(): void {
   }
 
   const update = updateHtml(s);
-  const kept =
-    s.kept_files > 0
-      ? `<div class="src">${s.kept_files} file${s.kept_files === 1 ? "" : "s"} of yours ${
-          s.kept_files === 1 ? "is" : "are"
-        } in the <code>kept</code> folder. The launcher moved ${
-          s.kept_files === 1 ? "it" : "them"
-        } there so nothing of yours was overwritten.</div>`
-      : "";
   // The 64-bit build needs Visual C++; the 32-bit one does not. When Update
   // switches to 32-bit, it is the main action and installing the runtime is
   // offered beside the requirement instead.
@@ -752,7 +754,6 @@ function drawUt99(): void {
         <button type="button" class="link-btn" data-ut99="folder">Open folder</button>
         ${settingsCheckHtml()}
       </div>
-      ${kept}
       ${recovered}
     </div>
     <h3 class="ut99-section">Game settings</h3>
@@ -826,14 +827,27 @@ function settingsHtml(s: Ut99Status): string {
           <button type="button" data-ut99="fps-limit" data-weak="${weak}"${dis}>${fpsAction(weak, limit)}</button>
           <button type="button" class="ut99-secondary" data-ut99="fps-cancel">Cancel</button>
         </div>`}
-      <div id="ut99-video-feedback" role="status">${ut99.videoFeedback}</div>
+      ${resultHtml("video")}
     </div>`;
 }
 
-function setMessage(html: string): void {
-  ut99.message = html;
-  const el = document.getElementById("ut99-msg");
-  if (el) el.innerHTML = html;
+// The result line for `n` files of the player's that the operation `op`
+// moved into the kept folder; "" for none.
+function keptHtml(n: number, op: string): string {
+  if (n <= 0) return "";
+  const one = n === 1;
+  const files = `${n} file${one ? "" : "s"} of yours`;
+  const find = `Click Open folder to find ${one ? "it" : "them"}.`;
+  return op === "Repair"
+    ? `<div class="src">Repair moved ${files} into the <code>kept</code> folder and put PG's ${one ? "copy in its place" : "copies in their place"}. ${find}</div>`
+    : `<div class="src">${op} moved ${files} into the <code>kept</code> folder, because the game now has its own ${
+        one ? "file with that name" : "files with those names"
+      }. ${find}</div>`;
+}
+
+// The notes of an operation, one line each.
+function notesHtml(notes: (string | null)[]): string {
+  return notes.filter((n): n is string => !!n).map((n) => `<div class="warn">${escape(n)}</div>`).join("");
 }
 
 async function pickUt99Folder(): Promise<void> {
@@ -878,13 +892,15 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   let changed: Ut99ManifestStatus | null = null;
   const done = reinstall ? "Reinstalled" : !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
   const what = reinstall ? "Reinstall" : !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
+  // Who moved files into the kept folder, for that result line.
+  const op = reinstall ? "Clean reinstall" : !isUpdate ? "Install" : isSwitch() ? "The switch" : "Update";
   ut99.installing = true;
   ut99.reinstalling = reinstall;
   ut99.repairing = repairing;
   ut99.cancelRequested = false;
   ut99.progress = null;
   resetProgress();
-  ut99.message = "";
+  startUt99Action();
   drawUt99();
   try {
     const s = reinstall
@@ -893,28 +909,28 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
     keepRecovered(s);
     changed = s.offer_changed;
     if (changed) {
-      ut99.message = `<span class="warn">What's on offer changed since you last checked, so nothing was done. Look at it again, then click ${button} again.</span>`;
+      showResult("tab", `<span class="warn">What's on offer changed since you last checked, so nothing was done. Look at it again, then click ${button} again.</span>`);
     } else {
       // Only files put back: the build is the same, but what Verify found
       // may not be true any more.
       if (s.files_only) resetUt99Verify();
       else treeChanged();
-      const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
-      ut99.message = s.adopted
+      const notes = notesHtml([s.runtime_note, s.files_note, s.build_note]);
+      const head = s.adopted
         ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
         : s.files_only
-        ? notes.length > 0 ? "" : `<span class="ok">✓ Updated.</span>`
+        ? notes ? "" : `<span class="ok">✓ Updated.</span>`
         : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
-      for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
+      showResult("tab", head + notes + keptHtml(s.kept_moved, op));
     }
   } catch (err) {
     // Only the backend's own "cancelled" is a cancel; any other error is
     // shown as it is, also after a Cancel click.
-    ut99.message = String(err) !== "cancelled"
+    showResult("tab", String(err) !== "cancelled"
       ? `<span class="warn">${escape(String(err))}</span>`
       : repairing
       ? `<span class="warn">Update cancelled. What was already downloaded stays in the install folder, so the next Update picks up from there.</span>`
-      : `<span class="warn">${what} cancelled. The game you have wasn't changed. What was already downloaded stays in the install folder, so the next try picks up from there.</span>`;
+      : `<span class="warn">${what} cancelled. The game you have wasn't changed. What was already downloaded stays in the install folder, so the next try picks up from there.</span>`);
   } finally {
     ut99.installing = false;
     ut99.reinstalling = false;
@@ -958,7 +974,7 @@ async function repairUt99(): Promise<void> {
     // first: behind the question, and after Cancel, it shows Verify & Repair.
     drawUt99();
     if (!(await replacePrevious(ask))) {
-      setMessage(`<span class="warn">Repair didn't start. Nothing was changed.</span>`);
+      showResult("tab", `<span class="warn">Repair didn't start. Nothing was changed.</span>`);
       return;
     }
     consent = ask;
@@ -984,7 +1000,7 @@ async function runRepair(consent: Ut99PreviousBuild | null): Promise<Ut99Previou
   ut99.cancelRequested = false;
   ut99.progress = null;
   resetProgress();
-  ut99.message = "";
+  startUt99Action();
   drawUt99();
   try {
     // ut99::verify::Ut99Repair: the status, and whether everything was repaired.
@@ -992,20 +1008,23 @@ async function runRepair(consent: Ut99PreviousBuild | null): Promise<Ut99Previou
     keepRecovered(s);
     if (s.confirm_previous) return s.confirm_previous;
     treeChanged();
-    const notes = [s.runtime_note, s.files_note, s.build_note].filter((n): n is string => !!n);
-    ut99.message = s.finished
-      ? `<span class="ok">✓ Repaired. Click Verify to check again.</span>`
-      : `<span class="warn">Repair didn't finish.</span>`;
-    for (const note of notes) ut99.message += ` <span class="warn">${escape(note)}</span>`;
+    showResult(
+      "tab",
+      (s.finished
+        ? `<span class="ok">✓ Repaired. Click Verify to check again.</span>`
+        : `<span class="warn">Repair didn't finish.</span>`) +
+        notesHtml([s.runtime_note, s.files_note, s.build_note]) +
+        keptHtml(s.kept_moved, "Repair"),
+    );
   } catch (err) {
     // The Verify result was used up: the tab offers Verify again, not a
     // Repair that can only say "Verify first". An error means nothing in
     // the game folder changed.
     resetUt99Verify();
     const text = String(err);
-    ut99.message = text === "cancelled"
+    showResult("tab", text === "cancelled"
       ? `<span class="warn">Repair cancelled. The game you have wasn't changed.</span>`
-      : `<span class="warn">${escape(text)}${text.includes("Verify") ? "" : " Click Verify to check again."}</span>`;
+      : `<span class="warn">${escape(text)}${text.includes("Verify") ? "" : " Click Verify to check again."}</span>`);
   } finally {
     ut99.installing = false;
     ut99.fixing = false;
@@ -1027,21 +1046,21 @@ async function resetUt99Settings(file: string): Promise<void> {
   );
   if (!ok) return;
   ut99.resetting = true;
-  ut99.optionFeedback = { group: "restore", html: `<span class="ut99-checking">Restoring PG's ${escape(file)}…</span>` };
+  startUt99Action();
+  showResult("restore", `<span class="ut99-checking">Restoring PG's ${escape(file)}…</span>`);
   drawUt99();
   try {
     const r = await invoke<Ut99Reset>("ut99_reset_settings", { file });
     keepRecovered(r.status);
-    ut99.videoFeedback = "";
     const kept = r.kept.length
       ? ` Kept your own ${escape(r.kept.join(", "))}; PG's ${r.kept.length === 1 ? "copy was" : "copies were"} not placed.`
       : "";
     const html = r.backup
       ? `<span class="ok">✓ ${escape(file)} has PG's settings again; your old one is ${escape(r.backup)}.${kept}</span>`
       : `<span class="ok">✓ ${escape(file)} written with PG's settings.${kept}</span>`;
-    ut99.optionFeedback = { group: "restore", html };
+    showResult("restore", html);
   } catch (err) {
-    ut99.optionFeedback = { group: "restore", html: `<span class="warn">${escape(String(err))}</span>` };
+    showResult("restore", `<span class="warn">${escape(String(err))}</span>`);
   } finally {
     ut99.resetting = false;
   }
@@ -1055,13 +1074,13 @@ async function cancelUt99(): Promise<void> {
   try {
     taken = await invoke<boolean>("ut99_cancel");
   } catch (err) {
-    setMessage(`<span class="warn">${escape(String(err))}</span>`);
+    showResult("tab", `<span class="warn">${escape(String(err))}</span>`);
   }
   if (!taken) {
     // Past the point of no return (or nothing to cancel): the install
     // finishes.
     ut99.cancelRequested = false;
-    if (ut99.installing) setMessage(`<span class="warn">Too late to cancel: the new build is being put in place.</span>`);
+    if (ut99.installing) showResult("tab", `<span class="warn">Too late to cancel: the new build is being put in place.</span>`);
     drawUt99();
   }
 }
@@ -1075,7 +1094,7 @@ async function launchUt99(): Promise<void> {
     void refreshUt99SettingsCheckLocal();
   } catch (err) {
     stopLaunching();
-    setMessage(`<span class="warn">Launch failed: ${escape(String(err))}</span>`);
+    showResult("tab", `<span class="warn">Launch failed: ${escape(String(err))}</span>`);
     void refreshAfterGame();
   }
 }
@@ -1087,11 +1106,11 @@ function gameOpen(): boolean {
 }
 
 // Play or Aim trainer was clicked: the button reads "Launching…" until the
-// game is seen.
+// game is seen. A start is an action: what the tab said before goes.
 function startLaunching(): void {
   ut99.launching = true;
   launchedAt = Date.now();
-  ut99.message = "";
+  startUt99Action();
   drawUt99();
   followGame();
 }
@@ -1129,7 +1148,7 @@ async function lookForGame(): Promise<void> {
   if (ut99.launching) {
     if (Date.now() - launchedAt < LAUNCH_WAIT_MS) return followGame();
     ut99.launching = false;
-    ut99.message = `<span class="warn">Unreal Tournament didn't start within 30 seconds.</span>`;
+    showResult("tab", `<span class="warn">Unreal Tournament didn't start within 30 seconds.</span>`);
     drawUt99();
     return;
   }
@@ -1141,8 +1160,9 @@ async function lookForGame(): Promise<void> {
 async function refreshAfterGame(): Promise<void> {
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_status"));
+    ut99.statusError = null;
   } catch (err) {
-    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+    ut99.statusError = String(err);
   }
   void refreshUt99Mouse();
   void refreshUt99AimTrainer();
@@ -1155,24 +1175,27 @@ async function refreshAfterGame(): Promise<void> {
 async function installUt99Runtime(): Promise<void> {
   if (ut99.installingRuntime) return;
   ut99.installingRuntime = true;
-  ut99.message = `<span class="ut99-checking">Installing the Visual C++ runtime… Windows will ask for permission once.</span>`;
+  startUt99Action();
+  showResult("tab", `<span class="ut99-checking">Installing the Visual C++ runtime… Windows will ask for permission once.</span>`);
   drawUt99();
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_install_vc_runtime"));
-    ut99.message = `<span class="ok">✓ Visual C++ runtime installed.</span>`;
+    showResult("tab", `<span class="ok">✓ Visual C++ runtime installed.</span>`);
   } catch (err) {
-    ut99.message = `<span class="warn">${escape(String(err))}</span>`;
+    showResult("tab", `<span class="warn">${escape(String(err))}</span>`);
   } finally {
     ut99.installingRuntime = false;
   }
   await refreshUt99();
 }
 
+// Opens the install folder. It changes nothing, so it is no action that
+// ends a result: the player opens it to look at what a result named.
 async function openUt99Folder(): Promise<void> {
   try {
     await invoke("ut99_open_folder");
   } catch (err) {
-    setMessage(`<span class="warn">${escape(String(err))}</span>`);
+    showResult("tab", `<span class="warn">${escape(String(err))}</span>`);
   }
 }
 
@@ -1184,12 +1207,17 @@ async function revertUt99(): Promise<void> {
     cancelLabel: "Cancel",
   });
   if (!ok) return;
+  startUt99Action();
   try {
-    keepRecovered(await invoke<Ut99Status>("ut99_revert"));
+    const s = await invoke<Ut99Status>("ut99_revert");
+    keepRecovered(s);
     treeChanged();
-    ut99.optionFeedback = { group: "build", html: `<span class="ok">✓ Back on ${escape(ut99.status?.installed?.tag ?? "the previous build")}.</span>` };
+    showResult(
+      "build",
+      `<span class="ok">✓ Back on ${escape(s.installed?.tag ?? "the previous build")}.</span>${keptHtml(s.kept_moved, "Going back")}`,
+    );
   } catch (err) {
-    ut99.optionFeedback = { group: "build", html: `<span class="warn">${escape(String(err))}</span>` };
+    showResult("build", `<span class="warn">${escape(String(err))}</span>`);
   }
   await refreshUt99();
 }
@@ -1197,22 +1225,23 @@ async function revertUt99(): Promise<void> {
 async function setUt99Options(): Promise<void> {
   const testing = (document.getElementById("ut99-testing") as HTMLInputElement | null)?.checked ?? false;
   const bit32 = (document.getElementById("ut99-32bit") as HTMLInputElement | null)?.checked ?? false;
+  startUt99Action();
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_set_options", { testingChannel: testing, prefer32bit: bit32 }));
-    ut99.optionFeedback = null;
   } catch (err) {
-    ut99.optionFeedback = { group: "build", html: `<span class="warn">${escape(String(err))}</span>` };
+    showResult("build", `<span class="warn">${escape(String(err))}</span>`);
   }
   await refreshUt99();
 }
 
 // The answer is the whole status: drawn as it is, nothing is asked again.
 async function setUt99Priority(on: boolean): Promise<void> {
+  startUt99Action();
   try {
     keepRecovered(await invoke<Ut99Status>("ut99_set_high_priority", { on }));
-    ut99.optionFeedback = { group: "performance", html: `<span class="ok">Priority saved for your next launch.</span>` };
+    flashResult("performance", `<span class="ok">✓ Priority saved for your next launch.</span>`);
   } catch (err) {
-    ut99.optionFeedback = { group: "performance", html: `<span class="warn">${escape(String(err))}</span>` };
+    showResult("performance", `<span class="warn">${escape(String(err))}</span>`);
   }
   drawUt99();
 }
@@ -1225,7 +1254,7 @@ async function setUt99Priority(on: boolean): Promise<void> {
 async function changeUt99Setting(command: string, args: Record<string, unknown>): Promise<boolean> {
   if (ut99.changingSetting) return false;
   ut99.changingSetting = true;
-  ut99.videoFeedback = "";
+  startUt99Action();
   const mine = ut99Refresh;
   drawUt99();
   let overtaken = false;
@@ -1236,10 +1265,10 @@ async function changeUt99Setting(command: string, args: Record<string, unknown>)
     overtaken = mine !== ut99Refresh;
     if (!overtaken) {
       keepRecovered(s);
-      ut99.videoFeedback = `<span class="ok">✓ Saved</span>`;
+      flashResult("video", `<span class="ok">✓ Saved</span>`);
     }
   } catch (err) {
-    ut99.videoFeedback = `<span class="warn">${escape(String(err))}</span>`;
+    showResult("video", `<span class="warn">${escape(String(err))}</span>`);
   } finally {
     ut99.changingSetting = false;
   }
@@ -1275,9 +1304,8 @@ async function setUt99FrameRateLimit(): Promise<void> {
   // A number box gives "" for text that is no number; that must not read
   // as "no limit".
   if (box && !box.validity.valid) {
-    ut99.videoFeedback = `<span class="warn">Enter a whole number from 30 to 1000, or leave it empty for no limit.</span>`;
-    const feedback = document.getElementById("ut99-video-feedback");
-    if (feedback) feedback.innerHTML = ut99.videoFeedback;
+    startUt99Action();
+    showResult("video", `<span class="warn">Enter a whole number from 30 to 1000, or leave it empty for no limit.</span>`);
     return;
   }
   const limit = text === "" ? null : Number(text);

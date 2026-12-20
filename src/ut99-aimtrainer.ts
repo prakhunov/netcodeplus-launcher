@@ -7,6 +7,7 @@
 // (after an Install or Update, too).
 
 import { invoke } from "./ut99-log";
+import { resultHtml, showResult } from "./ut99-result";
 
 // Mirrors src-tauri ut99::aimtrainer::Ut99AimTrainer.
 interface Ut99AimTrainer {
@@ -22,7 +23,6 @@ const trainer = {
   disabled: false,
   // A start from this button is running.
   starting: false,
-  message: "",
 };
 let wired = false;
 let asked = 0;
@@ -47,7 +47,7 @@ function inner(): string {
       <div class="src">Offline · RT${s.version ? ` · ${escape(s.version)}` : ""} · MIT</div>`
     : "";
   const line = s.line ? `<div class="${s.problem ? "warn" : "src"}">${escape(s.line)}</div>` : "";
-  return button + line + trainer.message;
+  return button + line + resultHtml("trainer");
 }
 
 // The button, inside a holder that is refreshed in place.
@@ -80,19 +80,17 @@ export async function refreshUt99AimTrainer(): Promise<void> {
 export function resetUt99AimTrainer(): void {
   asked++;
   trainer.status = { ready: false, version: null, line: "", problem: false };
-  trainer.message = "";
   redraw();
 }
 
 async function startTrainer(): Promise<void> {
   if (trainer.starting) return;
   trainer.starting = true;
-  trainer.message = "";
   launch.starting();
   try {
     await invoke("ut99_aimtrainer_launch");
   } catch (err) {
-    trainer.message = `<div class="warn">${escape(String(err))}</div>`;
+    showResult("trainer", `<div class="warn">${escape(String(err))}</div>`);
     launch.failed();
   } finally {
     trainer.starting = false;
