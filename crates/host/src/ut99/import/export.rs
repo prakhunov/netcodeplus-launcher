@@ -209,6 +209,10 @@ pub enum ExportError {
     /// can't be checked.
     #[error("PG's settings list doesn't name any settings to check yet, so your settings can't be checked or exported.")]
     NoCheck,
+    /// A settings file the game always has is missing, so the settings
+    /// can't be checked.
+    #[error("This install has no {0}, so your settings can't be checked or exported. Start the game once and close it, so the game writes it, then click Export settings again.")]
+    Missing(&'static str),
     /// The settings don't pass PG's settings check; the sentence names what
     /// failed and what to do ([`passes`]).
     #[error("{0}")]
@@ -232,21 +236,38 @@ const NAMED: usize = 3;
 /// check, compared for every renderer the tab offers and not only the one
 /// in use ([`check::check_in`] with [`Scope::Offered`]: the zip carries
 /// every renderer's section and its receiver may switch renderer), and
-/// every forced setting at its value ([`force::fixes`] empty). Compares
-/// only; writes nothing and fixes nothing.
+/// every forced setting at its value ([`force::fixes`] empty). What can't be
+/// told doesn't pass: `UnrealTournament.ini` and `User.ini` must be there,
+/// and a setting either check covers that the file lacks must have a value
+/// known to be read without it ([`unknown`]). Compares only; writes nothing
+/// and fixes nothing.
 ///
 /// # Errors
 ///
 /// [`ExportError::NoCheck`] when `gate` names no settings to check,
-/// [`ExportError::NotPg`] naming what failed and what to do.
+/// [`ExportError::Missing`] for a missing settings file the game always
+/// has, [`ExportError::NotPg`] naming what failed or can't be told and what
+/// to do.
 pub fn passes(files: &PlayerFiles, gate: Gate<'_>) -> Result<(), ExportError> {
     if gate.checked.is_empty() {
         return Err(ExportError::NoCheck);
     }
+    for (file, doc) in [
+        (SettingsFile::UnrealTournament, &files.game),
+        (SettingsFile::User, &files.user),
+    ] {
+        if doc.is_none() {
+            return Err(ExportError::Missing(file.name()));
+        }
+    }
     let flags = check::check_in(gate.checked, files, gate.client, Scope::Offered);
     let fixes = force::fixes(files);
     if flags.is_empty() && fixes.is_empty() {
-        return Ok(());
+        let unknown = unknown(files, gate);
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        return Err(ExportError::NotPg(unknown_sentence(&unknown)));
     }
     let active = files
         .game
@@ -310,6 +331,61 @@ pub fn passes(files: &PlayerFiles, gate: Gate<'_>) -> Result<(), ExportError> {
     }
     text.push_str(" Then click Export settings again.");
     Err(ExportError::NotPg(text))
+}
+
+/// The settings `files` lack whose value without the key isn't known, by
+/// the name a refusal gives them: a checked one without a `game_default`
+/// for this build ([`check::unknown_in`]), and a forced one in a renderer's
+/// section the file has, where the rule adds no key: there the game's own
+/// value applies, and for those renderers it is not established. The
+/// other forced rules are written for keys whose missing value is known
+/// (PG's, or added by the rule).
+fn unknown(files: &PlayerFiles, gate: Gate<'_>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut add = |name: String| {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            names.push(name);
+        }
+    };
+    for c in check::unknown_in(gate.checked, files, gate.client, Scope::Offered) {
+        add(label(&c.section, &c.key));
+    }
+    if let Some(doc) = files.doc(SettingsFile::UnrealTournament) {
+        for rule in force::RULES
+            .iter()
+            .filter(|r| r.file == SettingsFile::UnrealTournament)
+            .filter(|r| r.sections == force::Sections::Renderers)
+        {
+            for r in tune::RENDERERS {
+                let present = doc.section_names().any(|s| s.eq_ignore_ascii_case(r.id));
+                let added = rule.add_to.iter().any(|s| s.eq_ignore_ascii_case(r.id));
+                if present && !added && doc.get_all(r.id, rule.key).is_empty() {
+                    add(label(r.id, rule.key));
+                }
+            }
+        }
+    }
+    names
+}
+
+/// The refusal for the settings of [`unknown`].
+fn unknown_sentence(names: &[String]) -> String {
+    let n = names.len();
+    let listed = if n > NAMED {
+        format!("{}, and {} more", names[..NAMED].join(", "), n - NAMED)
+    } else {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        super::dest::names(&refs)
+    };
+    let (are, them) = if n == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    format!(
+        "Your settings can't be fully checked, so they can't be exported: {n} setting{} PG checks {are} missing from your files, and PG's settings list doesn't say what the game uses without {them} ({listed}). Restore PG settings under Advanced options puts PG's file back with {them}, and your old file is kept as a dated copy. Then click Export settings again.",
+        if n == 1 { "" } else { "s" }
+    )
 }
 
 /// A setting as a refusal names it: the key, after the renderer's name for

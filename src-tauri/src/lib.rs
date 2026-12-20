@@ -278,6 +278,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::import::ut99_import_discard,
             #[cfg(feature = "ut99")]
+            ut99::import::ut99_import_choose,
+            #[cfg(feature = "ut99")]
             ut99::import::ut99_settings_export,
             #[cfg(feature = "ut99")]
             ut99::import::ut99_settings_export_ready,

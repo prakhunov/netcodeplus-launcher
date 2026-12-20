@@ -117,6 +117,8 @@ impl Fx {
                 picked: &self.old,
                 digest: &plan.preview.digest,
                 picks: &picks,
+                packs: &plan.packs,
+                accepted: &|| true,
             },
             &Context {
                 index: &self.index,
@@ -137,7 +139,7 @@ impl Fx {
                 place_pack: &mut |g, dir, target, bytes| {
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
     }
@@ -497,7 +499,7 @@ fn a_game_started_before_the_first_pack_gets_no_pack_and_no_settings_file() {
                     placed += 1;
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
         .unwrap_err();
@@ -522,7 +524,7 @@ fn a_settings_file_saved_while_packs_are_copied_stops_the_import() {
                     fx.write("User.ini", &edited);
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
         .unwrap_err();
@@ -551,7 +553,7 @@ fn a_settings_file_made_while_packs_are_copied_stops_the_import() {
                     fx.write("UnrealTournament.ini", THEIRS);
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
         .unwrap_err();
@@ -577,11 +579,11 @@ fn a_missing_settings_file_is_made_without_replacing_one_that_showed_up() {
                 place_pack: &mut |g, dir, target, bytes| {
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| {
+                write_ini: &mut |g, tmp, path, new| {
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
                     }
-                    doc.save(path)
+                    super::apply::commit_ini(g, tmp, path, new)
                 },
             },
         )
@@ -606,6 +608,81 @@ fn a_missing_settings_file_is_made_without_replacing_one_that_showed_up() {
     );
 }
 
+#[test]
+fn a_settings_file_edited_while_another_is_written_stops_the_import_there() {
+    let fx = fixture();
+    let plan = fx.plan();
+    let system = fx.system();
+    // UnrealTournament.ini is edited while InstaGibPlus.ini (first in file
+    // order) is written.
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |g, tmp, path, new| {
+                    if path.ends_with("InstaGibPlus.ini") {
+                        fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
+                    }
+                    super::apply::commit_ini(g, tmp, path, new)
+                },
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "UnrealTournament.ini changed while the import ran, so the import left it as it is. The import stopped at UnrealTournament.ini; InstaGibPlus.ini was already written."
+                .into()
+        )
+    );
+    // The edit is there, the file after it untouched, the first written.
+    assert_eq!(fx.read("UnrealTournament.ini").unwrap(), THEIRS);
+    assert_eq!(fx.read("User.ini").unwrap(), TARGET_USER.as_bytes());
+    assert_ne!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    // Undo puts the first back and keeps the edited one as a dated copy.
+    let undone = fx.undo_latest("20261218-150000").unwrap();
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert!(undone
+        .backups
+        .contains(&"UnrealTournament.backup-20261218-150000.ini".to_string()));
+}
+
+#[test]
+fn a_missing_settings_file_that_can_t_be_placed_is_not_left_empty() {
+    let fx = fixture();
+    fs::remove_file(fx.system().join("UnrealTournament.ini")).unwrap();
+    let plan = fx.plan();
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |g, tmp, path, new| {
+                    if new {
+                        return Err(io::Error::other("disk full"));
+                    }
+                    super::apply::commit_ini(g, tmp, path, new)
+                },
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ImportError::Io(_)), "{err:?}");
+    // No empty file stands in for it, and no staged file is left behind.
+    assert!(fx.read("UnrealTournament.ini").is_none());
+    let names: Vec<String> = fx.system_bytes().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["Botpack.u", "InstaGibPlus.ini", "User.ini"]);
+    fx.undo_latest("20261218-150000").unwrap();
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert!(fx.read("UnrealTournament.ini").is_none());
+}
+
 // ---- which import Undo is for -----------------------------------------------------
 
 #[test]
@@ -622,12 +699,12 @@ fn a_failure_on_the_second_file_is_what_undo_finds() {
                 place_pack: &mut |g, dir, target, bytes| {
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| {
+                write_ini: &mut |g, tmp, path, new| {
                     writes += 1;
                     if writes == 2 {
                         return Err(io::Error::other("disk full"));
                     }
-                    doc.save(path)
+                    super::apply::commit_ini(g, tmp, path, new)
                 },
             },
         )
@@ -668,7 +745,7 @@ fn a_pack_that_fails_leaves_undo_with_the_import_before() {
             &|| true,
             &mut Steps {
                 place_pack: &mut |_, _, _, _| Err(io::Error::other("disk full")),
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
         .unwrap_err();
@@ -827,8 +904,8 @@ fn an_import_stops_when_system_turns_into_a_link_after_the_first_file() {
                 place_pack: &mut |g, dir, target, bytes| {
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| {
-                    doc.save(path)?;
+                write_ini: &mut |g, tmp, path, new| {
+                    super::apply::commit_ini(g, tmp, path, new)?;
                     // Right after the first file, System becomes a link.
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::rename(fx.system(), &other)?;
@@ -1041,7 +1118,7 @@ fn answered(row: &plan::Row, yes: Option<bool>) -> Pick {
             _ => row.entries.clone(),
         },
         answer: q.map(|q| Answer {
-            question: q.text.clone(),
+            question: q.key.clone(),
             yes,
         }),
     }
@@ -1055,6 +1132,8 @@ fn import_picks(fx: &Fx, plan: &Plan, picks: &[Pick]) -> Result<Applied, ImportE
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks,
+            packs: &plan.packs,
+            accepted: &|| true,
         },
         &Context {
             index: &fx.index,
@@ -1066,7 +1145,7 @@ fn import_picks(fx: &Fx, plan: &Plan, picks: &[Pick]) -> Result<Applied, ImportE
             place_pack: &mut |g, dir, target, bytes| {
                 super::write_file(g, dir, target, bytes, false)
             },
-            write_ini: &mut |_, path, doc| doc.save(path),
+            write_ini: &mut super::apply::commit_ini,
         },
     )
 }
@@ -1223,7 +1302,7 @@ fn yes_imports_the_crosshair_without_the_missing_layer() {
 }
 
 #[test]
-fn an_unanswered_question_changes_nothing_for_its_row() {
+fn an_unanswered_question_changes_nothing_of_either_crosshair() {
     let fx = crosshair_fx();
     let plan = fx.plan();
     let igplus = row_of(&plan, IGPLUS_ROW);
@@ -1235,25 +1314,136 @@ fn an_unanswered_question_changes_nothing_for_its_row() {
     );
     assert_eq!(fx.system_bytes(), before);
     assert!(!fx.game().join(super::SNAPSHOTS).exists());
-    // With another row: that row comes over, the crosshair doesn't.
-    let applied = import_picks(
-        &fx,
-        &plan,
-        &[
-            answered(igplus, None),
-            answered(row_of(&plan, CROSSHAIR_ROW), None),
-        ],
+    // With the crosshair list and pick: that stays this install's too, and
+    // with nothing else nothing is written.
+    assert_eq!(
+        import_picks(
+            &fx,
+            &plan,
+            &[
+                answered(igplus, None),
+                answered(row_of(&plan, CROSSHAIR_ROW), None),
+            ],
+        )
+        .unwrap_err(),
+        ImportError::Unanswered
+    );
+    assert_eq!(fx.system_bytes(), before);
+}
+
+/// [`crosshair_fx`] whose other folder also has its own F key.
+fn crosshair_fx_with_bind() -> Fx {
+    let fx = crosshair_fx();
+    fs::write(
+        fx.old.join("System/User.ini"),
+        "[Engine.Input]\r\nF=Jump\r\n\r\n[Engine.HUD]\r\nCrosshair=1\r\n\r\n\
+         [Botpack.ChallengeHUD]\r\nCrosshairCount=15\r\n",
     )
     .unwrap();
+    fx
+}
+
+const BIND_ROW: &str = "User.ini|Engine.Input|F";
+
+#[test]
+fn the_count_the_rows_and_the_import_follow_one_choice_for_each_answer() {
+    for (yes, bind) in [
+        (Some(true), false),
+        (Some(true), true),
+        (Some(false), false),
+        (Some(false), true),
+        (None, false),
+        (None, true),
+    ] {
+        let fx = if bind {
+            crosshair_fx_with_bind()
+        } else {
+            crosshair_fx()
+        };
+        let plan = fx.plan();
+        let igplus = row_of(&plan, IGPLUS_ROW);
+        let crosshairs = row_of(&plan, CROSSHAIR_ROW);
+        let q = igplus.question.as_ref().unwrap();
+        assert_eq!(q.with, [CROSSHAIR_ROW]);
+        let mut picks = vec![answered(igplus, yes), answered(crosshairs, None)];
+        if bind {
+            picks.push(answered(row_of(&plan, BIND_ROW), None));
+        }
+        let choice = super::apply::choose(&plan.preview, &picks).unwrap();
+        let view = choice.view();
+        let ids: Vec<&str> = view.rows.iter().map(|r| r.id.as_str()).collect();
+        let mut expected: Vec<&str> = match yes {
+            Some(true) => vec![IGPLUS_ROW, CROSSHAIR_ROW],
+            Some(false) => vec![IGPLUS_ROW],
+            None => vec![],
+        };
+        if bind {
+            expected.push(BIND_ROW);
+        }
+        assert_eq!(ids, expected, "{yes:?} {bind}");
+        let settings = match yes {
+            Some(true) => igplus.entries.len() + crosshairs.entries.len(),
+            Some(false) => q.no.len(),
+            None => 0,
+        } + usize::from(bind);
+        assert_eq!(view.settings, settings, "{yes:?} {bind}");
+        // No copies none of the row's packs.
+        if yes == Some(false) {
+            assert!(view.rows[0].packs.is_empty());
+            assert_eq!(view.rows[0].entries, q.no);
+        }
+        let user = fx.read("User.ini").unwrap();
+        let applied = import_picks(&fx, &plan, &picks);
+        if settings == 0 {
+            assert_eq!(applied.unwrap_err(), ImportError::Unanswered);
+            continue;
+        }
+        let applied = applied.unwrap();
+        assert_eq!(applied.record.settings, settings, "{yes:?} {bind}");
+        let now = String::from_utf8(fx.read("User.ini").unwrap()).unwrap();
+        // The other folder's crosshair pick comes over only with Yes.
+        assert_eq!(now.contains("Crosshair=1\r\n"), yes == Some(true));
+        assert_eq!(now.contains("F=Jump"), bind);
+        if yes.is_none() {
+            assert!(applied.lines.contains(
+                &"Your crosshair list and pick wasn't imported either, because it goes with the crosshair question.".to_string()
+            ));
+            assert_eq!(
+                now,
+                String::from_utf8(user)
+                    .unwrap()
+                    .replace("F=Feign", "F=Jump")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_question_whose_choices_changed_since_it_was_shown_is_refused() {
+    // PG's crosshair pack is missing while the list is made: the question
+    // has only Yes. It is back before Import: the same text now has a No.
+    let fx = crosshair_fx();
+    let pg = fx.game().join("Textures/ZaxXHair.utx");
+    let bytes = fs::read(&pg).unwrap();
+    fs::remove_file(&pg).unwrap();
+    let plan = fx.plan();
+    let igplus = row_of(&plan, IGPLUS_ROW);
+    assert_eq!(igplus.question.as_ref().unwrap().no_label, None);
+    fs::write(&pg, bytes).unwrap();
+    let now = fx.plan();
+    let asked = row_of(&now, IGPLUS_ROW).question.as_ref().unwrap();
+    assert_eq!(asked.text, igplus.question.as_ref().unwrap().text);
+    assert!(asked.no_label.is_some());
+    let before = fx.system_bytes();
+    let picks = [
+        answered(igplus, None),
+        answered(row_of(&plan, CROSSHAIR_ROW), None),
+    ];
     assert_eq!(
-        applied.lines,
-        ["InstaGibPlus crosshair wasn't imported, because its question wasn't answered. To import it, choose the folder again and answer the question."]
+        import_picks(&fx, &plan, &picks).unwrap_err(),
+        ImportError::Changed
     );
-    assert_eq!(
-        fx.read("InstaGibPlus.ini").unwrap(),
-        own_igplus().as_bytes()
-    );
-    assert_ne!(fx.read("User.ini").unwrap(), OWN_USER.as_bytes());
+    assert_eq!(fx.system_bytes(), before);
 }
 
 #[test]

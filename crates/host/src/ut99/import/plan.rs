@@ -218,10 +218,14 @@ pub struct Row {
     pub question: Option<Question>,
 }
 
-/// What the tab asks before a row is imported, and what No writes.
+/// What the tab asks before a row is imported, and what each answer does:
+/// Yes writes the row's entries and copies its packs; No writes `no`
+/// instead, copies nothing and leaves the rows of `with` out; no answer
+/// writes nothing for the row and leaves the rows of `with` out too
+/// ([`super::apply::choose`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Question {
-    /// The question, in plain sentences; sent back with the answer.
+    /// The question, in plain sentences.
     pub text: String,
     /// What the No choice says; `None` when there is no No (PG's crosshair
     /// can't be selected here).
@@ -231,6 +235,12 @@ pub struct Question {
     /// The sentence the result shows after No; without a No, when the
     /// answer isn't Yes (both crosshairs then stay as they are).
     pub no_line: String,
+    /// The rows of the list that come over only with Yes: the crosshair
+    /// list and pick, which No replaces with PG's crosshair.
+    pub with: Vec<String>,
+    /// Digest of the question, its choices and what each one writes; sent
+    /// back with the answer.
+    pub key: String,
 }
 
 /// A group of the list.
@@ -840,6 +850,22 @@ impl Builder<'_> {
             && !self.same_bytes(ours, &theirs)
     }
 
+    /// The file name of this install's custom pack that the value `value`
+    /// of `key` names when the other folder's pack of that name holds the
+    /// same object with other bytes ([`Self::other_pack_here`]): the same
+    /// text draws or plays another object here than there. `None`
+    /// otherwise.
+    fn differing_pack(&self, key: &Key, value: &str) -> Option<String> {
+        let (package, object, kind) = names_package(key, value)?;
+        if !plain_package_name(&package) || object.is_empty() {
+            return None;
+        }
+        let path = package_file(&self.target.game, &package)?;
+        self.other_pack_here(&path, &package, &object, kind)
+            .then(|| path.file_name()?.to_str().map(str::to_string))
+            .flatten()
+    }
+
     /// The value of the unit's setting `name` after the import: the one in
     /// `values`, else this install's.
     fn after(&self, keys: &[Key], values: &[(Key, String, bool)], name: &str) -> Option<String> {
@@ -880,16 +906,19 @@ impl Builder<'_> {
     }
 
     /// Whether the picture `value` names is missing in the folder the
-    /// player picked too, so the old install couldn't load it either: its
-    /// file is in neither this install nor that folder, or that folder's
-    /// file has no picture of that name.
+    /// player picked too, so the old install couldn't load it either: this
+    /// install has no such picture (no file of that name, or one without
+    /// it), and that folder has no file of that name or one without that
+    /// picture. A picture that folder has but this install can't take
+    /// (its own file of that name lacks it) is not missing there.
     fn missing_there(&self, key: &Key, value: &str) -> bool {
         let Some((package, object, kind)) = names_package(key, value) else {
             return false;
         };
         if !plain_package_name(&package)
             || object.is_empty()
-            || package_file(&self.target.game, &package).is_some()
+            || package_file(&self.target.game, &package)
+                .is_some_and(|p| self.has_object(&p, &object, kind))
         {
             return false;
         }
@@ -975,11 +1004,21 @@ impl Builder<'_> {
         };
         let after = self.layers_after(keys, values);
         if !old_on {
-            return if self.factory_on(keys, values) && !shows(&after, Layout::Next) {
-                Crosshair::Keep(nothing())
-            } else {
-                Crosshair::Import
-            };
+            if !self.factory_on(keys, values) {
+                return Crosshair::Import;
+            }
+            if !shows(&after, Layout::Next) {
+                return Crosshair::Keep(nothing());
+            }
+            // The factory stays this install's: its layers must not stop
+            // showing on a server where they show now.
+            let here = self.layers_after(keys, &[]);
+            if !shows(&after, Layout::Newnet) && shows(&here, Layout::Newnet) {
+                return Crosshair::Keep(format!(
+                    "with its layers from {picked} it wouldn't show on ictf-all and cup servers, because that game version draws only the first ten layers."
+                ));
+            }
+            return Crosshair::Import;
         }
         let (next, newnet) = (shows(&after, Layout::Next), shows(&after, Layout::Newnet));
         if next && newnet && missing.is_empty() {
@@ -1098,6 +1137,8 @@ impl Builder<'_> {
                 no_label: None,
                 no,
                 no_line: format!("Your crosshair stays as it is because {why}"),
+                with: Vec::new(),
+                key: String::new(),
             };
         }
         if let Some(k) = keys
@@ -1119,6 +1160,8 @@ impl Builder<'_> {
             no_line:
                 "The InstaGibPlus crosshair is switched off, so the game shows PG's crosshair."
                     .into(),
+            with: Vec::new(),
+            key: String::new(),
         }
     }
 
@@ -1266,7 +1309,18 @@ impl Builder<'_> {
         let mut dropped: Vec<String> = Vec::new();
         values.retain(|(key, value, _)| {
             if self.target.get(key).is_some_and(|n| same(&n, value)) {
-                return true;
+                // The same text can still name another file's object here:
+                // a pick pointed at it would then not be what it was there.
+                let Some(file) = self.differing_pack(key, value) else {
+                    return true;
+                };
+                left_out.push(format!(
+                    "{} is left out: this install's file {file} differs from the one in {}, and the launcher doesn't replace it.",
+                    player_name(key),
+                    self.old.from.picked()
+                ));
+                dropped.push(key.key.to_ascii_lowercase());
+                return false;
             }
             match self.entry_pack(row, key, value) {
                 Ok(found) => {
@@ -1946,6 +2000,7 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
     b.kept.extend(skipped_kept);
     let kept = b.kept;
     let packs = b.packs;
+    seal_questions(&mut groups);
     Plan {
         preview: Preview {
             source: old.source.clone(),
@@ -1965,6 +2020,38 @@ pub fn build(old: &OldFolder, target: &Target, ctx: &Context<'_>) -> Plan {
             demos: has_demos(old),
         },
         packs,
+    }
+}
+
+/// Each question's rows that come over only with Yes (the crosshair list
+/// and pick, when the list has it) and its key: the digest of the
+/// question, its choices, what each writes and those rows.
+fn seal_questions(groups: &mut [GroupView]) {
+    let crosshairs = format!("unit:{}", policy::CROSSHAIR_UNIT);
+    let listed = groups
+        .iter()
+        .flat_map(|g| &g.rows)
+        .any(|r| r.id == crosshairs);
+    for row in groups.iter_mut().flat_map(|g| g.rows.iter_mut()) {
+        let Some(q) = row.question.as_mut() else {
+            continue;
+        };
+        q.with = if listed && row.id != crosshairs {
+            vec![crosshairs.clone()]
+        } else {
+            Vec::new()
+        };
+        let shown = serde_json::json!({
+            "row": row.id,
+            "yes": row.entries,
+            "packs": row.packs,
+            "text": q.text,
+            "no_label": q.no_label,
+            "no": q.no,
+            "no_line": q.no_line,
+            "with": q.with,
+        });
+        q.key = read::hex(&Sha256::digest(shown.to_string().as_bytes()));
     }
 }
 

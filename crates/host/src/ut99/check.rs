@@ -530,6 +530,35 @@ pub fn check_in(list: &[Checked], files: &PlayerFiles, client: Client, scope: Sc
     flags
 }
 
+/// The settings of `list` that [`check_in`] covers and passes without
+/// knowing what they read as: the player's file is there but lacks the key,
+/// and the settings list has no `game_default` for this build. [`check_in`]
+/// can't tell those from a missing key the game reads as PG's value; a
+/// caller that must not pass on "unknown" asks this too. A file that isn't
+/// there is not looked at.
+#[must_use]
+pub fn unknown_in<'a>(
+    list: &'a [Checked],
+    files: &PlayerFiles,
+    client: Client,
+    scope: Scope,
+) -> Vec<&'a Checked> {
+    let settings = files
+        .game
+        .as_ref()
+        .map(GameSettings::read)
+        .unwrap_or_default();
+    let renderer = settings.offered_renderer();
+    list.iter()
+        .filter(|c| applies(c, renderer, client, scope) && c.game_default.is_none())
+        .filter(|c| {
+            files
+                .doc(c.file)
+                .is_some_and(|doc| doc.get_all(&c.section, &c.key).is_empty())
+        })
+        .collect()
+}
+
 /// Whether the comparison of `scope` covers the setting `c` (see the module
 /// docs).
 fn applies(c: &Checked, renderer: Option<&Renderer>, client: Client, scope: Scope) -> bool {

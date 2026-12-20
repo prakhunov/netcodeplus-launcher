@@ -2359,14 +2359,83 @@ fn rows_of(l: &super::Listed) -> Vec<(String, Vec<Written3>)> {
 fn importing_this_install_s_own_look_plans_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let install = install_in(dir.path());
+    // At the lowest brightness PG's inactive Direct3D 9 (GammaOffset -0.2,
+    // no shader gamma) draws no ramp: neither side can read its tone.
+    let lowest = ["WinDrv.WindowsClient", "SDLDrv.SDLClient"]
+        .iter()
+        .fold(PG_LOOK.to_string(), |text, client| {
+            with_value(&text, client, "Brightness", "0.200000")
+        });
     with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
-        for (name, text) in [("Pg", PG_LOOK.to_string()), ("Own", own_install())] {
+        for (name, text) in [
+            ("Pg", PG_LOOK.to_string()),
+            ("Own", own_install()),
+            ("Lowest", lowest.clone()),
+        ] {
             let old = exported(dir.path(), name, &text);
             let l = listed(&old, &install, &text);
             assert_eq!(rows_of(&l), [], "{name}");
             assert_eq!(l.note, None, "{name}");
             assert_eq!(l.kept, Vec::<String>::new(), "{name}");
         }
+    });
+}
+
+#[test]
+fn an_unreadable_tone_read_with_another_build_is_not_taken_as_the_same() {
+    // The same lines as this install, but the file's Direct3D 9 is named
+    // as a build before 469e: its tone is read with other formulas, so
+    // the two unreadable tones aren't the same picture.
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    let lowest = ["WinDrv.WindowsClient", "SDLDrv.SDLClient"]
+        .iter()
+        .fold(PG_LOOK.to_string(), |text, client| {
+            with_value(&text, client, "Brightness", "0.200000")
+        });
+    let d3d9_469d = Build {
+        renderer: D3D9,
+        file: "D3D9DRV.DLL",
+        ..fake(BIN64, "UT v469d", Profile::D3d9Pre469e)
+    };
+    with_table(
+        vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7), d3d9_469d],
+        || {
+            let zip = exported_naming(dir.path(), "Named", &lowest, "D3D9Drv", "UT v469d");
+            let ids: Vec<String> = rows_of(&listed(&zip, &install, &lowest))
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(ids, [super::TONE]);
+        },
+    );
+}
+
+#[test]
+fn a_value_the_conversion_reads_is_not_named_as_skipped() {
+    // The file played with Direct3D 9 and has a Brightness of its own
+    // there, which PG's preset doesn't set: the tone is read from it.
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    let file = with_value(
+        &PG_LOOK.replace(
+            "GameRenderDevice=D3D11Drv.D3D11RenderDevice",
+            "GameRenderDevice=D3D9Drv.D3D9RenderDevice",
+        ),
+        D3D9.section(),
+        "Brightness",
+        "5",
+    );
+    with_table(vec![d3d9_dll()], || {
+        let zip = exported(dir.path(), "Zip", &file);
+        fs::write(zip.join("System/D3D9Drv.dll"), BIN32).unwrap();
+        let l = listed(&zip, &install, PG_LOOK);
+        assert!(
+            !l.skipped.as_deref().unwrap_or("").contains("Brightness"),
+            "{:?}",
+            l.skipped
+        );
+        assert!(rows_of(&l).iter().any(|(id, _)| id == super::TONE));
     });
 }
 

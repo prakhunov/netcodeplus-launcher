@@ -1,42 +1,49 @@
 //! Writing exactly the rows the player saw.
 //!
 //! [`apply`] works the list out again from the files as they are now and
-//! compares: the digest of the other folder's settings files and of its
-//! active renderer's file, and every ticked row's settings with
-//! both values the player was shown. A row with a question
-//! ([`plan::Question`]) is compared with the question as shown and with what
-//! the answer writes: Yes the row's settings, No the question's own (then
-//! the crosshair list and pick row isn't written: No selects PG's
-//! crosshair). Without an answer the row writes nothing; where the list
-//! offers no No, that keeps the crosshair list and pick too. Any difference
-//! refuses, before anything is written. So does a folder it would write
+//! compares: the digest of the other folder's settings files, of its
+//! active renderer's file and of the packs it copies, and every ticked
+//! row's settings with both values the player was shown. A row with a
+//! question ([`plan::Question`]) is compared with the question as shown,
+//! its choices included, and with what the answer writes ([`choose`]): Yes
+//! the row's settings, No the question's own (then the crosshair list and
+//! pick row isn't written: No selects PG's crosshair). Without an answer
+//! neither the row nor the crosshair list and pick is written. Any
+//! difference refuses, before anything is written. So does a folder it would write
 //! into that is a link or a file ([`super::dest`]). Then, with the game
 //! checked closed once more:
 //!
 //! 1. a snapshot folder `game/LauncherImport/<stamp>` gets a byte-for-byte
 //!    copy of every settings file the import writes (only those), and the
 //!    record ([`super::Record`]) with `state: writing`;
-//! 2. the game is looked for again (the copies take a moment); then every
-//!    pack the ticked rows need is copied, each with a move that never
-//!    replaces a file. A file of that name that is already there counts
-//!    only when it holds the same bytes; otherwise the import stops, as the
-//!    list no longer matches. Any other failure stops it too, naming the
-//!    pack. Either way no settings file has been touched yet, and packs
-//!    already copied stay (they are the player's own and replace nothing);
+//! 2. the game is looked for again (the copies take a moment), and the
+//!    settings list the list was made with must still be the accepted one;
+//!    then every pack the ticked rows need is copied, each with a move that
+//!    never replaces a file. Only a pack the list showed, with the bytes it
+//!    was checked with, is copied. A file of that name that is already
+//!    there counts only when it holds the same bytes; otherwise the import
+//!    stops, as the list no longer matches. Any other failure stops it too,
+//!    naming the pack. Either way no settings file has been touched yet, and
+//!    packs already copied stay (they are the player's own and replace
+//!    nothing);
 //! 3. right before the first settings file is written, everything the
-//!    writes rest on is looked at again: the game is closed, the folders
-//!    are plain, and every settings file still holds the bytes copied in 1
-//!    (or is still missing). Packs can take a while, and an editor save or
-//!    the game in that time would otherwise be written over and be in
-//!    neither the copy nor the result. Any difference stops the import with
-//!    no settings file touched;
+//!    writes rest on is looked at again: the game is closed, the settings
+//!    list is still the accepted one, the folders are plain, and every
+//!    settings file still holds the bytes copied in 1 (or is still
+//!    missing). Packs can take a while, and an editor save or the game in
+//!    that time would otherwise be written over and be in neither the copy
+//!    nor the result. Then every file's new text is staged complete beside
+//!    it. Any difference or a file that can't be staged stops the import
+//!    with no settings file touched;
 //! 4. the import is named the latest ([`super::latest`]), so Undo finds it
 //!    from here on, whatever happens next;
 //! 5. each settings file is written once, every value through
 //!    [`IniDoc::set`] ([`tune::edit_doc`]); a section the file lacks is
-//!    added at its end. A file the install didn't have is first made empty,
-//!    never over a file that showed up meanwhile. `System` is looked at
-//!    again right before each file;
+//!    added at its end. Right before each file, `System` is looked at again
+//!    and the file must still hold the bytes copied in 1: one changed since
+//!    stops the import there. A file the install had replaces it in one
+//!    step; one it didn't have is placed only where nothing is, never over
+//!    a file that showed up meanwhile ([`commit_ini`]);
 //! 6. the record gets the files' new digests and `state: done`.
 //!
 //! A failure in 5 or 6 leaves `state: writing`, names the file it stopped
@@ -50,6 +57,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tempfile::TempPath;
 
 use super::plan::{self, Context, Entry, Target};
 use super::policy::{self, Group};
@@ -82,10 +90,197 @@ pub struct Pick {
 /// The answer to a row's question ([`plan::Question`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
-    /// The question as the tab showed it.
+    /// The question's key as the tab showed it ([`plan::Question::key`]).
     pub question: String,
     /// Yes or No; `None` when the player didn't answer.
     pub yes: Option<bool>,
+}
+
+/// One row the import writes, with what it writes.
+#[derive(Debug, Clone, Copy)]
+pub struct Chosen<'a> {
+    /// The row.
+    pub row: &'a plan::Row,
+    /// What it writes: its entries, or its question's No.
+    pub entries: &'a [Entry],
+    /// Its packs are copied (not after No).
+    pub packs: bool,
+}
+
+/// What the ticked rows and the answers write ([`choose`]).
+#[derive(Debug, Clone)]
+pub struct Choice<'a> {
+    /// The rows written, in the order sent.
+    pub rows: Vec<Chosen<'a>>,
+    /// Sentences for the result: what an answer did, what was left out.
+    pub lines: Vec<String>,
+    /// A question with a No was left unanswered.
+    pub unanswered: bool,
+    /// A question without a No was left unanswered: why both crosshairs
+    /// stay as they are.
+    pub declined: Option<String>,
+}
+
+/// One row of [`ChoiceView`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChosenRow {
+    /// The row's id.
+    pub id: String,
+    /// What it writes.
+    pub entries: Vec<Entry>,
+    /// The packs copied with it.
+    pub packs: Vec<plan::PackCopy>,
+}
+
+/// A [`Choice`] as the tab shows it before Import: the rows written, what
+/// each writes, and how many settings in all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChoiceView {
+    /// The rows written.
+    pub rows: Vec<ChosenRow>,
+    /// How many settings are written.
+    pub settings: usize,
+}
+
+impl Choice<'_> {
+    /// How many settings it writes.
+    #[must_use]
+    pub fn settings(&self) -> usize {
+        self.rows.iter().map(|c| c.entries.len()).sum()
+    }
+
+    /// What the tab shows of it.
+    #[must_use]
+    pub fn view(&self) -> ChoiceView {
+        ChoiceView {
+            rows: self
+                .rows
+                .iter()
+                .map(|c| ChosenRow {
+                    id: c.row.id.clone(),
+                    entries: c.entries.to_vec(),
+                    packs: if c.packs {
+                        c.row.packs.clone()
+                    } else {
+                        Vec::new()
+                    },
+                })
+                .collect(),
+            settings: self.settings(),
+        }
+    }
+}
+
+/// What the ticked rows `picks` write in the list `preview`, the one rule
+/// for the count before Import, the rows and packs the tab shows and what
+/// Import writes:
+///
+/// - a row without a question writes its entries and copies its packs;
+/// - Yes to a question does the same;
+/// - No writes the question's own settings, copies nothing, and the rows of
+///   [`plan::Question::with`] (the crosshair list and pick) are not
+///   written: No selects PG's crosshair instead;
+/// - no answer writes nothing for the row, and the rows of `with` are not
+///   written either: nothing of either crosshair comes over.
+///
+/// # Errors
+///
+/// [`ImportError::Changed`] when a pick isn't in the list, is sent twice,
+/// answers another question than the one asked (its key: the text, the
+/// choices and what each writes), answers No where there is none, or sends
+/// other entries than the answer writes.
+pub fn choose<'a>(preview: &'a plan::Preview, picks: &[Pick]) -> Result<Choice<'a>, ImportError> {
+    let mut seen = HashSet::new();
+    let mut rows: Vec<Chosen<'a>> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    let mut unanswered = false;
+    let mut declined: Option<String> = None;
+    // Rows left out by an answer other than Yes, with whether it was No.
+    let mut out: Vec<(&str, bool)> = Vec::new();
+    for pick in picks {
+        if !seen.insert(pick.id.as_str()) {
+            return Err(ImportError::Changed);
+        }
+        let row = preview
+            .rows()
+            .find(|r| r.id == pick.id)
+            .ok_or(ImportError::Changed)?;
+        // An answer counts only for the question the list asks now.
+        let asked = pick.answer.as_ref().map(|a| a.question.as_str());
+        if asked != row.question.as_ref().map(|q| q.key.as_str()) {
+            return Err(ImportError::Changed);
+        }
+        let chosen = match (&row.question, pick.answer.as_ref().and_then(|a| a.yes)) {
+            (None, _) | (Some(_), Some(true)) => Chosen {
+                row,
+                entries: &row.entries,
+                packs: true,
+            },
+            (Some(q), Some(false)) => {
+                // No is answered only where the list offers it.
+                if q.no_label.is_none() {
+                    return Err(ImportError::Changed);
+                }
+                lines.push(q.no_line.clone());
+                out.extend(q.with.iter().map(|w| (w.as_str(), true)));
+                Chosen {
+                    row,
+                    entries: &q.no,
+                    packs: false,
+                }
+            }
+            (Some(q), None) => {
+                if q.no_label.is_none() {
+                    declined = Some(q.no_line.clone());
+                } else {
+                    unanswered = true;
+                    lines.push(format!(
+                        "{} wasn't imported, because its question wasn't answered. To import it, choose the folder again and answer the question.",
+                        row.label
+                    ));
+                }
+                out.extend(q.with.iter().map(|w| (w.as_str(), false)));
+                continue;
+            }
+        };
+        if pick.entries != chosen.entries {
+            return Err(ImportError::Changed);
+        }
+        if chosen.packs && row.id == format!("unit:{}", policy::IGPLUS_CROSSHAIR_UNIT) {
+            lines.extend(row.left_out.iter().cloned());
+        }
+        rows.push(chosen);
+    }
+    for (id, no) in out {
+        let Some(at) = rows.iter().position(|c| c.row.id == id) else {
+            continue;
+        };
+        let left = rows.remove(at);
+        // Without a No the question's own sentence says both stay.
+        if declined.is_some() && !no {
+            continue;
+        }
+        lines.push(if no {
+            format!(
+                "{} wasn't imported, because you chose PG's crosshair.",
+                left.row.label
+            )
+        } else {
+            format!(
+                "{} wasn't imported either, because it goes with the crosshair question.",
+                left.row.label
+            )
+        });
+    }
+    if let Some(line) = &declined {
+        lines.push(line.clone());
+    }
+    Ok(Choice {
+        rows,
+        lines,
+        unanswered,
+        declined,
+    })
 }
 
 /// What [`apply`] did.
@@ -127,8 +322,8 @@ fn new_snapshot(
     Err(ImportError::Io("too many imports in one second".into()))
 }
 
-/// What the tab sends with Import.
-#[derive(Debug, Clone, Copy)]
+/// What the tab sends with Import, and what the list it was shown rests on.
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// The other folder, as picked.
     pub picked: &'a Path,
@@ -136,6 +331,13 @@ pub struct Request<'a> {
     pub digest: &'a str,
     /// The ticked rows as shown.
     pub picks: &'a [Pick],
+    /// The packs of the list as shown ([`plan::Plan::packs`]): a pack the
+    /// import copies must be one of them, with the same bytes.
+    pub packs: &'a [plan::PackSource],
+    /// Whether the settings list the list was made with is still the one
+    /// the launcher accepts for this build; asked before anything is
+    /// written, before the packs and before the settings files.
+    pub accepted: &'a dyn Fn() -> bool,
 }
 
 /// Write the rows of `request` the player saw into the install behind
@@ -172,11 +374,7 @@ pub fn apply(
             place_pack: &mut |inside, dir, target, bytes| {
                 write_file(inside, dir, target, bytes, false)
             },
-            write_ini: &mut |inside, path, doc| {
-                let dest = inside.file_at(path)?;
-                let tmp = doc.staged_beside(path)?;
-                commit::replace_atomic(inside, tmp, &dest)
-            },
+            write_ini: &mut commit_ini,
         },
     )
 }
@@ -185,13 +383,35 @@ pub fn apply(
 /// file (an error of kind [`io::ErrorKind::AlreadyExists`]).
 pub type PlacePack<'a> = dyn FnMut(&Closed<'_>, &Path, &Path, &[u8]) -> io::Result<()> + 'a;
 
+/// Put the settings file staged in the temporary file (beside its place)
+/// at the path; `true` for a file the install doesn't have ([`commit_ini`]).
+pub type WriteIni<'a> = dyn FnMut(&Closed<'_>, TempPath, &Path, bool) -> io::Result<()> + 'a;
+
 /// The two kinds of write [`apply_with`] makes, given so a caller can watch
 /// or fail them. Both run inside the boundary.
 pub struct Steps<'a> {
     /// Place a pack ([`PlacePack`]).
     pub place_pack: &'a mut PlacePack<'a>,
-    /// Write a settings file over the one at the path, in one step.
-    pub write_ini: &'a mut dyn FnMut(&Closed<'_>, &Path, &IniDoc) -> io::Result<()>,
+    /// Put a staged settings file at the path ([`commit_ini`]).
+    pub write_ini: &'a mut WriteIni<'a>,
+}
+
+/// Put the settings file staged in `tmp` at `path`, the way the import
+/// writes one: over the file there in one step ([`commit::replace_atomic`]),
+/// or, for a file the install doesn't have (`new`), only where nothing is
+/// ([`commit::place_new`], an error of kind
+/// [`io::ErrorKind::AlreadyExists`] when something is).
+///
+/// # Errors
+///
+/// The commit's error; `tmp` is deleted.
+pub fn commit_ini(inside: &Closed<'_>, tmp: TempPath, path: &Path, new: bool) -> io::Result<()> {
+    let dest = inside.file_at(path)?;
+    if new {
+        commit::place_new(inside, tmp, &dest)
+    } else {
+        commit::replace_atomic(inside, tmp, &dest)
+    }
 }
 
 /// [`apply`] with its writes given.
@@ -211,6 +431,8 @@ pub fn apply_with(
         picked,
         digest,
         picks,
+        packs: shown_packs,
+        accepted,
     } = request;
     let build = owner::installed(root)
         .map_err(|e| ImportError::NotOurs(e.to_string()))?
@@ -221,95 +443,26 @@ pub fn apply_with(
     // The list is made again, so its digest also covers the old renderer
     // and its file.
     let plan = plan::build(&old, &target, ctx);
-    if plan.preview.digest != digest {
+    if plan.preview.digest != digest || !accepted() {
         return Err(ImportError::Changed);
     }
     if picks.is_empty() {
         return Err(ImportError::Nothing);
     }
-    let crosshairs = format!("unit:{}", policy::CROSSHAIR_UNIT);
-    let igplus_crosshair = format!("unit:{}", policy::IGPLUS_CROSSHAIR_UNIT);
-    let mut seen = HashSet::new();
-    // Each row written with what it writes, and whether No was the answer.
-    let mut chosen: Vec<(&plan::Row, &[Entry], bool)> = Vec::new();
-    let mut lines: Vec<String> = Vec::new();
-    let mut unanswered = false;
-    let mut pg_crosshair = false;
-    // Without a No, an answer other than Yes keeps both crosshairs: why.
-    let mut declined: Option<String> = None;
-    for pick in picks {
-        if !seen.insert(pick.id.as_str()) {
-            return Err(ImportError::Changed);
-        }
-        let row = plan
-            .preview
-            .rows()
-            .find(|r| r.id == pick.id)
-            .ok_or(ImportError::Changed)?;
-        // An answer counts only for the question the list asks now.
-        let asked = pick.answer.as_ref().map(|a| a.question.as_str());
-        if asked != row.question.as_ref().map(|q| q.text.as_str()) {
-            return Err(ImportError::Changed);
-        }
-        let (entries, no): (&[Entry], bool) = match (
-            &row.question,
-            pick.answer.as_ref().and_then(|a| a.yes),
-        ) {
-            (Some(q), None) if q.no_label.is_none() => {
-                declined = Some(q.no_line.clone());
-                continue;
-            }
-            (Some(_), None) => {
-                unanswered = true;
-                lines.push(format!(
-                        "{} wasn't imported, because its question wasn't answered. To import it, choose the folder again and answer the question.",
-                        row.label
-                    ));
-                continue;
-            }
-            (Some(q), Some(false)) => {
-                // No is answered only where the list offers it.
-                if q.no_label.is_none() {
-                    return Err(ImportError::Changed);
-                }
-                lines.push(q.no_line.clone());
-                pg_crosshair = true;
-                (&q.no, true)
-            }
-            (None | Some(_), _) => (&row.entries, false),
-        };
-        if pick.entries != entries {
-            return Err(ImportError::Changed);
-        }
-        if !no && row.id == igplus_crosshair {
-            lines.extend(row.left_out.iter().cloned());
-        }
-        chosen.push((row, entries, no));
-    }
-    // No selects PG's crosshair, which takes the place of the crosshair
-    // list and pick from the other folder.
-    if pg_crosshair {
-        if let Some(at) = chosen.iter().position(|(r, _, _)| r.id == crosshairs) {
-            let (row, _, _) = chosen.remove(at);
-            lines.push(format!(
-                "{} wasn't imported, because you chose PG's crosshair.",
-                row.label
-            ));
-        }
-    }
-    // Declined: the crosshair list and pick stay this install's too.
-    if let Some(line) = &declined {
-        chosen.retain(|(r, _, _)| r.id != crosshairs);
-        lines.push(line.clone());
-    }
+    let Choice {
+        rows: chosen,
+        lines,
+        unanswered,
+        declined,
+    } = choose(&plan.preview, picks)?;
     let mut groups: Vec<(Group, usize, usize)> = Vec::new();
-    for (row, entries, _) in &chosen {
-        match groups.iter_mut().find(|(g, _, _)| *g == row.group) {
+    for c in &chosen {
+        match groups.iter_mut().find(|(g, _, _)| *g == c.row.group) {
             Some(g) => {
                 g.1 += 1;
-                g.2 += entries.len();
+                g.2 += c.entries.len();
             }
-            None => groups.push((row.group, 1, entries.len())),
+            None => groups.push((c.row.group, 1, c.entries.len())),
         }
     }
     groups.sort_by_key(|(g, _, _)| Group::ALL.iter().position(|x| x == g));
@@ -318,8 +471,8 @@ pub fn apply_with(
     // now. No writes none of its row's packs.
     let pack_rows: HashSet<&str> = chosen
         .iter()
-        .filter(|(_, _, no)| !no)
-        .map(|(r, _, _)| r.id.as_str())
+        .filter(|c| c.packs)
+        .map(|c| c.row.id.as_str())
         .collect();
     let mut packs: Vec<(plan::PackCopy, Vec<u8>, [u8; 32])> = Vec::new();
     for source in plan
@@ -332,10 +485,17 @@ pub fn apply_with(
         }) {
             continue;
         }
+        // Only a pack the list showed, with the bytes it was checked with.
+        let shown = shown_packs.iter().any(|p| {
+            p.row == source.row
+                && p.pack.folder == source.pack.folder
+                && p.pack.name.eq_ignore_ascii_case(&source.pack.name)
+                && p.sha256 == source.sha256
+        });
         // Its real path when planned: a link put there since is not followed.
         let bytes = read_game_file(&source.path).map_err(|_| ImportError::Changed)?;
         let sha: [u8; 32] = Sha256::digest(&bytes).into();
-        if sha != source.sha256 || package::check(&bytes).is_err() {
+        if !shown || sha != source.sha256 || package::check(&bytes).is_err() {
             return Err(ImportError::Changed);
         }
         packs.push((source.pack.clone(), bytes, sha));
@@ -343,7 +503,7 @@ pub fn apply_with(
 
     let edits: Vec<(SettingsFile, Edit<'_>)> = chosen
         .iter()
-        .flat_map(|(_, entries, _)| entries.iter())
+        .flat_map(|c| c.entries.iter())
         .filter_map(|e| {
             let file = SettingsFile::from_name(&e.file)?;
             Some((
@@ -426,6 +586,11 @@ pub fn apply_with(
             record.save(inside, &dir)?;
             return Err(refused(e));
         }
+        // The settings list may have been withdrawn or replaced meanwhile.
+        if !accepted() {
+            record.save(inside, &dir)?;
+            return Err(ImportError::Changed);
+        }
         // Every pack first: no settings file may name a pack that isn't there.
         for (pack, bytes, sha) in &packs {
             let placed = match dest::made(inside, &game, &pack.folder) {
@@ -452,13 +617,31 @@ pub fn apply_with(
             }
         }
 
-        let (system, writes) = match commit_point(inside, &game, &folder, &docs) {
+        let (system, writes) = match commit_point(inside, &game, &folder, &docs)
+            .and_then(|w| if accepted() { Ok(w) } else { Err(ImportError::Changed) })
+        {
             Ok(writes) => writes,
             Err(e) => {
                 record.save(inside, &dir)?;
                 return Err(e);
             }
         };
+        // Every file's new text staged complete beside it before any is
+        // written: one that can't be staged stops the import with no
+        // settings file touched.
+        let mut staged = Vec::with_capacity(docs.len());
+        for ((current, doc), path) in docs.iter().zip(&writes) {
+            match doc.staged_beside(path) {
+                Ok(tmp) => staged.push(tmp),
+                Err(e) => {
+                    record.save(inside, &dir)?;
+                    return Err(ImportError::Io(format!(
+                        "Couldn't prepare {} ({e}). Your settings files weren't changed.",
+                        current.file.name()
+                    )));
+                }
+            }
+        }
         record.save(inside, &dir)?;
         let snapshots = dest::checked(&game, SNAPSHOTS)?;
         latest::point(inside, &snapshots, &folder)?;
@@ -467,33 +650,52 @@ pub fn apply_with(
             .iter()
             .map(|(current, _)| current.file.name())
             .collect();
-        for (i, ((current, doc), path)) in docs.iter().zip(&writes).enumerate() {
+        let mut staged = staged.into_iter();
+        for (i, ((current, _), path)) in docs.iter().zip(&writes).enumerate() {
+            let Some(tmp) = staged.next() else {
+                break;
+            };
             let stop = |e: String| stopped(&e, names[i], &names[..i]);
+            let showed_up = || {
+                format!(
+                    "{} showed up while the import ran, so the import left it as it is",
+                    names[i]
+                )
+            };
             // System is looked at again right before each change: one
             // swapped for a link after an earlier file stops the import there.
-            let plain =
-                || dest::still(&game, &[system.as_path()]).map_err(|e| stop(e.to_string()));
-            if current.bytes.is_none() {
-                // Made empty first, never over a file that showed up since
-                // the check just made, then written like the others.
-                plain()?;
-                fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(path)
-                    .map_err(|e| {
-                        stop(if e.kind() == io::ErrorKind::AlreadyExists {
-                            format!(
-                                "{} showed up while the import ran, so the import left it as it is",
-                                names[i]
-                            )
-                        } else {
-                            e.to_string()
-                        })
-                    })?;
+            if let Err(e) = dest::still(&game, &[system.as_path()]) {
+                // The staged files are left where they are: nothing is
+                // deleted through a link.
+                for t in std::iter::once(tmp).chain(staged.by_ref()) {
+                    let _ = t.keep();
+                }
+                return Err(stop(e.to_string()));
             }
-            plain()?;
-            (steps.write_ini)(inside, path, doc).map_err(|e| stop(e.to_string()))?;
+            // The file again right before it is written: an edit made since
+            // the copy is never written over.
+            let now = match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                _ => Some(read_game_file(path).map_err(|e| stop(e.to_string()))?),
+            };
+            if now != current.bytes {
+                return Err(stop(if current.bytes.is_none() {
+                    showed_up()
+                } else {
+                    format!(
+                        "{} changed while the import ran, so the import left it as it is",
+                        names[i]
+                    )
+                }));
+            }
+            let new = current.bytes.is_none();
+            (steps.write_ini)(inside, tmp, path, new).map_err(|e| {
+                stop(if new && e.kind() == io::ErrorKind::AlreadyExists {
+                    showed_up()
+                } else {
+                    e.to_string()
+                })
+            })?;
         }
         for (file, (_, doc)) in record.files.iter_mut().zip(&docs) {
             file.after = Some(Fingerprint::of(&doc.to_bytes()));

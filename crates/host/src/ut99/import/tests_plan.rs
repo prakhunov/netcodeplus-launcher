@@ -279,6 +279,38 @@ fn a_picture_the_other_folder_lacks_too_is_asked_about() {
         unit.left_out,
         ["IG+ crosshair layer 1 is left out: the file MyXHair.utx in the folder you picked has no picture named Ring."]
     );
+
+    // This install has the same file, without that picture either: still
+    // missing there, still asked.
+    let fx = fixture();
+    fx.put("Textures/MyXHair.utx", pack(&["Dot"], &[]));
+    fx.put_old("Textures/MyXHair.utx", pack(&["Dot"], &[]));
+    old_layers(&fx, &[&picture("MyXHair.Dot"), &picture("MyXHair.Ring")]);
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(
+        question(unit),
+        format!("Your crosshair uses the picture MyXHair.Ring, which isn't in the folder you picked. {SAME} Import the crosshair without it?")
+    );
+    assert_eq!(
+        unit.left_out,
+        ["IG+ crosshair layer 1 is left out: this install's file MyXHair.utx has no picture named Ring."]
+    );
+
+    // That folder's file has the picture, this install's file of that name
+    // doesn't: the old install drew it, it can't come over, and that is
+    // said without a question about a missing picture.
+    let fx = fixture();
+    fx.put("Textures/MyXHair.utx", pack(&["Dot"], &[]));
+    fx.put_old("Textures/MyXHair.utx", pack(&["Ring"], &[]));
+    old_layers(&fx, &[SHAPE, &picture("MyXHair.Ring")]);
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(unit.question, None);
+    assert_eq!(
+        unit.left_out,
+        ["IG+ crosshair layer 1 is left out: this install's file MyXHair.utx has no picture named Ring."]
+    );
 }
 
 #[test]
@@ -505,6 +537,112 @@ fn old_layers_that_switch_off_this_install_s_only_layer_are_not_imported() {
     );
 }
 
+/// This install with the factory on and one visible layer in slot 0, and an
+/// other folder with these `InstaGibPlus.ini` lines (no factory setting
+/// unless they have one).
+fn on_here_with_old(fx: &Fx, here: [&str; 4], old: &str) {
+    fx.put("System/InstaGibPlus.ini", target_igplus("True", here));
+    fx.put_old(
+        "System/InstaGibPlus.ini",
+        format!("[ClientSettings]\r\n{old}"),
+    );
+}
+
+#[test]
+fn old_layers_that_leave_this_install_s_factory_only_above_the_tenth_are_not_imported() {
+    // This install draws its layer 0 everywhere; the other folder has no
+    // factory setting, switches 0 off and has a visible layer 10. The
+    // factory stays on: the next-netcode servers would draw 10, the
+    // ictf-all and cup servers nothing.
+    let fx = fixture();
+    on_here_with_old(
+        &fx,
+        [SHAPE, OFF, OFF, OFF],
+        &format!("CrosshairLayers[0]={OFF}\r\nCrosshairLayers[10]={SHAPE}\r\n"),
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, IGPLUS_UNIT).is_none());
+    assert_eq!(
+        plan.preview.kept,
+        ["InstaGibPlus crosshair is left out: with its layers from the folder you picked it wouldn't show on ictf-all and cup servers, because that game version draws only the first ten layers. This install's crosshair stays as it is."]
+    );
+
+    // The same with factory False there: the factory goes off, the game's
+    // own crosshair shows, the layers come over.
+    let fx = fixture();
+    on_here_with_old(
+        &fx,
+        [SHAPE, OFF, OFF, OFF],
+        &format!(
+            "bUseCrosshairFactory=False\r\nCrosshairLayers[0]={OFF}\r\nCrosshairLayers[10]={SHAPE}\r\n"
+        ),
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(unit.question, None);
+    assert_eq!(
+        keys(unit),
+        [
+            "bUseCrosshairFactory",
+            "CrosshairLayers[0]",
+            "CrosshairLayers[10]"
+        ]
+    );
+
+    // This install's layer 0 stays: it still shows everywhere.
+    let fx = fixture();
+    on_here_with_old(
+        &fx,
+        [SHAPE, OFF, OFF, OFF],
+        &format!("CrosshairLayers[10]={SHAPE}\r\n"),
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(unit.question, None);
+    assert_eq!(keys(unit), ["CrosshairLayers[10]"]);
+
+    // Layer 0 off, but a low layer and a high one come over: it shows
+    // everywhere.
+    let fx = fixture();
+    on_here_with_old(
+        &fx,
+        [SHAPE, OFF, OFF, OFF],
+        &format!(
+            "CrosshairLayers[0]={OFF}\r\nCrosshairLayers[3]={SHAPE}\r\nCrosshairLayers[10]={SHAPE}\r\n"
+        ),
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(unit.question, None);
+    assert_eq!(
+        keys(unit),
+        [
+            "CrosshairLayers[0]",
+            "CrosshairLayers[3]",
+            "CrosshairLayers[10]"
+        ]
+    );
+
+    // This install already shows nothing on those servers (its only layer
+    // is 10): the import loses nothing there, so it comes over.
+    let fx = fixture();
+    fx.put(
+        "System/InstaGibPlus.ini",
+        target_igplus("True", [OFF, OFF, OFF, OFF]).replace(
+            &format!("CrosshairLayers[10]={OFF}"),
+            &format!("CrosshairLayers[10]={SHAPE}"),
+        ),
+    );
+    fx.put_old(
+        "System/InstaGibPlus.ini",
+        format!("[ClientSettings]\r\nCrosshairLayers[12]={SHAPE}\r\n"),
+    );
+    let plan = plan_of(&fx);
+    let unit = row(&plan, IGPLUS_UNIT).unwrap();
+    assert_eq!(unit.question, None);
+    assert_eq!(keys(unit), ["CrosshairLayers[12]"]);
+}
+
 // ---- mouse axis binds ----------------------------------------------------------------
 
 const MOUSE_UNIT: &str = "unit:mouse";
@@ -649,6 +787,43 @@ fn only_a_custom_pack_holding_the_object_on_both_sides_is_compared() {
     let unit = row(&plan, "unit:crosshairs").unwrap();
     assert_eq!(keys(unit), ["CrossHairs[0]", "CrossHairs[1]"]);
     assert!(unit.left_out.is_empty());
+}
+
+#[test]
+fn a_pick_of_the_same_text_naming_another_pack_s_sound_keeps_this_install_s_pick() {
+    // Both have Hit sound 1 = MySounds.(All).Ding, but the two MySounds.uax
+    // differ: picking slot 1 would play this install's Ding, not theirs.
+    let fx = fixture();
+    fx.put(
+        "System/InstaGibPlus.ini",
+        target_igplus("False", [OFF, OFF, OFF, OFF]).replace(
+            "sHitSound[1]=\r\n",
+            "sHitSound[1]=MySounds.(All).Ding\r\nSelectedHitSound=0\r\n",
+        ),
+    );
+    fx.put("Sounds/MySounds.uax", pack(&[], &["Ding", "Bell"]));
+    fx.put_old("Sounds/MySounds.uax", pack(&[], &["Ding"]));
+    fx.put_old(
+        "System/InstaGibPlus.ini",
+        "[ClientSettings]\r\nsHitSound[1]=MySounds.(All).Ding\r\nSelectedHitSound=1\r\n",
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "unit:hit_sounds").is_none());
+    assert_eq!(
+        plan.preview.kept,
+        [
+            DIFFERS,
+            "Your selected hit sound couldn't come over, so this install's hit sound stays selected.",
+        ]
+    );
+
+    // The same packs: the pick comes over.
+    fx.put("Sounds/MySounds.uax", pack(&[], &["Ding"]));
+    let plan = plan_of(&fx);
+    assert_eq!(
+        keys(row(&plan, "unit:hit_sounds").unwrap()),
+        ["SelectedHitSound"]
+    );
 }
 
 // ---- section names that aren't ASCII ---------------------------------------------------
