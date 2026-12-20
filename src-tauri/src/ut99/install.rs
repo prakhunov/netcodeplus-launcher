@@ -2403,7 +2403,9 @@ async fn install(
             Remedy::Nothing => {}
             Remedy::Installer => {
                 if let Some(redist) = &manifest.vc_redist_amd64 {
-                    if let Err(e) = install_vc_runtime(&app, redist, &downloads, &client).await {
+                    if let Err(e) =
+                        install_vc_runtime(&app, redist, &downloads, &client, no_check()).await
+                    {
                         tracing::warn!(error = %e, "VC runtime install failed; the install stands");
                     }
                 }
@@ -2697,24 +2699,44 @@ fn installer_first(
 pub(super) const RUNTIME_NOT_AGREED: &str =
     "Repair has to install Microsoft's Visual C++ runtime first. Click Repair again to be asked.";
 
-/// Run `install` (Microsoft's installer) only while the previous build the
-/// switch may replace is still the one `agreed`: checked right before it
-/// starts, so Windows is never changed for a Repair the player would be
-/// asked about again. [`PREVIOUS_CHANGED`] when it is not.
-async fn install_when_still_agreed<Fut>(
-    root: &Path,
-    agreed: &Agreed,
-    install: impl FnOnce() -> Fut,
-) -> Result<(), String>
-where
-    Fut: Future<Output = Result<(), String>>,
-{
-    if let Agreed::Only(agreed) = agreed {
-        if unagreed_previous(root, agreed.as_ref())?.is_some() {
-            return Err(PREVIOUS_CHANGED.into());
+/// A check made right before Microsoft's installer process starts, with
+/// nothing awaited between it and the start.
+type BeforeStart = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// The check that the previous build the switch may replace is still the
+/// one `agreed` in `root`, so Windows is never changed for a Repair the
+/// player would be asked about again: [`PREVIOUS_CHANGED`] when it is not.
+fn still_agreed(root: &Path, agreed: &Agreed) -> BeforeStart {
+    match agreed {
+        Agreed::Any => no_check(),
+        Agreed::Only(agreed) => {
+            let (root, agreed) = (root.to_path_buf(), agreed.clone());
+            Box::new(move || match unagreed_previous(&root, agreed.as_ref())? {
+                Some(_) => Err(PREVIOUS_CHANGED.into()),
+                None => Ok(()),
+            })
         }
     }
-    install().await
+}
+
+/// No check before the installer starts.
+fn no_check() -> BeforeStart {
+    Box::new(|| Ok(()))
+}
+
+/// Prepare the installer (`prepare`: its download and checks), then on a
+/// blocking thread run `before` and, at once after it, `run`, the process.
+/// The outer error: the installer was not started (nothing in Windows
+/// changed); the inner one is the run's.
+async fn start_installer<T: Send + 'static>(
+    prepare: impl Future<Output = Result<(), String>>,
+    before: BeforeStart,
+    run: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<Result<T, String>, String> {
+    prepare.await?;
+    tauri::async_runtime::spawn_blocking(move || before().map(|()| run()))
+        .await
+        .map_err(|e| format!("the runtime install step failed to run: {e}"))?
 }
 
 /// One exact build to make in `root` and switch in, as its entry point
@@ -2855,9 +2877,13 @@ async fn make_and_switch(
         return Err("cancelled".into());
     }
     if let Some(redist) = runtime_first {
-        install_when_still_agreed(&root, &exact.agreed, || {
-            runtime_before_build(app, redist, &downloads, &client)
-        })
+        runtime_before_build(
+            app,
+            redist,
+            &downloads,
+            &client,
+            still_agreed(&root, &exact.agreed),
+        )
         .await?;
     }
     // Windows changed at the player's request: a later stop says so.
@@ -3119,12 +3145,14 @@ fn vc_redist_file_name(sha256: &Sha256Digest) -> String {
 /// Download Microsoft's Visual C++ runtime installer `redist` into
 /// `downloads` (resumable, cancellable, verified like the patch), run it
 /// silently and delete it again. Refused, before anything is downloaded, when
-/// its digest is not one this launcher was built to trust.
+/// its digest is not one this launcher was built to trust. `before_start`
+/// runs right before the installer process starts ([`start_installer`]).
 async fn install_vc_runtime(
     app: &AppHandle,
     redist: &Artifact,
     downloads: &Path,
     client: &ncp_net::Client,
+    before_start: BeforeStart,
 ) -> Result<vcruntime::Installed, String> {
     if !ncp_host::ut99::vcruntime::approved(&redist.sha256) {
         return Err(
@@ -3141,26 +3169,29 @@ async fn install_vc_runtime(
     };
     // Nothing is read or run through a link at the installer's name.
     installer_not_linked(&file.path)?;
-    if !file.kept_is_good(app).await? {
-        file.fetch(&redist.url, app, client).await?;
-    }
-    // A cancel is honoured up to here; a running installer is never stopped
-    // half-way.
-    if CANCEL.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
-    // No total: the installer reports no progress of its own.
-    emit(app, "runtime", 0, 0);
-    tracing::info!("VC runtime installer starts");
+    let prepare = async {
+        if !file.kept_is_good(app).await? {
+            file.fetch(&redist.url, app, client).await?;
+        }
+        // A cancel is honoured up to here; a running installer is never
+        // stopped half-way.
+        if CANCEL.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        // No total: the installer reports no progress of its own.
+        emit(app, "runtime", 0, 0);
+        tracing::info!("VC runtime installer starts");
+        Ok(())
+    };
     let exe = file.path.clone();
     let sha256 = redist.sha256;
-    let ran = tauri::async_runtime::spawn_blocking(move || {
+    let ran = start_installer(prepare, before_start, move || {
         run_checked_installer(&exe, &sha256, run_vc_installer)
     })
-    .await;
+    .await?;
     // Only needed once; should the runtime go missing again, it is fetched again.
     remove_download(&file.path);
-    let code = ran.map_err(|e| format!("the runtime install step failed to run: {e}"))??;
+    let code = ran?;
     // An accepted exit code is judged by the system folder looked at again.
     let outcome = vcruntime::after_install(code, system_runtime()).map_err(|e| e.to_string());
     tracing::info!(exit_code = ?code, outcome = ?outcome, "VC runtime installer finished");
@@ -3240,9 +3271,11 @@ fn installer_before_build(manifest: &Ut99Manifest) -> Result<&Artifact, String> 
 }
 
 /// What an install says when the runtime it needed before the build was not
-/// installed (`error` from [`install_vc_runtime`]). A cancel stays a cancel.
+/// installed (`error` from [`install_vc_runtime`]). A cancel stays a cancel,
+/// and a previous build changed before the installer started stays that, so
+/// the tab asks again.
 fn runtime_failed_before_build(error: &str) -> String {
-    if error == "cancelled" {
+    if error == "cancelled" || error == PREVIOUS_CHANGED {
         return error.to_string();
     }
     format!(
@@ -3258,8 +3291,9 @@ async fn runtime_before_build(
     redist: &Artifact,
     downloads: &Path,
     client: &ncp_net::Client,
+    before_start: BeforeStart,
 ) -> Result<(), String> {
-    install_vc_runtime(app, redist, downloads, client)
+    install_vc_runtime(app, redist, downloads, client, before_start)
         .await
         .map_err(|e| runtime_failed_before_build(&e))?;
     if vcruntime::needed_before_build(system_runtime()) {
@@ -3405,7 +3439,7 @@ pub async fn ut99_install_vc_runtime(app: AppHandle) -> Result<Ut99Status, Strin
     make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-    let installed = install_vc_runtime(&app, redist, &downloads, &client).await?;
+    let installed = install_vc_runtime(&app, redist, &downloads, &client, no_check()).await?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     let mut status = current_status(&state_file, None)?;
@@ -6408,52 +6442,72 @@ mod tests {
         assert!(!rest.runtime && rest.previous.is_some());
     }
 
-    /// Right before the installer starts, the agreed previous build must
-    /// still be the one there: one swapped meanwhile stops it, the
-    /// installer never runs and the tab asks again.
+    /// Right before the installer process starts, after its download and
+    /// checks, the agreed previous build must still be the one there: one
+    /// swapped meanwhile (here, while the installer is being prepared)
+    /// stops it, the installer never runs and the tab asks again.
     #[test]
-    fn the_installer_never_runs_for_a_previous_build_no_longer_agreed() {
+    fn the_installer_never_runs_for_a_previous_build_swapped_while_it_was_prepared() {
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let game = game_dir(&root);
         staged(&game, &GAME_FILES);
-        fs::write(game.join("System/MyMod.u"), b"unique-mod").unwrap();
-        build_and_switch(
-            &root,
-            true,
-            MayReplace::Any,
-            &crate::ut99::boundary_tests::Slot,
-            || false,
-            |staging| Ok(staged(staging, &GAME_FILES)),
-            |_| {},
-        )
-        .unwrap();
-        let shown = unagreed_previous(&root, None).unwrap().unwrap();
-        let stale = PreviousBuild {
-            note: Some("1 another tree".into()),
-            ..shown.clone()
-        };
-        let ran = std::cell::Cell::new(0);
-        let install = || {
-            ran.set(ran.get() + 1);
-            std::future::ready(Ok(()))
-        };
-        for agreed in [Agreed::Only(Some(stale)), Agreed::Only(None)] {
-            let out =
-                tauri::async_runtime::block_on(install_when_still_agreed(&root, &agreed, install));
-            assert_eq!(out.unwrap_err(), PREVIOUS_CHANGED);
-        }
-        assert_eq!(ran.get(), 0, "Windows was not changed");
-        tauri::async_runtime::block_on(install_when_still_agreed(
-            &root,
-            &Agreed::Only(Some(shown)),
-            install,
-        ))
-        .unwrap();
-        tauri::async_runtime::block_on(install_when_still_agreed(&root, &Agreed::Any, install))
+        let switch = || {
+            COMMITTED.store(false, Ordering::Release);
+            build_and_switch(
+                &root,
+                true,
+                MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
+                || false,
+                |staging| Ok(staged(staging, &GAME_FILES)),
+                |_| {},
+            )
             .unwrap();
-        assert_eq!(ran.get(), 2);
+        };
+        switch();
+        let shown = unagreed_previous(&root, None).unwrap().unwrap();
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let run = |ran: &std::sync::Arc<AtomicBool>| {
+            let ran = std::sync::Arc::clone(ran);
+            move || {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        };
+        let swapping = async {
+            // The set-aside time has whole seconds: a later one is another build.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            switch();
+            assert!(unagreed_previous(&root, Some(&shown)).unwrap().is_some());
+            Ok(())
+        };
+        let agreed = Agreed::Only(Some(shown.clone()));
+        let out = tauri::async_runtime::block_on(start_installer(
+            swapping,
+            still_agreed(&root, &agreed),
+            run(&ran),
+        ));
+        assert_eq!(out.unwrap_err(), PREVIOUS_CHANGED);
+        assert!(!ran.load(Ordering::SeqCst), "Windows was not changed");
+        assert_eq!(
+            runtime_failed_before_build(PREVIOUS_CHANGED),
+            PREVIOUS_CHANGED
+        );
+        // Still the one agreed, or any allowed: it starts.
+        let now = unagreed_previous(&root, None).unwrap();
+        for agreed in [Agreed::Only(now), Agreed::Any] {
+            let ready = std::future::ready(Ok(()));
+            tauri::async_runtime::block_on(start_installer(
+                ready,
+                still_agreed(&root, &agreed),
+                run(&ran),
+            ))
+            .unwrap()
+            .unwrap();
+        }
+        assert!(ran.load(Ordering::SeqCst));
     }
 
     /// Once the runtime went in at the player's request, a later stop says
