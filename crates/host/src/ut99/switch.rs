@@ -1531,11 +1531,34 @@ fn displaced_is_ours(root: &Path) -> Result<bool, SwitchError> {
 /// Create [`DISPLACED`] under `root` as the launcher's: the note
 /// ([`displaced_mark`]) first, then the folder with its [`sentinel`] holding
 /// the same nonce, each on disk before the next step. A folder already there
-/// is used only when it is the launcher's ([`displaced_is_ours`]).
+/// is used only when it is the launcher's ([`displaced_is_ours`]). One the
+/// note vouches for only because it is empty (a stop between making it and
+/// writing its sentinel) gets its sentinel first: once files go into it,
+/// nothing else could show it is the launcher's.
 fn begin_displaced(root: &Path) -> io::Result<()> {
     let dir = root.join(DISPLACED);
     match displaced_is_ours(root) {
-        Ok(true) => return Ok(()),
+        Ok(true) => {
+            let want = read_nonce(&displaced_mark(root));
+            if read_nonce(&sentinel(&dir)) == want {
+                return Ok(());
+            }
+            let empty = fs::read_dir(&dir)
+                .map_err(|e| annotate(e, "list", &dir))?
+                .next()
+                .is_none();
+            return match want {
+                Some(nonce) if empty => write_nonce(&sentinel(&dir), &nonce),
+                _ => Err(annotate(
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "the launcher can't show it made this folder",
+                    ),
+                    "use folder",
+                    &dir,
+                )),
+            };
+        }
         Ok(false) => {}
         Err(e) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, e.to_string())),
     }
@@ -3307,6 +3330,50 @@ mod tests {
         let target = snapshot(elsewhere.path());
         recovery_refuses_then_finishes(root, || fs::remove_file(root.join(DISPLACED)).unwrap());
         assert_eq!(snapshot(elsewhere.path()), target);
+    }
+
+    /// An update killed after it made its folder for the incoming build's
+    /// stock copy and before it wrote that folder's sentinel: recovery
+    /// finishes it and clears the folder, and later switches go through.
+    #[test]
+    fn killed_before_the_displaced_folder_had_its_sentinel_later_switches_go_through() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        edited_with_stock_staged(root);
+        crash(root, Operation::Switch, 3);
+        // As if killed right after the folder was made: the note is there,
+        // the folder empty, its sentinel not written yet.
+        fs::remove_dir_all(root.join(DISPLACED)).unwrap();
+        fs::create_dir(root.join(DISPLACED)).unwrap();
+        assert!(displaced_mark(root).is_file());
+        assert_eq!(
+            recover_with(root, move_entry).unwrap(),
+            Recovery::Finished(Operation::Switch)
+        );
+        assert!(!root.join(DISPLACED).exists());
+        assert!(!displaced_mark(root).exists());
+        // Back and forth again, each displacing the other build's copy.
+        crate::ut99::boundary::testing::guarded(root, revert).unwrap();
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        assert_eq!(
+            read(&game_dir(root).join(UNREALED)),
+            format!("v469e:{UNREALED}{GAME_LOG}")
+        );
+        assert!(!root.join(DISPLACED).exists());
+    }
+
+    /// A folder only the note vouches for, because it is empty, that is not
+    /// empty when it is to be used: refused, as one of anyone else's is.
+    #[test]
+    fn displacing_into_an_unproven_folder_that_filled_up_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        begin_displaced(root).unwrap();
+        fs::remove_file(sentinel(&root.join(DISPLACED))).unwrap();
+        put(&root.join(DISPLACED), "notes.txt", "the player's own file");
+        let err = begin_displaced(root).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!sentinel(&root.join(DISPLACED)).exists());
     }
 
     #[test]
