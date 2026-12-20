@@ -1972,7 +1972,7 @@ mod tests {
         assert_eq!(mouse_status(&state_file, None).unwrap().dpi, None);
     }
 
-    /// The distance way with the distance left as shown (two decimals) and
+    /// The distance way with the distance left as shown and
     /// only a field of view or a mouse speed typed keeps the turn: the
     /// sensitivity is worked out for it at the new values, and the file then
     /// gives the same distance.
@@ -1986,7 +1986,7 @@ mod tests {
             let (_dir, state_file, _ini) = installed_with(USER_INI);
             let shown = mouse_status(&state_file, Some(1600)).unwrap();
             let before = shown.now.clone().unwrap();
-            let box_cm: f64 = format!("{:.2}", before.cm360.unwrap()).parse().unwrap();
+            let box_cm = untouched_turn(&before);
             set_mouse(
                 &state_file,
                 cm(1600, box_cm),
@@ -2002,5 +2002,71 @@ mod tests {
             let moved = (now.sensitivity.unwrap() - 6.0).abs() > 0.01;
             assert_eq!(moved, shared.look_speed.is_none(), "{shared:?}");
         }
+    }
+
+    /// What the distance box sends when the player did not type in it: the
+    /// turn the row's state gave, at full precision (the box rounds it for
+    /// display only).
+    fn untouched_turn(now: &Ut99MouseNow) -> f64 {
+        now.cm360.unwrap()
+    }
+
+    /// Opening the editor and clicking Apply with nothing typed sends the
+    /// shown turn: the file holds it already, nothing is written.
+    #[test]
+    fn the_untouched_shown_turn_writes_nothing() {
+        for ini in [
+            USER_INI.to_string(),
+            user_ini_at("110.000000", "1.360128"),
+            user_ini_at("97.500000", "3.141593"),
+        ] {
+            let (_dir, state_file, path) = installed_with(&ini);
+            let shown = mouse_status(&state_file, Some(1600)).unwrap();
+            let turn = untouched_turn(shown.now.as_ref().unwrap());
+            let after = preview(&state_file, cm(1600, turn), KEEP)
+                .unwrap()
+                .after
+                .unwrap();
+            assert!(after.unchanged, "{ini}");
+            let msg = set_mouse(
+                &state_file,
+                cm(1600, turn),
+                KEEP,
+                shown.basis.as_ref(),
+                |_| panic!("looked for the game"),
+            )
+            .unwrap();
+            assert!(msg.ends_with("Nothing changed."), "{msg}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), ini);
+        }
+    }
+
+    /// Only a field of view typed, twice: to 100 and back to 110. Each
+    /// Apply keeps the shown turn to the six decimals the sensitivity is
+    /// written with, and the way back gives the original file byte for byte.
+    #[test]
+    fn a_field_of_view_round_trip_returns_the_original_sensitivity() {
+        let start = user_ini_at("110.000000", "1.360128");
+        let (_dir, state_file, ini) = installed_with(&start);
+        for fov in [100.0, 110.0] {
+            let shown = mouse_status(&state_file, Some(1600)).unwrap();
+            let turn = untouched_turn(shown.now.as_ref().unwrap());
+            set_mouse(
+                &state_file,
+                cm(1600, turn),
+                at_fov(fov),
+                shown.basis.as_ref(),
+                |_| false,
+            )
+            .unwrap();
+            let now = mouse_status(&state_file, Some(1600)).unwrap().now.unwrap();
+            assert_eq!(now.fov, fov);
+            assert!(
+                (now.cm360.unwrap() - turn).abs() <= turn * 1e-6,
+                "{fov}: {} vs {turn}",
+                now.cm360.unwrap()
+            );
+        }
+        assert_eq!(fs::read_to_string(&ini).unwrap(), start);
     }
 }
