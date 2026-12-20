@@ -1328,28 +1328,38 @@ pub fn download(
     on_progress: &mut dyn FnMut(&Progress),
     enter: &Enter<'_>,
 ) -> Result<Downloaded, ContentError> {
+    let mut done = Downloaded::default();
+    download_into(index, layout, fetch, cancel, on_progress, enter, &mut done).map(|()| done)
+}
+
+/// [`download`], recording what it did in `done` as it goes: what went into
+/// the game before an error stays there for the caller.
+///
+/// # Errors
+///
+/// As [`download`].
+pub fn download_into(
+    index: &ContentIndex,
+    layout: Layout<'_>,
+    fetch: &mut dyn Fetch,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+    enter: &Enter<'_>,
+    done: &mut Downloaded,
+) -> Result<(), ContentError> {
     // The cache and its parent are the launcher's own folders: never a link.
     links::plain_below(layout.cache.parent().unwrap_or(layout.cache), layout.cache)
         .map_err(io_error("use folder", layout.cache))?;
     fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
     let (mut standings, sets) = survey(index, layout)?;
     prune_cache(index, &standings, layout.cache)?;
-    let mut done = Downloaded::default();
     let in_set: HashSet<usize> = sets.iter().flatten().copied().collect();
 
     // While the game is closed, what is here goes in first: it frees zips.
     // Each file and each set enters the boundary on its own.
     let mut interleave = enter(&mut |inside| remove_stale_temps(inside, index, layout.game))?;
     if interleave {
-        interleave = place_sets(
-            index,
-            &sets,
-            &mut standings,
-            layout,
-            enter,
-            cancel,
-            &mut done,
-        )?;
+        interleave = place_sets(index, &sets, &mut standings, layout, enter, cancel, done)?;
         for (i, file) in index.files.iter().enumerate() {
             if !interleave {
                 break;
@@ -1364,7 +1374,7 @@ pub fn download(
                 return Err(ContentError::Cancelled);
             }
             check_space(layout, layout.game, file.size_bytes)?;
-            interleave = place_at(file, &source, i, &mut standings, layout, enter, &mut done)?;
+            interleave = place_at(file, &source, i, &mut standings, layout, enter, done)?;
         }
     }
 
@@ -1453,7 +1463,7 @@ pub fn download(
                 &mut standings,
                 layout,
                 enter,
-                &mut done,
+                done,
             )?;
         }
         progress.files_done += 1;
@@ -1462,17 +1472,9 @@ pub fn download(
     }
     // A mod's set goes in once all of it is here.
     if interleave {
-        place_sets(
-            index,
-            &sets,
-            &mut standings,
-            layout,
-            enter,
-            cancel,
-            &mut done,
-        )?;
+        place_sets(index, &sets, &mut standings, layout, enter, cancel, done)?;
     }
-    Ok(done)
+    Ok(())
 }
 
 /// Put each set of `sets` that is all here into the game, each through
@@ -2155,6 +2157,10 @@ struct RepairJob {
     files: Vec<usize>,
     /// Among them, the files of the player's: moved into the kept folder.
     personal: Vec<usize>,
+    /// Every file of the mod, also the ones the game holds with PG's bytes
+    /// already: those are not fetched, but must still hold them when the
+    /// release goes in.
+    members: Vec<usize>,
     /// Why the mod can't be repaired now (a file of it is a link, or
     /// another file of the player's that was not asked for).
     blocked: Option<&'static str>,
@@ -2194,6 +2200,7 @@ fn repair_jobs(
                 None => jobs.push(RepairJob {
                     files: vec![i],
                     personal: vec![i],
+                    members: vec![i],
                     blocked: None,
                 }),
                 Some(g) if mods.insert(g) => {
@@ -2208,6 +2215,7 @@ fn repair_jobs(
                         _ => None,
                     });
                     jobs.push(RepairJob {
+                        members: own.clone(),
                         personal: own
                             .iter()
                             .copied()
@@ -2577,6 +2585,23 @@ fn repair_mod(
             } else if let Some(slot) = slot_of(layout.game, file, &s.target)? {
                 slots.push(slot);
             } else {
+                out.fail(
+                    index,
+                    &job.personal,
+                    "another file of its mod changed since Verify",
+                );
+                return Ok(());
+            }
+        }
+        // The files of the mod not fetched must still be PG's: one changed
+        // meanwhile stops the release, nothing moved.
+        for &k in job.members.iter().filter(|k| !job.files.contains(k)) {
+            let file = &index.files[k];
+            let still = match find_file(layout.game, &file.path)? {
+                Some(path) => !is_link(&path)? && holds(&path, file)?,
+                None => false,
+            };
+            if !still {
                 out.fail(
                     index,
                     &job.personal,
@@ -3428,6 +3453,61 @@ mod tests {
         p.placed.splice(0..0, d.placed.iter().cloned());
         p.failed.splice(0..0, d.place_failed.iter().cloned());
         (d, p)
+    }
+
+    /// A cancel after the first of two missing maps went in: the round
+    /// stops, and what went in is still reported.
+    #[test]
+    fn a_cancelled_round_still_reports_what_went_in() {
+        struct CancelsAfterFirst<'a> {
+            inner: FakeHost,
+            cancel: &'a AtomicBool,
+        }
+        impl Fetch for CancelsAfterFirst<'_> {
+            fn fetch(
+                &mut self,
+                url: &str,
+                size: u64,
+                part: &Path,
+                on_bytes: &mut dyn FnMut(u64),
+            ) -> Result<(), FetchError> {
+                self.inner.fetch(url, size, part, on_bytes)?;
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        let s = Setup::new();
+        let (a, b) = (item("Maps/CTF-A.unr", 70), item("Maps/CTF-B.unr", 71));
+        let index = index_of(&[&a, &b]);
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            list_current: &listed,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut fetch = CancelsAfterFirst {
+            inner: FakeHost::serving(&[&a, &b]),
+            cancel: &cancel,
+        };
+        let mut done = Downloaded::default();
+        let end = download_into(
+            &index,
+            layout,
+            &mut fetch,
+            &cancel,
+            &mut |_| {},
+            &|w: &mut Work<'_>| open(&game, w),
+            &mut done,
+        );
+        assert!(matches!(end, Err(ContentError::Cancelled)), "{end:?}");
+        assert_eq!(done.placed, ["Maps/CTF-A.unr"]);
+        assert_eq!(fs::read(game.join("Maps/CTF-A.unr")).unwrap(), a.plain);
+        assert!(!game.join("Maps/CTF-B.unr").exists());
     }
 
     /// The commit of tests.
@@ -7196,6 +7276,52 @@ mod tests {
         assert_release(&s, &new);
         assert_eq!(fs::read(&kept_at).unwrap(), b"my moves");
         assert_eq!(trainer(&index, &s), Trainer::Ready);
+    }
+
+    /// A trainer file that already held PG's bytes is not fetched; edited
+    /// by the player while the other files are fetched, the release does
+    /// not go in around it: nothing moves, the edit stays.
+    #[test]
+    fn a_matching_trainer_file_edited_during_the_fetch_stops_the_release() {
+        struct EditsFirst<'a> {
+            inner: FakeHost,
+            edit: &'a Path,
+        }
+        impl Fetch for EditsFirst<'_> {
+            fn fetch(
+                &mut self,
+                url: &str,
+                size: u64,
+                part: &Path,
+                on_bytes: &mut dyn FnMut(u64),
+            ) -> Result<(), FetchError> {
+                fs::write(self.edit, b"my new moves").unwrap();
+                self.inner.fetch(url, size, part, on_bytes)
+            }
+        }
+        let s = Setup::new();
+        let new = trainer_release("v1.4.0", 60);
+        let index = trainer_index(&new);
+        install(&s, &new);
+        let u = s.game().join("System/AimTrainer.u");
+        fs::write(&u, b"my own trainer").unwrap();
+        fs::remove_file(s.game().join("Maps/DM-AimRange.unr")).unwrap();
+        let moves_ini = s.game().join("System/AimTrainerMoves.ini");
+        let refs: Vec<&Item> = new.iter().collect();
+        let mut fetch = EditsFirst {
+            inner: FakeHost::serving(&refs),
+            edit: &moves_ini,
+        };
+        let never = AtomicBool::new(false);
+        let (out, end, moves) =
+            repair_with(&s, &index, &mut fetch, &["System/AimTrainer.u"], &never);
+        end.unwrap();
+        assert!(out.replaced.is_empty(), "{out:?}");
+        assert_eq!(out.failed.len(), 1, "{out:?}");
+        assert_eq!(moves, 0);
+        assert_eq!(fs::read(&u).unwrap(), b"my own trainer");
+        assert_eq!(fs::read(&moves_ini).unwrap(), b"my new moves");
+        assert!(!s.game().join("Maps/DM-AimRange.unr").exists());
     }
 
     /// Every file of the new release is downloaded before anything moves:

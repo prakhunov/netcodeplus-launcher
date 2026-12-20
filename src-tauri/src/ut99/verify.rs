@@ -33,15 +33,16 @@ use ncp_host::ut99::record::BuildRecord;
 use ncp_host::ut99::switch::{game_dir, PreviousBuild};
 use ncp_host::ut99::tree::{self, GameCheck, ListedBuild, TreeList};
 use ncp_host::ut99::vcruntime::{self, Remedy, RuntimeState};
-use ncp_manifest::ut99::{Arch, Ut99Manifest};
+use ncp_manifest::ut99::{Arch, Artifact, Ut99Manifest};
+use ncp_manifest::Sha256Digest;
 use serde::Serialize;
 use tauri::AppHandle;
 
-use super::content::{self, TreeKey, REPAIR_WHILE_OPEN};
+use super::content::{self, FilesRepaired, TreeKey, REPAIR_WHILE_OPEN};
 use super::install::{
     cancel_requested, current_status, emit, fetch_tree_list, installed_root, place_runtime_files,
     repair_game, repair_runtime, runtime_remedy, system_runtime, GameRepair, InstallSlot,
-    Installing, KeptBefore, Ut99Status,
+    Installing, KeptBefore, RepairQuestions, Ut99Status,
 };
 use super::process::game_running_in;
 use super::state;
@@ -55,15 +56,22 @@ struct Found {
     game: bool,
     /// PG's paths the game holds with other bytes.
     pg_differ: Vec<String>,
-    /// PG's files the game lacks.
-    pg_absent: usize,
+    /// PG's paths the game lacks.
+    pg_absent: Vec<String>,
+    /// The digest of PG's list they were checked against; `None` when they
+    /// were not checked.
+    pg_list: Option<Sha256Digest>,
     /// The runtime files next to the game are missing or bad.
     runtime: bool,
 }
 
 impl Found {
+    fn pg(&self) -> bool {
+        !self.pg_differ.is_empty() || !self.pg_absent.is_empty()
+    }
+
     fn anything(&self) -> bool {
-        self.game || !self.pg_differ.is_empty() || self.pg_absent > 0 || self.runtime
+        self.game || self.pg() || self.runtime
     }
 }
 
@@ -154,10 +162,10 @@ fn repair_sentence(found: &Found) -> Option<String> {
             if n == 1 { "its place" } else { "their place" },
         ));
     }
-    if found.pg_absent > 0 {
+    if !found.pg_absent.is_empty() {
         parts.push(format!(
             "downloads {}",
-            count(found.pg_absent, "missing PG file", "missing PG files")
+            count(found.pg_absent.len(), "missing PG file", "missing PG files")
         ));
     }
     if found.runtime {
@@ -379,7 +387,15 @@ pub async fn ut99_verify(app: AppHandle) -> Result<Ut99Verify, String> {
         tree: content::tree_of_game(&game),
         game: !check.intact(),
         pg_differ: totals.as_ref().map(|t| t.other.clone()).unwrap_or_default(),
-        pg_absent: totals.as_ref().map_or(0, |t| t.absent.len()),
+        pg_absent: totals
+            .as_ref()
+            .map(|t| t.absent.clone())
+            .unwrap_or_default(),
+        pg_list: totals
+            .as_ref()
+            .and(manifest.as_ref().ok())
+            .and_then(|m| m.content.as_ref())
+            .map(|entry| entry.sha256),
         runtime: !runtime.missing.is_empty(),
     };
     tracing::info!(
@@ -388,7 +404,7 @@ pub async fn ut99_verify(app: AppHandle) -> Result<Ut99Verify, String> {
         changed = check.changed.len(),
         against_list = list.is_some(),
         pg_differ = found.pg_differ.len(),
-        pg_absent = found.pg_absent,
+        pg_absent = found.pg_absent.len(),
         runtime = found.runtime,
         "UT99 verify done"
     );
@@ -428,6 +444,9 @@ pub struct Ut99Repair {
     /// Everything Verify found was repaired. When `false`, the notes say
     /// what was and was not.
     pub finished: bool,
+    /// Nothing was done: Repair has to install Microsoft's Visual C++
+    /// runtime in Windows first, and asks the player before it does.
+    pub confirm_runtime: bool,
 }
 
 /// What Repair says when it stopped after something in the game folder
@@ -440,52 +459,95 @@ fn stopped_after_changes(error: &str) -> String {
     }
 }
 
-/// Repair what the last Verify found, as described in the [module
-/// documentation](self), then the tab's status with what could not be
-/// repaired in its notes. Reports `ut99-progress` events; the game's part
-/// can be cancelled ([`super::install::ut99_cancel`]) until its switch.
-/// An error means nothing in the game folder changed; once something did,
-/// a stop comes back as a note with `finished` false.
-/// `consent` is the previous build the player agreed to replace; when the
-/// game's part would replace another, nothing is done, the Verify still
-/// stands and the status names that build ([`Ut99Status::confirm_previous`]).
-#[tauri::command]
-pub async fn ut99_repair(
-    app: AppHandle,
-    consent: Option<PreviousBuild>,
-) -> Result<Ut99Repair, String> {
-    let slot = InstallSlot::claim()?;
-    let installing = Installing::start();
-    let state_file = state::path(&app)?;
-    let kept = KeptBefore::count(&state_file);
-    let (root, record) = installed_root(&state_file)?;
-    let game = game_dir(&root);
-    let found = take_found(&content::tree_of_game(&game))?;
-    if game_running_in(&root) {
-        return Err(REPAIR_WHILE_OPEN.into());
-    }
-    let (manifest, _) = super::fetch_verify(&app).await?;
-    tracing::info!(
-        game = found.game,
-        pg_differ = found.pg_differ.len(),
-        pg_absent = found.pg_absent,
-        runtime = found.runtime,
-        "UT99 repair starts"
-    );
+/// What Repair says when PG's list of maps and files is not the one Verify
+/// checked them against.
+const PG_CHANGED_SINCE_VERIFY: &str =
+    "PG's list of maps and files changed since Verify. Nothing was changed. Click Verify again.";
 
+/// Whether PG's list the manifest names now (`now`) is the one Verify
+/// checked PG's files against, when Verify found any of them to repair:
+/// another list, or none, could ask for other files or none at all.
+fn pg_list_unchanged(found: &Found, now: Option<&Artifact>) -> Result<(), String> {
+    if !found.pg() {
+        return Ok(());
+    }
+    match (found.pg_list, now) {
+        (Some(checked), Some(entry)) if checked == entry.sha256 => Ok(()),
+        _ => Err(PG_CHANGED_SINCE_VERIFY.into()),
+    }
+}
+
+/// The answers the player gave with a Repair request.
+#[derive(Debug, Clone, Copy, Default)]
+struct Consent<'a> {
+    /// The previous build the player agreed to replace.
+    previous: Option<&'a PreviousBuild>,
+    /// The player agreed to install Microsoft's Visual C++ runtime first.
+    runtime: bool,
+}
+
+/// The steps of a Repair, each the real one in [`ut99_repair`].
+trait RepairSteps {
+    /// The player cancelled and the cancel was accepted.
+    fn cancelled(&self) -> bool;
+    /// The game runs from the install.
+    fn game_running(&self) -> bool;
+    /// The verified manifest.
+    async fn manifest(&mut self) -> Result<Ut99Manifest, String>;
+    /// The game's files made again ([`repair_game`]).
+    async fn game(
+        &mut self,
+        manifest: &Ut99Manifest,
+        consent: Consent<'_>,
+    ) -> Result<GameRepair, String>;
+    /// PG's files ([`content::repair_files`]).
+    async fn files(
+        &mut self,
+        manifest: &Ut99Manifest,
+        found: &Found,
+    ) -> Result<FilesRepaired, String>;
+    /// The runtime files next to the game ([`repair_runtime`]).
+    async fn runtime(&mut self, manifest: &Ut99Manifest) -> Result<Option<String>, String>;
+}
+
+/// How a Repair ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    /// Nothing was done: the player has to answer these first.
+    Ask(RepairQuestions),
+    /// It ran; the notes say what was and was not repaired.
+    Done {
+        build_note: Option<String>,
+        files_note: Option<String>,
+        runtime_note: Option<String>,
+        finished: bool,
+    },
+}
+
+/// Repair what `found` names through `steps`, with the player's `consent`.
+/// A cancel accepted while the manifest was fetched ends it there, and one
+/// accepted before a question is returned ends it instead of the question:
+/// nothing is changed either way. PG's list must still be the one Verify
+/// checked against before anything is done. An error means nothing in the
+/// game folder changed.
+async fn repair_with(
+    steps: &mut impl RepairSteps,
+    found: &Found,
+    consent: Consent<'_>,
+) -> Result<Ended, String> {
+    let manifest = steps.manifest().await?;
+    if steps.cancelled() {
+        return Err("cancelled".into());
+    }
+    pg_list_unchanged(found, manifest.content.as_ref())?;
     let build_note = if found.game {
-        match repair_game(&app, &state_file, &manifest, &slot, consent.as_ref()).await? {
+        match steps.game(&manifest, consent).await? {
             GameRepair::Done(note) => note,
-            GameRepair::Confirm(previous) => {
-                *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
-                drop(installing);
-                drop(slot);
-                let mut status = current_status(&state_file, None)?;
-                status.confirm_previous = Some(*previous);
-                return Ok(Ut99Repair {
-                    status,
-                    finished: false,
-                });
+            GameRepair::Ask(questions) => {
+                if steps.cancelled() {
+                    return Err("cancelled".into());
+                }
+                return Ok(Ended::Ask(questions));
             }
         }
     } else {
@@ -496,28 +558,15 @@ pub async fn ut99_repair(
     let mut changed = found.game;
     let mut finished = true;
     let mut files_note = None;
-    if !found.pg_differ.is_empty() || found.pg_absent > 0 {
-        let done = if game_running_in(&root) {
+    if found.pg() {
+        let done = if steps.game_running() {
             Err(REPAIR_WHILE_OPEN.to_string())
         } else {
-            emit(&app, "content", 0, 0);
-            let app_p = app.clone();
-            content::repair_files(
-                &state_file,
-                &root,
-                &slot,
-                manifest.content.as_ref(),
-                &found.pg_differ,
-                move |p: &ncp_host::ut99::content::Progress| {
-                    emit(&app_p, "content", p.bytes_done, p.bytes_total);
-                },
-                cancel_requested,
-            )
-            .await
+            steps.files(&manifest, found).await
         };
         match done {
             Ok(done) => {
-                changed = true;
+                changed |= done.changed;
                 finished = done.finished;
                 files_note = done.note;
             }
@@ -530,34 +579,176 @@ pub async fn ut99_repair(
     }
     let runtime_note = if !found.runtime {
         None
-    } else if !finished && cancel_requested() {
+    } else if !finished && steps.cancelled() {
         Some("The Visual C++ runtime files weren't put back.".to_string())
     } else {
-        let downloads = root.join(ncp_host::ut99::owner::DOWNLOADS);
-        let placed = repair_runtime(&game, record.arch, system_runtime(), || async {
-            super::install::make_downloads(&downloads)
-                .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
-            let client =
-                super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-            place_runtime_files(&app, &manifest, &downloads, &client, &root, &slot).await
-        })
-        .await;
-        match placed {
+        match steps.runtime(&manifest).await {
             Ok(note) => note,
             Err(e) if changed => Some(stopped_after_changes(&e)),
             Err(e) => return Err(e),
         }
     };
     finished &= runtime_note.is_none();
+    Ok(Ended::Done {
+        build_note,
+        files_note,
+        runtime_note,
+        finished,
+    })
+}
+
+/// The real steps of a Repair of the install at `root`.
+struct Live<'a> {
+    app: &'a AppHandle,
+    state_file: &'a Path,
+    root: &'a Path,
+    arch: Arch,
+    slot: &'a InstallSlot,
+}
+
+impl RepairSteps for Live<'_> {
+    fn cancelled(&self) -> bool {
+        cancel_requested()
+    }
+
+    fn game_running(&self) -> bool {
+        game_running_in(self.root)
+    }
+
+    async fn manifest(&mut self) -> Result<Ut99Manifest, String> {
+        super::fetch_verify(self.app).await.map(|(m, _)| m)
+    }
+
+    async fn game(
+        &mut self,
+        manifest: &Ut99Manifest,
+        consent: Consent<'_>,
+    ) -> Result<GameRepair, String> {
+        repair_game(
+            self.app,
+            self.state_file,
+            manifest,
+            self.slot,
+            consent.previous,
+            consent.runtime,
+        )
+        .await
+    }
+
+    async fn files(
+        &mut self,
+        manifest: &Ut99Manifest,
+        found: &Found,
+    ) -> Result<FilesRepaired, String> {
+        emit(self.app, "content", 0, 0);
+        let app_p = self.app.clone();
+        content::repair_files(
+            self.state_file,
+            self.root,
+            self.slot,
+            manifest.content.as_ref(),
+            &found.pg_differ,
+            &found.pg_absent,
+            move |p: &ncp_host::ut99::content::Progress| {
+                emit(&app_p, "content", p.bytes_done, p.bytes_total);
+            },
+            cancel_requested,
+        )
+        .await
+    }
+
+    async fn runtime(&mut self, manifest: &Ut99Manifest) -> Result<Option<String>, String> {
+        let root = self.root;
+        let downloads = root.join(ncp_host::ut99::owner::DOWNLOADS);
+        repair_runtime(&game_dir(root), self.arch, system_runtime(), || async {
+            super::install::make_downloads(&downloads)
+                .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+            let client =
+                super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
+            place_runtime_files(self.app, manifest, &downloads, &client, root, self.slot).await
+        })
+        .await
+    }
+}
+
+/// Repair what the last Verify found, as described in the [module
+/// documentation](self), then the tab's status with what could not be
+/// repaired in its notes. Reports `ut99-progress` events; the game's part
+/// can be cancelled ([`super::install::ut99_cancel`]) until its switch.
+/// An error means nothing in the game folder changed; once something did,
+/// a stop comes back as a note with `finished` false.
+/// `consent` is the previous build the player agreed to replace and
+/// `runtime_consent` the player's yes to installing Microsoft's Visual C++
+/// runtime first. When the game's part would replace another previous
+/// build, or needs that runtime without the yes, nothing is done, the
+/// Verify still stands and the answer asks ([`Ut99Status::confirm_previous`],
+/// [`Ut99Repair::confirm_runtime`]).
+#[tauri::command]
+pub async fn ut99_repair(
+    app: AppHandle,
+    consent: Option<PreviousBuild>,
+    runtime_consent: Option<bool>,
+) -> Result<Ut99Repair, String> {
+    let slot = InstallSlot::claim()?;
+    let installing = Installing::start();
+    let state_file = state::path(&app)?;
+    let kept = KeptBefore::count(&state_file);
+    let (root, record) = installed_root(&state_file)?;
+    let game = game_dir(&root);
+    let found = take_found(&content::tree_of_game(&game))?;
+    if game_running_in(&root) {
+        return Err(REPAIR_WHILE_OPEN.into());
+    }
+    tracing::info!(
+        game = found.game,
+        pg_differ = found.pg_differ.len(),
+        pg_absent = found.pg_absent.len(),
+        runtime = found.runtime,
+        "UT99 repair starts"
+    );
+    let mut steps = Live {
+        app: &app,
+        state_file: &state_file,
+        root: &root,
+        arch: record.arch,
+        slot: &slot,
+    };
+    let consent = Consent {
+        previous: consent.as_ref(),
+        runtime: runtime_consent.unwrap_or(false),
+    };
+    let ended = repair_with(&mut steps, &found, consent).await?;
     // Released first: the status reports a running install as "busy".
     drop(installing);
     drop(slot);
     let mut status = current_status(&state_file, None)?;
-    status.runtime_note = runtime_note;
-    status.files_note = files_note;
-    status.build_note = build_note;
-    status.kept_moved = kept.moved(&state_file);
-    Ok(Ut99Repair { status, finished })
+    match ended {
+        Ended::Ask(questions) => {
+            *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+            status.confirm_previous = questions.previous.map(|p| *p);
+            Ok(Ut99Repair {
+                status,
+                finished: false,
+                confirm_runtime: questions.runtime,
+            })
+        }
+        Ended::Done {
+            build_note,
+            files_note,
+            runtime_note,
+            finished,
+        } => {
+            status.runtime_note = runtime_note;
+            status.files_note = files_note;
+            status.build_note = build_note;
+            status.kept_moved = kept.moved(&state_file);
+            Ok(Ut99Repair {
+                status,
+                finished,
+                confirm_runtime: false,
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -576,9 +767,224 @@ mod tests {
             tree: content::tree_of_game(Path::new("/nowhere/game")),
             game,
             pg_differ: (0..differ).map(|i| format!("Maps/{i}.unr")).collect(),
-            pg_absent: absent,
+            pg_absent: (0..absent)
+                .map(|i| format!("Maps/missing-{i}.unr"))
+                .collect(),
+            pg_list: Some(Sha256Digest::from_bytes([7; 32])),
             runtime,
         }
+    }
+
+    /// A list entry with digest `n`.
+    fn list(n: u8) -> Artifact {
+        Artifact {
+            url: "https://example.test/index.json".into(),
+            sha256: Sha256Digest::from_bytes([n; 32]),
+            size_bytes: 1,
+        }
+    }
+
+    /// Steps that record what ran and answer as told.
+    #[derive(Default)]
+    struct Fake {
+        content: Option<Artifact>,
+        cancel_during_manifest: bool,
+        cancel_during_game: bool,
+        cancelled: bool,
+        game: Option<GameRepair>,
+        files: Option<Result<FilesRepaired, String>>,
+        runtime: Option<Result<Option<String>, String>>,
+        ran: Vec<&'static str>,
+        consent: Option<(bool, bool)>,
+    }
+
+    impl RepairSteps for Fake {
+        fn cancelled(&self) -> bool {
+            self.cancelled
+        }
+
+        fn game_running(&self) -> bool {
+            false
+        }
+
+        async fn manifest(&mut self) -> Result<Ut99Manifest, String> {
+            self.ran.push("manifest");
+            self.cancelled |= self.cancel_during_manifest;
+            let mut m = manifest_with_tree(None);
+            m.content = self.content.clone();
+            Ok(m)
+        }
+
+        async fn game(
+            &mut self,
+            _manifest: &Ut99Manifest,
+            consent: Consent<'_>,
+        ) -> Result<GameRepair, String> {
+            self.ran.push("game");
+            self.consent = Some((consent.previous.is_some(), consent.runtime));
+            self.cancelled |= self.cancel_during_game;
+            Ok(self.game.take().unwrap_or(GameRepair::Done(None)))
+        }
+
+        async fn files(
+            &mut self,
+            _manifest: &Ut99Manifest,
+            _found: &Found,
+        ) -> Result<FilesRepaired, String> {
+            self.ran.push("files");
+            self.files.take().unwrap_or(Ok(FilesRepaired {
+                note: None,
+                finished: true,
+                changed: true,
+            }))
+        }
+
+        async fn runtime(&mut self, _manifest: &Ut99Manifest) -> Result<Option<String>, String> {
+            self.ran.push("runtime");
+            self.runtime.take().unwrap_or(Ok(None))
+        }
+    }
+
+    fn run(fake: &mut Fake, found: &Found, consent: Consent<'_>) -> Result<Ended, String> {
+        tauri::async_runtime::block_on(repair_with(fake, found, consent))
+    }
+
+    fn previous() -> PreviousBuild {
+        PreviousBuild {
+            tag: "v469f-rc7".into(),
+            arch: Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([3; 32]),
+            set_aside_at: None,
+            note: None,
+        }
+    }
+
+    /// A cancel accepted while the manifest is fetched: no question, and
+    /// the game's part never starts. One accepted while the game's part
+    /// decides its questions ends it instead of the question.
+    #[test]
+    fn a_cancel_during_the_manifest_returns_no_question_and_moves_nothing() {
+        let damaged = found(true, 0, 0, false);
+        let ask = || {
+            GameRepair::Ask(RepairQuestions {
+                previous: Some(Box::new(previous())),
+                runtime: false,
+            })
+        };
+        let mut fake = Fake {
+            cancel_during_manifest: true,
+            game: Some(ask()),
+            ..Fake::default()
+        };
+        assert_eq!(
+            run(&mut fake, &damaged, Consent::default()).unwrap_err(),
+            "cancelled"
+        );
+        assert_eq!(fake.ran, ["manifest"]);
+        let mut fake = Fake {
+            cancel_during_game: true,
+            game: Some(ask()),
+            ..Fake::default()
+        };
+        assert_eq!(
+            run(&mut fake, &damaged, Consent::default()).unwrap_err(),
+            "cancelled"
+        );
+    }
+
+    /// PG's list must be the one Verify checked: withdrawn or another one
+    /// stops before the game's files are made again; the same one runs.
+    #[test]
+    fn repair_stops_before_anything_when_pg_s_list_changed_since_verify() {
+        let verified = found(true, 0, 1, false);
+        for now in [None, Some(list(8))] {
+            let mut fake = Fake {
+                content: now,
+                ..Fake::default()
+            };
+            assert_eq!(
+                run(&mut fake, &verified, Consent::default()).unwrap_err(),
+                PG_CHANGED_SINCE_VERIFY
+            );
+            assert_eq!(fake.ran, ["manifest"], "nothing rebuilt or placed");
+        }
+        let mut fake = Fake {
+            content: Some(list(7)),
+            ..Fake::default()
+        };
+        assert!(matches!(
+            run(&mut fake, &verified, Consent::default()).unwrap(),
+            Ended::Done { finished: true, .. }
+        ));
+        assert_eq!(fake.ran, ["manifest", "game", "files"]);
+        // Nothing of PG's to repair: their list does not matter.
+        let mut fake = Fake::default();
+        run(&mut fake, &found(true, 0, 0, false), Consent::default()).unwrap();
+        assert_eq!(fake.ran, ["manifest", "game"]);
+    }
+
+    /// PG's part changed nothing: a later stop is the error it is, not
+    /// "stopped after it had changed files".
+    #[test]
+    fn changed_comes_from_what_changed_not_from_an_answer() {
+        let mut fake = Fake {
+            content: Some(list(7)),
+            files: Some(Ok(FilesRepaired {
+                note: Some("PG's copy couldn't be put in.".into()),
+                finished: false,
+                changed: false,
+            })),
+            runtime: Some(Err("cancelled".into())),
+            ..Fake::default()
+        };
+        let out = run(&mut fake, &found(false, 1, 0, true), Consent::default());
+        assert_eq!(out.unwrap_err(), "cancelled");
+        let mut fake = Fake {
+            content: Some(list(7)),
+            runtime: Some(Err("boom".into())),
+            ..Fake::default()
+        };
+        let Ended::Done { runtime_note, .. } =
+            run(&mut fake, &found(false, 1, 0, true), Consent::default()).unwrap()
+        else {
+            panic!("not done");
+        };
+        assert!(runtime_note
+            .unwrap()
+            .starts_with("boom Repair stopped after"));
+    }
+
+    /// The game's questions come back together, nothing after them runs,
+    /// and the answers given go to the game's part.
+    #[test]
+    fn the_game_s_questions_come_back_before_anything_else_runs() {
+        let q = RepairQuestions {
+            previous: Some(Box::new(previous())),
+            runtime: true,
+        };
+        let mut fake = Fake {
+            content: Some(list(7)),
+            game: Some(GameRepair::Ask(q.clone())),
+            ..Fake::default()
+        };
+        let out = run(&mut fake, &found(true, 1, 1, true), Consent::default()).unwrap();
+        assert_eq!(out, Ended::Ask(q));
+        assert_eq!(fake.ran, ["manifest", "game"]);
+        let agreed = previous();
+        let mut fake = Fake {
+            content: Some(list(7)),
+            ..Fake::default()
+        };
+        run(
+            &mut fake,
+            &found(true, 0, 0, false),
+            Consent {
+                previous: Some(&agreed),
+                runtime: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(fake.consent, Some((true, true)));
     }
 
     #[test]
@@ -715,7 +1121,8 @@ mod tests {
             tree: content::tree_of_game(&game),
             game: false,
             pg_differ: vec![],
-            pg_absent: 0,
+            pg_absent: vec![],
+            pg_list: None,
             runtime: false,
         };
         assert_eq!(repair_sentence(&found), None, "Repair does not claim it");

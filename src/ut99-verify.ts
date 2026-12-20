@@ -165,9 +165,13 @@ function pgLine(r: Ut99Verify): string {
 
 function runtimeLine(r: Ut99Verify): string {
   const { missing, installer_needed } = r.runtime;
-  // Windows' own runtime is a separate finding: Repair does not install it.
+  // Windows' own runtime is a separate finding. Repair installs it only
+  // when it makes the game's files again, and asks first.
+  const rebuild = r.game.missing.length > 0 || r.game.changed.length > 0;
   const system = installer_needed
-    ? `<div class="warn"><b>Visual C++ runtime</b>: the 64-bit game needs Microsoft's Visual C++ runtime installed in Windows. Repair doesn't install it. Click Install runtime; Windows asks for permission.</div>`
+    ? `<div class="warn"><b>Visual C++ runtime</b>: the 64-bit game needs Microsoft's Visual C++ runtime installed in Windows. Click Install runtime; Windows asks for permission.${
+        rebuild ? " Repair needs it too, to make the game's files again: it asks you before it installs it." : ""
+      }</div>`
     : "";
   if (missing.length === 0)
     return installer_needed ? system : `<div class="ok">✓ <b>Visual C++ runtime files</b>: nothing missing.</div>`;
