@@ -2232,17 +2232,12 @@ async fn install(
         drop(slot);
         return offer_changed(&state_file, &manifest).await;
     }
-    let downloads = root.join(DOWNLOADS);
-
     // Taken from the same read that selects the build, so the tree records
     // the boxes that actually chose it.
     let options = BuildOptions {
         testing_channel: state.testing_channel,
         prefer_32bit: state.prefer_32bit,
     };
-    // Where the settings of the tree in use came from, as far as the state
-    // knows: an update's tree records it when the tree's own record can't.
-    let state_preset = state.preset_applied;
     let allow_64bit = machine_64bit() && !state.prefer_32bit;
     let selected = manifest
         .select_build(state.testing_channel, allow_64bit)
@@ -2257,155 +2252,52 @@ async fn install(
         root = %root.display(),
         "UT99 install starts"
     );
-    let artifact = selected.artifact.clone();
-    // The settings preset goes only into a first install and a reinstall. An
-    // update, a switch and going back carry the player's own settings over
-    // instead.
-    let preset_artifact = selected
-        .build
-        .preset
-        .clone()
-        .filter(|_| first_install || reinstall);
-    // Building a 64-bit tree runs its `UCC.exe`, which loads Microsoft's
-    // runtime, so a Windows without it gets the installer before the build.
-    // Decided before anything is downloaded: an installer that can't be had
-    // stops the install before the image is fetched.
-    let runtime_first =
-        if arch == Arch::WindowsAmd64 && vcruntime::needed_before_build(system_runtime()) {
-            Some(installer_before_build(&manifest)?)
-        } else {
-            None
-        };
     // PG's file list of the build, before anything is downloaded: without one
     // the tree could not be checked, so it is not built.
     let list = tree_list_for(
         &manifest,
         &tag,
         arch,
-        artifact.sha256,
+        selected.artifact.sha256,
         reference_build(),
         fetch_tree_list,
     )
     .await?;
     let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
-
-    make_downloads(&downloads)
-        .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
-
-    let base = &manifest.base_game;
-    let image = Download {
-        sha256: base.sha256,
-        size: base.size_bytes,
-        path: downloads.join(image_file_name(&base.sha256)),
-        download_phase: "download_image",
-        verify_phase: "verify_image",
-    };
-    let patch_name = patch_file_name(&tag, arch, &artifact.sha256);
-    let patch = Download {
-        sha256: artifact.sha256,
-        size: artifact.size_bytes,
-        path: downloads.join(&patch_name),
-        download_phase: "download_patch",
-        verify_phase: "verify_patch",
-    };
-    let preset = preset_artifact.as_ref().map(|p| Download {
-        sha256: p.sha256,
-        size: p.size_bytes,
-        path: downloads.join(preset_file_name(&p.sha256)),
-        download_phase: "download_preset",
-        verify_phase: "verify_preset",
-    });
-
-    let image_ok = image.kept_is_good(&app).await?;
-    let patch_ok = patch.kept_is_good(&app).await?;
-    let preset_ok = match &preset {
-        Some(preset) => preset.kept_is_good(&app).await?,
-        None => true,
-    };
-    let tree = tree_estimate(image.size, patch.size);
-    check_space_before_download(
-        ncp_host::disk::available_space(&downloads),
-        reclaimable(&root),
-        (if image_ok { 0 } else { image.left() })
-            .saturating_add(if patch_ok { 0 } else { patch.left() })
-            .saturating_add(
-                preset
-                    .as_ref()
-                    .filter(|_| !preset_ok)
-                    .map_or(0, Download::left),
-            )
-            .saturating_add(runtime_first.map_or(0, |redist| redist.size_bytes)),
-        tree,
-    )?;
-
-    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-    if !image_ok {
-        let app = app.clone();
-        image
-            .fetch_from_mirrors(&base.urls, &client, move |phase, d, t| {
-                emit(&app, phase, d, t);
-            })
-            .await?;
-    }
-    if !patch_ok {
-        patch.fetch(&artifact.url, &app, &client).await?;
-    }
-    if let (Some(preset), Some(artifact)) = (&preset, &preset_artifact) {
-        if !preset_ok {
-            preset.fetch(&artifact.url, &app, &client).await?;
-        }
-    }
-    if CANCEL.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
-    if let Some(redist) = runtime_first {
-        runtime_before_build(&app, redist, &downloads, &client).await?;
-    }
-
-    let inputs = BuildInputs {
-        image: image.path.clone(),
-        image_sha256: image.sha256,
-        patch: patch.path.clone(),
-        tag,
-        arch,
-        patch_sha256: artifact.sha256,
-        options,
-        tree_bytes: tree,
-        list,
-        preset: preset.as_ref().map(|p| (p.path.clone(), p.sha256)),
-        fresh: first_install || reinstall,
-        clean: reinstall,
-        state_preset,
-    };
-    let app_bg = app.clone();
-    let root_bg = root.clone();
-    let handle = tauri::async_runtime::spawn_blocking(move || -> Result<BuildRecord, String> {
-        let root = root_bg;
-        // A first install has no game in this root yet: a game started from
-        // another folder holds none of the files the switch moves.
-        let open = || !first_install && game_running_in(&root);
-        build_and_switch(
-            &root,
+    let made = make_and_switch(
+        &app,
+        &state_file,
+        &manifest,
+        Exact {
+            root: &root,
+            tag,
+            arch,
+            patch_sha256: selected.artifact.sha256,
+            patch_size: selected.artifact.size_bytes,
+            patch_offered: Some(selected.artifact),
+            list,
+            // The settings preset goes only into a first install and a
+            // reinstall. An update, a switch and going back carry the
+            // player's own settings over instead.
+            preset: selected
+                .build
+                .preset
+                .as_ref()
+                .filter(|_| first_install || reinstall),
+            options,
+            fresh: first_install || reinstall,
+            clean: reinstall,
+            // Where the settings of the tree in use came from, as far as
+            // the state knows: an update's tree records it when the tree's
+            // own record can't.
+            state_preset: state.preset_applied,
             reinstall,
-            MayReplace::Any,
-            open,
-            |staging| build_tree(&app_bg, &root, staging, &inputs),
-            |done| emit(&app_bg, "switch", done, 1),
-        )
-    });
-    let record = match handle.await {
-        Ok(res) => res?,
-        Err(e) => return Err(format!("the install step failed to run: {e}")),
-    };
-
-    let installed = installed_from(&record);
-    state::update(&state_file, |s| {
-        s.install_path = Some(root.clone());
-        s.installed_build = Some(installed);
-        take_settings_origin(s, &record);
-    })?;
-    tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), settings_from = ?record.settings_from, "UT99 install done");
-    prune_downloads(&root, &downloads, patch_name);
+            agreed: Agreed::Any,
+            first_install,
+        },
+    )
+    .await?;
+    let (downloads, client) = (made.downloads, made.client);
 
     // The game is installed now. The runtime is a step of its own, checked on
     // the tree just switched in (its files may have been carried over): when
@@ -2636,15 +2528,214 @@ where
 /// another build.
 pub(super) const PATCH_GONE: &str = "The game's files can't be repaired: the OldUnreal patch this install was built from is no longer here or on offer, and Repair doesn't switch to another build. Nothing was changed. To get the build on offer, click Check for updates.";
 
-/// Where the patch archive of a same-build repair comes from: the one kept
-/// in the downloads folder (`cached`, its digest checked: `Ok(None)`), else
-/// the exact archive the manifest still offers (`offered`). Neither is
-/// [`PATCH_GONE`].
-fn repair_patch(cached: bool, offered: Option<&Artifact>) -> Result<Option<&Artifact>, String> {
+/// Where the patch archive of a build comes from: the one kept in the
+/// downloads folder (`cached`, its digest checked: `Ok(None)`), else the
+/// exact archive the manifest offers (`offered`). Neither is
+/// [`PATCH_GONE`], which only a same-build repair can meet: an install
+/// always has the archive it selected.
+fn patch_source(cached: bool, offered: Option<&Artifact>) -> Result<Option<&Artifact>, String> {
     if cached {
         return Ok(None);
     }
     offered.map(Some).ok_or_else(|| PATCH_GONE.to_string())
+}
+
+/// Which previous build the switch of a [`make_and_switch`] may replace.
+enum Agreed {
+    /// Whatever is there: the action says it replaces the previous build.
+    Any,
+    /// Only the one the player was shown and agreed to; `None`: none.
+    Only(Option<PreviousBuild>),
+}
+
+impl Agreed {
+    fn may(&self) -> MayReplace<'_> {
+        match self {
+            Self::Any => MayReplace::Any,
+            Self::Only(agreed) => MayReplace::Only(agreed.as_ref()),
+        }
+    }
+}
+
+/// One exact build to make in `root` and switch in, as its entry point
+/// decided it: [`install`] for a first install, an update or a Clean
+/// reinstall, [`repair_game`] for the installed build made again.
+struct Exact<'a> {
+    root: &'a Path,
+    tag: String,
+    arch: Arch,
+    /// The patch archive's digest and size.
+    patch_sha256: Sha256Digest,
+    patch_size: u64,
+    /// That exact archive as the manifest offers it, downloaded when no
+    /// checked copy is kept; `None`: only a kept copy will do.
+    patch_offered: Option<&'a Artifact>,
+    /// PG's file list the tree must match; `None` only for a reference
+    /// build.
+    list: Option<TreeList>,
+    /// PG's settings preset to write into the tree.
+    preset: Option<&'a Artifact>,
+    /// The boxes that selected the build.
+    options: BuildOptions,
+    /// Nothing of the player's is carried in (a first install or a
+    /// reinstall), and a reinstall's clean tree ([`BuildInputs`]).
+    fresh: bool,
+    clean: bool,
+    /// Where the settings in use came from, as the state knows it.
+    state_preset: Option<Sha256Digest>,
+    /// A Clean reinstall, for the wording of a previous build refused.
+    reinstall: bool,
+    agreed: Agreed,
+    /// No game in the root yet: one started from another folder holds none
+    /// of the files the switch moves.
+    first_install: bool,
+}
+
+/// What [`make_and_switch`] leaves for the steps after the switch.
+struct Made {
+    downloads: PathBuf,
+    client: ncp_net::Client,
+}
+
+/// Everything after the build is chosen, the same for every entry point:
+/// the runtime installer a 64-bit build needs before it is built (decided
+/// before anything is downloaded), the downloads (each reused when its kept
+/// copy checks out), the space check, the build and switch on a thread of
+/// its own ([`build_and_switch`]), the state and pruning the downloads.
+/// The caller holds the install slot and an [`Installing`] mark. Errors are
+/// the tab's text; "cancelled" for a cancel.
+async fn make_and_switch(
+    app: &AppHandle,
+    state_file: &Path,
+    manifest: &Ut99Manifest,
+    exact: Exact<'_>,
+) -> Result<Made, String> {
+    let root = exact.root.to_path_buf();
+    let downloads = root.join(DOWNLOADS);
+    // Building a 64-bit tree runs its `UCC.exe`, which loads Microsoft's
+    // runtime, so a Windows without it gets the installer before the build.
+    // An installer that can't be had stops before the image is fetched.
+    let runtime_first =
+        if exact.arch == Arch::WindowsAmd64 && vcruntime::needed_before_build(system_runtime()) {
+            Some(installer_before_build(manifest)?)
+        } else {
+            None
+        };
+    make_downloads(&downloads)
+        .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
+
+    let base = &manifest.base_game;
+    let image = Download {
+        sha256: base.sha256,
+        size: base.size_bytes,
+        path: downloads.join(image_file_name(&base.sha256)),
+        download_phase: "download_image",
+        verify_phase: "verify_image",
+    };
+    let patch_name = patch_file_name(&exact.tag, exact.arch, &exact.patch_sha256);
+    let patch = Download {
+        sha256: exact.patch_sha256,
+        size: exact.patch_size,
+        path: downloads.join(&patch_name),
+        download_phase: "download_patch",
+        verify_phase: "verify_patch",
+    };
+    let preset = exact.preset.map(|p| Download {
+        sha256: p.sha256,
+        size: p.size_bytes,
+        path: downloads.join(preset_file_name(&p.sha256)),
+        download_phase: "download_preset",
+        verify_phase: "verify_preset",
+    });
+
+    let image_ok = image.kept_is_good(app).await?;
+    let patch_ok = patch.kept_is_good(app).await?;
+    let fetch_patch = patch_source(patch_ok, exact.patch_offered)?;
+    let preset_ok = match &preset {
+        Some(preset) => preset.kept_is_good(app).await?,
+        None => true,
+    };
+    let tree = tree_estimate(image.size, patch.size);
+    check_space_before_download(
+        ncp_host::disk::available_space(&downloads),
+        reclaimable(&root),
+        (if image_ok { 0 } else { image.left() })
+            .saturating_add(if patch_ok { 0 } else { patch.left() })
+            .saturating_add(
+                preset
+                    .as_ref()
+                    .filter(|_| !preset_ok)
+                    .map_or(0, Download::left),
+            )
+            .saturating_add(runtime_first.map_or(0, |redist| redist.size_bytes)),
+        tree,
+    )?;
+
+    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
+    if !image_ok {
+        let app = app.clone();
+        image
+            .fetch_from_mirrors(&base.urls, &client, move |phase, d, t| {
+                emit(&app, phase, d, t);
+            })
+            .await?;
+    }
+    if let Some(artifact) = fetch_patch {
+        patch.fetch(&artifact.url, app, &client).await?;
+    }
+    if let (Some(preset), Some(artifact)) = (&preset, exact.preset) {
+        if !preset_ok {
+            preset.fetch(&artifact.url, app, &client).await?;
+        }
+    }
+    if CANCEL.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    if let Some(redist) = runtime_first {
+        runtime_before_build(app, redist, &downloads, &client).await?;
+    }
+
+    let inputs = BuildInputs {
+        image: image.path.clone(),
+        image_sha256: image.sha256,
+        patch: patch.path.clone(),
+        tag: exact.tag,
+        arch: exact.arch,
+        patch_sha256: exact.patch_sha256,
+        options: exact.options,
+        tree_bytes: tree,
+        list: exact.list,
+        preset: preset.as_ref().map(|p| (p.path.clone(), p.sha256)),
+        fresh: exact.fresh,
+        clean: exact.clean,
+        state_preset: exact.state_preset,
+    };
+    let (reinstall, first_install, agreed) = (exact.reinstall, exact.first_install, exact.agreed);
+    let app_bg = app.clone();
+    let root_bg = root.clone();
+    let record = tauri::async_runtime::spawn_blocking(move || {
+        let root = root_bg;
+        let open = || !first_install && game_running_in(&root);
+        build_and_switch(
+            &root,
+            reinstall,
+            agreed.may(),
+            open,
+            |staging| build_tree(&app_bg, &root, staging, &inputs),
+            |done| emit(&app_bg, "switch", done, 1),
+        )
+    })
+    .await
+    .map_err(|e| format!("the build step failed to run: {e}"))??;
+
+    state::update(state_file, |s| {
+        s.install_path = Some(root.clone());
+        s.installed_build = Some(installed_from(&record));
+        take_settings_origin(s, &record);
+    })?;
+    tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), settings_from = ?record.settings_from, "UT99 build switched in");
+    prune_downloads(&root, &downloads, patch_name);
+    Ok(Made { downloads, client })
 }
 
 /// What a Repair of the game's files did.
@@ -2658,12 +2749,27 @@ pub(super) enum GameRepair {
     Confirm(Box<PreviousBuild>),
 }
 
+/// Where a Repair of the game's files starts, before the manifest's
+/// sources or anything else is looked at: the installed game ([`installed_root`],
+/// which finishes an interrupted switch first) and its record, and the
+/// previous build its switch would replace without the player's agreement
+/// (`agreed`), if any. A previous build the launcher did not make stops it
+/// here, as it stops an Update before its downloads.
+fn repair_start(
+    state_file: &Path,
+    agreed: Option<&PreviousBuild>,
+) -> Result<(PathBuf, BuildRecord, Option<PreviousBuild>), String> {
+    let (root, record) = installed_root(state_file)?;
+    let unagreed = unagreed_previous(&root, agreed)?;
+    Ok((root, record, unagreed))
+}
+
 /// Rebuild the installed build exactly as it was made (same release tag,
 /// architecture and patch archive digest, from its record) and switch it in
-/// as an update is switched in: the player's settings and own files are
-/// carried over, and the tree in use with the damaged files is kept as the
-/// previous build. The caller holds the install slot and an [`Installing`]
-/// mark, so a cancel stops it until the switch.
+/// as an update is switched in ([`make_and_switch`]): the player's settings
+/// and own files are carried over, and the tree in use with the damaged
+/// files is kept as the previous build. The caller holds the install slot
+/// and an [`Installing`] mark, so a cancel stops it until the switch.
 ///
 /// The previous build that switch replaces must be `agreed`, the one the
 /// player was shown and agreed to replace: asked before anything is
@@ -2681,21 +2787,22 @@ pub(super) async fn repair_game(
     manifest: &Ut99Manifest,
     agreed: Option<&PreviousBuild>,
 ) -> Result<GameRepair, String> {
-    let (root, record) = installed_root(state_file)?;
-    if let Some(found) = unagreed_previous(&root, agreed)? {
+    let (root, record, unagreed) = repair_start(state_file, agreed)?;
+    if let Some(found) = unagreed {
         return Ok(GameRepair::Confirm(Box::new(found)));
     }
     let state = state::read(state_file)?;
     if !image_approved(&manifest.base_game.sha256) {
         return Err(UNKNOWN_IMAGE.into());
     }
-    let downloads = root.join(DOWNLOADS);
-    let patch_name = patch_file_name(&record.tag, record.arch, &record.sha256);
-    let offered = manifest.patch_offered(&record.tag, record.arch, &record.sha256);
-    let kept_size = std::fs::metadata(downloads.join(&patch_name))
-        .ok()
-        .filter(std::fs::Metadata::is_file)
-        .map(|m| m.len());
+    let kept_size = std::fs::metadata(root.join(DOWNLOADS).join(patch_file_name(
+        &record.tag,
+        record.arch,
+        &record.sha256,
+    )))
+    .ok()
+    .filter(std::fs::Metadata::is_file)
+    .map(|m| m.len());
     let (patch_size, list) = repair_sources(
         manifest,
         &record,
@@ -2706,111 +2813,41 @@ pub(super) async fn repair_game(
     .await?;
     let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
     tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 repair: the installed build is made again");
-    let runtime_first =
-        if record.arch == Arch::WindowsAmd64 && vcruntime::needed_before_build(system_runtime()) {
-            Some(installer_before_build(manifest)?)
-        } else {
-            None
-        };
-    make_downloads(&downloads)
-        .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
-    let patch = Download {
-        sha256: record.sha256,
-        size: patch_size,
-        path: downloads.join(&patch_name),
-        download_phase: "download_patch",
-        verify_phase: "verify_patch",
-    };
-    let patch_ok = patch.kept_is_good(app).await?;
-    let fetch_patch = repair_patch(patch_ok, offered)?;
-    let base = &manifest.base_game;
-    let image = Download {
-        sha256: base.sha256,
-        size: base.size_bytes,
-        path: downloads.join(image_file_name(&base.sha256)),
-        download_phase: "download_image",
-        verify_phase: "verify_image",
-    };
-    let image_ok = image.kept_is_good(app).await?;
-    let tree = tree_estimate(image.size, patch.size);
-    check_space_before_download(
-        ncp_host::disk::available_space(&downloads),
-        reclaimable(&root),
-        (if image_ok { 0 } else { image.left() })
-            .saturating_add(if patch_ok { 0 } else { patch.left() })
-            .saturating_add(runtime_first.map_or(0, |redist| redist.size_bytes)),
-        tree,
-    )?;
-    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-    if !image_ok {
-        let app = app.clone();
-        image
-            .fetch_from_mirrors(&base.urls, &client, move |phase, d, t| {
-                emit(&app, phase, d, t);
-            })
-            .await?;
-    }
-    if let Some(artifact) = fetch_patch {
-        patch.fetch(&artifact.url, app, &client).await?;
-    }
-    if CANCEL.load(Ordering::Relaxed) {
-        return Err("cancelled".into());
-    }
-    if let Some(redist) = runtime_first {
-        runtime_before_build(app, redist, &downloads, &client).await?;
-    }
-    let inputs = BuildInputs {
-        image: image.path.clone(),
-        image_sha256: image.sha256,
-        patch: patch.path.clone(),
-        tag: record.tag.clone(),
-        arch: record.arch,
-        patch_sha256: record.sha256,
-        options: record.options.unwrap_or(BuildOptions {
-            testing_channel: state.testing_channel,
-            prefer_32bit: state.prefer_32bit,
-        }),
-        tree_bytes: tree,
-        list,
-        preset: None,
-        fresh: false,
-        clean: false,
-        state_preset: state.preset_applied,
-    };
-    let app_bg = app.clone();
-    let root_bg = root.clone();
-    let agreed_bg = agreed.cloned();
-    let rebuilt = tauri::async_runtime::spawn_blocking(move || {
-        let root = root_bg;
-        build_and_switch(
-            &root,
-            false,
-            MayReplace::Only(agreed_bg.as_ref()),
-            || game_running_in(&root),
-            |staging| build_tree(&app_bg, &root, staging, &inputs),
-            |done| emit(&app_bg, "switch", done, 1),
-        )
-    })
-    .await
-    .map_err(|e| format!("the repair step failed to run: {e}"))?;
-    let rebuilt = match rebuilt {
-        Ok(rebuilt) => rebuilt,
+    let made = make_and_switch(
+        app,
+        state_file,
+        manifest,
+        Exact {
+            root: &root,
+            tag: record.tag.clone(),
+            arch: record.arch,
+            patch_sha256: record.sha256,
+            patch_size,
+            patch_offered: manifest.patch_offered(&record.tag, record.arch, &record.sha256),
+            list,
+            preset: None,
+            options: record.options.unwrap_or(BuildOptions {
+                testing_channel: state.testing_channel,
+                prefer_32bit: state.prefer_32bit,
+            }),
+            fresh: false,
+            clean: false,
+            state_preset: state.preset_applied,
+            reinstall: false,
+            agreed: Agreed::Only(agreed.cloned()),
+            first_install: false,
+        },
+    )
+    .await;
+    match made {
+        Ok(_) => Ok(GameRepair::Done(build_note)),
         // The previous build changed meanwhile: the tab asks again.
-        Err(e) if e == PREVIOUS_CHANGED => {
-            return match unagreed_previous(&root, agreed)? {
-                Some(found) => Ok(GameRepair::Confirm(Box::new(found))),
-                None => Err(e),
-            }
-        }
-        Err(e) => return Err(e),
-    };
-    state::update(state_file, |s| {
-        s.installed_build = Some(installed_from(&rebuilt));
-        take_settings_origin(s, &rebuilt);
-    })?;
-    tracing::info!(tag = %rebuilt.tag, arch = ?rebuilt.arch, "UT99 repair: the game's files were made again");
-    prune_downloads(&root, &downloads, patch_name);
-    Ok(GameRepair::Done(build_note))
+        Err(e) if e == PREVIOUS_CHANGED => match unagreed_previous(&root, agreed)? {
+            Some(found) => Ok(GameRepair::Confirm(Box::new(found))),
+            None => Err(e),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 /// Clear the way for a new build at `game.new` in `root` and note that the
@@ -5819,6 +5856,40 @@ mod tests {
         assert!(!offer_holds(Some(&rc7), &m, &state, true));
     }
 
+    /// A Repair of the game's files stops at its start, before the
+    /// manifest's sources or any download, on a `game.old` the launcher did
+    /// not make, as an Update does; nothing in the root changes.
+    #[test]
+    fn a_repair_refuses_a_foreign_previous_build_before_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let live = record(&["System/UnrealTournament.exe"]);
+        built(&game_dir(&root), &live);
+        fs::create_dir_all(old_dir(&root)).unwrap();
+        fs::write(old_dir(&root).join("MyBackup.dat"), b"the player's backup").unwrap();
+        let state_file = abs(&dir, STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(installed_from(&live));
+        })
+        .unwrap();
+        let before = snapshot(&root);
+        assert_eq!(
+            repair_start(&state_file, None).unwrap_err(),
+            FOREIGN_OLD_UPDATE
+        );
+        assert_eq!(snapshot(&root), before);
+
+        // A previous build of the launcher's: the start names it, unless it
+        // is the one agreed to.
+        fs::remove_dir_all(old_dir(&root)).unwrap();
+        built(&old_dir(&root), &live);
+        let (_, _, unagreed) = repair_start(&state_file, None).unwrap();
+        let shown = unagreed.unwrap();
+        assert_eq!(shown.tag, live.tag);
+        assert_eq!(repair_start(&state_file, Some(&shown)).unwrap().2, None);
+    }
+
     /// The patch of the installed build is neither kept nor offered: Repair
     /// says so and switches to nothing else.
     #[test]
@@ -5828,10 +5899,10 @@ mod tests {
             sha256: digest(1),
             size_bytes: 1,
         };
-        assert_eq!(repair_patch(true, None), Ok(None));
-        assert_eq!(repair_patch(true, Some(&offered)), Ok(None));
-        assert_eq!(repair_patch(false, Some(&offered)), Ok(Some(&offered)));
-        assert_eq!(repair_patch(false, None), Err(PATCH_GONE.to_string()));
+        assert_eq!(patch_source(true, None), Ok(None));
+        assert_eq!(patch_source(true, Some(&offered)), Ok(None));
+        assert_eq!(patch_source(false, Some(&offered)), Ok(Some(&offered)));
+        assert_eq!(patch_source(false, None), Err(PATCH_GONE.to_string()));
         // The manifest offers only another build of the release: not it.
         let m = manifest_with_tree(None);
         assert_eq!(
