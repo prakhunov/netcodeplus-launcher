@@ -108,6 +108,8 @@ interface Exported {
   packs: number;
   // Packs left out because they are larger than the import copies.
   left_out: string[];
+  // Key binds left out because they may hold a password.
+  binds: number;
 }
 
 // Mirrors src-tauri ut99::import::Ut99Unpacked.
@@ -746,7 +748,13 @@ async function exportSettings(): Promise<void> {
         : `<div class="warn">${n === 1 ? "1 crosshair or hit sound file was" : `${n} crosshair and hit sound files were`} left out because ${
             n === 1 ? "it is" : "they are"
           } larger than 16 MB, and an import never copies files that large: ${list(r.left_out.map((f) => `<code>${escape(f)}</code>`))}.</div>`;
-    imp.message = `<span class="ok">✓ Saved your settings to <code>${escape(r.name)}</code>. Saved passwords were left out.${packs}</span>${left}`;
+    const binds =
+      r.binds === 0
+        ? ""
+        : r.binds === 1
+          ? " 1 key bind that holds a password was left out."
+          : ` ${r.binds} key binds that hold a password were left out.`;
+    imp.message = `<span class="ok">✓ Saved your settings to <code>${escape(r.name)}</code>. Saved passwords were left out.${binds}${packs}</span>${left}`;
   } catch (err) {
     imp.message = `<span class="warn">${escape(String(err))}</span>`;
   } finally {

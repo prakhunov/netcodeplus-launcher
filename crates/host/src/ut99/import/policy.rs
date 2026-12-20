@@ -924,16 +924,35 @@ pub fn is_secret_entry(section: &str, key: &str) -> bool {
         })
 }
 
-/// Whether the line `key` of `section` is left out of an export: a saved
-/// password ([`is_secret_entry`]), or the server admin name and e-mail a
-/// listen server shows (`AdminName`, `AdminEmail`): personal data in a file
-/// players pass around. The import never brings either over.
+/// Whether the line `key` = `value` of `section` is left out of an export:
+/// a saved password ([`is_secret_entry`]); the server admin name and e-mail
+/// a listen server shows (`AdminName`, `AdminEmail`), personal data in a
+/// file players pass around; or a value that carries a credential
+/// ([`holds_credential`]), such as a key bind that logs in as admin. The
+/// import never brings the first two over; it brings key binds over as
+/// they are, from a folder or an export file alike.
 #[must_use]
-pub fn is_left_out_of_export(section: &str, key: &str) -> bool {
+pub fn is_left_out_of_export(section: &str, key: &str, value: &str) -> bool {
     let key = key.trim_ascii();
     is_secret_entry(section, key)
         || key.eq_ignore_ascii_case("AdminName")
         || key.eq_ignore_ascii_case("AdminEmail")
+        || holds_credential(value)
+}
+
+/// Words that, anywhere in a value, mean it may carry a password or a
+/// login: `adminlogin <x>`, `admin login <x>`, `open <server>?password=<x>`,
+/// `setpassword <x>`, `mutate … password <x>`, `?adminpassword=`. Broad on
+/// purpose: a bind left out is harmless, a password passed on is not, so a
+/// `say` text with one of these words goes too.
+const CREDENTIAL_WORDS: [&str; 5] = ["password", "passwd", "login", "secret", "?admin"];
+
+/// Whether `value` may carry a credential: it holds one of
+/// [`CREDENTIAL_WORDS`], compared without regard to ASCII case.
+#[must_use]
+pub fn holds_credential(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    CREDENTIAL_WORDS.iter().any(|w| lower.contains(w))
 }
 
 /// Why the setting `key` of `section` in `file` is never brought over;
