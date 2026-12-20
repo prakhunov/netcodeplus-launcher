@@ -117,6 +117,8 @@ impl Fx {
                 picked: &self.old,
                 digest: &plan.preview.digest,
                 picks: &picks,
+                packs: &plan.packs,
+                accepted: &|| true,
             },
             &Context {
                 index: &self.index,
@@ -137,7 +139,7 @@ impl Fx {
                 place_pack: &mut |g, dir, target, bytes| {
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
     }
@@ -497,7 +499,7 @@ fn a_game_started_before_the_first_pack_gets_no_pack_and_no_settings_file() {
                     placed += 1;
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
         .unwrap_err();
@@ -522,7 +524,7 @@ fn a_settings_file_saved_while_packs_are_copied_stops_the_import() {
                     fx.write("User.ini", &edited);
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
         .unwrap_err();
@@ -551,7 +553,7 @@ fn a_settings_file_made_while_packs_are_copied_stops_the_import() {
                     fx.write("UnrealTournament.ini", THEIRS);
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
         .unwrap_err();
@@ -577,11 +579,11 @@ fn a_missing_settings_file_is_made_without_replacing_one_that_showed_up() {
                 place_pack: &mut |g, dir, target, bytes| {
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| {
+                write_ini: &mut |g, tmp, path, new| {
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
                     }
-                    doc.save(path)
+                    super::apply::commit_ini(g, tmp, path, new)
                 },
             },
         )
@@ -606,6 +608,81 @@ fn a_missing_settings_file_is_made_without_replacing_one_that_showed_up() {
     );
 }
 
+#[test]
+fn a_settings_file_edited_while_another_is_written_stops_the_import_there() {
+    let fx = fixture();
+    let plan = fx.plan();
+    let system = fx.system();
+    // UnrealTournament.ini is edited while InstaGibPlus.ini (first in file
+    // order) is written.
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |g, tmp, path, new| {
+                    if path.ends_with("InstaGibPlus.ini") {
+                        fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
+                    }
+                    super::apply::commit_ini(g, tmp, path, new)
+                },
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "UnrealTournament.ini changed while the import ran, so the import left it as it is. The import stopped at UnrealTournament.ini; InstaGibPlus.ini was already written."
+                .into()
+        )
+    );
+    // The edit is there, the file after it untouched, the first written.
+    assert_eq!(fx.read("UnrealTournament.ini").unwrap(), THEIRS);
+    assert_eq!(fx.read("User.ini").unwrap(), TARGET_USER.as_bytes());
+    assert_ne!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    // Undo puts the first back and keeps the edited one as a dated copy.
+    let undone = fx.undo_latest("20261218-150000").unwrap();
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert!(undone
+        .backups
+        .contains(&"UnrealTournament.backup-20261218-150000.ini".to_string()));
+}
+
+#[test]
+fn a_missing_settings_file_that_can_t_be_placed_is_not_left_empty() {
+    let fx = fixture();
+    fs::remove_file(fx.system().join("UnrealTournament.ini")).unwrap();
+    let plan = fx.plan();
+    let err = fx
+        .import_with(
+            &plan,
+            &|| true,
+            &mut Steps {
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |g, tmp, path, new| {
+                    if new {
+                        return Err(io::Error::other("disk full"));
+                    }
+                    super::apply::commit_ini(g, tmp, path, new)
+                },
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ImportError::Io(_)), "{err:?}");
+    // No empty file stands in for it, and no staged file is left behind.
+    assert!(fx.read("UnrealTournament.ini").is_none());
+    let names: Vec<String> = fx.system_bytes().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["Botpack.u", "InstaGibPlus.ini", "User.ini"]);
+    fx.undo_latest("20261218-150000").unwrap();
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert!(fx.read("UnrealTournament.ini").is_none());
+}
+
 // ---- which import Undo is for -----------------------------------------------------
 
 #[test]
@@ -622,12 +699,12 @@ fn a_failure_on_the_second_file_is_what_undo_finds() {
                 place_pack: &mut |g, dir, target, bytes| {
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| {
+                write_ini: &mut |g, tmp, path, new| {
                     writes += 1;
                     if writes == 2 {
                         return Err(io::Error::other("disk full"));
                     }
-                    doc.save(path)
+                    super::apply::commit_ini(g, tmp, path, new)
                 },
             },
         )
@@ -668,7 +745,7 @@ fn a_pack_that_fails_leaves_undo_with_the_import_before() {
             &|| true,
             &mut Steps {
                 place_pack: &mut |_, _, _, _| Err(io::Error::other("disk full")),
-                write_ini: &mut |_, path, doc| doc.save(path),
+                write_ini: &mut super::apply::commit_ini,
             },
         )
         .unwrap_err();
@@ -827,8 +904,8 @@ fn an_import_stops_when_system_turns_into_a_link_after_the_first_file() {
                 place_pack: &mut |g, dir, target, bytes| {
                     super::write_file(g, dir, target, bytes, false)
                 },
-                write_ini: &mut |_, path, doc| {
-                    doc.save(path)?;
+                write_ini: &mut |g, tmp, path, new| {
+                    super::apply::commit_ini(g, tmp, path, new)?;
                     // Right after the first file, System becomes a link.
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::rename(fx.system(), &other)?;
@@ -1055,6 +1132,8 @@ fn import_picks(fx: &Fx, plan: &Plan, picks: &[Pick]) -> Result<Applied, ImportE
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks,
+            packs: &plan.packs,
+            accepted: &|| true,
         },
         &Context {
             index: &fx.index,
@@ -1066,7 +1145,7 @@ fn import_picks(fx: &Fx, plan: &Plan, picks: &[Pick]) -> Result<Applied, ImportE
             place_pack: &mut |g, dir, target, bytes| {
                 super::write_file(g, dir, target, bytes, false)
             },
-            write_ini: &mut |_, path, doc| doc.save(path),
+            write_ini: &mut super::apply::commit_ini,
         },
     )
 }
@@ -1331,7 +1410,9 @@ fn the_count_the_rows_and_the_import_follow_one_choice_for_each_answer() {
             ));
             assert_eq!(
                 now,
-                String::from_utf8(user).unwrap().replace("F=Feign", "F=Jump")
+                String::from_utf8(user)
+                    .unwrap()
+                    .replace("F=Feign", "F=Jump")
             );
         }
     }

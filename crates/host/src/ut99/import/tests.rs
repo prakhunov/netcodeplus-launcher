@@ -273,6 +273,8 @@ fn import(fx: &Fx, plan: &Plan, ids: &[&str]) -> Result<super::apply::Applied, I
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            packs: &plan.packs,
+            accepted: &|| true,
         },
         &Context {
             index: &index,
@@ -1241,6 +1243,8 @@ fn import_logged(
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            packs: &plan.packs,
+            accepted: &|| true,
         },
         &Context {
             index: &index,
@@ -1260,10 +1264,10 @@ fn import_logged(
                 }
                 super::write_file(g, dir, target, bytes, false)
             },
-            write_ini: &mut |_, path, doc| {
+            write_ini: &mut |g, tmp, path, new| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 inis.borrow_mut().push(format!("ini {name}"));
-                doc.save(path)
+                super::apply::commit_ini(g, tmp, path, new)
             },
         },
     )
@@ -1324,6 +1328,115 @@ fn a_failed_copy_leaves_every_settings_file_as_it_was() {
     // The snapshot was taken before the first write of any kind.
     let dir = fx.game().join(SNAPSHOTS).join(STAMP);
     assert_eq!(Record::load(&dir).unwrap().packs, ["Textures/MyXHair.utx"]);
+}
+
+/// [`apply_with`] for every row of `plan`, with the packs `shown` as the
+/// list showed them and `accepted` saying whether its settings list is
+/// still the accepted one; every write logged in `log`.
+fn import_shown(
+    fx: &Fx,
+    plan: &Plan,
+    shown: &[super::plan::PackSource],
+    accepted: &dyn Fn() -> bool,
+    log: &Log,
+) -> Result<super::apply::Applied, ImportError> {
+    let index = index_of(fx);
+    let reserved = Reserved::new([]);
+    let picks = picks(plan, &[]);
+    let (packs, inis) = (log.clone(), log.clone());
+    apply_with(
+        &fx.root,
+        Request {
+            picked: &fx.old,
+            digest: &plan.preview.digest,
+            picks: &picks,
+            packs: shown,
+            accepted,
+        },
+        &Context {
+            index: &index,
+            reserved: Some(&reserved),
+        },
+        (STAMP, Utc::now()),
+        &|| true,
+        &mut super::apply::Steps {
+            place_pack: &mut |g, dir, target, bytes| {
+                let name = target.file_name().unwrap().to_string_lossy().into_owned();
+                packs.borrow_mut().push(format!("pack {name}"));
+                super::write_file(g, dir, target, bytes, false)
+            },
+            write_ini: &mut |g, tmp, path, new| {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                inis.borrow_mut().push(format!("ini {name}"));
+                super::apply::commit_ini(g, tmp, path, new)
+            },
+        },
+    )
+}
+
+#[test]
+fn a_pack_swapped_since_the_list_was_shown_is_not_copied() {
+    // The other folder's crosshair pack is replaced by another one with the
+    // same picture after the list was made: its bytes aren't the ones shown.
+    let fx = fixture();
+    two_packs(&fx);
+    let before = system_bytes(&fx);
+    let shown = plan_of(&fx);
+    fs::write(
+        fx.old.join("Textures/MyXHair.utx"),
+        pack(&["Cross", "Other"], &[]),
+    )
+    .unwrap();
+    let now = plan_of(&fx);
+    assert_eq!(now.preview.digest, shown.preview.digest);
+    let log = Log::default();
+    let err = import_shown(&fx, &now, &shown.packs, &|| true, &log).unwrap_err();
+    assert_eq!(err, ImportError::Changed);
+    assert!(log.borrow().is_empty());
+    assert_eq!(system_bytes(&fx), before);
+    assert!(!fx.game().join("Textures/MyXHair.utx").exists());
+}
+
+#[test]
+fn a_settings_list_withdrawn_while_the_import_runs_stops_it_before_the_settings_files() {
+    // Withdrawn before Import: nothing at all.
+    let fx = fixture();
+    two_packs(&fx);
+    let before = system_bytes(&fx);
+    let plan = plan_of(&fx);
+    let log = Log::default();
+    let err = import_shown(&fx, &plan, &plan.packs, &|| false, &log).unwrap_err();
+    assert_eq!(err, ImportError::Changed);
+    assert!(log.borrow().is_empty());
+    assert!(!fx.game().join(SNAPSHOTS).exists());
+
+    // Withdrawn while the copies are made: no pack, no settings file.
+    let asked = &std::cell::Cell::new(0);
+    let after = |n: usize| {
+        move || {
+            asked.set(asked.get() + 1);
+            asked.get() <= n
+        }
+    };
+    let err = import_shown(&fx, &plan, &plan.packs, &after(1), &log).unwrap_err();
+    assert_eq!(err, ImportError::Changed);
+    assert!(log.borrow().is_empty());
+    assert_eq!(system_bytes(&fx), before);
+
+    // Withdrawn while the packs are copied: they stay, no settings file is
+    // written and Undo isn't moved to this import.
+    asked.set(0);
+    let err = import_shown(&fx, &plan, &plan.packs, &after(2), &log).unwrap_err();
+    assert_eq!(err, ImportError::Changed);
+    assert_eq!(*log.borrow(), ["pack MyXHair.utx", "pack MySounds.uax"]);
+    assert_eq!(system_bytes(&fx), before);
+    assert!(super::undo::latest(&fx.root).is_none());
+
+    // The same list all along: imported.
+    let fx = fixture();
+    two_packs(&fx);
+    let plan = plan_of(&fx);
+    import_shown(&fx, &plan, &plan.packs, &|| true, &Log::default()).unwrap();
 }
 
 #[test]
@@ -1506,6 +1619,8 @@ fn a_section_this_install_lacks_is_added_and_a_missing_file_is_created() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            packs: &plan.packs,
+            accepted: &|| true,
         },
         &Context {
             index: &index,
@@ -1602,6 +1717,8 @@ fn a_stale_list_is_refused_and_nothing_is_written() {
                 picked: &fx.old,
                 digest: &plan.preview.digest,
                 picks,
+                packs: &plan.packs,
+                accepted: &|| true,
             },
             &ctx,
             STAMP,
@@ -1634,6 +1751,8 @@ fn the_game_running_refuses_and_nothing_is_written() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            packs: &plan.packs,
+            accepted: &|| true,
         },
         &Context {
             index: &index,
@@ -1689,6 +1808,8 @@ fn an_install_root_that_is_a_link_is_refused() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            packs: &plan.packs,
+            accepted: &|| true,
         },
         &Context {
             index: &index,
@@ -1717,6 +1838,8 @@ fn a_failure_on_the_second_file_leaves_writing_and_undo_restores_all() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            packs: &plan.packs,
+            accepted: &|| true,
         },
         &Context {
             index: &index,
@@ -1728,12 +1851,12 @@ fn a_failure_on_the_second_file_leaves_writing_and_undo_restores_all() {
             place_pack: &mut |g, dir, target, bytes| {
                 super::write_file(g, dir, target, bytes, false)
             },
-            write_ini: &mut |_, path, doc| {
+            write_ini: &mut |g, tmp, path, new| {
                 writes += 1;
                 if writes == 2 {
                     return Err(std::io::Error::other("disk full"));
                 }
-                doc.save(path)
+                super::apply::commit_ini(g, tmp, path, new)
             },
         },
     )
@@ -2603,11 +2726,12 @@ fn the_look_is_worked_out_the_same_with_the_renderer_switched_or_not() {
     });
 }
 
-/// Import every row of `plan` with `write_ini` writing the settings files.
+/// Import every row of `plan`, with `before` run before each settings
+/// file is written (an error stops the write there).
 fn import_steps(
     fx: &Fx,
     plan: &Plan,
-    write_ini: &mut dyn FnMut(&std::path::Path, &IniDoc) -> std::io::Result<()>,
+    before: &mut dyn FnMut(&std::path::Path) -> std::io::Result<()>,
 ) -> Result<super::apply::Applied, ImportError> {
     let index = index_of(fx);
     let picks = picks(plan, &[]);
@@ -2617,6 +2741,8 @@ fn import_steps(
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            packs: &plan.packs,
+            accepted: &|| true,
         },
         &Context {
             index: &index,
@@ -2628,7 +2754,10 @@ fn import_steps(
             place_pack: &mut |g, dir, target, bytes| {
                 super::write_file(g, dir, target, bytes, false)
             },
-            write_ini: &mut |_, path, doc| write_ini(path, doc),
+            write_ini: &mut |g, tmp, path, new| {
+                before(path)?;
+                super::apply::commit_ini(g, tmp, path, new)
+            },
         },
     )
 }
@@ -2646,11 +2775,11 @@ fn the_renderer_switch_is_written_once_with_the_rest_or_not_at_all() {
         let original = fx.read("UnrealTournament.ini");
         let plan = plan_of(&fx);
         assert!(row(&plan, look::RENDERER).is_some());
-        let err = import_steps(&fx, &plan, &mut |path, doc| {
+        let err = import_steps(&fx, &plan, &mut |path| {
             if is_game_ini(path) {
                 return Err(std::io::Error::other("disk full"));
             }
-            doc.save(path)
+            Ok(())
         })
         .unwrap_err();
         assert!(matches!(err, ImportError::Io(_)));
@@ -2668,11 +2797,11 @@ fn the_renderer_switch_is_written_once_with_the_rest_or_not_at_all() {
     with_builds(vec![d3d9_build()], || {
         let plan = plan_of(&fx);
         let mut writes = 0;
-        import_steps(&fx, &plan, &mut |path, doc| {
+        import_steps(&fx, &plan, &mut |path| {
             if is_game_ini(path) {
                 writes += 1;
             }
-            doc.save(path)
+            Ok(())
         })
         .unwrap();
         assert_eq!(writes, 1);

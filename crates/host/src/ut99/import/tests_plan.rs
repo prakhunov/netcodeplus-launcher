@@ -542,7 +542,10 @@ fn old_layers_that_switch_off_this_install_s_only_layer_are_not_imported() {
 /// unless they have one).
 fn on_here_with_old(fx: &Fx, here: [&str; 4], old: &str) {
     fx.put("System/InstaGibPlus.ini", target_igplus("True", here));
-    fx.put_old("System/InstaGibPlus.ini", format!("[ClientSettings]\r\n{old}"));
+    fx.put_old(
+        "System/InstaGibPlus.ini",
+        format!("[ClientSettings]\r\n{old}"),
+    );
 }
 
 #[test]
@@ -588,7 +591,11 @@ fn old_layers_that_leave_this_install_s_factory_only_above_the_tenth_are_not_imp
 
     // This install's layer 0 stays: it still shows everywhere.
     let fx = fixture();
-    on_here_with_old(&fx, [SHAPE, OFF, OFF, OFF], &format!("CrosshairLayers[10]={SHAPE}\r\n"));
+    on_here_with_old(
+        &fx,
+        [SHAPE, OFF, OFF, OFF],
+        &format!("CrosshairLayers[10]={SHAPE}\r\n"),
+    );
     let plan = plan_of(&fx);
     let unit = row(&plan, IGPLUS_UNIT).unwrap();
     assert_eq!(unit.question, None);
@@ -780,6 +787,43 @@ fn only_a_custom_pack_holding_the_object_on_both_sides_is_compared() {
     let unit = row(&plan, "unit:crosshairs").unwrap();
     assert_eq!(keys(unit), ["CrossHairs[0]", "CrossHairs[1]"]);
     assert!(unit.left_out.is_empty());
+}
+
+#[test]
+fn a_pick_of_the_same_text_naming_another_pack_s_sound_keeps_this_install_s_pick() {
+    // Both have Hit sound 1 = MySounds.(All).Ding, but the two MySounds.uax
+    // differ: picking slot 1 would play this install's Ding, not theirs.
+    let fx = fixture();
+    fx.put(
+        "System/InstaGibPlus.ini",
+        target_igplus("False", [OFF, OFF, OFF, OFF]).replace(
+            "sHitSound[1]=\r\n",
+            "sHitSound[1]=MySounds.(All).Ding\r\nSelectedHitSound=0\r\n",
+        ),
+    );
+    fx.put("Sounds/MySounds.uax", pack(&[], &["Ding", "Bell"]));
+    fx.put_old("Sounds/MySounds.uax", pack(&[], &["Ding"]));
+    fx.put_old(
+        "System/InstaGibPlus.ini",
+        "[ClientSettings]\r\nsHitSound[1]=MySounds.(All).Ding\r\nSelectedHitSound=1\r\n",
+    );
+    let plan = plan_of(&fx);
+    assert!(row(&plan, "unit:hit_sounds").is_none());
+    assert_eq!(
+        plan.preview.kept,
+        [
+            DIFFERS,
+            "Your selected hit sound couldn't come over, so this install's hit sound stays selected.",
+        ]
+    );
+
+    // The same packs: the pick comes over.
+    fx.put("Sounds/MySounds.uax", pack(&[], &["Ding"]));
+    let plan = plan_of(&fx);
+    assert_eq!(
+        keys(row(&plan, "unit:hit_sounds").unwrap()),
+        ["SelectedHitSound"]
+    );
 }
 
 // ---- section names that aren't ASCII ---------------------------------------------------

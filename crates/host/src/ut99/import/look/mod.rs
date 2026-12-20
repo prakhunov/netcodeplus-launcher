@@ -893,8 +893,7 @@ fn same_inputs(
         && theirs.client.eq_ignore_ascii_case(&mine.client)
         && lines(theirs_doc) == lines(mine_doc)
         && ["Brightness", "StartupFullscreen"].iter().all(|k| {
-            super::read::get(theirs_doc, &theirs.client, k)
-                .map(|v| v.trim().to_string())
+            super::read::get(theirs_doc, &theirs.client, k).map(|v| v.trim().to_string())
                 == super::read::get(mine_doc, &mine.client, k).map(|v| v.trim().to_string())
         })
 }

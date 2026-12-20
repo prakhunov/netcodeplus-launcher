@@ -164,6 +164,13 @@ pub enum PresetError {
         /// The settings file's name.
         file: String,
     },
+    /// The settings file in use was made or changed while Restore ran: it
+    /// is left as it is.
+    #[error("{file} changed while Restore ran, so it was left as it is. Click Restore PG's {file} again.")]
+    Changed {
+        /// The settings file's name.
+        file: String,
+    },
 }
 
 /// Why a file is not read: its name is a link or junction.
@@ -417,51 +424,98 @@ pub fn prepare_reset(
 /// never replaced: with the same bytes it is left alone, with other bytes it
 /// is reported in [`Reset::kept`]. Packages the preset no longer has stay.
 ///
-/// The file in use (found under any spelling) is then copied beside itself
-/// as `<name>.backup-<stamp>.ini`, or `<name>.backup-<stamp>-2.ini` and up
-/// when that is taken, so no backup is ever overwritten; the game reads no
-/// file of that name. Then the new file replaces it in one step
-/// ([`commit::replace_atomic`]). When the game has no such file yet, it is
-/// written with no backup. `stamp` is the local time as `YYYYMMDD-HHMMSS`.
+/// Then the new file is staged complete beside its place, and whether the
+/// game has the file is looked at again. When it has (found under any
+/// spelling), it is copied beside itself as `<name>.backup-<stamp>.ini`, or
+/// `<name>.backup-<stamp>-2.ini` and up when that is taken, so no backup is
+/// ever overwritten (the game reads no file of that name); its bytes are
+/// compared with the backup right before the new file replaces it in one
+/// step ([`commit::replace_atomic`]). When the game has no such file, the
+/// new one is placed with no backup, never over a file that showed up
+/// meanwhile ([`commit::place_new`]). `stamp` is the local time as
+/// `YYYYMMDD-HHMMSS`.
 ///
 /// # Errors
 ///
-/// [`PresetError::Io`] while writing. A failure while placing a package
-/// leaves the settings file as it was.
+/// [`PresetError::Io`] while writing, [`PresetError::Changed`] when the
+/// settings file changed, showed up or went while Restore ran (it is left
+/// as it is). A failure while placing a package leaves the settings file
+/// as it was.
 pub fn commit_reset(
     inside: &Closed<'_>,
     prepared: &PreparedReset,
     stamp: &str,
 ) -> Result<Reset, PresetError> {
+    commit_reset_with(inside, prepared, stamp, &mut || {})
+}
+
+/// [`commit_reset`] with `between` run right after it looked at whether the
+/// game has the file, before the file is placed.
+fn commit_reset_with(
+    inside: &Closed<'_>,
+    prepared: &PreparedReset,
+    stamp: &str,
+    between: &mut dyn FnMut(),
+) -> Result<Reset, PresetError> {
     let tree = inside.game();
     let file = prepared.file;
-    let system = Folder::open(&tree, 0)?;
-    let existing = system
-        .files
-        .contains(&file.name().to_ascii_lowercase())
-        .then(|| spelled_in(&system.path, file.name()))
-        .transpose()?;
-    // A link in its place is refused before anything is read or placed.
-    if let Some(current) = &existing {
-        if is_link(current)? {
-            return Err(PresetError::Linked {
-                file: file.name().to_string(),
-            });
-        }
-    }
-    let (placed, kept) = place_packages(inside, prepared.scratch.path(), &prepared.written)?;
-    let tmp = copy_to_temp(&prepared.source, &system.path)?;
-    let backup = match &existing {
-        Some(current) => Some(write_backup(inside, current, &system.path, file, stamp)?),
-        None => None,
+    let existing = |system: &Folder| {
+        system
+            .files
+            .contains(&file.name().to_ascii_lowercase())
+            .then(|| spelled_in(&system.path, file.name()))
+            .transpose()
     };
-    let target = existing.unwrap_or_else(|| system.path.join(file.name()));
+    let linked = |current: &Option<PathBuf>| -> Result<(), PresetError> {
+        match current {
+            Some(current) if is_link(current)? => Err(PresetError::Linked {
+                file: file.name().to_string(),
+            }),
+            _ => Ok(()),
+        }
+    };
+    // A link in its place is refused before anything is read or placed.
+    linked(&existing(&Folder::open(&tree, 0)?)?)?;
+    let (placed, kept) = place_packages(inside, prepared.scratch.path(), &prepared.written)?;
+    let system = Folder::open(&tree, 0)?;
+    let tmp = copy_to_temp(&prepared.source, &system.path)?;
+    // Looked at again now: the packages take a moment.
+    let existing = existing(&system)?;
+    linked(&existing)?;
+    between();
+    let changed = || PresetError::Changed {
+        file: file.name().to_string(),
+    };
+    let Some(current) = existing else {
+        let target = system.path.join(file.name());
+        let dest = inside
+            .file_at(&target)
+            .map_err(io_error("place file", &target))?;
+        return match commit::place_new(inside, tmp, &dest) {
+            Ok(()) => Ok(Reset {
+                backup: None,
+                placed,
+                kept,
+            }),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(changed()),
+            Err(e) => Err(io_error("place file", &target)(e)),
+        };
+    };
+    let backup = write_backup(inside, &current, &system.path, file, stamp)?;
     let dest = inside
-        .file_at(&target)
-        .map_err(io_error("place file", &target))?;
-    commit::replace_atomic(inside, tmp, &dest).map_err(io_error("place file", &target))?;
+        .file_at(&current)
+        .map_err(io_error("place file", &current))?;
+    // What the backup holds is what is replaced.
+    let now = fs::symlink_metadata(&current)
+        .is_ok_and(|m| m.is_file())
+        .then(|| same_bytes(&current, &backup))
+        .transpose()?;
+    if now != Some(true) {
+        return Err(changed());
+    }
+    commit::replace_atomic(inside, tmp, &dest).map_err(io_error("place file", &current))?;
     Ok(Reset {
-        backup,
+        backup: Some(backup),
         placed,
         kept,
     })
@@ -1374,6 +1428,40 @@ mod tests {
         let reset = reset.unwrap();
         assert_eq!(reset.kept, ["PGCross.utx"]);
         assert_eq!(fs::read_link(&at).unwrap(), outside);
+    }
+
+    #[test]
+    fn a_settings_file_made_while_restore_runs_is_left_as_it_is() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        let user = game.join("System/User.ini");
+        fs::remove_file(&user).unwrap();
+        let prepared =
+            prepare_reset(&zip, &sha, &game, SettingsFile::User, &pc(2560, 1440)).unwrap();
+        // The file shows up after Restore found none, before it is placed.
+        let err = crate::ut99::boundary::testing::guarded(game.parent().unwrap(), |g| {
+            commit_reset_with(g, &prepared, STAMP, &mut || {
+                fs::write(&user, "theirs").unwrap();
+            })
+        })
+        .unwrap_err();
+        assert!(matches!(err, PresetError::Changed { .. }), "{err}");
+        assert_eq!(fs::read_to_string(&user).unwrap(), "theirs");
+        assert!(!game.join("System/User.backup-20261217-153000.ini").exists());
+
+        // With no file showing up, the new one is placed without a backup.
+        fs::remove_file(&user).unwrap();
+        let reset = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &pc(2560, 1440),
+            STAMP,
+        )
+        .unwrap();
+        assert_eq!(reset.backup, None);
+        assert_eq!(fs::read(&user).unwrap(), standard_entries()[1].1);
     }
 
     #[test]

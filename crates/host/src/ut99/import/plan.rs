@@ -850,6 +850,22 @@ impl Builder<'_> {
             && !self.same_bytes(ours, &theirs)
     }
 
+    /// The file name of this install's custom pack that the value `value`
+    /// of `key` names when the other folder's pack of that name holds the
+    /// same object with other bytes ([`Self::other_pack_here`]): the same
+    /// text draws or plays another object here than there. `None`
+    /// otherwise.
+    fn differing_pack(&self, key: &Key, value: &str) -> Option<String> {
+        let (package, object, kind) = names_package(key, value)?;
+        if !plain_package_name(&package) || object.is_empty() {
+            return None;
+        }
+        let path = package_file(&self.target.game, &package)?;
+        self.other_pack_here(&path, &package, &object, kind)
+            .then(|| path.file_name()?.to_str().map(str::to_string))
+            .flatten()
+    }
+
     /// The value of the unit's setting `name` after the import: the one in
     /// `values`, else this install's.
     fn after(&self, keys: &[Key], values: &[(Key, String, bool)], name: &str) -> Option<String> {
@@ -1293,7 +1309,18 @@ impl Builder<'_> {
         let mut dropped: Vec<String> = Vec::new();
         values.retain(|(key, value, _)| {
             if self.target.get(key).is_some_and(|n| same(&n, value)) {
-                return true;
+                // The same text can still name another file's object here:
+                // a pick pointed at it would then not be what it was there.
+                let Some(file) = self.differing_pack(key, value) else {
+                    return true;
+                };
+                left_out.push(format!(
+                    "{} is left out: this install's file {file} differs from the one in {}, and the launcher doesn't replace it.",
+                    player_name(key),
+                    self.old.from.picked()
+                ));
+                dropped.push(key.key.to_ascii_lowercase());
+                return false;
             }
             match self.entry_pack(row, key, value) {
                 Ok(found) => {

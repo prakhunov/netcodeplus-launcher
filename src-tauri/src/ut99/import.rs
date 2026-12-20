@@ -25,8 +25,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use chrono::{Local, Utc};
 use ncp_host::ut99::boundary::{Door, GameProbe, Ownership, SlotHeld};
 use ncp_host::ut99::check::{Client, Index};
-use ncp_host::ut99::import::apply::{self, Applied, Pick, Request};
-use ncp_host::ut99::import::plan::{self, Context, Preview, Reserved, Target};
+use ncp_host::ut99::import::apply::{self, Applied, ChoiceView, Pick, Request};
+use ncp_host::ut99::import::plan::{self, Context, Plan, Preview, Reserved, Target};
 use ncp_host::ut99::import::undo::{self, Undone};
 use ncp_host::ut99::import::{export, latest, read, unpack, ImportError, State, SNAPSHOTS};
 use ncp_host::ut99::owner;
@@ -98,8 +98,127 @@ impl From<ImportError> for Ut99ImportRefusal {
     }
 }
 
-/// The folder of the last list, for "Open that folder".
-static SCANNED: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// A list the card showed: what Import, Open the folder and closing it act
+/// on, by its id.
+#[derive(Debug, Clone)]
+struct Shown {
+    /// Its id, sent back by the card.
+    id: u64,
+    /// The folder it was read from.
+    picked: PathBuf,
+    /// The export file unpacked for it, by its id; `None` for a folder.
+    unpacked: Option<u64>,
+    /// The settings list of the build it was made with.
+    index: Sha256Digest,
+    /// The list, with the packs it copies.
+    plan: Plan,
+}
+
+/// The lists the card asked for: the one it shows, and the export files
+/// unpacked for one. Ids count up; a list read later replaces an earlier
+/// one, never the other way round.
+#[derive(Debug, Default)]
+struct Lists {
+    /// The last id given out.
+    last: u64,
+    /// Export files unpacked and not removed yet, by id.
+    unpacked: Vec<(u64, PathBuf)>,
+    /// The list the card shows.
+    shown: Option<Shown>,
+}
+
+impl Lists {
+    const fn new() -> Self {
+        Self {
+            last: 0,
+            unpacked: Vec::new(),
+            shown: None,
+        }
+    }
+
+    /// A new id, for a list being read or a file unpacked.
+    fn next(&mut self) -> u64 {
+        self.last += 1;
+        self.last
+    }
+
+    /// Note the export file unpacked into `folder`; returns its id.
+    fn add_unpacked(&mut self, folder: PathBuf) -> u64 {
+        let id = self.next();
+        self.unpacked.push((id, folder));
+        id
+    }
+
+    /// The folder of the unpacked export file `id`, while it is there.
+    fn unpacked_folder(&self, id: u64) -> Option<PathBuf> {
+        self.unpacked
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, f)| f.clone())
+    }
+
+    /// Take the unpacked export file `id` out, unless the list shown was
+    /// read from it; returns its folder, to remove.
+    fn retire(&mut self, id: u64) -> Option<PathBuf> {
+        if self.shown.as_ref().and_then(|s| s.unpacked) == Some(id) {
+            return None;
+        }
+        let at = self.unpacked.iter().position(|(i, _)| *i == id)?;
+        Some(self.unpacked.remove(at).1)
+    }
+
+    /// The list `shown` was read: it is shown when no later list is and the
+    /// export file it was read from is still there. Returns whether it is,
+    /// and the folders to remove: the export file of the list it replaces,
+    /// or its own when it isn't shown.
+    fn accept(&mut self, shown: Shown) -> (bool, Vec<PathBuf>) {
+        let later = self.shown.as_ref().is_some_and(|s| s.id > shown.id);
+        let gone = shown
+            .unpacked
+            .is_some_and(|u| self.unpacked_folder(u).is_none());
+        if later || gone {
+            return (
+                false,
+                shown
+                    .unpacked
+                    .and_then(|u| self.retire(u))
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        let before = self.shown.replace(shown).and_then(|s| s.unpacked);
+        (
+            true,
+            before.and_then(|u| self.retire(u)).into_iter().collect(),
+        )
+    }
+
+    /// The list or the unpacked export file `id` was closed: the list is no
+    /// longer shown, and its export file, or that file, is removed. Returns
+    /// the folders to remove.
+    fn close(&mut self, id: u64) -> Vec<PathBuf> {
+        if self.shown.as_ref().is_some_and(|s| s.id == id) {
+            let unpacked = self.shown.take().and_then(|s| s.unpacked);
+            return unpacked.and_then(|u| self.retire(u)).into_iter().collect();
+        }
+        self.retire(id).into_iter().collect()
+    }
+
+    /// The list `id`, while the card shows it.
+    fn shown(&self, id: u64) -> Option<Shown> {
+        self.shown.as_ref().filter(|s| s.id == id).cloned()
+    }
+}
+
+/// The card's lists ([`Lists`]).
+static LISTS: Mutex<Lists> = Mutex::new(Lists::new());
+
+fn lists() -> std::sync::MutexGuard<'static, Lists> {
+    LISTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the card says when it acts on a list it no longer shows.
+const NOT_SHOWN: &str = "That list was closed. Choose the folder or file again.";
 
 /// The import Undo can take back now, as the card shows it. Only what is
 /// true while it can be undone: nothing that reports a past click (how many
@@ -174,12 +293,12 @@ fn reserved_for(game: &Path) -> Option<Reserved> {
     })
 }
 
-/// The index of `found`, or the sentence for the tab.
+/// The index of `found` with its digest, or the sentence for the tab.
 fn index_or_refusal(
     found: Result<Option<(Sha256Digest, Arc<Index>)>, String>,
-) -> Result<Arc<Index>, String> {
+) -> Result<(Sha256Digest, Arc<Index>), String> {
     match found {
-        Ok(Some((_, index))) => Ok(index),
+        Ok(Some(found)) => Ok(found),
         Ok(None) => Err(NOT_PUBLISHED.into()),
         // The list changed under the download: say so, the connection is fine.
         Err(e) if e == super::check::OVERTAKEN => Err(e),
@@ -206,7 +325,7 @@ fn scan_held(
     index: &Index,
     reserved: Option<&Reserved>,
     game_running: impl FnOnce() -> bool,
-) -> Result<Preview, String> {
+) -> Result<Plan, String> {
     if game_running() {
         return Err(ImportError::GameRunning.to_string());
     }
@@ -224,7 +343,7 @@ fn scan_held(
         packs = plan.packs.len(),
         "settings import: list made"
     );
-    Ok(plan.preview)
+    Ok(plan)
 }
 
 /// `label=count` pairs for the log.
@@ -235,51 +354,126 @@ fn group_counts<'a>(groups: impl Iterator<Item = (&'a str, usize)>) -> String {
         .join(", ")
 }
 
-/// Read the other UT99 folder at `path` and show what would come over.
-/// Writes nothing.
+/// A list as the card gets it: its id, sent back by every action on it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Ut99ImportList {
+    /// The list's id.
+    pub id: u64,
+    /// What it shows.
+    pub preview: Preview,
+}
+
+/// Remove the unpacked export files `folders`.
+fn remove_unpacked(base: &Path, folders: Vec<PathBuf>) {
+    for folder in folders {
+        if let Err(e) = unpack::discard(base, &folder) {
+            tracing::warn!(error = %e, folder = %folder.display(), "settings import: unpacked export not removed");
+        }
+    }
+}
+
+/// Read the other UT99 folder at `path`, or the export file the card
+/// unpacked as `unpacked`, and show what would come over. Writes nothing.
+/// The list replaces the one shown unless a list asked for later is shown
+/// already; the export file of the list it replaces is removed, and so is
+/// its own when it isn't shown or can't be read.
 #[tauri::command]
-pub async fn ut99_import_scan(app: AppHandle, path: String) -> Result<Preview, String> {
-    let state_file = state::path(&app)?;
+pub async fn ut99_import_scan(
+    app: AppHandle,
+    path: String,
+    unpacked: Option<u64>,
+) -> Result<Ut99ImportList, String> {
+    let base = unpack_base(&app)?;
+    let id = lists().next();
+    let made = scan_list(&app, id, path, unpacked).await;
+    let (shown, gone) = match made {
+        Ok(shown) => {
+            let preview = shown.plan.preview.clone();
+            let (_, gone) = lists().accept(shown);
+            (Ok(Ut99ImportList { id, preview }), gone)
+        }
+        Err(e) => (
+            Err(e),
+            unpacked
+                .and_then(|u| lists().retire(u))
+                .into_iter()
+                .collect(),
+        ),
+    };
+    remove_unpacked(&base, gone);
+    shown
+}
+
+/// The list `id` for `path` or the unpacked export file `unpacked`.
+async fn scan_list(
+    app: &AppHandle,
+    id: u64,
+    path: String,
+    unpacked: Option<u64>,
+) -> Result<Shown, String> {
+    let picked = match unpacked {
+        Some(u) => lists().unpacked_folder(u).ok_or(NOT_SHOWN)?,
+        None => PathBuf::from(path),
+    };
+    let state_file = state::path(app)?;
     let (root, tag) = installed_tree(&state_file)?;
     if game_running_in(&root) {
         return Err(ImportError::GameRunning.to_string());
     }
     let found = match check::session_index(&tag) {
         Some(found) => Ok(Some(found)),
-        None => check::index_for_build(&app, &tag).await,
+        None => check::index_for_build(app, &tag).await,
     };
-    let index = index_or_refusal(found)?;
+    let (digest, index) = index_or_refusal(found)?;
     let reserved = reserved_for(&game_dir(&root));
-    let picked = PathBuf::from(path);
-    let kept_path = picked.clone();
-    let preview = tauri::async_runtime::spawn_blocking(move || {
+    let from = picked.clone();
+    let plan = tauri::async_runtime::spawn_blocking(move || {
         let open = || game_running_in(&root);
-        scan_held(&root, &picked, &index, reserved.as_ref(), open)
+        scan_held(&root, &from, &index, reserved.as_ref(), open)
     })
     .await
     .map_err(|e| format!("the settings list failed to run: {e}"))??;
-    *SCANNED.lock().unwrap_or_else(PoisonError::into_inner) = Some(kept_path);
-    Ok(preview)
+    Ok(Shown {
+        id,
+        picked,
+        unpacked,
+        index: digest,
+        plan,
+    })
 }
 
-/// Import with the slot held: prove and put the install in order, take this
-/// session's index for its build, and write through `write` (the host's
-/// import, given so a test can fail one of its writes).
+/// Import the list `shown` with the slot held: prove and put the install in
+/// order, take this session's index for its build, which must still be the
+/// one the list was made with (asked again inside the import, before
+/// anything is written, before the packs and before the settings files), and
+/// write through `write` (the host's import, given so a test can fail one
+/// of its writes). `digest` and `picks` are what the card sent.
 fn apply_held(
     state_file: &Path,
-    request: Request<'_>,
-    index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
+    shown: &Shown,
+    (digest, picks): (&str, &[Pick]),
+    index_for: impl Fn(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     reserved_for: impl FnOnce(&Path) -> Option<Reserved>,
     write: impl FnOnce(&Path, Request<'_>, &Context<'_>) -> Result<Applied, ImportError>,
 ) -> Result<Applied, Ut99ImportRefusal> {
     let (root, record) = installed_root(state_file)?;
-    let (_, index) = index_for(&record.tag).ok_or(ImportError::Changed)?;
+    let (now, index) = index_for(&record.tag).ok_or(ImportError::Changed)?;
+    if now != shown.index {
+        return Err(ImportError::Changed.into());
+    }
+    let accepted = || index_for(&record.tag).is_some_and(|(d, _)| d == shown.index);
     let game = game_dir(&root);
     let reserved = reserved_for(&game);
     let before = latest::folder(&game);
     let applied = write(
         &root,
-        request,
+        Request {
+            picked: &shown.picked,
+            digest,
+            picks,
+            packs: &shown.plan.packs,
+            accepted: &accepted,
+        },
         &Context {
             index: &index,
             reserved: reserved.as_ref(),
@@ -318,15 +512,17 @@ fn apply_held(
     Ok(applied)
 }
 
-/// Write the rows `rows` the player saw for the other folder `path`, whose
-/// files had the digest `digest`. Refused when anything changed since.
+/// Write the rows `rows` the player saw in the list `list`, whose files had
+/// the digest `digest`. Refused when the card doesn't show that list any
+/// more or anything changed since.
 #[tauri::command]
 pub async fn ut99_import_apply(
     app: AppHandle,
-    path: String,
+    list: u64,
     digest: String,
     rows: Vec<Pick>,
 ) -> Result<Ut99ImportDone, Ut99ImportRefusal> {
+    let shown = lists().shown(list).ok_or(ImportError::Changed)?;
     let state_file = state::path(&app)?;
     let slot = claim(|| game_running_at(&state_file))?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
@@ -335,11 +531,8 @@ pub async fn ut99_import_apply(
     let applied = tauri::async_runtime::spawn_blocking(move || {
         apply_held(
             &file,
-            Request {
-                picked: Path::new(&path),
-                digest: &digest,
-                picks: &rows,
-            },
+            &shown,
+            (&digest, &rows),
             check::session_index,
             reserved_for,
             |root, request, ctx| {
@@ -358,6 +551,17 @@ pub async fn ut99_import_apply(
         settings: applied.record.settings,
         lines: applied.lines,
     })
+}
+
+/// What the ticked rows `rows` with their answers would write in the list
+/// `list` ([`apply::choose`], the rule Import follows): the rows, what each
+/// writes, the packs copied with it, and how many settings in all. Reads
+/// nothing; refused when the card doesn't show that list any more or a row
+/// differs from it.
+#[tauri::command]
+pub fn ut99_import_choose(list: u64, rows: Vec<Pick>) -> Result<ChoiceView, Ut99ImportRefusal> {
+    let shown = lists().shown(list).ok_or(ImportError::Changed)?;
+    Ok(apply::choose(&shown.plan.preview, &rows)?.view())
 }
 
 /// Undo with the slot held: the latest import, when it is still `folder`
@@ -412,15 +616,15 @@ pub async fn ut99_import_undo(
     })
 }
 
-/// Open the folder of the last list in the file manager (where the player's
-/// demos and screenshots stay).
+/// Open the folder the list `list` was read from in the file manager (where
+/// the player's demos and screenshots stay), while the card shows that
+/// list.
 #[tauri::command]
-pub fn ut99_import_open_source(app: AppHandle) -> Result<(), String> {
+pub fn ut99_import_open_source(app: AppHandle, list: u64) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    let path = SCANNED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
+    let path = lists()
+        .shown(list)
+        .map(|s| s.picked)
         .filter(|p| p.is_dir())
         .ok_or("That folder isn't there to open.")?;
     app.opener()
@@ -441,10 +645,6 @@ const EXPORT_NO_LIST: &str = "Export settings checks your settings against PG's 
 /// installed build.
 const EXPORT_NOT_PUBLISHED: &str = "PG's settings list for your game version isn't out yet, so your settings can't be checked or exported.";
 
-/// The folder the export file of the shown list was unpacked into; removed
-/// when that list is closed or replaced.
-static UNPACKED: Mutex<Option<PathBuf>> = Mutex::new(None);
-
 /// The launcher's own folder for unpacked export files, in its cache
 /// folder: never the game folder, never beside the file.
 fn unpack_base(app: &AppHandle) -> Result<PathBuf, String> {
@@ -453,19 +653,6 @@ fn unpack_base(app: &AppHandle) -> Result<PathBuf, String> {
         .app_cache_dir()
         .map(|dir| dir.join("ut99-import-unpacked"))
         .map_err(|e| e.to_string())
-}
-
-/// Remove the folder of the last export file unpacked, if any.
-fn discard_unpacked(base: &Path) {
-    let folder = UNPACKED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    if let Some(folder) = folder {
-        if let Err(e) = unpack::discard(base, &folder) {
-            tracing::warn!(error = %e, folder = %folder.display(), "settings import: unpacked export not removed");
-        }
-    }
 }
 
 /// Remove the unpacked export files a run before this one left behind.
@@ -622,21 +809,21 @@ pub async fn ut99_settings_export(app: AppHandle, path: String) -> Result<Ut99Ex
 /// An export file unpacked for the import list.
 #[derive(Debug, Clone, Serialize)]
 pub struct Ut99Unpacked {
-    /// The folder to read and import from, as for a picked folder.
-    pub folder: String,
+    /// Its id: sent with the scan of it, and with Close for it.
+    pub id: u64,
     /// The export file's name, as the list shows it.
     pub name: String,
 }
 
 /// Check the export file `path` and unpack it into a fresh folder of the
-/// launcher's own, replacing the one of the list shown before. The tab then
-/// reads that folder with [`ut99_import_scan`] and imports from it as from
-/// a picked folder. Nothing from the file is run or loaded by the launcher.
+/// launcher's own. The tab then reads that folder with [`ut99_import_scan`]
+/// (by the id returned) and imports from it as from a picked folder; the
+/// folder goes when its list is closed or replaced, or when the tab drops
+/// it unread. Nothing from the file is run or loaded by the launcher.
 #[tauri::command]
 pub async fn ut99_import_unpack(app: AppHandle, path: String) -> Result<Ut99Unpacked, String> {
     let base = unpack_base(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
-        discard_unpacked(&base);
         if let Some(parent) = base.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -646,24 +833,27 @@ pub async fn ut99_import_unpack(app: AppHandle, path: String) -> Result<Ut99Unpa
             e.to_string()
         })?;
         tracing::info!(file = %zip.display(), folder = %folder.display(), "settings import: export file unpacked");
-        *UNPACKED.lock().unwrap_or_else(PoisonError::into_inner) = Some(folder.clone());
+        let name = folder
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         Ok(Ut99Unpacked {
-            name: folder
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            folder: folder.display().to_string(),
+            id: lists().add_unpacked(folder),
+            name,
         })
     })
     .await
     .map_err(|e| format!("reading the file failed to run: {e}"))?
 }
 
-/// Remove the unpacked export file of the list that was closed.
+/// The list or the unpacked export file `id` was closed: the list is no
+/// longer shown and its unpacked export file is removed, or that file is.
+/// Any other list or file stays.
 #[tauri::command]
-pub async fn ut99_import_discard(app: AppHandle) -> Result<(), String> {
+pub async fn ut99_import_discard(app: AppHandle, id: u64) -> Result<(), String> {
     let base = unpack_base(&app)?;
-    tauri::async_runtime::spawn_blocking(move || discard_unpacked(&base))
+    let gone = lists().close(id);
+    tauri::async_runtime::spawn_blocking(move || remove_unpacked(&base, gone))
         .await
         .map_err(|e| e.to_string())
 }
@@ -819,6 +1009,22 @@ mod tests {
             || false,
         )
         .unwrap()
+        .preview
+    }
+
+    /// `preview` of the other folder of `fx` as the card shows it, made
+    /// with the settings list [`session`] has.
+    fn shown_of(fx: &Fx, preview: &Preview) -> Shown {
+        Shown {
+            id: 1,
+            picked: fx.old.clone(),
+            unpacked: None,
+            index: Sha256Digest::from_bytes([7; 32]),
+            plan: Plan {
+                preview: preview.clone(),
+                packs: Vec::new(),
+            },
+        }
     }
 
     /// The host's import as the app runs it, with the snapshot named
@@ -844,12 +1050,12 @@ mod tests {
             let mut n = 0;
             let mut place =
                 |_: &Closed<'_>, _: &Path, target: &Path, bytes: &[u8]| fs::write(target, bytes);
-            let mut write = |_: &Closed<'_>, path: &Path, doc: &ncp_host::ut99::ini::IniDoc| {
+            let mut write = |g: &Closed<'_>, tmp, path: &Path, new| {
                 n += 1;
                 if n == fail_at {
                     return Err(io::Error::other("disk full"));
                 }
-                fs::write(path, doc.to_bytes())?;
+                apply::commit_ini(g, tmp, path, new)?;
                 if n == 3 {
                     after_writes();
                 }
@@ -888,11 +1094,8 @@ mod tests {
         let picks = picks(preview);
         apply_held(
             &fx.state,
-            Request {
-                picked: &fx.old,
-                digest: &preview.digest,
-                picks: &picks,
-            },
+            &shown_of(fx, preview),
+            (&preview.digest, &picks),
             session,
             |_| Some(Reserved::new([])),
             write,
@@ -995,11 +1198,8 @@ mod tests {
         picked.retain(|p| p.id != left_out.id);
         apply_held(
             &fx.state,
-            Request {
-                picked: &fx.old,
-                digest: &preview.digest,
-                picks: &picked,
-            },
+            &shown_of(&fx, &preview),
+            (&preview.digest, &picked),
             session,
             |_| Some(Reserved::new([])),
             plain(STAMP, &|| false),
@@ -1046,11 +1246,8 @@ mod tests {
         // is out of date.
         let err = apply_held(
             &fx.state,
-            Request {
-                picked: &fx.old,
-                digest: &preview.digest,
-                picks: &picks,
-            },
+            &shown_of(&fx, &preview),
+            (&preview.digest, &picks),
             |_| None,
             |_| None,
             plain(STAMP, &|| false),
@@ -1068,11 +1265,8 @@ mod tests {
         let refused = |e: ImportError| {
             apply_held(
                 &fx.state,
-                Request {
-                    picked: &fx.old,
-                    digest: &preview.digest,
-                    picks: &picks,
-                },
+                &shown_of(&fx, &preview),
+                (&preview.digest, &picks),
                 session,
                 |_| Some(Reserved::new([])),
                 move |_: &Path, _: Request<'_>, _: &Context<'_>| Err(e),
@@ -1103,11 +1297,8 @@ mod tests {
         // again, Undo is offered.
         let err = apply_held(
             &fx.state,
-            Request {
-                picked: &fx.old,
-                digest: &preview.digest,
-                picks: &picks,
-            },
+            &shown_of(&fx, &preview),
+            (&preview.digest, &picks),
             session,
             |_| Some(Reserved::new([])),
             failing(1, &|| {}),
@@ -1217,11 +1408,8 @@ mod tests {
             .collect();
         apply_held(
             &fx.state,
-            Request {
-                picked: &fx.old,
-                digest: &preview.digest,
-                picks: &user_rows,
-            },
+            &shown_of(&fx, &preview),
+            (&preview.digest, &user_rows),
             session,
             |_| Some(Reserved::new([])),
             plain("20261218-130000", &|| false),
@@ -1368,7 +1556,7 @@ mod tests {
         // A game set as PG checks it: one offered renderer, vertical sync off.
         let game = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
             WindowedRenderDevice=D3D11Drv.D3D11RenderDevice\r\nRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\r\n\
-            [D3D11Drv.D3D11RenderDevice]\r\nUseVSync=False\r\n";
+            [D3D11Drv.D3D11RenderDevice]\r\nUseVSync=False\r\nLODBias=0.000000\r\nMaxLogTextureSize=8\r\n";
         fs::write(game_dir(&fx.root).join("System/UnrealTournament.ini"), game).unwrap();
         let index = Arc::new(Index {
             checked: vec![ncp_host::ut99::check::Checked {
@@ -1412,5 +1600,118 @@ mod tests {
             ]
         );
         assert!(dest.is_file());
+    }
+
+    fn shown_list(id: u64, unpacked: Option<u64>) -> Shown {
+        Shown {
+            id,
+            picked: PathBuf::from(format!("/list-{id}")),
+            unpacked,
+            index: Sha256Digest::from_bytes([7; 32]),
+            plan: Plan {
+                preview: Preview {
+                    source: String::new(),
+                    found: Vec::new(),
+                    unread: Vec::new(),
+                    digest: String::new(),
+                    groups: Vec::new(),
+                    kept: Vec::new(),
+                    demos: false,
+                },
+                packs: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn closing_or_replacing_one_list_removes_only_its_own_unpacked_file() {
+        // A finishes before B: B replaces it, A's file goes.
+        let mut l = Lists::new();
+        let a = l.add_unpacked("/a".into());
+        let b = l.add_unpacked("/b".into());
+        let (la, lb) = (l.next(), l.next());
+        assert_eq!(l.accept(shown_list(la, Some(a))), (true, vec![]));
+        assert_eq!(l.accept(shown_list(lb, Some(b))), (true, vec!["/a".into()]));
+        // A's close arriving late touches nothing of B.
+        assert_eq!(l.close(la), Vec::<PathBuf>::new());
+        assert_eq!(l.close(a), Vec::<PathBuf>::new());
+        assert_eq!(l.unpacked_folder(b), Some("/b".into()));
+        // Open the folder and Import act only on the list shown.
+        assert!(l.shown(la).is_none() && l.shown(lb).is_some());
+        // Closing B normally removes its file.
+        assert_eq!(l.close(lb), vec![PathBuf::from("/b")]);
+        assert!(l.shown(lb).is_none());
+
+        // A finishes after B: A isn't shown, its file goes, B's stays.
+        let mut l = Lists::new();
+        let a = l.add_unpacked("/a".into());
+        let b = l.add_unpacked("/b".into());
+        let (la, lb) = (l.next(), l.next());
+        assert_eq!(l.accept(shown_list(lb, Some(b))), (true, vec![]));
+        assert_eq!(
+            l.accept(shown_list(la, Some(a))),
+            (false, vec!["/a".into()])
+        );
+        assert!(l.shown(lb).is_some());
+        // A stale scan error of another file removes that file only; one of
+        // the list shown (read again) is kept.
+        let c = l.add_unpacked("/c".into());
+        assert_eq!(l.retire(c), Some("/c".into()));
+        assert_eq!(l.retire(b), None);
+
+        // Escape while A is read: its file goes, and the read that comes
+        // back later is not shown.
+        let mut l = Lists::new();
+        let a = l.add_unpacked("/a".into());
+        let la = l.next();
+        assert_eq!(l.close(a), vec![PathBuf::from("/a")]);
+        assert_eq!(l.accept(shown_list(la, Some(a))), (false, vec![]));
+        assert!(l.shown(la).is_none());
+    }
+
+    #[test]
+    fn an_import_needs_the_settings_list_its_list_was_made_with() {
+        let fx = fixture();
+        let preview = list(&fx);
+        let picks = picks(&preview);
+        let with = |d: [u8; 32]| {
+            move |tag: &str| (tag == TAG).then(|| (Sha256Digest::from_bytes(d), Arc::new(index())))
+        };
+        // Replaced by another list: refused, nothing written.
+        let err = apply_held(
+            &fx.state,
+            &shown_of(&fx, &preview),
+            (&preview.digest, &picks),
+            with([8; 32]),
+            |_| Some(Reserved::new([])),
+            plain(STAMP, &|| false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, Ut99ImportRefusalKind::Changed);
+        assert_eq!(user(&fx), USER);
+        // Withdrawn: the same.
+        let err = apply_held(
+            &fx.state,
+            &shown_of(&fx, &preview),
+            (&preview.digest, &picks),
+            |_: &str| None,
+            |_| Some(Reserved::new([])),
+            plain(STAMP, &|| false),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, Ut99ImportRefusalKind::Changed);
+        assert_eq!(user(&fx), USER);
+        // A newer manifest with the same list, or no network at all with
+        // the list still held: imported.
+        apply_held(
+            &fx.state,
+            &shown_of(&fx, &preview),
+            (&preview.digest, &picks),
+            with([7; 32]),
+            |_| Some(Reserved::new([])),
+            plain(STAMP, &|| false),
+        )
+        .unwrap();
+        assert!(user(&fx).contains("HudMode=2"));
     }
 }

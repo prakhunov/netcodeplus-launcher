@@ -377,7 +377,11 @@ fn unknown_sentence(names: &[String]) -> String {
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         super::dest::names(&refs)
     };
-    let (are, them) = if n == 1 { ("is", "it") } else { ("are", "them") };
+    let (are, them) = if n == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
     format!(
         "Your settings can't be fully checked, so they can't be exported: {n} setting{} PG checks {are} missing from your files, and PG's settings list doesn't say what the game uses without {them} ({listed}). Restore PG settings under Advanced options puts PG's file back with {them}, and your old file is kept as a dated copy. Then click Export settings again.",
         if n == 1 { "" } else { "s" }

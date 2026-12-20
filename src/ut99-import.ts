@@ -113,8 +113,22 @@ interface Exported {
 
 // Mirrors src-tauri ut99::import::Ut99Unpacked.
 interface Unpacked {
-  folder: string;
+  id: number;
   name: string;
+}
+
+// Mirrors src-tauri ut99::import::Ut99ImportList: every action on the list
+// sends its id back.
+interface ImportList {
+  id: number;
+  preview: Preview;
+}
+
+// Mirrors ncp_host::ut99::import::apply::ChoiceView: what the ticked rows
+// and the answers write, worked out by the backend with Import's own rule.
+interface Choice {
+  rows: { id: string; entries: Entry[]; packs: Row["packs"] }[];
+  settings: number;
 }
 
 // Import's refusal (mirrors src-tauri ut99::import::Ut99ImportRefusal): the
@@ -150,6 +164,13 @@ const imp = {
   // The export file's name when the shown list came from one.
   zip: null as string | null,
   preview: null as Preview | null,
+  // The id of the list shown, and of the export file it was read from.
+  list: null as number | null,
+  unpacked: null as number | null,
+  // An export file unpacked whose list is still being read.
+  pending: null as number | null,
+  // What the ticked rows write now (null until the backend answered).
+  choice: null as Choice | null,
   // Ids of the ticked rows.
   ticked: new Set<string>(),
   // The answers to the rows' questions, by row id: true for Yes.
@@ -257,6 +278,31 @@ function shownEntries(r: Row): Entry[] {
   return r.entries.filter((e) => !clients.includes(e) || e === keep);
 }
 
+// What the row writes with the ticks and answers as they are: null when it
+// writes nothing (unticked, or left out by the crosshair question).
+function chosen(r: Row): Choice["rows"][number] | null {
+  return imp.choice?.rows.find((c) => c.id === r.id) ?? null;
+}
+
+// Ask the backend what the ticked rows and answers write; the list is drawn
+// again with it. An answer for an older list or older ticks is dropped.
+let choiceSeq = 0;
+async function refreshChoice(): Promise<void> {
+  const p = imp.preview;
+  if (!p || imp.list === null) return;
+  const seq = ++choiceSeq;
+  try {
+    const c = await tauriInvoke<Choice>("ut99_import_choose", {
+      list: imp.list,
+      rows: picksOf(p.groups, imp.ticked, imp.answers),
+    });
+    if (seq === choiceSeq) imp.choice = c;
+  } catch {
+    if (seq === choiceSeq) imp.choice = null;
+  }
+  if (seq === choiceSeq) redraw();
+}
+
 // A sub-row's name: a picture setting names its renderer ("XOpenGL:
 // GammaMultiplier"), the game's brightness is "Brightness"; other keys
 // name their renderer only when the row has that key more than once.
@@ -316,12 +362,14 @@ function questionHtml(r: Row, disabled: string): string {
 function rowHtml(r: Row, disabled: string): string {
   const bind = r.group === "key_binds";
   const on = imp.ticked.has(r.id);
-  // No writes the question's own settings, without the row's packs.
+  // What the row writes now; No writes the question's own settings,
+  // without the row's packs.
+  const now = chosen(r);
   const no = r.question !== null && imp.answers.get(r.id) === false;
   const box = `<input type="checkbox" data-ut99-import-row="${escape(r.id)}"${on ? " checked" : ""}${disabled} />`;
   const packs =
-    r.packs.length && !no
-      ? `<div class="src">Also copied: ${r.packs
+    now && now.packs.length
+      ? `<div class="src">Also copied: ${now.packs
           .map((p) => `${escape(p.name)} (${Math.max(1, Math.round(p.bytes / 1024))} KB) from your ${escape(p.folder)} folder`)
           .join(", ")}.</div>`
       : "";
@@ -333,28 +381,37 @@ function rowHtml(r: Row, disabled: string): string {
     (no ? "" : r.left_out.map((n) => `<div class="ut99-import-skip">${escape(n)}</div>`).join("")) +
     r.lines.map((l) => `<div class="src">${escape(l)}</div>`).join("");
   const cls = `ut99-import-row${r.unit ? " ut99-import-unit" : ""}${on ? "" : " ut99-import-off"}`;
+  // A ticked row the crosshair question leaves out says so.
+  const held =
+    on && !now && r.question === null
+      ? `<div class="ut99-import-skip">${
+          imp.answers.size && [...imp.answers.values()].includes(false)
+            ? "Not imported: you chose PG's crosshair."
+            : "Not imported unless you answer Yes to the crosshair question."
+        }</div>`
+      : "";
   if (r.id === RENDERER_ROW) {
     const e = r.entries[0];
     const name = (v: string | null | undefined) => shown(v == null ? null : rendererName(v), false);
-    const after = on ? `<span class="ut99-import-after ut99-import-changed">${name(e?.yours)}</span>` : `<span class="ut99-import-after ut99-import-same">${name(e?.now)}</span>`;
+    const after = now ? `<span class="ut99-import-after ut99-import-changed">${name(e?.yours)}</span>` : `<span class="ut99-import-after ut99-import-same">${name(e?.now)}</span>`;
     return `<li class="${cls}"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
-      <span>${name(e?.now)}</span><span>${name(e?.old)}</span>${after}${note}</li>`;
+      <span>${name(e?.now)}</span><span>${name(e?.old)}</span>${after}${note}${held}</li>`;
   }
   if (!r.unit) {
     const e = r.entries[0];
     return `<li class="${cls}"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
-      <span>${shown(e?.now ?? null, bind)}</span>${oldCell(e, bind)}${afterCell(e, bind, on)}${note}${packs}</li>`;
+      <span>${shown(e?.now ?? null, bind)}</span>${oldCell(e, bind)}${afterCell(e, bind, now !== null)}${note}${held}${packs}</li>`;
   }
   const subs = shownEntries(r);
   const inner = subs
     .map((e) => {
       const b = e.section === "Engine.Input";
       return `<div class="ut99-import-sub"><span>${escape(subName(r, e))}</span><span>${shown(e.now, b)}</span>
-        ${oldCell(e, b)}${afterCell(e, b, on)}</div>`;
+        ${oldCell(e, b)}${afterCell(e, b, now !== null)}</div>`;
     })
     .join("");
   return `<li class="${cls}"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
-    <span class="src">${changes(subs.length)}, together</span>${note}${packs}<div class="ut99-import-subs">${inner}</div></li>`;
+    <span class="src">${changes(subs.length)}, together</span>${note}${held}${packs}<div class="ut99-import-subs">${inner}</div></li>`;
 }
 
 // A group: its box ticks or clears every row; the rest of its header shows
@@ -369,7 +426,7 @@ function groupHtml(g: Preview["groups"][number], dis: string): string {
   const mark = box.state === "all" ? " checked" : box.state === "some" ? ` data-ut99-import-mixed aria-checked="mixed"` : "";
   const check = `<input type="checkbox" data-ut99-import-group="${escape(g.group)}" aria-label="${escape(g.label)}"${mark}${dis} />`;
   const summary =
-    g.group === "mouse" ? mouseSummary(g.rows) : changes(g.rows.reduce((n, r) => n + rowEntries(r, imp.answers).length, 0));
+    g.group === "mouse" ? mouseSummary(g.rows) : changes(g.rows.reduce((n, r) => n + (chosen(r)?.entries.length ?? 0), 0));
   const isOpen = imp.open.has(g.group);
   const id = `ut99-import-g-${escape(g.group)}`;
   const body = isOpen
@@ -440,7 +497,7 @@ function previewHtml(p: Preview): string {
         <button type="button" class="link-btn" data-ut99-import="source">Open the folder</button></div>`
     : "";
   const total = rows(p).reduce((sum, r) => sum + rowEntries(r, imp.answers).length, 0);
-  const n = picksOf(p.groups, imp.ticked, imp.answers).reduce((sum, r) => sum + r.entries.length, 0);
+  const n = imp.choice?.settings ?? 0;
   const footer = p.groups.length
     ? `<div class="ut99-import-footrow">
         <div><strong class="ut99-import-total">${n} of ${settings(total)} selected</strong>
@@ -593,13 +650,14 @@ function redraw(): void {
   drawnOpen = open;
 }
 
-// The tab's status read again, handed to the tab, and its import kept here.
-// `null` when it can't be read.
-async function refreshStatus(): Promise<Ut99LastImport | null | undefined> {
+// The tab's status read again, and its import kept here; handed to the tab
+// too when `tell` (which then checks the settings again). `null` when it
+// can't be read.
+async function refreshStatus(tell = true): Promise<Ut99LastImport | null | undefined> {
   try {
     const status = await invoke<ImportStatus>("ut99_status");
     imp.last = status.last_import;
-    onChanged(status);
+    if (tell) onChanged(status);
     return status.last_import;
   } catch (err) {
     console.error("ut99 status after the import failed:", err);
@@ -649,12 +707,7 @@ async function pickUt99ImportZip(): Promise<void> {
   }
   if (typeof file !== "string" || imp.busy || imp.scanning) return;
   // A list from another export file is replaced: its unpacked folder goes
-  // when the new file is unpacked.
-  if (imp.zip) {
-    imp.preview = null;
-    imp.zip = null;
-    imp.path = null;
-  }
+  // when the new list is shown.
   const seq = ++readSeq;
   imp.scanning = true;
   imp.reading = file;
@@ -671,50 +724,60 @@ async function pickUt99ImportZip(): Promise<void> {
     return;
   }
   if (seq !== readSeq) {
-    void invoke("ut99_import_discard").catch(() => {});
+    void invoke("ut99_import_discard", { id: unpacked.id }).catch(() => {});
     return;
   }
-  await scan(unpacked.folder, unpacked.name, file);
+  imp.pending = unpacked.id;
+  await scan("", unpacked.name, file, unpacked.id);
 }
 
 // The list is gone; the folder of an export file it came from goes too.
 function dropList(): void {
   imp.preview = null;
-  if (imp.zip) {
-    imp.zip = null;
-    imp.path = null;
-    void invoke("ut99_import_discard").catch(() => {});
+  imp.choice = null;
+  imp.zip = null;
+  imp.unpacked = null;
+  if (imp.list !== null) {
+    void invoke("ut99_import_discard", { id: imp.list }).catch(() => {});
+    imp.list = null;
   }
 }
 
 // Read the folder (`zip`: the name of the export file it was unpacked
-// from, `reading`: what the player picked). A list already shown stays,
-// with the folder it was read from, when the new one can't be read.
-async function scan(dir: string, zip: string | null = null, reading: string = dir): Promise<void> {
+// from, `reading`: what the player picked, `unpacked`: its id). A list
+// already shown stays, with the folder it was read from, when the new one
+// can't be read.
+async function scan(dir: string, zip: string | null = null, reading: string = dir, unpacked: number | null = null): Promise<void> {
   const seq = ++readSeq;
   imp.scanning = true;
   imp.reading = reading;
   startUt99Action();
   redraw();
   try {
-    const p = await invoke<Preview>("ut99_import_scan", { path: dir });
-    if (seq !== readSeq) return;
-    // A list from an export file is replaced by one from a folder.
-    if (imp.zip && !zip) dropList();
+    const r = await invoke<ImportList>("ut99_import_scan", { path: dir, unpacked });
+    if (seq !== readSeq) {
+      // Not shown here: the backend lets it go.
+      if (r.id !== imp.list) void invoke("ut99_import_discard", { id: r.id }).catch(() => {});
+      return;
+    }
     imp.path = dir;
     imp.zip = zip;
-    imp.preview = p;
+    imp.list = r.id;
+    imp.unpacked = unpacked;
+    imp.preview = r.preview;
+    imp.choice = null;
+    const p = r.preview;
     imp.ticked = new Set(rows(p).filter((r) => r.ticked).map((r) => r.id));
     imp.answers = new Map();
     // A group with a question starts open, so the question is seen.
     imp.open = new Set(p.groups.filter((g) => g.rows.some((r) => r.question)).map((g) => g.group));
     imp.keptOpen = false;
+    void refreshChoice();
   } catch (err) {
     if (seq !== readSeq) return;
     showResult("import", `<span class="warn">${escape(String(err))}</span>`);
-    // A file that unpacked but can't be read leaves nothing behind.
-    if (zip && imp.zip !== zip) void invoke("ut99_import_discard").catch(() => {});
   } finally {
+    if (unpacked !== null && imp.pending === unpacked) imp.pending = null;
     if (seq === readSeq) imp.scanning = false;
   }
   redraw();
@@ -726,6 +789,11 @@ function closeList(): void {
   if (imp.busy || !isOpen()) return;
   readSeq++;
   imp.scanning = false;
+  // An export file unpacked whose list is still being read goes too.
+  if (imp.pending !== null) {
+    void invoke("ut99_import_discard", { id: imp.pending }).catch(() => {});
+    imp.pending = null;
+  }
   dropList();
   clearResult("import");
   redraw();
@@ -799,7 +867,7 @@ async function exportSettings(): Promise<void> {
 
 async function apply(): Promise<void> {
   const p = imp.preview;
-  if (!p || !imp.path || imp.busy || imp.scanning) return;
+  if (!p || imp.list === null || imp.busy || imp.scanning) return;
   const picks = picksOf(p.groups, imp.ticked, imp.answers);
   if (picks.length === 0) return;
   const before = imp.last?.folder ?? null;
@@ -810,7 +878,7 @@ async function apply(): Promise<void> {
   try {
     // Called directly: its refusal is an object, logged here by its sentence.
     const done = await tauriInvoke<Done<ImportStatus>>("ut99_import_apply", {
-      path: imp.path,
+      list: imp.list,
       digest: p.digest,
       rows: picks,
     });
@@ -844,9 +912,9 @@ async function apply(): Promise<void> {
   }
   // The list changed since it was shown (a question may be new or gone):
   // it is read again, with the reason kept above it.
-  if (relist && imp.path) {
+  if (relist && (imp.path !== null || imp.unpacked !== null)) {
     const message = resultOf("import");
-    await scan(imp.path, imp.zip, imp.zip ?? imp.path);
+    await scan(imp.path ?? "", imp.zip, imp.zip ?? imp.path ?? "", imp.unpacked);
     if (!resultOf("import")) showResult("import", message);
   }
   redraw();
@@ -864,8 +932,9 @@ async function undo(outside: boolean): Promise<void> {
     if (outside) document.getElementById("ut99-import")?.scrollIntoView({ block: "nearest" });
   };
   // The question is about the files as they are now, not as the tab last
-  // saw them: a change made since in this window goes too.
-  const last = await refreshStatus();
+  // saw them: a change made since in this window goes too. Read only:
+  // nothing is checked or set before the answer.
+  const last = await refreshStatus(false);
   if (!last) {
     imp.busy = false;
     startUt99Action();
@@ -920,6 +989,7 @@ function toggleGroup(group: string, on: boolean): void {
     imp.ticked,
     on,
   );
+  void refreshChoice();
   redraw();
 }
 
@@ -948,7 +1018,7 @@ export function initUt99Import(changed: (status: unknown) => void): void {
     else if (action === "export") void exportSettings();
     else if (action === "apply") void apply();
     else if (action === "undo") void undo(!btn.closest("#ut99-import"));
-    else if (action === "source") void invoke("ut99_import_open_source").catch(() => {});
+    else if (action === "source") void invoke("ut99_import_open_source", { list: imp.list }).catch(() => {});
     else if (action === "cancel" || action === "back") closeList();
     else if (action === "kept") {
       imp.keptOpen = !imp.keptOpen;
@@ -968,6 +1038,7 @@ export function initUt99Import(changed: (status: unknown) => void): void {
       // Yes without a No is a box: cleared, the question is unanswered again.
       if (t.type === "checkbox" && !t.checked) imp.answers.delete(answered);
       else imp.answers.set(answered, t.value === "yes");
+      void refreshChoice();
       redraw();
       return;
     }
@@ -977,6 +1048,7 @@ export function initUt99Import(changed: (status: unknown) => void): void {
     if (row !== undefined) {
       if (t.checked) imp.ticked.add(row);
       else imp.ticked.delete(row);
+      void refreshChoice();
       redraw();
     } else if (group !== undefined) {
       toggleGroup(group, t.checked);
