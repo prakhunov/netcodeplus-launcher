@@ -1328,28 +1328,38 @@ pub fn download(
     on_progress: &mut dyn FnMut(&Progress),
     enter: &Enter<'_>,
 ) -> Result<Downloaded, ContentError> {
+    let mut done = Downloaded::default();
+    download_into(index, layout, fetch, cancel, on_progress, enter, &mut done).map(|()| done)
+}
+
+/// [`download`], recording what it did in `done` as it goes: what went into
+/// the game before an error stays there for the caller.
+///
+/// # Errors
+///
+/// As [`download`].
+pub fn download_into(
+    index: &ContentIndex,
+    layout: Layout<'_>,
+    fetch: &mut dyn Fetch,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+    enter: &Enter<'_>,
+    done: &mut Downloaded,
+) -> Result<(), ContentError> {
     // The cache and its parent are the launcher's own folders: never a link.
     links::plain_below(layout.cache.parent().unwrap_or(layout.cache), layout.cache)
         .map_err(io_error("use folder", layout.cache))?;
     fs::create_dir_all(layout.cache).map_err(io_error("create folder", layout.cache))?;
     let (mut standings, sets) = survey(index, layout)?;
     prune_cache(index, &standings, layout.cache)?;
-    let mut done = Downloaded::default();
     let in_set: HashSet<usize> = sets.iter().flatten().copied().collect();
 
     // While the game is closed, what is here goes in first: it frees zips.
     // Each file and each set enters the boundary on its own.
     let mut interleave = enter(&mut |inside| remove_stale_temps(inside, index, layout.game))?;
     if interleave {
-        interleave = place_sets(
-            index,
-            &sets,
-            &mut standings,
-            layout,
-            enter,
-            cancel,
-            &mut done,
-        )?;
+        interleave = place_sets(index, &sets, &mut standings, layout, enter, cancel, done)?;
         for (i, file) in index.files.iter().enumerate() {
             if !interleave {
                 break;
@@ -1364,7 +1374,7 @@ pub fn download(
                 return Err(ContentError::Cancelled);
             }
             check_space(layout, layout.game, file.size_bytes)?;
-            interleave = place_at(file, &source, i, &mut standings, layout, enter, &mut done)?;
+            interleave = place_at(file, &source, i, &mut standings, layout, enter, done)?;
         }
     }
 
@@ -1453,7 +1463,7 @@ pub fn download(
                 &mut standings,
                 layout,
                 enter,
-                &mut done,
+                done,
             )?;
         }
         progress.files_done += 1;
@@ -1462,17 +1472,9 @@ pub fn download(
     }
     // A mod's set goes in once all of it is here.
     if interleave {
-        place_sets(
-            index,
-            &sets,
-            &mut standings,
-            layout,
-            enter,
-            cancel,
-            &mut done,
-        )?;
+        place_sets(index, &sets, &mut standings, layout, enter, cancel, done)?;
     }
-    Ok(done)
+    Ok(())
 }
 
 /// Put each set of `sets` that is all here into the game, each through
@@ -3451,6 +3453,61 @@ mod tests {
         p.placed.splice(0..0, d.placed.iter().cloned());
         p.failed.splice(0..0, d.place_failed.iter().cloned());
         (d, p)
+    }
+
+    /// A cancel after the first of two missing maps went in: the round
+    /// stops, and what went in is still reported.
+    #[test]
+    fn a_cancelled_round_still_reports_what_went_in() {
+        struct CancelsAfterFirst<'a> {
+            inner: FakeHost,
+            cancel: &'a AtomicBool,
+        }
+        impl Fetch for CancelsAfterFirst<'_> {
+            fn fetch(
+                &mut self,
+                url: &str,
+                size: u64,
+                part: &Path,
+                on_bytes: &mut dyn FnMut(u64),
+            ) -> Result<(), FetchError> {
+                self.inner.fetch(url, size, part, on_bytes)?;
+                self.cancel.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        let s = Setup::new();
+        let (a, b) = (item("Maps/CTF-A.unr", 70), item("Maps/CTF-B.unr", 71));
+        let index = index_of(&[&a, &b]);
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            list_current: &listed,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut fetch = CancelsAfterFirst {
+            inner: FakeHost::serving(&[&a, &b]),
+            cancel: &cancel,
+        };
+        let mut done = Downloaded::default();
+        let end = download_into(
+            &index,
+            layout,
+            &mut fetch,
+            &cancel,
+            &mut |_| {},
+            &|w: &mut Work<'_>| open(&game, w),
+            &mut done,
+        );
+        assert!(matches!(end, Err(ContentError::Cancelled)), "{end:?}");
+        assert_eq!(done.placed, ["Maps/CTF-A.unr"]);
+        assert_eq!(fs::read(game.join("Maps/CTF-A.unr")).unwrap(), a.plain);
+        assert!(!game.join("Maps/CTF-B.unr").exists());
     }
 
     /// The commit of tests.

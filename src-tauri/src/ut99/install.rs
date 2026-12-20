@@ -2383,6 +2383,7 @@ async fn install(
             state_preset: state.preset_applied,
             reinstall,
             agreed: Agreed::Any,
+            installer: Installer::Allowed,
             first_install,
         },
     )
@@ -2648,6 +2649,74 @@ impl Agreed {
     }
 }
 
+/// Whether a [`make_and_switch`] may run Microsoft's runtime installer
+/// before a 64-bit build when Windows lacks the runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Installer {
+    /// The action's own steps say it installs the runtime.
+    Allowed,
+    /// Only with the player's yes to the question, given with this request.
+    Asked(bool),
+}
+
+/// What a stop says once the runtime installer ran at the player's request
+/// and the build then stopped with the tab's text `error`: Windows has
+/// changed, the game's files have not.
+fn after_runtime_installed(error: &str) -> String {
+    let what = "Microsoft's Visual C++ runtime was installed in Windows, but the game's files weren't changed";
+    if error == "cancelled" {
+        format!("Repair was cancelled. {what}. Click Verify to check again.")
+    } else if error == PREVIOUS_CHANGED {
+        format!("{what}: the previous build changed meanwhile. Click Verify to check again.")
+    } else {
+        format!("{error} {what}. Click Verify to check again.")
+    }
+}
+
+/// Whether Microsoft's installer runs before a build of `arch`, with
+/// `system` from [`system_runtime`]: only a 64-bit build on a Windows
+/// without a usable runtime needs it (the 32-bit build never does).
+/// Refused with [`RUNTIME_NOT_AGREED`], before anything is downloaded,
+/// when it is needed and the player did not agree to it.
+fn installer_first(
+    arch: Arch,
+    system: Option<RuntimeState>,
+    installer: Installer,
+) -> Result<bool, String> {
+    if arch != Arch::WindowsAmd64 || !vcruntime::needed_before_build(system) {
+        return Ok(false);
+    }
+    match installer {
+        Installer::Allowed | Installer::Asked(true) => Ok(true),
+        Installer::Asked(false) => Err(RUNTIME_NOT_AGREED.into()),
+    }
+}
+
+/// What a Repair says when Windows needs the runtime it was not agreed to
+/// install; Repair asks the question again.
+pub(super) const RUNTIME_NOT_AGREED: &str =
+    "Repair has to install Microsoft's Visual C++ runtime first. Click Repair again to be asked.";
+
+/// Run `install` (Microsoft's installer) only while the previous build the
+/// switch may replace is still the one `agreed`: checked right before it
+/// starts, so Windows is never changed for a Repair the player would be
+/// asked about again. [`PREVIOUS_CHANGED`] when it is not.
+async fn install_when_still_agreed<Fut>(
+    root: &Path,
+    agreed: &Agreed,
+    install: impl FnOnce() -> Fut,
+) -> Result<(), String>
+where
+    Fut: Future<Output = Result<(), String>>,
+{
+    if let Agreed::Only(agreed) = agreed {
+        if unagreed_previous(root, agreed.as_ref())?.is_some() {
+            return Err(PREVIOUS_CHANGED.into());
+        }
+    }
+    install().await
+}
+
 /// One exact build to make in `root` and switch in, as its entry point
 /// decided it: [`install`] for a first install, an update or a Clean
 /// reinstall, [`repair_game`] for the installed build made again.
@@ -2677,6 +2746,8 @@ struct Exact<'a> {
     /// A Clean reinstall, for the wording of a previous build refused.
     reinstall: bool,
     agreed: Agreed,
+    /// Whether Microsoft's runtime installer may run before the build.
+    installer: Installer,
     /// No game in the root yet: one started from another folder holds none
     /// of the files the switch moves.
     first_install: bool,
@@ -2705,14 +2776,14 @@ async fn make_and_switch(
     let root = exact.root.to_path_buf();
     let downloads = root.join(DOWNLOADS);
     // Building a 64-bit tree runs its `UCC.exe`, which loads Microsoft's
-    // runtime, so a Windows without it gets the installer before the build.
-    // An installer that can't be had stops before the image is fetched.
-    let runtime_first =
-        if exact.arch == Arch::WindowsAmd64 && vcruntime::needed_before_build(system_runtime()) {
-            Some(installer_before_build(manifest)?)
-        } else {
-            None
-        };
+    // runtime, so a Windows without it gets the installer before the build,
+    // when the entry point may run it ([`installer_first`]). An installer
+    // that can't be had stops before the image is fetched.
+    let runtime_first = if installer_first(exact.arch, system_runtime(), exact.installer)? {
+        Some(installer_before_build(manifest)?)
+    } else {
+        None
+    };
     make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
 
@@ -2784,8 +2855,13 @@ async fn make_and_switch(
         return Err("cancelled".into());
     }
     if let Some(redist) = runtime_first {
-        runtime_before_build(app, redist, &downloads, &client).await?;
+        install_when_still_agreed(&root, &exact.agreed, || {
+            runtime_before_build(app, redist, &downloads, &client)
+        })
+        .await?;
     }
+    // Windows changed at the player's request: a later stop says so.
+    let installed_on_request = runtime_first.is_some() && exact.installer == Installer::Asked(true);
 
     let inputs = BuildInputs {
         image: image.path.clone(),
@@ -2819,7 +2895,15 @@ async fn make_and_switch(
         )
     })
     .await
-    .map_err(|e| format!("the build step failed to run: {e}"))??;
+    .map_err(|e| format!("the build step failed to run: {e}"))
+    .and_then(|built| built)
+    .map_err(|e| {
+        if installed_on_request {
+            after_runtime_installed(&e)
+        } else {
+            e
+        }
+    })?;
 
     state::update(state_file, |s| {
         s.install_path = Some(root.clone());
@@ -2848,9 +2932,38 @@ pub(super) enum GameRepair {
     /// The build was made again and switched in; the tab's sentence for a
     /// reference build.
     Done(Option<String>),
-    /// Nothing was changed: the switch would replace this previous build,
-    /// which the player has not agreed to replace.
-    Confirm(Box<PreviousBuild>),
+    /// Nothing was changed: the player has to answer these first.
+    Ask(RepairQuestions),
+}
+
+/// The questions a Repair of the game's files needs answered before it
+/// changes anything.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct RepairQuestions {
+    /// The previous build the switch would replace, not agreed to.
+    pub previous: Option<Box<PreviousBuild>>,
+    /// Microsoft's Visual C++ runtime has to be installed first, not agreed
+    /// to.
+    pub runtime: bool,
+}
+
+/// The questions for a Repair of a build of `arch`, from one look at the
+/// install: Windows' runtime as `system` holds it now (the files next to
+/// the game don't count: the build runs from a fresh folder without them),
+/// with `runtime_agreed`, and the previous build not agreed to (`unagreed`).
+/// `None` when there is nothing to ask.
+pub(super) fn repair_questions(
+    arch: Arch,
+    system: Option<RuntimeState>,
+    runtime_agreed: bool,
+    unagreed: Option<PreviousBuild>,
+) -> Option<RepairQuestions> {
+    let runtime =
+        !runtime_agreed && installer_first(arch, system, Installer::Asked(false)).is_err();
+    (runtime || unagreed.is_some()).then(|| RepairQuestions {
+        previous: unagreed.map(Box::new),
+        runtime,
+    })
 }
 
 /// Where a Repair of the game's files starts, before the manifest's
@@ -2877,8 +2990,13 @@ fn repair_start(
 ///
 /// The previous build that switch replaces must be `agreed`, the one the
 /// player was shown and agreed to replace: asked before anything is
-/// downloaded and again by the switch itself. Otherwise nothing is changed
-/// and the answer names the previous build there now.
+/// downloaded and again by the switch itself. A 64-bit build on a Windows
+/// without a usable runtime needs Microsoft's installer before the build,
+/// which runs only with `runtime_agreed`, the player's yes given with this
+/// request, and only while the agreed previous build is still there.
+/// Both are decided together before anything is downloaded
+/// ([`repair_questions`]); when either is missing nothing is changed and
+/// the answer holds the questions.
 ///
 /// The patch is the one kept in the downloads folder, else downloaded from
 /// the manifest when it still offers that exact archive; else nothing is
@@ -2891,10 +3009,13 @@ pub(super) async fn repair_game(
     manifest: &Ut99Manifest,
     slot: &InstallSlot,
     agreed: Option<&PreviousBuild>,
+    runtime_agreed: bool,
 ) -> Result<GameRepair, String> {
     let (root, record, unagreed) = repair_start(state_file, agreed)?;
-    if let Some(found) = unagreed {
-        return Ok(GameRepair::Confirm(Box::new(found)));
+    if let Some(questions) =
+        repair_questions(record.arch, system_runtime(), runtime_agreed, unagreed)
+    {
+        return Ok(GameRepair::Ask(questions));
     }
     let state = state::read(state_file)?;
     if !image_approved(&manifest.base_game.sha256) {
@@ -2941,17 +3062,27 @@ pub(super) async fn repair_game(
             state_preset: state.preset_applied,
             reinstall: false,
             agreed: Agreed::Only(agreed.cloned()),
+            installer: Installer::Asked(runtime_agreed),
             first_install: false,
         },
     )
     .await;
     match made {
         Ok(_) => Ok(GameRepair::Done(build_note)),
-        // The previous build changed meanwhile: the tab asks again.
-        Err(e) if e == PREVIOUS_CHANGED => match unagreed_previous(&root, agreed)? {
-            Some(found) => Ok(GameRepair::Confirm(Box::new(found))),
-            None => Err(e),
-        },
+        // Something a question is about changed meanwhile, before anything
+        // outside the downloads folder did: the tab asks again.
+        Err(e) if e == PREVIOUS_CHANGED || e == RUNTIME_NOT_AGREED => {
+            let questions = repair_questions(
+                record.arch,
+                system_runtime(),
+                runtime_agreed,
+                unagreed_previous(&root, agreed)?,
+            );
+            match questions {
+                Some(q) => Ok(GameRepair::Ask(q)),
+                None => Err(e),
+            }
+        }
         Err(e) => Err(e),
     }
 }
@@ -2994,7 +3125,7 @@ async fn install_vc_runtime(
     redist: &Artifact,
     downloads: &Path,
     client: &ncp_net::Client,
-) -> Result<(), String> {
+) -> Result<vcruntime::Installed, String> {
     if !ncp_host::ut99::vcruntime::approved(&redist.sha256) {
         return Err(
             "this launcher doesn't know the Visual C++ runtime installer on offer — update the launcher"
@@ -3030,8 +3161,9 @@ async fn install_vc_runtime(
     // Only needed once; should the runtime go missing again, it is fetched again.
     remove_download(&file.path);
     let code = ran.map_err(|e| format!("the runtime install step failed to run: {e}"))??;
-    let outcome = vcruntime::outcome(code).map_err(|e| e.to_string());
-    tracing::info!(exit_code = ?code, ok = outcome.is_ok(), "VC runtime installer finished");
+    // An accepted exit code is judged by the system folder looked at again.
+    let outcome = vcruntime::after_install(code, system_runtime()).map_err(|e| e.to_string());
+    tracing::info!(exit_code = ?code, outcome = ?outcome, "VC runtime installer finished");
     outcome
 }
 
@@ -3273,10 +3405,25 @@ pub async fn ut99_install_vc_runtime(app: AppHandle) -> Result<Ut99Status, Strin
     make_downloads(&downloads)
         .map_err(|e| format!("couldn't create the UT99 folder {}: {e}", root.display()))?;
     let client = super::net_client(ncp_net::ClientConfig::default()).map_err(|e| e.to_string())?;
-    install_vc_runtime(&app, redist, &downloads, &client).await?;
+    let installed = install_vc_runtime(&app, redist, &downloads, &client).await?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
-    current_status(&state_file, None)
+    let mut status = current_status(&state_file, None)?;
+    status.runtime_note = Some(installed_text(installed).to_string());
+    Ok(status)
+}
+
+/// What Install runtime says after the installer, by what is true now.
+fn installed_text(installed: vcruntime::Installed) -> &'static str {
+    match installed {
+        vcruntime::Installed::Ready => "Microsoft's Visual C++ runtime is installed and ready.",
+        vcruntime::Installed::AlreadyThere => {
+            "Microsoft's Visual C++ runtime was already on this PC. Nothing was installed."
+        }
+        vcruntime::Installed::RestartNeeded => {
+            "Microsoft's Visual C++ runtime is installed. Restart Windows before you click Play."
+        }
+    }
 }
 
 /// Go back to the build kept from before the last update.
@@ -6190,6 +6337,139 @@ mod tests {
             unagreed_previous(&root, None).unwrap().unwrap().note,
             shown.note
         );
+    }
+
+    /// Repair asks before it installs Microsoft's runtime: when Windows
+    /// lacks it or has an old one, whatever the files next to the game are
+    /// (the build runs from a fresh folder without them); never for the
+    /// 32-bit build or a usable system runtime; and both questions come
+    /// from one look.
+    #[test]
+    fn repair_asks_before_installing_the_system_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = game_dir(dir.path());
+        let system = game.join("System");
+        fs::create_dir_all(&system).unwrap();
+        for dll in vcruntime::DLLS {
+            fs::write(system.join(dll), good_dll()).unwrap();
+        }
+        let amd64 = Arch::WindowsAmd64;
+        for state in [RuntimeState::Missing, RuntimeState::TooOld] {
+            // A healthy local trio satisfies the game, not the build.
+            assert_eq!(runtime_remedy(&game, amd64, Some(state)), Remedy::Nothing);
+            let q = repair_questions(amd64, Some(state), false, None).unwrap();
+            assert!(q.runtime && q.previous.is_none(), "{state:?}");
+            assert_eq!(repair_questions(amd64, Some(state), true, None), None);
+            assert_eq!(
+                installer_first(amd64, Some(state), Installer::Asked(false)).unwrap_err(),
+                RUNTIME_NOT_AGREED
+            );
+            assert!(installer_first(amd64, Some(state), Installer::Asked(true)).unwrap());
+            assert!(installer_first(amd64, Some(state), Installer::Allowed).unwrap());
+            // The 32-bit build needs none.
+            assert_eq!(
+                repair_questions(Arch::WindowsX86, Some(state), false, None),
+                None
+            );
+            assert!(
+                !installer_first(Arch::WindowsX86, Some(state), Installer::Asked(false)).unwrap()
+            );
+        }
+        for state in [
+            None,
+            Some(RuntimeState::Ok),
+            Some(RuntimeState::WineBuiltin),
+        ] {
+            assert_eq!(repair_questions(amd64, state, false, None), None);
+        }
+        let previous = PreviousBuild {
+            tag: "v469f-rc7".into(),
+            arch: amd64,
+            sha256: Sha256Digest::from_bytes([3; 32]),
+            set_aside_at: None,
+            note: None,
+        };
+        let both = repair_questions(
+            amd64,
+            Some(RuntimeState::Missing),
+            false,
+            Some(previous.clone()),
+        )
+        .unwrap();
+        assert!(both.runtime && both.previous.as_deref() == Some(&previous));
+        // Runtime agreed, previous build not: still asked, nothing runs.
+        let rest = repair_questions(
+            amd64,
+            Some(RuntimeState::Missing),
+            true,
+            Some(previous.clone()),
+        )
+        .unwrap();
+        assert!(!rest.runtime && rest.previous.is_some());
+    }
+
+    /// Right before the installer starts, the agreed previous build must
+    /// still be the one there: one swapped meanwhile stops it, the
+    /// installer never runs and the tab asks again.
+    #[test]
+    fn the_installer_never_runs_for_a_previous_build_no_longer_agreed() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let game = game_dir(&root);
+        staged(&game, &GAME_FILES);
+        fs::write(game.join("System/MyMod.u"), b"unique-mod").unwrap();
+        build_and_switch(
+            &root,
+            true,
+            MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
+            || false,
+            |staging| Ok(staged(staging, &GAME_FILES)),
+            |_| {},
+        )
+        .unwrap();
+        let shown = unagreed_previous(&root, None).unwrap().unwrap();
+        let stale = PreviousBuild {
+            note: Some("1 another tree".into()),
+            ..shown.clone()
+        };
+        let ran = std::cell::Cell::new(0);
+        let install = || {
+            ran.set(ran.get() + 1);
+            std::future::ready(Ok(()))
+        };
+        for agreed in [Agreed::Only(Some(stale)), Agreed::Only(None)] {
+            let out =
+                tauri::async_runtime::block_on(install_when_still_agreed(&root, &agreed, install));
+            assert_eq!(out.unwrap_err(), PREVIOUS_CHANGED);
+        }
+        assert_eq!(ran.get(), 0, "Windows was not changed");
+        tauri::async_runtime::block_on(install_when_still_agreed(
+            &root,
+            &Agreed::Only(Some(shown)),
+            install,
+        ))
+        .unwrap();
+        tauri::async_runtime::block_on(install_when_still_agreed(&root, &Agreed::Any, install))
+            .unwrap();
+        assert_eq!(ran.get(), 2);
+    }
+
+    /// Once the runtime went in at the player's request, a later stop says
+    /// so, and never asks the question again.
+    #[test]
+    fn a_stop_after_the_runtime_went_in_says_it_went_in() {
+        for e in ["cancelled", PREVIOUS_CHANGED, "The build failed."] {
+            let text = after_runtime_installed(e);
+            assert!(
+                text.contains("Visual C++ runtime was installed in Windows"),
+                "{text}"
+            );
+            assert!(text.contains("game's files weren't changed"), "{text}");
+            assert_ne!(text, PREVIOUS_CHANGED);
+            assert_ne!(text, "cancelled");
+        }
     }
 
     /// What the tab offered binds the click: a files-only Update that would

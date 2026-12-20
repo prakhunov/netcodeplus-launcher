@@ -519,6 +519,8 @@ pub enum VcError {
     Declined,
     /// The installer failed with this exit code (`None`: it had none).
     Failed(Option<i32>),
+    /// The installer said it succeeded, but the runtime still isn't there.
+    StillMissing,
 }
 
 impl fmt::Display for VcError {
@@ -534,6 +536,9 @@ impl fmt::Display for VcError {
             Self::Failed(None) => {
                 f.write_str("the Visual C++ runtime installer stopped without an exit code")
             }
+            Self::StillMissing => f.write_str(
+                "the Visual C++ runtime installer finished, but the runtime still isn't on this PC",
+            ),
         }
     }
 }
@@ -552,6 +557,42 @@ pub fn outcome(exit_code: Option<i32>) -> Result<(), VcError> {
         Some(0 | 3010 | 1638) => Ok(()),
         Some(1602) => Err(VcError::Declined),
         other => Err(VcError::Failed(other)),
+    }
+}
+
+/// Where the runtime stands after its installer exited and the system
+/// folder was looked at again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Installed {
+    /// The installer put it in and the system folder has it now.
+    Ready,
+    /// The installer found a runtime as new or newer already there.
+    AlreadyThere,
+    /// The installer put it in, and Windows has to restart before it is used.
+    RestartNeeded,
+}
+
+/// What the installer's `exit_code` did, judged by the system folder as it
+/// is now (`system_now`, the worst of [`DLLS`] there; `None` where there is
+/// none to check): an accepted exit code alone is not proof the runtime is
+/// there.
+///
+/// # Errors
+///
+/// As [`outcome`]; [`VcError::StillMissing`] when the installer said it
+/// succeeded without asking for a restart and the system folder still lacks
+/// a usable runtime.
+pub fn after_install(
+    exit_code: Option<i32>,
+    system_now: Option<RuntimeState>,
+) -> Result<Installed, VcError> {
+    outcome(exit_code)?;
+    let ready = !needed_before_build(system_now);
+    match (ready, exit_code) {
+        (true, Some(1638)) => Ok(Installed::AlreadyThere),
+        (true, _) => Ok(Installed::Ready),
+        (false, Some(3010)) => Ok(Installed::RestartNeeded),
+        (false, _) => Err(VcError::StillMissing),
     }
 }
 
@@ -1023,5 +1064,24 @@ mod tests {
         assert_eq!(outcome(Some(1603)), Err(VcError::Failed(Some(1603))));
         assert_eq!(outcome(None), Err(VcError::Failed(None)));
         assert!(VcError::Failed(Some(1603)).to_string().contains("1603"));
+    }
+
+    /// An accepted exit code is judged by the system folder looked at again.
+    #[test]
+    fn after_the_installer_the_system_folder_decides() {
+        let ok = Some(RuntimeState::Ok);
+        let gone = Some(RuntimeState::Missing);
+        let old = Some(RuntimeState::TooOld);
+        assert_eq!(after_install(Some(0), ok), Ok(Installed::Ready));
+        assert_eq!(after_install(Some(3010), ok), Ok(Installed::Ready));
+        assert_eq!(after_install(Some(1638), ok), Ok(Installed::AlreadyThere));
+        assert_eq!(
+            after_install(Some(3010), gone),
+            Ok(Installed::RestartNeeded)
+        );
+        assert_eq!(after_install(Some(3010), old), Ok(Installed::RestartNeeded));
+        assert_eq!(after_install(Some(0), gone), Err(VcError::StillMissing));
+        assert_eq!(after_install(Some(1638), old), Err(VcError::StillMissing));
+        assert_eq!(after_install(Some(1602), ok), Err(VcError::Declined));
     }
 }

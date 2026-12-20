@@ -839,7 +839,7 @@ function keptHtml(n: number, op: string): string {
   const files = `${n} file${one ? "" : "s"} of yours`;
   const find = `Click Open folder to find ${one ? "it" : "them"}.`;
   return op === "Repair"
-    ? `<div class="src">Repair moved ${files} into the <code>kept</code> folder and put PG's ${one ? "copy in its place" : "copies in their place"}. ${find}</div>`
+    ? `<div class="src">Repair moved ${files} into the <code>kept</code> folder. ${find}</div>`
     : `<div class="src">${op} moved ${files} into the <code>kept</code> folder, because the game now has its own ${
         one ? "file with that name" : "files with those names"
       }. ${find}</div>`;
@@ -960,25 +960,39 @@ async function reinstallUt99(): Promise<void> {
   await installUt99(true, true);
 }
 
+// What a Repair asks before it changes anything.
+type RepairAsk = { previous: Ut99PreviousBuild | null; runtime: boolean };
+
 // Repairs what the last Verify found: the game's files (the same build made
-// again), PG's files and the runtime files. When the game's part would
-// replace the previous build, asks first, naming it; the answer goes with
-// the request, and a previous build that changed meanwhile is asked about
-// again.
+// again), PG's files and the runtime files. When the game's part needs
+// Microsoft's runtime installed in Windows, or would replace the previous
+// build, asks first; the answers go with the next request, and whatever
+// changed meanwhile is asked about again. Cancel on any question changes
+// nothing.
 async function repairUt99(): Promise<void> {
   let consent: Ut99PreviousBuild | null = null;
+  let runtimeConsent = false;
   for (;;) {
-    const ask = await runRepair(consent);
+    const ask = await runRepair(consent, runtimeConsent);
     if (!ask) return;
-    // Nothing runs while the question waits, so the tab is drawn again
-    // first: behind the question, and after Cancel, it shows Verify & Repair.
+    // Nothing runs while the questions wait, so the tab is drawn again
+    // first: behind them, and after Cancel, it shows Verify & Repair.
     drawUt99();
-    if (!(await replacePrevious(ask))) {
+    if ((ask.runtime && !(await installRuntimeFirst())) || (ask.previous && !(await replacePrevious(ask.previous)))) {
       showResult("tab", `<span class="warn">Repair didn't start. Nothing was changed.</span>`);
       return;
     }
-    consent = ask;
+    runtimeConsent ||= ask.runtime;
+    if (ask.previous) consent = ask.previous;
   }
+}
+
+// The question before a Repair installs Microsoft's Visual C++ runtime.
+function installRuntimeFirst(): Promise<boolean> {
+  return confirm(
+    `Repair has to make the game's files again, and that needs Microsoft's Visual C++ runtime, which Windows doesn't have or has in an old version. Repair installs it first, and Windows asks for permission.\n\nTo change nothing, click Cancel.`,
+    { title: "Install the Visual C++ runtime?", kind: "warning", okLabel: "Install and repair", cancelLabel: "Cancel" },
+  );
 }
 
 // The question before a Repair replaces the previous build `p`.
@@ -990,10 +1004,11 @@ function replacePrevious(p: Ut99PreviousBuild): Promise<boolean> {
   );
 }
 
-// One Repair request with `consent`; shown like an install, with its
-// progress and Cancel until the new files are put in place. Returns the
-// previous build to ask about when nothing was done.
-async function runRepair(consent: Ut99PreviousBuild | null): Promise<Ut99PreviousBuild | null> {
+// One Repair request with the player's answers (`consent`: the previous
+// build agreed to be replaced; `runtimeConsent`: yes to installing the
+// runtime); shown like an install, with its progress and Cancel until the
+// new files are put in place. Returns the questions when nothing was done.
+async function runRepair(consent: Ut99PreviousBuild | null, runtimeConsent: boolean): Promise<RepairAsk | null> {
   if (ut99.installing) return null;
   ut99.installing = true;
   ut99.fixing = true;
@@ -1003,10 +1018,14 @@ async function runRepair(consent: Ut99PreviousBuild | null): Promise<Ut99Previou
   startUt99Action();
   drawUt99();
   try {
-    // ut99::verify::Ut99Repair: the status, and whether everything was repaired.
-    const s = await invoke<Ut99Status & { finished: boolean }>("ut99_repair", { consent });
+    // ut99::verify::Ut99Repair: the status, whether everything was
+    // repaired, and whether the runtime question has to be asked.
+    const s = await invoke<Ut99Status & { finished: boolean; confirm_runtime: boolean }>("ut99_repair", {
+      consent,
+      runtimeConsent,
+    });
     keepRecovered(s);
-    if (s.confirm_previous) return s.confirm_previous;
+    if (s.confirm_previous || s.confirm_runtime) return { previous: s.confirm_previous, runtime: s.confirm_runtime };
     treeChanged();
     showResult(
       "tab",
@@ -1179,8 +1198,11 @@ async function installUt99Runtime(): Promise<void> {
   showResult("tab", `<span class="ut99-checking">Installing the Visual C++ runtime… Windows will ask for permission once.</span>`);
   drawUt99();
   try {
-    keepRecovered(await invoke<Ut99Status>("ut99_install_vc_runtime"));
-    showResult("tab", `<span class="ok">✓ Visual C++ runtime installed.</span>`);
+    // ut99::install::ut99_install_vc_runtime: the status, with what the
+    // installer did, checked in Windows afterwards, in its runtime note.
+    const s = await invoke<Ut99Status>("ut99_install_vc_runtime");
+    keepRecovered(s);
+    showResult("tab", `<span class="ok">✓ ${escape(s.runtime_note ?? "")}</span>`);
   } catch (err) {
     showResult("tab", `<span class="warn">${escape(String(err))}</span>`);
   } finally {
