@@ -36,10 +36,17 @@ import {
   startUt99Action,
   type Ut99ResultPlace,
 } from "./ut99-result";
+import {
+  FIRST_REPAIR,
+  installRequest,
+  offerOf,
+  repairAgain,
+  type RepairArgs,
+  type RepairAsk,
+  type Ut99Arch,
+  type Ut99PreviousBuild,
+} from "./ut99-wire";
 import "./ut99.css";
-
-// Mirrors ncp_manifest::ut99::Arch (kebab-case).
-type Ut99Arch = "windows-amd64" | "windows-x86";
 
 // Mirrors the `ut99_status` command's Ut99Status.
 interface Ut99Status {
@@ -98,19 +105,6 @@ interface Ut99Status {
   // Why `settings` is null with a build installed: UnrealTournament.ini is
   // a link, which the launcher does not read through.
   settings_note: string | null;
-}
-
-// Mirrors ncp_host::ut99::switch::PreviousBuild: the previous build as the
-// player agrees to replace it, sent back exactly as received.
-interface Ut99PreviousBuild {
-  tag: string;
-  arch: Ut99Arch;
-  sha256: string;
-  // Seconds since 1970 (UTC); null when it was not noted.
-  set_aside_at: number | null;
-  note: string | null;
-  // The folder's own identity; a folder put in its place has another.
-  tree: string | null;
 }
 
 // Mirrors src-tauri ut99::install::Ut99Settings: read from the installed
@@ -239,6 +233,11 @@ let gamePoll: number | null = null;
 
 // When the last Launching began.
 let launchedAt = 0;
+
+// Looks in a row that got no answer, and how many make the tab say it
+// can't tell whether the game runs.
+let lookFailures = 0;
+const GAME_LOOK_TRIES = 3;
 
 function archLabel(arch: Ut99Arch): string {
   return arch === "windows-amd64" ? "64-bit" : "32-bit";
@@ -535,19 +534,6 @@ function to32bit(): boolean {
   return !!m?.selected && !m.up_to_date && m.selected.arch === "windows-x86";
 }
 
-// What an Install, Update or Clean reinstall click sends: the build the
-// check selected, or files only when the build is current (`filesOnly`).
-// null when the tab can't tell which (the check failed, or found no build
-// for this computer): then there is no button to click, only Check for
-// updates, because the backend takes no click without an offer.
-type Ut99Offer = { kind: "files" } | { kind: "build"; tag: string; arch: Ut99Arch; sha256: string };
-function ut99Offer(filesOnly: boolean): Ut99Offer | null {
-  const m = ut99.manifest;
-  if (!m || ut99.manifestError !== null) return null;
-  if (filesOnly) return m.up_to_date ? { kind: "files" } : null;
-  return m.selected ? { kind: "build", tag: m.selected.tag, arch: m.selected.arch, sha256: m.selected.sha256 } : null;
-}
-
 // The one answer of the check: the game build, PG's files and the runtime
 // files. "Up to date" only when all three are; otherwise what Update brings,
 // in plain words, with the Update button. Files that differ from PG's are
@@ -586,7 +572,7 @@ function updateHtml(s: Ut99Status): { available: boolean; html: string } {
   }</button>`;
   const clean = parts.length === 0 && problems.length === 0 && !!m?.up_to_date;
   // Update is offered only when the click can say what it does.
-  const offer = ut99Offer(!!m?.up_to_date);
+  const offer = offerOf(m, ut99.manifestError, !!m?.up_to_date);
   const answer =
     parts.length > 0 && offer
       ? `<div class="warn">Update available: ${escape(parts.join("; "))}.</div>`
@@ -914,7 +900,7 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   // What is offered goes with the click: the backend does nothing when the
   // fresh manifest says otherwise, and sends back what is on offer now. A
   // click the tab can't name an offer for sends nothing.
-  const offer = ut99Offer(repairing);
+  const offer = offerOf(ut99.manifest, ut99.manifestError, repairing);
   const button = reinstall ? "Clean reinstall" : !isUpdate ? "Install" : "Update";
   if (!offer) {
     showResult("tab", `<span class="warn">The launcher can't tell what ${button} would install right now, so nothing was done. Click Check for updates, then click ${button} again.</span>`);
@@ -935,9 +921,8 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   startUt99Action();
   drawUt99();
   try {
-    const s = reinstall
-      ? await invoke<Ut99Status>("ut99_reinstall", { offer })
-      : await invoke<Ut99Status>("ut99_install", { path: isUpdate ? null : ut99.pickedPath, offer });
+    const req = installRequest(reinstall, isUpdate ? null : ut99.pickedPath, offer);
+    const s = await invoke<Ut99Status>(req.command, req.args);
     keepRecovered(s);
     changed = s.offer_changed;
     if (changed) {
@@ -992,9 +977,6 @@ async function reinstallUt99(): Promise<void> {
   await installUt99(true, true);
 }
 
-// What a Repair asks before it changes anything.
-type RepairAsk = { previous: Ut99PreviousBuild | null; runtime: boolean };
-
 // Repairs what the last Verify found: the game's files (the same build made
 // again), PG's files and the runtime files. When the game's part needs
 // Microsoft's runtime installed in Windows, or would replace the previous
@@ -1002,10 +984,9 @@ type RepairAsk = { previous: Ut99PreviousBuild | null; runtime: boolean };
 // changed meanwhile is asked about again. Cancel on any question changes
 // nothing.
 async function repairUt99(): Promise<void> {
-  let consent: Ut99PreviousBuild | null = null;
-  let runtimeConsent = false;
+  let args: RepairArgs = FIRST_REPAIR;
   for (;;) {
-    const ask = await runRepair(consent, runtimeConsent);
+    const ask = await runRepair(args);
     if (!ask) return;
     // Nothing runs while the questions wait, so the tab is drawn again
     // first: behind them, and after Cancel, it shows Verify & Repair.
@@ -1014,8 +995,7 @@ async function repairUt99(): Promise<void> {
       showResult("tab", `<span class="warn">Repair didn't start. Nothing was changed.</span>`);
       return;
     }
-    runtimeConsent ||= ask.runtime;
-    if (ask.previous) consent = ask.previous;
+    args = repairAgain(args, ask);
   }
 }
 
@@ -1036,11 +1016,10 @@ function replacePrevious(p: Ut99PreviousBuild): Promise<boolean> {
   );
 }
 
-// One Repair request with the player's answers (`consent`: the previous
-// build agreed to be replaced; `runtimeConsent`: yes to installing the
-// runtime); shown like an install, with its progress and Cancel until the
-// new files are put in place. Returns the questions when nothing was done.
-async function runRepair(consent: Ut99PreviousBuild | null, runtimeConsent: boolean): Promise<RepairAsk | null> {
+// One Repair request with the player's answers (`args`); shown like an
+// install, with its progress and Cancel until the new files are put in
+// place. Returns the questions when nothing was done.
+async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
   if (ut99.installing) return null;
   ut99.installing = true;
   ut99.fixing = true;
@@ -1052,10 +1031,7 @@ async function runRepair(consent: Ut99PreviousBuild | null, runtimeConsent: bool
   try {
     // ut99::verify::Ut99Repair: the status, whether everything was
     // repaired, and whether the runtime question has to be asked.
-    const s = await invoke<Ut99Status & { finished: boolean; confirm_runtime: boolean }>("ut99_repair", {
-      consent,
-      runtimeConsent,
-    });
+    const s = await invoke<Ut99Status & { finished: boolean; confirm_runtime: boolean }>("ut99_repair", { ...args });
     keepRecovered(s);
     if (s.confirm_previous || s.confirm_runtime) return { previous: s.confirm_previous, runtime: s.confirm_runtime };
     treeChanged();
@@ -1180,12 +1156,23 @@ function followGame(): void {
 
 async function lookForGame(): Promise<void> {
   gamePoll = null;
-  let running = false;
+  let running: boolean;
   try {
     running = await invoke<boolean>("ut99_game_running");
   } catch {
-    running = false;
+    // No answer is not "not running": what the tab knew stays, and it looks
+    // again. The failure is in the log.
+    lookFailures++;
+    const waited = ut99.launching && Date.now() - launchedAt >= LAUNCH_WAIT_MS;
+    if (waited) ut99.launching = false;
+    if (lookFailures === GAME_LOOK_TRIES || waited) {
+      showResult("tab", `<span class="warn">The launcher can't tell whether Unreal Tournament is running. Click Check for updates to look again.</span>`);
+      drawUt99();
+    }
+    if (gameOpen()) followGame();
+    return;
   }
+  lookFailures = 0;
   const s = ut99.status;
   if (running) {
     if (ut99.launching || (s && !s.game_running)) {
