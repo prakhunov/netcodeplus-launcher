@@ -51,7 +51,7 @@ interface Row {
   lines: string[];
   // Asked before the row is imported (mirrors plan::Question); Yes writes
   // `entries`, No writes `no`.
-  question: { text: string; no_label: string; no: Entry[]; no_line: string; no_sets_crosshair: boolean } | null;
+  question: { text: string; no_label: string | null; no: Entry[]; no_line: string } | null;
 }
 
 // Mirrors ncp_host::ut99::import::plan::Preview.
@@ -259,18 +259,25 @@ function afterCell(e: Entry | undefined, bind: boolean, on: boolean): string {
 }
 
 // A row's question, with Yes and No; neither is chosen to start with.
+// Without a No (PG's crosshair can't be selected here), Yes is a box to tick
+// and the line under it says what happens when it isn't.
 function questionHtml(r: Row, disabled: string): string {
   const q = r.question;
   if (!q) return "";
   const answer = imp.answers.get(r.id);
   const name = `ut99-import-q-${escape(r.id)}`;
-  const radio = (yes: boolean, label: string): string =>
-    `<label class="ut99-import-choice"><input type="radio" name="${name}" data-ut99-import-answer="${escape(r.id)}" value="${
+  const choice = (type: string, yes: boolean, label: string): string =>
+    `<label class="ut99-import-choice"><input type="${type}" name="${name}" data-ut99-import-answer="${escape(r.id)}" value="${
       yes ? "yes" : "no"
     }"${answer === yes ? " checked" : ""}${disabled} />${escape(label)}</label>`;
-  return `<div class="ut99-import-question" role="radiogroup" aria-labelledby="${name}-text">
+  const choices =
+    q.no_label === null
+      ? choice("checkbox", true, "Yes")
+      : `${choice("radio", true, "Yes")}${choice("radio", false, q.no_label)}`;
+  const hint = q.no_label === null ? `<div class="src ut99-import-if-not">${escape(q.no_line)}</div>` : "";
+  return `<div class="ut99-import-question" role="${q.no_label === null ? "group" : "radiogroup"}" aria-labelledby="${name}-text">
     <div class="ut99-import-ask" id="${name}-text">${escape(q.text)}</div>
-    <div class="ut99-import-choices">${radio(true, "Yes")}${radio(false, q.no_label)}</div></div>`;
+    <div class="ut99-import-choices">${choices}</div>${hint}</div>`;
 }
 
 function rowHtml(r: Row, disabled: string): string {
@@ -762,8 +769,10 @@ export function initUt99Import(changed: (status: unknown) => void): void {
     const t = ev.target as HTMLInputElement | null;
     if (!t) return;
     const answered = t.dataset.ut99ImportAnswer;
-    if (t.type === "radio" && answered !== undefined) {
-      imp.answers.set(answered, t.value === "yes");
+    if (answered !== undefined && (t.type === "radio" || t.type === "checkbox")) {
+      // Yes without a No is a box: cleared, the question is unanswered again.
+      if (t.type === "checkbox" && !t.checked) imp.answers.delete(answered);
+      else imp.answers.set(answered, t.value === "yes");
       redraw();
       return;
     }

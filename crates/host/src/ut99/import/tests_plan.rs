@@ -433,9 +433,9 @@ fn with_the_factory_off_there_a_missing_picture_is_only_skipped() {
 }
 
 #[test]
-fn no_switches_the_factory_off_and_keeps_the_game_s_crosshair_when_pg_s_is_missing() {
-    // This install's factory is on; PG's crosshair (here this install's
-    // pick, Botpack.CHair1) has no file in it.
+fn without_pg_s_crosshair_picture_the_question_offers_no_no() {
+    // PG's crosshair (here this install's pick, Botpack.CHair1) has no file
+    // in this install: there is nothing No could select.
     let fx = fixture();
     fx.put(
         "System/InstaGibPlus.ini",
@@ -444,17 +444,12 @@ fn no_switches_the_factory_off_and_keeps_the_game_s_crosshair_when_pg_s_is_missi
     old_layers(&fx, &[SHAPE, &picture("Gone.Ring")]);
     let plan = plan_of(&fx);
     let q = row(&plan, IGPLUS_UNIT).unwrap().question.clone().unwrap();
-    assert_eq!(q.no_label, "No, use the game's own crosshair");
+    assert_eq!(q.no_label, None);
+    assert!(q.no.is_empty());
     assert_eq!(
         q.no_line,
-        "The InstaGibPlus crosshair is switched off, so the game shows its own crosshair. PG's crosshair picture Botpack.CHair1 isn't in this install, so your crosshair pick stays as it is."
+        "Your crosshair stays as it is because PG's crosshair isn't in this install; click Update to put PG's files back, then import again."
     );
-    assert!(!q.no_sets_crosshair);
-    let no: Vec<(&str, &str)> =
-        q.no.iter()
-            .map(|e| (e.key.as_str(), e.yours.as_str()))
-            .collect();
-    assert_eq!(no, [("bUseCrosshairFactory", "False")]);
 }
 
 #[test]

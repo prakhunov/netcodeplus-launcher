@@ -80,6 +80,10 @@ pub enum ImportError {
     /// The only rows sent have a question with no answer.
     #[error("Answer the question under InstaGibPlus crosshair, then click Import again.")]
     Unanswered,
+    /// The only rows sent were a declined question whose crosshairs stay as
+    /// they are; the sentence says why.
+    #[error("{0}")]
+    Kept(String),
     /// The game is running.
     #[error("Close Unreal Tournament first. It saves its settings when it closes and would undo the import.")]
     GameRunning,

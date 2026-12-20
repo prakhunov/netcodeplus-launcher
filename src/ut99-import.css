@@ -263,6 +263,13 @@
   cursor: default;
 }
 
+/* Without a No: what happens when Yes isn't ticked. */
+.ut99-import-if-not {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
 .ut99-import-kept,
 .ut99-import-demos {
   border-top: 1px solid var(--line);
