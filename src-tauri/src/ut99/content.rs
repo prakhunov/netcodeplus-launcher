@@ -311,7 +311,7 @@ pub(super) fn note_manifest(content: Option<&Artifact>, sequence: u64, expires_a
 
 /// Whether the newest verified manifest, not expired, names the index with
 /// `digest`.
-fn authorized(digest: &Sha256Digest) -> bool {
+pub(super) fn authorized(digest: &Sha256Digest) -> bool {
     MANIFEST
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
