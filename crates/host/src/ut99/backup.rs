@@ -285,14 +285,7 @@ impl Backup {
     /// another build, none (a file it doesn't hold is left as it is).
     #[must_use]
     pub fn would_remove(&self, installed: &BuildRecord, held: &Held) -> Vec<&'static str> {
-        if !self.same_build(installed) {
-            return Vec::new();
-        }
-        self.copies
-            .iter()
-            .filter(|(file, bytes)| bytes.is_none() && held.bytes(*file).is_some())
-            .map(|(file, _)| file.name())
-            .collect()
+        removals(&wanted(self, self.same_build(installed), None).0, held)
     }
 
     /// What a restore of it onto `installed` does about the settings new in
@@ -464,6 +457,13 @@ pub enum BackupError {
     /// as they were.
     #[error("{}", part_way(&.0.file, &.0.restored, .0.error.as_deref()))]
     PartWay(Box<PartWay>),
+    /// The files the restore would remove are not the ones the player was
+    /// shown: nothing was written.
+    #[error("Your settings files changed since the launcher asked, so nothing was restored. Click Restore again to see what it would delete now.")]
+    RemovalsChanged {
+        /// The files it would remove now, in [`ORDER`].
+        now: Vec<String>,
+    },
 }
 
 /// Where a restore stopped ([`BackupError::PartWay`]).
@@ -1268,7 +1268,17 @@ pub(crate) fn restore_with(
     plan: Option<&Plan<'_>>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
-    restore_onto_with(inside, id, now, limit, plan, None, &mut |_| Ok(()), step)
+    restore_onto_with(
+        inside,
+        id,
+        now,
+        limit,
+        plan,
+        None,
+        None,
+        &mut |_| Ok(()),
+        step,
+    )
 }
 
 /// Put the settings files of the game in use back as the backup `id` holds
@@ -1285,10 +1295,14 @@ pub(crate) fn restore_with(
 ///
 /// [`BackupError::NotABackup`] and [`BackupError::Space`] before anything
 /// is written; [`BackupError::Io`]; [`BackupError::PartWay`] when a file
-/// changed meanwhile. `writing` is asked exactly once, after the backup
+/// changed meanwhile; [`BackupError::RemovalsChanged`] before anything is
+/// taken or written when `agreed` (the files the player was shown as to be
+/// removed; `None`: none shown) is not, as a set, what it would remove from
+/// the files as read. `writing` is asked exactly once, after the backup
 /// taken first (its id; `None` without), right before the first settings
 /// file is written or removed, and never when nothing is: its `Err` stops
 /// the restore there, nothing written, as [`BackupError::Io`] with its text.
+#[allow(clippy::too_many_arguments)]
 pub fn restore_onto(
     inside: &Closed<'_>,
     id: &str,
@@ -1296,9 +1310,51 @@ pub fn restore_onto(
     limit: &dyn Fn() -> usize,
     plan: Option<&Plan<'_>>,
     pg: Option<&Index>,
+    agreed: Option<&[&str]>,
     writing: &mut Writing<'_>,
 ) -> Result<Restored, BackupError> {
-    restore_onto_with(inside, id, now, limit, plan, pg, writing, &mut |_| Ok(()))
+    restore_onto_with(
+        inside,
+        id,
+        now,
+        limit,
+        plan,
+        pg,
+        agreed,
+        writing,
+        &mut |_| Ok(()),
+    )
+}
+
+/// The files `wants` removes from the game whose files are `held`, in
+/// [`ORDER`].
+fn removals(wants: &[(SettingsFile, Want)], held: &Held) -> Vec<&'static str> {
+    wants
+        .iter()
+        .filter(|(file, want)| *want == Want::Absent && held.bytes(*file).is_some())
+        .map(|(file, _)| file.name())
+        .collect()
+}
+
+/// Whether the removals of `wants` from `held` are, as a set, the ones
+/// `agreed` (`None`: nothing was shown, so anything is).
+fn removals_agreed(
+    wants: &[(SettingsFile, Want)],
+    held: &Held,
+    agreed: Option<&[&str]>,
+) -> Result<(), BackupError> {
+    let Some(agreed) = agreed else {
+        return Ok(());
+    };
+    let now = removals(wants, held);
+    let set = std::collections::BTreeSet::<&str>::from_iter;
+    if set(now.iter().copied()) == set(agreed.iter().copied()) {
+        Ok(())
+    } else {
+        Err(BackupError::RemovalsChanged {
+            now: now.into_iter().map(str::to_string).collect(),
+        })
+    }
 }
 
 /// What [`restore_onto`] asks right before its first write.
@@ -1313,6 +1369,7 @@ pub(crate) fn restore_onto_with(
     limit: &dyn Fn() -> usize,
     plan: Option<&Plan<'_>>,
     pg: Option<&Index>,
+    agreed: Option<&[&str]>,
     writing: &mut Writing<'_>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
@@ -1325,6 +1382,8 @@ pub(crate) fn restore_onto_with(
     // Already as the backup holds them: no new backup, nothing written; the
     // backup is still marked as used.
     let now_held = read_now(inside)?;
+    // What the player was shown is checked before anything is taken.
+    removals_agreed(&wants, &now_held, agreed)?;
     if wants
         .iter()
         .all(|(file, want)| !want.differs(now_held.bytes(*file)))
@@ -1358,10 +1417,11 @@ pub(crate) fn restore_onto_with(
         )?),
         None => None,
     };
-    let mut result = put_back(inside, &wants, taken.as_ref(), writing, step).map(|done| Restored {
-        new_settings,
-        ..done
-    });
+    let mut result =
+        put_back(inside, &wants, taken.as_ref(), agreed, writing, step).map(|done| Restored {
+            new_settings,
+            ..done
+        });
     let changed = match &result {
         Ok(done) => !done.restored.is_empty() || !done.removed.is_empty(),
         Err(BackupError::PartWay(stop)) => !stop.restored.is_empty(),
@@ -1623,6 +1683,7 @@ fn put_back(
     inside: &Closed<'_>,
     wants: &[(SettingsFile, Want)],
     taken: Option<&Taken>,
+    agreed: Option<&[&str]>,
     writing: &mut Writing<'_>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
@@ -1638,6 +1699,8 @@ fn put_back(
         Some(t) => t.held.clone(),
         None => read_now(inside)?,
     };
+    // Checked again against the files the writes are conditional on.
+    removals_agreed(wants, &held, agreed)?;
     let mut done = Restored {
         backup: taken.as_ref().map(|t| t.id.clone()),
         restored: Vec::new(),

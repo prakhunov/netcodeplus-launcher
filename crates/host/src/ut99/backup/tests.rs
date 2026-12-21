@@ -805,9 +805,16 @@ fn a_backup_with_no_record_of_its_build_s_settings_is_put_back_exactly_and_says_
     let first = changed_after(&root, &record("v469f-rc8"), None);
     let pg = newer_list();
     let done = guarded(&root, |g| {
-        restore_onto(g, &first.id, at(900), &kept, None, Some(&pg), &mut |_| {
-            Ok(())
-        })
+        restore_onto(
+            g,
+            &first.id,
+            at(900),
+            &kept,
+            None,
+            Some(&pg),
+            None,
+            &mut |_| Ok(()),
+        )
     })
     .unwrap();
     assert_eq!(done.new_settings, NewSettings::NoRecord);
@@ -848,9 +855,16 @@ fn a_backup_of_another_build_is_put_back_with_pg_s_values_for_what_it_lacks() {
         let first = changed_on(&root, &installed);
         let pg = newer_list();
         let done = guarded(&root, |g| {
-            restore_onto(g, &first.id, at(900), &kept, None, Some(&pg), &mut |_| {
-                Ok(())
-            })
+            restore_onto(
+                g,
+                &first.id,
+                at(900),
+                &kept,
+                None,
+                Some(&pg),
+                None,
+                &mut |_| Ok(()),
+            )
         })
         .unwrap();
         let context = format!("{} {:?}", installed.tag, installed.arch);
@@ -906,9 +920,16 @@ fn a_file_the_backup_lacks_stays_on_another_build_and_goes_on_the_same_one() {
         let root = install(dir.path());
         let first = changed_on(&root, &record("v469f-rc8"));
         let done = guarded(&root, |g| {
-            restore_onto(g, &first.id, at(900), &kept, None, pg.as_ref(), &mut |_| {
-                Ok(())
-            })
+            restore_onto(
+                g,
+                &first.id,
+                at(900),
+                &kept,
+                None,
+                pg.as_ref(),
+                None,
+                &mut |_| Ok(()),
+            )
         })
         .unwrap();
         assert!(done.removed.is_empty());
@@ -920,9 +941,16 @@ fn a_file_the_backup_lacks_stays_on_another_build_and_goes_on_the_same_one() {
     let first = changed_on(&root, &record("v469f-rc7"));
     let pg = newer_list();
     let done = guarded(&root, |g| {
-        restore_onto(g, &first.id, at(900), &kept, None, Some(&pg), &mut |_| {
-            Ok(())
-        })
+        restore_onto(
+            g,
+            &first.id,
+            at(900),
+            &kept,
+            None,
+            Some(&pg),
+            None,
+            &mut |_| Ok(()),
+        )
     })
     .unwrap();
     assert_eq!(done.removed, ["InstaGibPlus.ini"]);
@@ -962,6 +990,7 @@ fn without_pg_s_list_a_backup_of_another_build_is_put_back_exactly_and_says_so()
             &kept,
             Some(&plan),
             Some(&pg),
+            None,
             &mut |_| Ok(()),
         )
     })
@@ -974,9 +1003,16 @@ fn without_pg_s_list_a_backup_of_another_build_is_put_back_exactly_and_says_so()
     );
     // Then nothing is left to add.
     let again = guarded(&root, |g| {
-        restore_onto(g, &first.id, at(903), &kept, None, Some(&pg), &mut |_| {
-            Ok(())
-        })
+        restore_onto(
+            g,
+            &first.id,
+            at(903),
+            &kept,
+            None,
+            Some(&pg),
+            None,
+            &mut |_| Ok(()),
+        )
     })
     .unwrap();
     assert!(again.already);
@@ -999,6 +1035,7 @@ fn a_restore_onto_another_build_writes_each_file_once_and_stops_at_a_file_saved_
             &kept,
             None,
             Some(&pg),
+            None,
             &mut |_| Ok(()),
             &mut |step| {
                 steps.push(step.to_string());
@@ -1032,6 +1069,7 @@ fn a_restore_onto_another_build_writes_each_file_once_and_stops_at_a_file_saved_
                 &kept,
                 backup.then_some(&plan),
                 Some(&pg),
+                None,
                 &mut |_| Ok(()),
                 &mut |step| {
                     if step == "put back User.ini" {
@@ -1992,6 +2030,7 @@ fn the_caller_is_told_once_right_before_the_first_write_after_the_backup() {
                 &kept,
                 backup.then_some(&plan),
                 None,
+                None,
                 &mut |taken| {
                     // The backup is complete by now.
                     if let Some(id) = taken {
@@ -2032,7 +2071,7 @@ fn the_caller_is_not_told_when_nothing_is_written() {
     let first = take(&root, 0);
     let mut told = 0;
     let done = guarded(&root, |g| {
-        restore_onto(g, &first.id, at(10), &kept, None, None, &mut |_| {
+        restore_onto(g, &first.id, at(10), &kept, None, None, None, &mut |_| {
             told += 1;
             Ok(())
         })
@@ -2067,6 +2106,7 @@ fn a_caller_that_says_no_stops_the_restore_with_nothing_written() {
                 &kept,
                 backup.then_some(&plan),
                 None,
+                None,
                 &mut |_| Err("The step couldn't be noted.".into()),
             )
         })
@@ -2078,5 +2118,96 @@ fn a_caller_that_says_no_stops_the_restore_with_nothing_written() {
         assert_eq!(listed.len(), if backup { 2 } else { 1 });
         let source = listed.iter().find(|b| b.id == first.id).unwrap();
         assert_eq!(source.meta.restored_at, None);
+    }
+}
+
+/// A restore of `id` with a backup first, the player having been shown
+/// `agreed` as the files it removes.
+fn restore_agreed(root: &Path, id: &str, agreed: &[&str]) -> Result<Restored, BackupError> {
+    let plan = Plan {
+        now: at(10),
+        stamp: "20261220-000010",
+        limit: &kept,
+        free: &room,
+        keys: None,
+    };
+    guarded(root, |g| {
+        restore_onto(
+            g,
+            id,
+            at(10),
+            &kept,
+            Some(&plan),
+            None,
+            Some(agreed),
+            &mut |_| Ok(()),
+        )
+    })
+}
+
+#[test]
+fn a_restore_whose_removals_changed_since_the_player_was_asked_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let first = take(&root, 0);
+    let system = game_dir(&root).join("System");
+    fs::write(system.join("UnrealTournament.ini"), b"ut now").unwrap();
+    let held = guarded(&root, read_now).unwrap();
+    let shown = list(&root).unwrap()[0].would_remove(&record("v469f-rc7"), &held);
+    assert!(shown.is_empty());
+    // Made while the question was open.
+    fs::write(system.join("InstaGibPlus.ini"), b"made").unwrap();
+    let before = files_under(&system);
+    let err = restore_agreed(&root, &first.id, &shown).unwrap_err();
+    assert_eq!(
+        err,
+        BackupError::RemovalsChanged {
+            now: vec!["InstaGibPlus.ini".into()]
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "Your settings files changed since the launcher asked, so nothing was restored. Click Restore again to see what it would delete now."
+    );
+    assert_eq!(files_under(&system), before);
+    let listed = list(&root).unwrap();
+    assert_eq!(listed.len(), 1, "no backup taken");
+    assert_eq!(listed[0].meta.restored_at, None);
+    // Shown again, it goes ahead.
+    let done = restore_agreed(&root, &first.id, &["InstaGibPlus.ini"]).unwrap();
+    assert_eq!(done.removed, ["InstaGibPlus.ini"]);
+    assert_eq!(read(&root, "InstaGibPlus.ini"), None);
+}
+
+#[test]
+fn a_restore_refuses_when_a_file_shown_as_removed_went() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let system = game_dir(&root).join("System");
+    fs::remove_file(system.join("User.ini")).unwrap();
+    let first = take(&root, 0);
+    fs::write(system.join("User.ini"), USER).unwrap();
+    fs::write(system.join("UnrealTournament.ini"), b"ut now").unwrap();
+    fs::remove_file(system.join("User.ini")).unwrap();
+    let err = restore_agreed(&root, &first.id, &["User.ini"]).unwrap_err();
+    assert_eq!(err, BackupError::RemovalsChanged { now: Vec::new() });
+    assert_eq!(read(&root, "UnrealTournament.ini").unwrap(), b"ut now");
+    assert_eq!(list(&root).unwrap().len(), 1);
+}
+
+#[test]
+fn a_restore_onto_another_build_shown_no_removals_goes_ahead_and_removes_nothing() {
+    for installed in other_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = install(dir.path());
+        let first = take(&root, 0);
+        installed.save(&game_dir(&root)).unwrap();
+        let system = game_dir(&root).join("System");
+        fs::write(system.join("UnrealTournament.ini"), b"ut now").unwrap();
+        fs::write(system.join("InstaGibPlus.ini"), b"igp").unwrap();
+        let done = restore_agreed(&root, &first.id, &[]).unwrap();
+        assert_eq!(done.restored, ["UnrealTournament.ini"]);
+        assert!(done.removed.is_empty());
+        assert_eq!(read(&root, "InstaGibPlus.ini").unwrap(), b"igp");
     }
 }
