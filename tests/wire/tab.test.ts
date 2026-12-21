@@ -52,6 +52,11 @@ import {
   refusalShown,
   REMOVALS_CHANGED,
   STEP_MOVED,
+  repairBackupOf,
+  repairStoppedLines,
+  prunedText,
+  NO_REPAIR_BACKUP,
+  REPAIR_BACKED_UP,
   restoreStep,
   rowRemovesText,
   shownStep,
@@ -974,4 +979,27 @@ test("a Clean reinstall without a backup says it can't be undone", () => {
   assert.equal(installedText("Reinstalled", "v469f-rc8", true, false), `✓ Reinstalled v469f-rc8. ${NO_BACKUP}`);
   assert.equal(installedText("Reinstalled", "v469f-rc8", true, true), "✓ Reinstalled v469f-rc8.");
   assert.equal(installedText("Updated to", "v469f-rc8", false, false), "✓ Updated to v469f-rc8.");
+});
+
+test("a Repair that asks again after it made a settings backup says so, and the old backups it removed", () => {
+  const answers = (read("undo.json") as { repair_asks: { name: string; value: { backup_taken?: string; pruned?: string[] } }[] }).repair_asks;
+  // Missing fields: no backup made, none removed.
+  const first = repairBackupOf(answers[0].value, NO_REPAIR_BACKUP);
+  assert.deepEqual(first, { taken: null, pruned: [] });
+  assert.deepEqual(repairStoppedLines(first), ["Repair didn't start. Nothing was changed."]);
+  const second = repairBackupOf(answers[1].value, first);
+  assert.deepEqual(second, { taken: "20261220-120000", pruned: ["20261201-100000", "20261202-100000"] });
+  assert.deepEqual(repairStoppedLines(second), [
+    "Repair didn't start. A settings backup was already made; it is in Show backups.",
+    "To keep the number of backups you chose, the launcher deleted 2 old backups.",
+  ]);
+  // Asked once more by the same Repair: what was made stays said.
+  const third = repairBackupOf(answers[2].value, second);
+  assert.deepEqual(third, second);
+  // A later answer adds only backups not named yet.
+  assert.deepEqual(repairBackupOf({ pruned: ["20261202-100000", "20261203-100000"] }, second).pruned, ["20261201-100000", "20261202-100000", "20261203-100000"]);
+  // A backup made, none removed: one line.
+  assert.deepEqual(repairStoppedLines({ taken: "x", pruned: [] }), [REPAIR_BACKED_UP]);
+  assert.equal(prunedText(["a"]), "To keep the number of backups you chose, the launcher deleted 1 old backup.");
+  assert.equal(prunedText([]), null);
 });

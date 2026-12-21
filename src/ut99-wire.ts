@@ -88,6 +88,44 @@ export function repairAgain(sent: RepairArgs, ask: RepairAsk): RepairArgs {
   return { consent: ask.previous ?? sent.consent, runtimeConsent: sent.runtimeConsent || ask.runtime, backup: sent.backup };
 }
 
+// A settings backup one Repair already made before it had to ask again
+// (`taken`, its id; null for none), and the old backups it removed making
+// it.
+export interface RepairBackup {
+  taken: string | null;
+  pruned: string[];
+}
+
+export const NO_REPAIR_BACKUP: RepairBackup = { taken: null, pruned: [] };
+
+// What a Repair answer that asks again (`answer`, ut99::verify::Ut99Repair,
+// whose `backup_taken` and `pruned` are left out unless set) adds to what
+// the same Repair's earlier answers said (`before`).
+export function repairBackupOf(answer: { backup_taken?: string | null; pruned?: string[] | null }, before: RepairBackup): RepairBackup {
+  const pruned = (answer.pruned ?? []).filter((id) => !before.pruned.includes(id));
+  return { taken: answer.backup_taken ?? before.taken, pruned: [...before.pruned, ...pruned] };
+}
+
+// What the tab says about the old backups the launcher deleted (`pruned`,
+// their ids) to keep the number of backups kept; null for none.
+export function prunedText(pruned: readonly string[]): string | null {
+  if (pruned.length === 0) return null;
+  return pruned.length === 1
+    ? "To keep the number of backups you chose, the launcher deleted 1 old backup."
+    : `To keep the number of backups you chose, the launcher deleted ${pruned.length} old backups.`;
+}
+
+export const REPAIR_NOT_STARTED = "Repair didn't start. Nothing was changed.";
+export const REPAIR_BACKED_UP = "Repair didn't start. A settings backup was already made; it is in Show backups.";
+
+// What the tab says while a Repair asks again and after its question is
+// cancelled, from the backup it already made (`made`).
+export function repairStoppedLines(made: RepairBackup): string[] {
+  if (made.taken === null) return [REPAIR_NOT_STARTED];
+  const pruned = prunedText(made.pruned);
+  return pruned === null ? [REPAIR_BACKED_UP] : [REPAIR_BACKED_UP, pruned];
+}
+
 // How the tab names an architecture.
 export function archLabel(arch: Ut99Arch): string {
   return arch === "windows-amd64" ? "64-bit" : "32-bit";

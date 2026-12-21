@@ -401,5 +401,33 @@
         ]
       }
     }
+  ],
+  "repair_asks": [
+    {
+      "name": "asks first, no backup made yet",
+      "value": {
+        "confirm_runtime": true,
+        "confirm_previous": null
+      }
+    },
+    {
+      "name": "asks again after it backed up the settings and removed two old backups",
+      "value": {
+        "confirm_runtime": true,
+        "confirm_previous": null,
+        "backup_taken": "20261220-120000",
+        "pruned": [
+          "20261201-100000",
+          "20261202-100000"
+        ]
+      }
+    },
+    {
+      "name": "asks once more, nothing new made",
+      "value": {
+        "confirm_runtime": true,
+        "confirm_previous": null
+      }
+    }
   ]
 }

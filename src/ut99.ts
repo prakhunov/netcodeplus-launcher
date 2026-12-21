@@ -74,6 +74,10 @@ import {
   reinstallQuestion,
   reinstallBackedUpQuestion,
   repairAgain,
+  repairBackupOf,
+  repairStoppedLines,
+  NO_REPAIR_BACKUP,
+  type RepairBackup,
   type GameLook,
   type RepairArgs,
   type RepairAsk,
@@ -1122,21 +1126,32 @@ async function reinstallUt99(): Promise<void> {
 // Microsoft's runtime installed in Windows, or would replace the previous
 // build, asks first; the answers go with the next request, and whatever
 // changed meanwhile is asked about again. Cancel on any question changes
-// nothing.
+// nothing more; a settings backup made before the question stays.
 // `rebuild`: the game's files are made again, which swaps the game folder:
 // the settings are backed up first, asked when 0 backups are kept.
 async function repairUt99(rebuild: boolean): Promise<void> {
   const backup = rebuild ? await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "repair" }, null) : false;
   if (backup === null) return;
   let args: RepairArgs = firstRepair(backup);
+  // A settings backup this Repair already made before it asked again.
+  let made: RepairBackup = NO_REPAIR_BACKUP;
   for (;;) {
-    const ask = await runRepair(args);
-    if (!ask) return;
+    const stop = await runRepair(args, made);
+    if (!stop) return;
+    made = stop.made;
+    const said = repairStoppedLines(made);
+    // A backup was made: the list has it, and the line says so while the
+    // question is open, not that nothing was changed.
+    if (made.taken !== null) {
+      showResult("tab", `<span class="warn">${escape(said[0])}</span>${backupNotesHtml(said.slice(1))}`);
+      void readUt99Backups();
+    }
     // Nothing runs while the questions wait, so the tab is drawn again
     // first: behind them, and after Cancel, it shows Verify & Repair.
     drawUt99();
+    const ask = stop.ask;
     if ((ask.runtime && !(await installRuntimeFirst())) || (ask.previous && !(await replacePrevious(ask.previous)))) {
-      showResult("tab", `<span class="warn">Repair didn't start. Nothing was changed.</span>`);
+      showResult("tab", `<span class="warn">${escape(said[0])}</span>${backupNotesHtml(said.slice(1))}`);
       return;
     }
     args = repairAgain(args, ask);
@@ -1162,8 +1177,9 @@ function replacePrevious(p: Ut99PreviousBuild): Promise<boolean> {
 
 // One Repair request with the player's answers (`args`); shown like an
 // install, with its progress and Cancel until the new files are put in
-// place. Returns the questions when nothing was done.
-async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
+// place. Returns the questions when nothing was done, with the settings
+// backup this Repair made so far (`made`, before this request).
+async function runRepair(args: RepairArgs, made: RepairBackup): Promise<{ ask: RepairAsk; made: RepairBackup } | null> {
   if (ut99.installing) return null;
   ut99.installing = true;
   ut99.fixing = true;
@@ -1174,10 +1190,16 @@ async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
   drawUt99();
   try {
     // ut99::verify::Ut99Repair: the status, whether everything was
-    // repaired, and whether the runtime question has to be asked.
-    const s = await invoke<Ut99Status & { finished: boolean; confirm_runtime: boolean }>("ut99_repair", { ...args });
+    // repaired, whether the runtime question has to be asked, and a
+    // settings backup made before it had to ask (left out unless made).
+    const s = await invoke<Ut99Status & { finished: boolean; confirm_runtime: boolean; backup_taken?: string; pruned?: string[] }>(
+      "ut99_repair",
+      { ...args },
+    );
     keepRecovered(s);
-    if (s.confirm_previous || s.confirm_runtime) return { previous: s.confirm_previous, runtime: s.confirm_runtime };
+    if (s.confirm_previous || s.confirm_runtime) {
+      return { ask: { previous: s.confirm_previous, runtime: s.confirm_runtime }, made: repairBackupOf(s, made) };
+    }
     treeChanged();
     showResult(
       "tab",
