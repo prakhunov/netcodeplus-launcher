@@ -22,7 +22,7 @@ import {
   type Ut99SettingsCheck,
 } from "./ut99-check";
 import { escape, size, when } from "./ut99-format";
-import { backupQuestionHtml, decideBackup, initUt99Ask } from "./ut99-ask";
+import { askStep } from "./ut99-ask";
 import {
   backupsHtml,
   initUt99Backups,
@@ -310,7 +310,6 @@ export async function initUt99(): Promise<void> {
     autoBackup: () => !!ut99.status?.auto_backup,
     statusChanged: (status) => keepRecovered(status as Ut99Status),
   });
-  initUt99Ask();
   initUt99Verify({ redraw: drawUt99, repair: repairUt99 });
   initUt99Log();
   const nav = document.getElementById("nav-ut99");
@@ -715,7 +714,7 @@ function optionsHtml(s: Ut99Status, busy: boolean): string {
       ${s.installed ? group("performance", "Performance", s.high_priority ? "High priority" : "Normal priority", priorityHtml(s, locked), "performance") : ""}
       ${group("build", "Game build", build ? `Selected: ${escape(build.tag)} · ${archLabel(build.arch)}` : "Testing and compatibility", choices, "build")}
       ${s.installed ? group("verify", "Verify &amp; Repair", "Check for missing or damaged files", verifyHtml(!locked)) : ""}
-      ${s.installed ? group("restore", "Restore PG settings", "Reset a file to PG's defaults", restore + backupQuestionHtml("restore"), "restore") : ""}
+      ${s.installed ? group("restore", "Restore PG settings", "Reset a file to PG's defaults", restore, "restore") : ""}
       ${group("support", "Troubleshooting", s.installed ? "Folder, log and clean reinstall" : "Launcher log", installation + logHtml())}
     </div></div>`;
 }
@@ -1171,14 +1170,12 @@ async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
 // as the automatic backups box or the player's answer says.
 async function resetUt99Settings(file: string): Promise<void> {
   if (ut99.resetting || !SETTINGS_FILES.has(file)) return;
-  const auto = !!ut99.status?.auto_backup;
-  const ok = await confirm(
-    `Replace ${file} with PG's settings?\n\n${auto ? "Your settings are saved as a backup first. " : ""}Your other settings files are not changed.`,
-    { title: `Restore PG's ${file}`, kind: "warning", okLabel: "Replace", cancelLabel: "Cancel" },
+  const backup = await askStep(!!ut99.status?.auto_backup, { kind: "reset", file }, () =>
+    confirm(
+      `Replace ${file} with PG's settings?\n\nYour settings are saved as a backup first. Your other settings files are not changed.`,
+      { title: `Restore PG's ${file}`, kind: "warning", okLabel: "Replace", cancelLabel: "Cancel" },
+    ),
   );
-  if (!ok) return;
-  ut99.expanded.add("restore");
-  const backup = await decideBackup(auto, "restore", drawUt99);
   if (backup === null) return;
   ut99.resetting = true;
   startUt99Action();

@@ -20,7 +20,7 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
 
 import { afterValue, answer, answersFor, applyRequest, chooseRequest, groupBox, rowEntries, setGroup } from "./ut99-import-pick";
-import { backupQuestionHtml, decideBackup } from "./ut99-ask";
+import { askStep } from "./ut99-ask";
 import { notesHtml } from "./ut99-backups";
 import { invoke } from "./ut99-log";
 import { NO_BACKUP, withBackup, type Ut99Pruned } from "./ut99-wire";
@@ -529,7 +529,7 @@ function previewHtml(p: Preview): string {
     : `<div class="ut99-import-footrow"><span></span><div class="ut99-row ut99-import-footbtns">
         <button type="button" class="ut99-secondary" data-ut99-import="cancel">Back to UT99</button></div></div>`;
   return `${topHtml()}${from}${unread}${nothing}${groups}${kept}${demos}
-    <div class="ut99-import-footer">${backupQuestionHtml("import")}${msgHtml()}${footer}</div>`;
+    <div class="ut99-import-footer">${msgHtml()}${footer}</div>`;
 }
 
 // The card's line and buttons when no list is open. Only states: what the
@@ -875,7 +875,8 @@ async function apply(): Promise<void> {
   if (!p || imp.list === null || imp.busy || imp.scanning || imp.choosing) return;
   const req = applyRequest(imp.list, p, imp.ticked, imp.answers);
   if (req.rows.length === 0) return;
-  const backup = await decideBackup(hooks.autoBackup(), "import", redraw);
+  // Import has no confirmation of its own: only the backup question asks.
+  const backup = await askStep(hooks.autoBackup(), { kind: "import", settings: settings(imp.choice?.settings ?? 0) }, null);
   if (backup === null) return;
   const before = hooks.newestBackup();
   let relist = false;

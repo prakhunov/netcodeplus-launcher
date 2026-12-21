@@ -240,14 +240,6 @@
   #ut99-aimtrainer button { min-width: 132px; }
   #ut99-options summary span { display: block; margin-left: 16px; }
 }
-.ut99-backup-question {
-  margin: 8px 0;
-  padding: 8px 10px;
-  border-left: 2px solid var(--orange);
-  border-radius: 0 6px 6px 0;
-  background: color-mix(in srgb, var(--orange) 8%, transparent);
-}
-.ut99-backup-question .ut99-row { margin-top: 6px; gap: 8px; flex-wrap: wrap; }
 .ut99-backups-head { justify-content: space-between; }
 .ut99-backups-list { list-style: none; margin: 8px 0 0; padding: 0; }
 .ut99-backups-list li {
