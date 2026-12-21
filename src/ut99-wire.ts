@@ -72,3 +72,83 @@ export const FIRST_REPAIR: RepairArgs = { consent: null, runtimeConsent: false }
 export function repairAgain(sent: RepairArgs, ask: RepairAsk): RepairArgs {
   return { consent: ask.previous ?? sent.consent, runtimeConsent: sent.runtimeConsent || ask.runtime };
 }
+
+// How the tab names an architecture.
+export function archLabel(arch: Ut99Arch): string {
+  return arch === "windows-amd64" ? "64-bit" : "32-bit";
+}
+
+// ---- UT99 tab: Clean reinstall -------------------------------------------
+
+// The build a Clean reinstall would install now: the check's selected build,
+// or null while there is none to name (a check running or failed). Clean
+// reinstall is off while this is null.
+export function reinstallOffer(
+  m: OfferSource | null,
+  error: string | null,
+): Extract<Ut99Offer, { kind: "build" }> | null {
+  const offer = offerOf(m, error, false);
+  return offer?.kind === "build" ? offer : null;
+}
+
+// The question Clean reinstall asks, naming the build `offer` it installs.
+export function reinstallQuestion(offer: Extract<Ut99Offer, { kind: "build" }>): string {
+  return `Make a clean install of ${offer.tag} (${archLabel(offer.arch)}) with PG's settings?\n\nYour settings and downloaded maps are not carried over to the new install. Your demos and screenshots are.\n\nYour current install is kept as the previous build, so you can go back to it, until you delete it or the next change replaces it.`;
+}
+
+// What Clean reinstall sends once the player said yes: the offer named in
+// the question (`asked`), only while the check still offers exactly that
+// build (`now`, from reinstallOffer). null: the offer changed while the
+// question was open, so nothing is sent and the player clicks again.
+export function reinstallAfterQuestion(
+  asked: Extract<Ut99Offer, { kind: "build" }>,
+  now: Ut99Offer | null,
+): Extract<Ut99Offer, { kind: "build" }> | null {
+  return now?.kind === "build" && now.tag === asked.tag && now.arch === asked.arch && now.sha256 === asked.sha256
+    ? asked
+    : null;
+}
+
+// What the tab says when the offer changed while the question was open.
+export const REINSTALL_OFFER_CHANGED =
+  "The build on offer changed before you answered, so nothing was done: click Clean reinstall again.";
+
+// ---- UT99 tab: whether the game runs -------------------------------------
+
+// Looks in a row that got no answer before the tab says it can't tell
+// whether the game runs.
+export const GAME_LOOK_TRIES = 3;
+
+// What the tab knows about its looks at the game: failed looks in a row,
+// and whether it can tell at all. While it can't, the game counts as
+// running: Play and everything that needs the game closed stay off.
+export interface GameLook {
+  failures: number;
+  unknown: boolean;
+}
+
+// A look that worked, by the game poll or by reading the status (opening
+// the tab, Check for updates): the tab can tell again.
+export const GAME_KNOWN: GameLook = { failures: 0, unknown: false };
+
+// A look that got no answer; `waitOver`: the wait for a launch is over.
+export function lookFailed(look: GameLook, waitOver: boolean): GameLook {
+  const failures = look.failures + 1;
+  return { failures, unknown: look.unknown || waitOver || failures >= GAME_LOOK_TRIES };
+}
+
+// The heading's words about the game, from what the tab knows now; null
+// when it says nothing about the game.
+export function gameHeading(look: GameLook, launching: boolean, running: boolean): string | null {
+  if (launching) return "Launching…";
+  if (look.unknown) return "Can't tell if the game is running";
+  return running ? "Game running" : null;
+}
+
+// The line under the heading, from what the tab knows now: drawn with the
+// tab, so it goes with the state that made it and never replaces a result.
+export function gameLine(look: GameLook, launching: boolean, running: boolean): string | null {
+  if (look.unknown)
+    return "The launcher can't tell whether Unreal Tournament is running. Click Check for updates to look again.";
+  return launching || running ? "Close UT99 to change settings, import files or install updates." : null;
+}

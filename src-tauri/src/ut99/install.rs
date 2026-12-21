@@ -94,8 +94,8 @@ use ncp_host::ut99::stage::{
 use ncp_host::ut99::switch::{
     begin_staging, check_previous_build, discard_old, discard_staged, game_dir, journal_path,
     kept_dir, old_dir, previous_build_now, recover, retired_dir, retiring_mark, revert,
-    staging_dir, staging_mark, switch_replacing, MayReplace, Operation, PreviousBuild, Recovery,
-    SwitchError,
+    staging_dir, staging_mark, switch_replacing, MayReplace, Operation, PreviousBuild, Recovered,
+    Recovery, SwitchError,
 };
 use ncp_host::ut99::tree::{self, ListedBuild, TreeList, TreeListError};
 use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
@@ -108,6 +108,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use super::process::game_running_in;
+use super::verify::PG_CHANGED_SINCE_VERIFY;
 use super::{fetch_verify, machine_64bit, state};
 
 /// Set by [`ut99_cancel`], polled by the downloads and between the steps of a
@@ -944,22 +945,23 @@ fn check_space(free: Option<u64>, needed: u64, doing: &str) -> Result<(), String
     }
 }
 
-/// One plain sentence for what [`recover`] did, or `None` when it did nothing.
-/// `clean` is whether a Reinstall's clean tree ([`BuildRecord::clean_install`])
-/// took part: for a finished switch the tree in use now, into which only the
-/// player's demos and screenshots were carried; for a finished going back
-/// the tree left, whose other files of the player's were moved into `kept`.
-fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
-    let text = match recovery {
+/// One plain sentence for what [`recover`] did in `root`, or `None` when it
+/// did nothing. `clean` is whether a Reinstall's clean tree
+/// ([`BuildRecord::clean_install`]) took part: for a finished switch the tree
+/// in use now, into which only the player's demos and screenshots were
+/// carried; for a finished going back the tree left, whose files the
+/// recovery says it carried into the game or kept ([`Recovered`]).
+fn recovery_sentence(recovered: &Recovered, root: &Path, clean: bool) -> Option<String> {
+    if let (Recovery::Finished(Operation::Revert), true) = (recovered.recovery, clean) {
+        return Some(went_back_from_clean(recovered, root));
+    }
+    let text = match recovered.recovery {
         Recovery::Nothing => return None,
         Recovery::Finished(Operation::Switch) if clean => {
             "A Reinstall that was interrupted has been finished. Your demos and screenshots are in the new install. Your settings, maps and other files are still in the previous build. They stay there until you click Delete previous build, or until a later update or Reinstall replaces that build."
         }
         Recovery::Finished(Operation::Switch) => {
             "An update that was interrupted has been finished. Your files were carried over to the new build; any that clashed with it are in the kept folder."
-        }
-        Recovery::Finished(Operation::Revert) if clean => {
-            "Going back to the previous build was interrupted and has now been finished. Your settings, maps and other files from the clean reinstall are in the kept folder in your install folder, and its demos and screenshots are in the game. Click Open folder to find them."
         }
         Recovery::Finished(Operation::Revert) => {
             "Going back to the previous build was interrupted and has now been finished."
@@ -972,6 +974,29 @@ fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
         }
     };
     Some(text.to_string())
+}
+
+/// What a finished going back from a clean reinstall in `root` says: where
+/// the recovery put the clean tree's files, only the places it used.
+fn went_back_from_clean(recovered: &Recovered, root: &Path) -> String {
+    let done = "Going back to the previous build was interrupted and has now been finished.";
+    let kept = recovered.kept_in.as_deref().map(|folder| {
+        let shown = folder.strip_prefix(root).unwrap_or(folder);
+        format!(
+            "Your settings, maps and other files from the clean reinstall are in {} in your install folder",
+            shown.display()
+        )
+    });
+    match (kept, recovered.carried > 0) {
+        (Some(kept), true) => format!(
+            "{done} {kept}, and its demos and screenshots are in the game. Click Open folder to find them."
+        ),
+        (Some(kept), false) => format!("{done} {kept}. Click Open folder to find them."),
+        (None, true) => {
+            format!("{done} The demos and screenshots from the clean reinstall are in the game.")
+        }
+        (None, false) => done.to_string(),
+    }
 }
 
 /// The installed build named by `record`.
@@ -1178,7 +1203,7 @@ impl From<RecoverError> for String {
 /// and a running game holds files in them open and writes its settings back
 /// when it closes. `game_running` is asked only while a journal is pending,
 /// so a root with nothing to put in order never looks for the game.
-fn recover_owned(root: &Path, game_running: impl Fn() -> bool) -> Result<Recovery, RecoverError> {
+fn recover_owned(root: &Path, game_running: impl Fn() -> bool) -> Result<Recovered, RecoverError> {
     recover_owned_in(root, &CallerHolds, game_running)
 }
 
@@ -1187,7 +1212,7 @@ fn recover_owned_in(
     root: &Path,
     slot: &dyn SlotHeld,
     game_running: impl Fn() -> bool,
-) -> Result<Recovery, RecoverError> {
+) -> Result<Recovered, RecoverError> {
     recover_owned_looking(root, slot, game_running, |path| {
         std::fs::symlink_metadata(path).map(drop)
     })
@@ -1203,7 +1228,7 @@ fn recover_owned_looking(
     slot: &dyn SlotHeld,
     game_running: impl Fn() -> bool,
     look: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<Recovery, RecoverError> {
+) -> Result<Recovered, RecoverError> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     // Anything at the journal's name counts as pending, a broken link
     // included: `recover` decides what it is, and only with the game closed.
@@ -1213,7 +1238,7 @@ fn recover_owned_looking(
     // trees stay for the next try.
     match look(&journal_path(root)) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Recovery::Nothing),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Recovered::NOTHING),
         Err(e) => {
             tracing::warn!(root = %root.display(), error = %e, "UT99 switch journal can't be looked at");
             return Err(RecoverError::Failed(JOURNAL_UNREADABLE.into()));
@@ -1234,7 +1259,7 @@ fn recover_owned_looking(
         }
         Err(e) => return Err(e.to_string().into()),
     };
-    if recovery != Recovery::Nothing {
+    if recovery.recovery != Recovery::Nothing {
         super::content::tree_changed();
     }
     Ok(recovery)
@@ -1249,7 +1274,8 @@ fn recover_and_sync_with(
     root: &Path,
     game_running: impl Fn() -> bool,
 ) -> Result<Option<String>, RecoverError> {
-    let recovery = recover_owned(root, game_running)?;
+    let recovered = recover_owned(root, game_running)?;
+    let recovery = recovered.recovery;
     let live = owner::installed(root).ok();
     if let Some(live) = &live {
         // After a revert the tree that was left sits where a staged one would.
@@ -1266,7 +1292,7 @@ fn recover_and_sync_with(
         }
         _ => live.is_some_and(|live| live.clean_install),
     };
-    Ok(recovery_sentence(recovery, clean))
+    Ok(recovery_sentence(&recovered, root, clean))
 }
 
 /// [`recover_and_sync_with`], looking for the game in `root` itself, for
@@ -2470,6 +2496,7 @@ async fn install(
             state_preset: state.preset_applied,
             reinstall,
             agreed: Agreed::Any,
+            pg_list: None,
             installer: Installer::Allowed,
             first_install,
         },
@@ -2508,7 +2535,14 @@ async fn install(
     }
     // PG's maps and files, the last step of the bar. When they can't all be
     // had, the game just installed stands and the tab says what to click.
-    let files_note = files_step(&app, &state_file, &root, &slot, manifest.content.as_ref())
+    let step = if first_install {
+        "Install"
+    } else if reinstall {
+        "Clean reinstall"
+    } else {
+        "Update"
+    };
+    let files_note = files_step(&app, &state_file, &root, &slot, manifest.content.as_ref(), step)
         .await
         .unwrap_or_else(Some);
     // Released first: the status reports a running install as "busy".
@@ -2524,19 +2558,20 @@ async fn install(
 
 /// Bring PG's maps and files into the game at `root`
 /// ([`super::content::update_files`]), on the tab's progress bar, for an
-/// install or Update that holds the install slot. `Ok` with the sentence for
-/// the tab when they are not all in (the game stands either way); `Err` only
-/// for the player's cancel.
+/// install or Update (`step`, the button's name) that holds the install
+/// slot. `Ok` with the sentence for the tab when they are not all in (the
+/// game stands either way); `Err` only for the player's cancel.
 async fn files_step(
     app: &AppHandle,
     state_file: &Path,
     root: &Path,
     slot: &InstallSlot,
     entry: Option<&Artifact>,
+    step: &str,
 ) -> Result<Option<String>, String> {
     emit(app, "content", 0, 0);
     let app_p = app.clone();
-    let done = super::content::update_files(
+    let (done, moved) = super::content::update_files(
         state_file,
         root,
         slot,
@@ -2547,21 +2582,50 @@ async fn files_step(
         || CANCEL.load(Ordering::Relaxed),
     )
     .await;
-    files_step_text(done)
+    files_step_text(step, done, &moved)
 }
 
-/// The tab's sentence for how a step that brings PG's files ended: `Ok`
-/// with what is still missing (`None` when nothing), `Err` only for the
-/// player's cancel.
+/// The tab's sentence for how the PG files part of `step` ended (`done`),
+/// having moved the files of `moved` into the game: `Ok` with what is still
+/// missing (`None` when nothing), `Err` only for the player's cancel. Every
+/// result that is not complete (a stop, a cancel, a download that failed
+/// every try) names what went in, in the words Repair uses. A cancel that
+/// moved nothing is the bare "cancelled" the tab looks for.
 pub(super) fn files_step_text(
+    step: &str,
     done: Result<ncp_host::ut99::content::Totals, String>,
+    moved: &ncp_host::ut99::content::Downloaded,
 ) -> Result<Option<String>, String> {
+    let went_in = |stopped| super::content::committed_text(step, stopped, moved);
     match done {
-        Ok(totals) => Ok(super::content::after_update(&totals)),
-        Err(e) if e == "cancelled" => Err(e),
+        Ok(totals) => {
+            let missing = super::content::after_update(&totals);
+            let short = !moved.failed.is_empty() || !moved.place_failed.is_empty();
+            if missing.is_none() && !short {
+                return Ok(None);
+            }
+            let parts: Vec<String> = went_in(false).into_iter().chain(missing).collect();
+            Ok((!parts.is_empty()).then(|| parts.join(" ")))
+        }
+        Err(e) if e == "cancelled" => {
+            let parts = went_in(true);
+            if parts.is_empty() {
+                Err(e)
+            } else {
+                Err(std::iter::once(format!("{step} was cancelled."))
+                    .chain(parts)
+                    .collect::<Vec<_>>()
+                    .join(" "))
+            }
+        }
         Err(e) => {
             tracing::warn!(error = %e, "PG files not all in the game");
-            Ok(Some(e))
+            Ok(Some(
+                std::iter::once(e)
+                    .chain(went_in(true))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ))
         }
     }
 }
@@ -2624,7 +2688,15 @@ async fn repair(
         place_runtime_files(app, manifest, &downloads, &client, &root, slot).await
     })
     .await?;
-    let files_note = files_step(app, state_file, &root, slot, manifest.content.as_ref()).await?;
+    let files_note = files_step(
+        app,
+        state_file,
+        &root,
+        slot,
+        manifest.content.as_ref(),
+        "Update",
+    )
+    .await?;
     Ok((runtime_note, files_note))
 }
 
@@ -2749,14 +2821,24 @@ pub(super) enum Installer {
 }
 
 /// What a stop says once the runtime installer ran at the player's request
-/// and the build then stopped with the tab's text `error`: Windows has
-/// changed, the game's files have not.
-fn after_runtime_installed(error: &str) -> String {
-    let what = "Microsoft's Visual C++ runtime was installed in Windows, but the game's files weren't changed";
+/// and the build then stopped with the tab's text `error`. Windows has
+/// changed. The game's files have not, unless a switch in `root` stopped
+/// part-way and left its journal: then the switch's own text says where
+/// everything is, and Windows' change is told after it, apart.
+fn after_runtime_installed(error: &str, root: &Path) -> String {
+    let windows = "Microsoft's Visual C++ runtime was installed in Windows";
+    if std::fs::symlink_metadata(journal_path(root)).is_ok() {
+        return format!("{error} Separately, {windows}.");
+    }
+    let what = format!("{windows}, but the game's files weren't changed");
     if error == "cancelled" {
         format!("Repair was cancelled. {what}. Click Verify to check again.")
     } else if error == PREVIOUS_CHANGED {
         format!("{what}: the previous build changed meanwhile. Click Verify to check again.")
+    } else if error == PG_CHANGED_SINCE_VERIFY {
+        format!(
+            "{what}: PG's list of maps and files changed meanwhile. Click Verify to check again."
+        )
     } else {
         format!("{error} {what}. Click Verify to check again.")
     }
@@ -2791,18 +2873,59 @@ pub(super) const RUNTIME_NOT_AGREED: &str =
 type BeforeStart = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 /// The check that the previous build the switch may replace is still the
-/// one `agreed` in `root`, so Windows is never changed for a Repair the
-/// player would be asked about again: [`PREVIOUS_CHANGED`] when it is not.
-fn still_agreed(root: &Path, agreed: &Agreed) -> BeforeStart {
-    match agreed {
-        Agreed::Any => no_check(),
-        Agreed::Only(agreed) => {
-            let (root, agreed) = (root.to_path_buf(), agreed.clone());
-            Box::new(move || match unagreed_previous(&root, agreed.as_ref())? {
+/// one `agreed` in `root`, and that PG's list a Repair checked PG's files
+/// against (`pg_list`) is still the session's ([`still_listed`] with
+/// `authorized`), so Windows is never changed for a Repair the player would
+/// be asked about again or that could not finish: [`PREVIOUS_CHANGED`] or
+/// [`PG_CHANGED_SINCE_VERIFY`] when it is not.
+fn still_agreed(
+    root: &Path,
+    agreed: &Agreed,
+    pg_list: Option<Sha256Digest>,
+    authorized: fn(&Sha256Digest) -> bool,
+) -> BeforeStart {
+    let previous = match agreed {
+        Agreed::Any => None,
+        Agreed::Only(agreed) => Some((root.to_path_buf(), agreed.clone())),
+    };
+    Box::new(move || {
+        still_listed(pg_list, authorized)?;
+        match previous {
+            Some((root, agreed)) => match unagreed_previous(&root, agreed.as_ref())? {
                 Some(_) => Err(PREVIOUS_CHANGED.into()),
                 None => Ok(()),
-            })
+            },
+            None => Ok(()),
         }
+    })
+}
+
+/// Whether PG's list with the digest `pg_list` (`None`: no PG work was
+/// asked for) is still the one the newest verified manifest of the session
+/// names, as `authorized` answers from what is known: a newer manifest that
+/// names the same list is fine, another list or none is
+/// [`PG_CHANGED_SINCE_VERIFY`].
+fn still_listed(
+    pg_list: Option<Sha256Digest>,
+    authorized: fn(&Sha256Digest) -> bool,
+) -> Result<(), String> {
+    match pg_list {
+        Some(digest) if !authorized(&digest) => Err(PG_CHANGED_SINCE_VERIFY.into()),
+        _ => Ok(()),
+    }
+}
+
+/// `build`, then [`still_listed`]: a tree built while PG's list changed is
+/// not switched in, and waits in `game.new` like any build that stopped.
+fn built_then_listed(
+    build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
+    pg_list: Option<Sha256Digest>,
+    authorized: fn(&Sha256Digest) -> bool,
+) -> impl FnOnce(&Path) -> Result<BuildRecord, String> {
+    move |staging: &Path| {
+        let record = build(staging)?;
+        still_listed(pg_list, authorized)?;
+        Ok(record)
     }
 }
 
@@ -2855,6 +2978,11 @@ struct Exact<'a> {
     /// A Clean reinstall, for the wording of a previous build refused.
     reinstall: bool,
     agreed: Agreed,
+    /// The digest of PG's list a Repair checked PG's files against, when
+    /// PG's files are repaired with the game's: still the session's list
+    /// right before Microsoft's installer starts and before the switch, or
+    /// neither happens. `None` otherwise.
+    pg_list: Option<Sha256Digest>,
     /// Whether Microsoft's runtime installer may run before the build.
     installer: Installer,
     /// No game in the root yet: one started from another folder holds none
@@ -2963,13 +3091,21 @@ async fn make_and_switch(
     if CANCEL.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
+    // PG's list a Repair checked against changed or was withdrawn while the
+    // downloads ran: nothing is built.
+    still_listed(exact.pg_list, super::content::authorized)?;
     if let Some(redist) = runtime_first {
         runtime_before_build(
             app,
             redist,
             &downloads,
             &client,
-            still_agreed(&root, &exact.agreed),
+            still_agreed(
+                &root,
+                &exact.agreed,
+                exact.pg_list,
+                super::content::authorized,
+            ),
         )
         .await?;
     }
@@ -2992,6 +3128,7 @@ async fn make_and_switch(
         state_preset: exact.state_preset,
     };
     let (reinstall, first_install, agreed) = (exact.reinstall, exact.first_install, exact.agreed);
+    let pg_list = exact.pg_list;
     let app_bg = app.clone();
     let root_bg = root.clone();
     let record = on_worker(slot, move |held| {
@@ -3003,7 +3140,11 @@ async fn make_and_switch(
             agreed.may(),
             held,
             open,
-            |staging| build_tree(&app_bg, &root, staging, &inputs),
+            built_then_listed(
+                |staging| build_tree(&app_bg, &root, staging, &inputs),
+                pg_list,
+                super::content::authorized,
+            ),
             |done| emit(&app_bg, "switch", done, 1),
         )
     })
@@ -3012,7 +3153,7 @@ async fn make_and_switch(
     .and_then(|built| built)
     .map_err(|e| {
         if installed_on_request {
-            after_runtime_installed(&e)
+            after_runtime_installed(&e, &root)
         } else {
             e
         }
@@ -3109,7 +3250,10 @@ fn repair_start(
 /// request, and only while the agreed previous build is still there.
 /// Both are decided together before anything is downloaded
 /// ([`repair_questions`]); when either is missing nothing is changed and
-/// the answer holds the questions.
+/// the answer holds the questions. When PG's files are repaired with the
+/// game's, `pg_list` is the digest of PG's list Verify checked them against:
+/// another list or none in the session stops it before Microsoft's
+/// installer starts and before the switch.
 ///
 /// The patch is the one kept in the downloads folder, else downloaded from
 /// the manifest when it still offers that exact archive; else nothing is
@@ -3123,6 +3267,7 @@ pub(super) async fn repair_game(
     slot: &InstallSlot,
     agreed: Option<&PreviousBuild>,
     runtime_agreed: bool,
+    pg_list: Option<Sha256Digest>,
 ) -> Result<GameRepair, String> {
     let (root, record, unagreed) = repair_start(state_file, agreed)?;
     if let Some(questions) =
@@ -3175,6 +3320,7 @@ pub(super) async fn repair_game(
             state_preset: state.preset_applied,
             reinstall: false,
             agreed: Agreed::Only(agreed.cloned()),
+            pg_list,
             installer: Installer::Asked(runtime_agreed),
             first_install: false,
         },
@@ -5081,7 +5227,11 @@ mod tests {
             testing_channel: true,
             ..Ut99State::default()
         };
-        let recovered = recovery_sentence(Recovery::Finished(Operation::Switch), false);
+        let finished = Recovered {
+            recovery: Recovery::Finished(Operation::Switch),
+            ..Recovered::NOTHING
+        };
+        let recovered = recovery_sentence(&finished, Path::new("/d"), false);
         let s = build_status(
             &state,
             Path::new("/d"),
@@ -5103,7 +5253,7 @@ mod tests {
         assert!(s.recovered.as_deref().unwrap().contains("finished"));
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["installed"]["arch"], "windows-amd64");
-        assert!(recovery_sentence(Recovery::Nothing, false).is_none());
+        assert!(recovery_sentence(&Recovered::NOTHING, Path::new("/d"), false).is_none());
     }
 
     /// After a recovered Reinstall the tab says where the player's files
@@ -5112,18 +5262,108 @@ mod tests {
     /// the new build.
     #[test]
     fn a_recovered_switch_says_where_the_files_are() {
-        let finished = Recovery::Finished(Operation::Switch);
-        let reinstall = recovery_sentence(finished, true).unwrap();
+        let finished = Recovered {
+            recovery: Recovery::Finished(Operation::Switch),
+            ..Recovered::NOTHING
+        };
+        let reinstall = recovery_sentence(&finished, Path::new("/d"), true).unwrap();
         assert!(reinstall.contains("Reinstall"), "{reinstall}");
         assert!(
             reinstall.contains("still in the previous build"),
             "{reinstall}"
         );
-        let update = recovery_sentence(finished, false).unwrap();
+        let update = recovery_sentence(&finished, Path::new("/d"), false).unwrap();
         assert!(update.contains("kept folder"), "{update}");
         for text in [&reinstall, &update] {
             assert!(!text.contains("all in the new build"), "{text}");
         }
+    }
+
+    /// What the PG files part of an Update moved in: `placed` where no file
+    /// was, and `failed` downloads that failed every try.
+    fn moved_in(placed: &[&str], failed: &[&str]) -> ncp_host::ut99::content::Downloaded {
+        ncp_host::ut99::content::Downloaded {
+            placed: placed.iter().map(|p| (*p).to_string()).collect(),
+            failed: failed
+                .iter()
+                .map(|p| ((*p).to_string(), "404".to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Map A went in, then the Update stopped on map B: cancelled by the
+    /// player, or B failed every download try. The result names A, in the
+    /// words Repair uses, with why it stopped. A cancel that moved nothing
+    /// stays the bare word the tab looks for.
+    #[test]
+    fn an_update_that_did_not_get_everything_names_what_went_in() {
+        let a = moved_in(&["Maps/CTF-A.unr"], &[]);
+        assert_eq!(
+            files_step_text("Update", Err("cancelled".into()), &a),
+            Err("Update was cancelled. Before it stopped, Update put PG's copy of Maps\\CTF-A.unr into the game.".to_string())
+        );
+        assert_eq!(
+            files_step_text("Update", Err("cancelled".into()), &moved_in(&[], &[])),
+            Err("cancelled".to_string())
+        );
+        let b_failed = moved_in(&["Maps/CTF-A.unr"], &["Maps/CTF-B.unr"]);
+        let left = ncp_host::ut99::content::Totals {
+            files_missing: 1,
+            maps_missing: 1,
+            absent: vec!["Maps/CTF-B.unr".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            files_step_text("Update", Ok(left), &b_failed),
+            Ok(Some("Update put PG's copy of Maps\\CTF-A.unr into the game. 1 PG map couldn't be downloaded. Click Check for updates to try again.".to_string()))
+        );
+        let stop = "Couldn't get PG's files: disk error. Click Check for updates to try again.";
+        assert_eq!(
+            files_step_text("Install", Err(stop.into()), &a),
+            Ok(Some(format!(
+                "{stop} Before it stopped, Install put PG's copy of Maps\\CTF-A.unr into the game."
+            )))
+        );
+        // Everything in: nothing to say.
+        assert_eq!(
+            files_step_text("Update", Ok(Default::default()), &a),
+            Ok(None)
+        );
+    }
+
+    /// A going back from a clean reinstall finished by the recovery names
+    /// only the places it put files: the kept folder it used, the game for
+    /// demos and screenshots, and nothing when no file of the player's was
+    /// in the clean tree.
+    #[test]
+    fn a_recovered_going_back_names_only_where_files_went() {
+        let root = Path::new("/games/UT99");
+        let folder = root.join("kept").join("v469f-clean-reinstall-1");
+        let went_back = |carried, kept_in: Option<&PathBuf>| {
+            let recovered = Recovered {
+                recovery: Recovery::Finished(Operation::Revert),
+                carried,
+                kept_in: kept_in.cloned(),
+            };
+            recovery_sentence(&recovered, root, true).unwrap()
+        };
+        let both = went_back(1, Some(&folder));
+        let shown = Path::new("kept").join("v469f-clean-reinstall-1");
+        assert!(both.contains(&shown.display().to_string()), "{both}");
+        assert!(both.contains("demos and screenshots are in the game"), "{both}");
+        assert!(both.contains("Open folder"), "{both}");
+        let kept_only = went_back(0, Some(&folder));
+        assert!(kept_only.contains(&shown.display().to_string()), "{kept_only}");
+        assert!(!kept_only.contains("demos"), "{kept_only}");
+        let carried_only = went_back(2, None);
+        assert!(!carried_only.contains("kept"), "{carried_only}");
+        assert!(carried_only.contains("in the game"), "{carried_only}");
+        let nothing = went_back(0, None);
+        assert_eq!(
+            nothing,
+            "Going back to the previous build was interrupted and has now been finished."
+        );
     }
 
     /// The cancel flags are process-wide: every test that reaches a cancel
@@ -5364,7 +5604,7 @@ mod tests {
         assert_eq!(owner::check(&root), Ok(Owned::Prepared));
         assert_eq!(
             recover_owned(&root, || panic!("looked for the game")),
-            Ok(Recovery::Nothing)
+            Ok(Recovered::NOTHING)
         );
         boundary::with_closed_owned_game(
             &root,
@@ -6048,7 +6288,7 @@ mod tests {
             assert_eq!(snapshot(&root), trees);
         }
         assert_eq!(
-            recover_owned_in(&root, &slot, || false).unwrap(),
+            recover_owned_in(&root, &slot, || false).unwrap().recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert!(!journal_path(&root).exists());
@@ -6626,7 +6866,7 @@ mod tests {
         let agreed = Agreed::Only(Some(shown.clone()));
         let out = tauri::async_runtime::block_on(start_installer(
             swapping,
-            still_agreed(&root, &agreed),
+            still_agreed(&root, &agreed, None, |_| false),
             run(&ran),
         ));
         assert_eq!(out.unwrap_err(), PREVIOUS_CHANGED);
@@ -6641,7 +6881,7 @@ mod tests {
             let ready = std::future::ready(Ok(()));
             tauri::async_runtime::block_on(start_installer(
                 ready,
-                still_agreed(&root, &agreed),
+                still_agreed(&root, &agreed, None, |_| false),
                 run(&ran),
             ))
             .unwrap()
@@ -6650,20 +6890,139 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst));
     }
 
+    /// PG's list a combined Repair checked against changed or was withdrawn
+    /// while the downloads ran: Microsoft's installer is not started and the
+    /// tree built is not switched in. The same list at a newer manifest, or a
+    /// Repair of the game's files alone, goes through.
+    #[test]
+    fn a_changed_pg_list_starts_neither_the_installer_nor_the_switch() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let live = record(&["System/UnrealTournament.exe"]);
+        built(&game_dir(&root), &live);
+        let checked = Some(Sha256Digest::from_bytes([7; 32]));
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let start = |pg_list, authorized: fn(&Sha256Digest) -> bool| {
+            let ran = std::sync::Arc::clone(&ran);
+            tauri::async_runtime::block_on(start_installer(
+                std::future::ready(Ok(())),
+                still_agreed(&root, &Agreed::Any, pg_list, authorized),
+                move || {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            ))
+        };
+        assert_eq!(
+            start(checked, |_| false).unwrap_err(),
+            PG_CHANGED_SINCE_VERIFY
+        );
+        assert!(!ran.load(Ordering::SeqCst), "Windows was not changed");
+        assert_eq!(
+            runtime_failed_before_build(PG_CHANGED_SINCE_VERIFY),
+            format!(
+                "The 64-bit game needs Microsoft's Visual C++ runtime, and it wasn't installed: {PG_CHANGED_SINCE_VERIFY}. Nothing was built and your downloads are kept. Try again, or tick the 32-bit box, which doesn't need it."
+            )
+        );
+        start(checked, |_| true).unwrap().unwrap();
+        assert!(ran.load(Ordering::SeqCst));
+        ran.store(false, Ordering::SeqCst);
+        start(None, |_| false).unwrap().unwrap();
+        assert!(ran.load(Ordering::SeqCst));
+
+        let switch = |pg_list, authorized: fn(&Sha256Digest) -> bool| {
+            COMMITTED.store(false, Ordering::Release);
+            build_and_switch(
+                &root,
+                false,
+                MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
+                || false,
+                built_then_listed(
+                    |staging| Ok(staged(staging, &GAME_FILES)),
+                    pg_list,
+                    authorized,
+                ),
+                |_| panic!("switched while PG's list changed"),
+            )
+        };
+        assert_eq!(
+            switch(checked, |_| false).unwrap_err(),
+            PG_CHANGED_SINCE_VERIFY
+        );
+        assert_eq!(BuildRecord::load(&game_dir(&root)).unwrap(), live);
+        assert!(!old_dir(&root).exists());
+        assert!(!journal_path(&root).exists());
+        let switch = |pg_list, authorized: fn(&Sha256Digest) -> bool| {
+            COMMITTED.store(false, Ordering::Release);
+            build_and_switch(
+                &root,
+                false,
+                MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
+                || false,
+                built_then_listed(
+                    |staging| Ok(staged(staging, &GAME_FILES)),
+                    pg_list,
+                    authorized,
+                ),
+                |_| {},
+            )
+        };
+        switch(checked, |_| true).unwrap();
+        assert!(old_dir(&root).exists());
+        switch(None, |_| false).unwrap();
+    }
+
     /// Once the runtime went in at the player's request, a later stop says
     /// so, and never asks the question again.
     #[test]
     fn a_stop_after_the_runtime_went_in_says_it_went_in() {
-        for e in ["cancelled", PREVIOUS_CHANGED, "The build failed."] {
-            let text = after_runtime_installed(e);
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        for e in [
+            "cancelled",
+            PREVIOUS_CHANGED,
+            PG_CHANGED_SINCE_VERIFY,
+            "The build failed.",
+        ] {
+            let text = after_runtime_installed(e, &root);
             assert!(
                 text.contains("Visual C++ runtime was installed in Windows"),
                 "{text}"
             );
             assert!(text.contains("game's files weren't changed"), "{text}");
+            assert!(!text.contains("Nothing was changed"), "{text}");
             assert_ne!(text, PREVIOUS_CHANGED);
             assert_ne!(text, "cancelled");
         }
+    }
+
+    /// The runtime went in, then the switch failed and putting the trees
+    /// back failed too: the switch's own text, with where everything is,
+    /// stands as it is, Windows' change is told apart after it, and nothing
+    /// says the game's files weren't changed.
+    #[test]
+    fn a_switch_not_put_back_after_the_runtime_went_in_is_not_called_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(journal_path(&root), b"{}").unwrap();
+        let error = SwitchError::NotRestored {
+            error: io::Error::other("disk full"),
+            rollback: io::Error::other("locked"),
+            previous: old_dir(&root),
+            incoming: game_dir(&root),
+            stranded: vec![game_dir(&root).join("System/User.ini")],
+        }
+        .to_string();
+        let text = after_runtime_installed(&error, &root);
+        assert_eq!(
+            text,
+            format!("{error} Separately, Microsoft's Visual C++ runtime was installed in Windows.")
+        );
+        assert!(!text.contains("weren't changed"), "{text}");
     }
 
     /// Install A, Clean reinstall B, play on B (a unique bind, a mod, a
