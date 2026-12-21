@@ -414,6 +414,17 @@ impl PreviousBuild {
     pub fn is_the_one(&self, shown: &PreviousBuild) -> bool {
         self.tree.is_some() && self == shown
     }
+
+    /// Whether the folder at `tree` is still this previous build: the same
+    /// folder ([`tree_identity`], readable) with a record of the same build.
+    /// The note is not asked: an operation rewrites it while it runs.
+    fn is_at(&self, tree: &Path) -> bool {
+        self.tree.is_some()
+            && readable_identity(tree) == self.tree
+            && BuildRecord::load(tree).is_ok_and(|record| {
+                record.tag == self.tag && record.arch == self.arch && record.sha256 == self.sha256
+            })
+    }
 }
 
 #[cfg(test)]
@@ -535,8 +546,30 @@ fn agreed(
         Ok(())
     } else {
         Err(SwitchError::NotAgreed {
-            found: Box::new(found),
+            found: Some(Box::new(found)),
         })
+    }
+}
+
+/// What a switch says when the previous build it may replace stopped being
+/// the one agreed to while it ran, once everything is undone: what
+/// [`agreed`] says about the tree at [`old_dir`] now, or the refusal a
+/// switch starting now would give it. With no tree there, nothing is found.
+fn no_longer_agreed(root: &Path) -> SwitchError {
+    let old = old_dir(root);
+    let found = match exists(&old) {
+        Ok(false) => None,
+        Ok(true) => match plain_dir(&old).and_then(|()| previous_build(&old)) {
+            Ok(record) => Some(PreviousBuild::of(root, record)),
+            Err(e) => return e,
+        },
+        Err(e) => return SwitchError::NotStarted(e),
+    };
+    if found.as_ref().is_some_and(|found| found.tree.is_none()) {
+        return SwitchError::Unidentified { path: old };
+    }
+    SwitchError::NotAgreed {
+        found: found.map(Box::new),
     }
 }
 
@@ -845,8 +878,8 @@ pub enum SwitchError {
     /// was changed.
     #[error("the previous build is not the one you agreed to replace (nothing was changed)")]
     NotAgreed {
-        /// The previous build there now.
-        found: Box<PreviousBuild>,
+        /// The previous build there now; `None` when none is there any more.
+        found: Option<Box<PreviousBuild>>,
     },
     /// The folder of the previous build at `game.old` can't be identified
     /// ([`PreviousBuild::tree`]), so a switch that may replace only the one
@@ -922,7 +955,7 @@ pub fn switch_replacing(
         inside.root(),
         Operation::Switch,
         may,
-        move_entry,
+        move_once,
         Journal::save,
         &still,
     )
@@ -960,7 +993,7 @@ pub fn revert(inside: &Closed<'_>) -> Result<SwitchSummary, SwitchError> {
         inside.root(),
         Operation::Revert,
         MayReplace::Any,
-        move_entry,
+        move_once,
         Journal::save,
         &still,
     )
@@ -1378,9 +1411,10 @@ impl Trees {
 
 /// Move the tree `operation` brings in into place at `<root>/game`, keeping
 /// the tree in use where `operation` keeps it and carrying the player's files
-/// across. `rename` does every move, including the ones that undo a failed
-/// switch, so tests can make any of them fail; it must never move a file over
-/// another (see [`move_entry`]).
+/// across. `rename` makes one try of every move, including the ones that
+/// undo a failed switch, so tests can make any of them fail; each move is
+/// retried while Windows holds it ([`commit::retrying`]). It must never move
+/// a file over another (see [`move_once`]).
 #[cfg(test)]
 fn replace<F>(root: &Path, operation: Operation, rename: F) -> Result<SwitchSummary, SwitchError>
 where
@@ -1397,12 +1431,18 @@ where
 }
 
 /// [`replace`], with `save` writing the journal so tests can make that fail
-/// too, and `may` saying which previous build a switch may replace.
+/// too, and `may` saying which previous build a switch may replace. A switch
+/// that may replace only the one agreed to checks that the folder at
+/// `game.old` is still that one right before the journal is saved and right
+/// before each try of each move out of it: its demos and screenshots, then
+/// the tree itself. Found changed, nothing of the tree there moves,
+/// everything done is undone, the journal is dropped, and the error is the
+/// one [`agreed`] gives for the tree there now.
 fn replace_with<F, S>(
     root: &Path,
     operation: Operation,
     may: MayReplace<'_>,
-    mut rename: F,
+    rename: F,
     save: S,
     still: Still<'_>,
 ) -> Result<SwitchSummary, SwitchError>
@@ -1410,6 +1450,8 @@ where
     F: FnMut(&Path, &Path) -> io::Result<()>,
     S: FnOnce(&Journal, &Path) -> io::Result<()>,
 {
+    let once = std::cell::RefCell::new(rename);
+    let mut rename = |from: &Path, to: &Path| commit::retrying(|| (once.borrow_mut())(from, to));
     let journal_file = journal_path(root);
     if exists(&journal_file).map_err(SwitchError::NotStarted)? {
         return Err(SwitchError::Interrupted {
@@ -1478,6 +1520,36 @@ where
     // The previous build a switch replaces is the one the player agreed to,
     // asked before its demos and screenshots move or anything else changes.
     agreed(root, replaced, may)?;
+    // Whether the previous build to replace is still the one agreed to,
+    // asked again right before each try of each move out of it; `changed`
+    // remembers a no.
+    let only = match (operation, may) {
+        (Operation::Switch, MayReplace::Only(Some(agreed))) if leftover => Some(agreed),
+        _ => None,
+    };
+    let changed = std::cell::Cell::new(false);
+    let approved = || match only {
+        Some(agreed) if !agreed.is_at(outgoing) => {
+            changed.set(true);
+            Err(io::Error::other(
+                "the previous build is not the one agreed to any more",
+            ))
+        }
+        _ => Ok(()),
+    };
+    let mut guarded = |from: &Path, to: &Path| {
+        commit::retrying(|| {
+            approved()?;
+            (once.borrow_mut())(from, to)
+        })
+    };
+    let mut retire = |from: &Path, to: &Path| {
+        commit::retrying(|| {
+            approved()?;
+            mark_tree(from, &retiring_mark(root))?;
+            (once.borrow_mut())(from, to)
+        })
+    };
     // A tree moving into place has its record, which is all the proof of it
     // needed from here on.
     if operation == Operation::Switch {
@@ -1489,7 +1561,15 @@ where
     // with the rest.
     clear_retired(root, Some(game), &mut rename, still)?;
     if leftover {
-        salvage(root, outgoing, Some(game), &mut rename, still)?;
+        let still = || {
+            still()?;
+            approved().map_err(SwitchError::NotStarted)
+        };
+        let salvaged = salvage(root, outgoing, Some(game), &mut guarded, &still);
+        if changed.get() {
+            return Err(no_longer_agreed(root));
+        }
+        salvaged?;
     }
     // A clean tree gets only the player's demos and screenshots on its way
     // in. On its way out the rest of what the player made on it is set
@@ -1510,6 +1590,9 @@ where
     // The walk and the deletions above take time: the boundary's checks are
     // asked again right before the first move.
     still()?;
+    if approved().is_err() {
+        return Err(no_longer_agreed(root));
+    }
     // From here until the trees are whole again, done or undone, the journal
     // lets the next start put them in order. Nothing has moved yet.
     if let Err(e) = save(&journal, root) {
@@ -1531,7 +1614,7 @@ where
     match move_trees(
         root,
         &trees,
-        leftover,
+        leftover.then_some(&mut retire),
         &plan.moves,
         &plan.displaced,
         &mut done,
@@ -1584,7 +1667,11 @@ where
         }
         Err(error) => {
             let error = roll_back(error, &trees, done, &mut rename);
-            if leftover && !trees.retired.exists() {
+            if changed.get() {
+                // Nothing of the tree at `outgoing` moved: it is not the one
+                // marked, if one was, and keeps its own sentinel.
+                remove_mark(&retiring_mark(root));
+            } else if leftover && !trees.retired.exists() {
                 // A tree marked to be deleted is back where it was: it is
                 // not waiting to be deleted any more.
                 unmark(root, &trees.outgoing);
@@ -1609,20 +1696,25 @@ where
                     Err(e) => tracing::warn!("{e}"),
                 }
             }
+            // Undone with the journal gone: asked again, as before anything
+            // moved.
+            if changed.get() && !journal_path(root).exists() {
+                return Err(no_longer_agreed(root));
+            }
             Err(error)
         }
     }
 }
 
 /// Move the trees of an operation and carry `moves`, noting each step in
-/// `done` so it can be undone: the tree found in `outgoing` (when `leftover`)
-/// to [`retired_dir`], the game in use to `outgoing`, the incoming tree to
-/// `game`, its copies that give way to the player's to [`DISPLACED`], then
-/// the player's files.
-fn move_trees<F>(
+/// `done` so it can be undone: the tree found in `outgoing` (with `retire`,
+/// which marks it first, when there is one) to [`retired_dir`], the game in
+/// use to `outgoing`, the incoming tree to `game`, its copies that give way
+/// to the player's to [`DISPLACED`], then the player's files.
+fn move_trees<F, G>(
     root: &Path,
     trees: &Trees,
-    leftover: bool,
+    retire: Option<&mut G>,
     moves: &[Move],
     displaced: &[PathBuf],
     done: &mut Done,
@@ -1630,10 +1722,10 @@ fn move_trees<F>(
 ) -> io::Result<()>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
+    G: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    if leftover {
-        mark_tree(&trees.outgoing, &retiring_mark(root))?;
-        rename(&trees.outgoing, &trees.retired)
+    if let Some(retire) = retire {
+        retire(&trees.outgoing, &trees.retired)
             .map_err(|e| annotate(e, "move the previous build away", &trees.outgoing))?;
         done.retired = true;
     }
@@ -2626,7 +2718,15 @@ where
     }
     // Without a game every move is a kept one, which goes under `root`.
     let into = live.unwrap_or(root);
-    carry(tree, into, root, &plan.moves, &mut Done::default(), rename).map_err(failed)
+    let mut done = Done::default();
+    carry(tree, into, root, &plan.moves, &mut done, rename).map_err(|e| {
+        // The moves made stay made; a folder made for a move that did not
+        // happen goes again if it is still empty.
+        for dir in done.created.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        failed(e)
+    })
 }
 
 /// Delete the tree at `tree`, a folder directly under `root`, once its demos
@@ -2775,19 +2875,33 @@ fn fold(name: &str) -> String {
         .collect()
 }
 
-/// Every move this module makes, unless a test puts its own in. A folder it
-/// moves is always one of its trees (it carries files, never folders), which
-/// is renamed whole, retried while Windows holds it ([`commit::rename`]).
-/// Anything else is one of the player's files, moved only to a free name
-/// ([`no_replace::move_without_replacing`]): a name the plan took for free
-/// can be a file on a drive that compares names differently, or have
-/// appeared since.
+/// Every move this module makes, unless a test puts its own in: [`move_once`]
+/// retried while Windows holds the file or folder ([`commit::retrying`]).
 fn move_entry(from: &Path, to: &Path) -> io::Result<()> {
+    commit::retrying(|| move_once(from, to))
+}
+
+/// One try of a move. A folder it moves is always one of its trees (it
+/// carries files, never folders), which is renamed whole. Anything else is
+/// one of the player's files, moved only to a free name
+/// ([`no_replace::move_to_free_name`]): a name the plan took for free can be
+/// a file on a drive that compares names differently, or have appeared
+/// since. A taken name is an error of kind [`io::ErrorKind::AlreadyExists`],
+/// which is not retried.
+fn move_once(from: &Path, to: &Path) -> io::Result<()> {
     let tree = fs::symlink_metadata(from).is_ok_and(|meta| meta.file_type().is_dir());
     if tree {
-        commit::rename(from, to)
+        fs::rename(from, to)
+    } else if no_replace::move_to_free_name(from, to)? {
+        Ok(())
     } else {
-        no_replace::move_without_replacing(from, to)
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "there is already a file at {}, so both files were left as they are",
+                to.display()
+            ),
+        ))
     }
 }
 
@@ -3883,6 +3997,163 @@ mod tests {
         assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469g");
     }
 
+    /// When, during a switch that may replace only the previous build
+    /// agreed to, that build is swapped for another.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SwapAt {
+        /// After the agreement is checked, before the previous build's demos
+        /// and screenshots move.
+        BeforeSalvage,
+        /// While the move of the previous build's first demo or screenshot
+        /// into the game waits to be tried again.
+        SalvageRetryWait,
+        /// While the trees are walked, before the journal is saved.
+        Planning,
+        /// Right after the journal is saved and before the note changes.
+        JournalSaved,
+        /// While the move of the previous build out of the way waits to be
+        /// tried again.
+        RetryWait,
+    }
+
+    /// The previous build agreed to is swapped, at `at`, for a backup of the
+    /// same build the launcher made, with a file, a demo, a screenshot and a
+    /// sentinel of its own. The switch stops before anything of that backup
+    /// moves and asks again; the backup is byte for byte as it was, nothing
+    /// of it is in the game, the game and the staged build are as they were
+    /// (but for the agreed build's demo, which it gives the game before the
+    /// swap), the note is the one before and nothing is left to recover.
+    fn a_swapped_previous_build_is_left_alone(at: SwapAt) {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let shown = previous_build_now(root).unwrap().unwrap();
+        let noted = fs::read(root.join(OLD_NOTE)).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let backup = elsewhere.path().join("backup");
+        build(&backup, "v469e", OLD_OWNED, &[]);
+        put(&backup, "Maps/OnlyInTheBackup.unr", "only in the backup");
+        put(&backup, "Demos/backup.dem", "demo only in the backup");
+        put(
+            &backup,
+            "System/Screenshots/Shot00042.png",
+            "screenshot only in the backup",
+        );
+        put(&backup, SENTINEL, "the backup's own sentinel");
+        let backup_before = snapshot(&backup);
+        let game_before = snapshot(&game_dir(root));
+        let staged_before = snapshot(&staging_dir(root));
+        let agreed_moved = elsewhere.path().join("agreed");
+        let swap = || {
+            fs::rename(old_dir(root), &agreed_moved).unwrap();
+            fs::rename(&backup, old_dir(root)).unwrap();
+        };
+        let calls = std::cell::Cell::new(0);
+        let still = || {
+            calls.set(calls.get() + 1);
+            let now = match calls.get() {
+                1 => SwapAt::BeforeSalvage,
+                2 => SwapAt::Planning,
+                _ => return Ok(()),
+            };
+            if now == at {
+                swap();
+            }
+            Ok(())
+        };
+        let save = |journal: &Journal, root: &Path| {
+            Journal::save(journal, root)?;
+            if at == SwapAt::JournalSaved {
+                swap();
+            }
+            Ok(())
+        };
+        let mut waited = false;
+        let rename = |from: &Path, to: &Path| {
+            let now = if to == retired_dir(root).as_path() {
+                Some(SwapAt::RetryWait)
+            } else if from.starts_with(old_dir(root)) && to.starts_with(game_dir(root)) {
+                Some(SwapAt::SalvageRetryWait)
+            } else {
+                None
+            };
+            if now == Some(at) && !waited {
+                waited = true;
+                swap();
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            move_entry(from, to)
+        };
+        let err = replace_with(
+            root,
+            Operation::Switch,
+            MayReplace::Only(Some(&shown)),
+            rename,
+            save,
+            &still,
+        )
+        .unwrap_err();
+
+        // Asked again about the backup there now.
+        assert!(
+            matches!(
+                &err,
+                SwitchError::NotAgreed { found: Some(found) }
+                    if found.tag == shown.tag && found.tree.is_some() && found.tree != shown.tree
+                        && found.note == shown.note
+            ),
+            "{at:?}: {err}"
+        );
+        assert_eq!(snapshot(&old_dir(root)), backup_before, "{at:?}");
+        let mut game_now = snapshot(&game_dir(root));
+        if !matches!(at, SwapAt::BeforeSalvage | SwapAt::SalvageRetryWait) {
+            assert_eq!(
+                game_now.remove(&key("Demos/kept-back.dem")),
+                Some(Some(b"demo on the previous build".to_vec())),
+                "{at:?}"
+            );
+            if !game_before.contains_key("Demos") {
+                game_now.remove("Demos");
+            }
+        }
+        assert_eq!(game_now, game_before, "{at:?}");
+        assert_eq!(snapshot(&staging_dir(root)), staged_before, "{at:?}");
+        assert_eq!(fs::read(root.join(OLD_NOTE)).unwrap(), noted, "{at:?}");
+        assert!(!journal_path(root).exists(), "{at:?}");
+        assert!(!retired_dir(root).exists(), "{at:?}");
+        assert!(!retiring_mark(root).exists(), "{at:?}");
+        assert!(!root.join(DISPLACED).exists(), "{at:?}");
+        assert!(
+            matches!(recover_with(root, move_entry).unwrap(), Recovery::Nothing),
+            "{at:?}"
+        );
+    }
+
+    #[test]
+    fn a_previous_build_swapped_before_its_demos_move_gives_none_of_them() {
+        a_swapped_previous_build_is_left_alone(SwapAt::BeforeSalvage);
+    }
+
+    #[test]
+    fn a_previous_build_swapped_while_its_first_demo_waits_to_be_retried_gives_none_of_them() {
+        a_swapped_previous_build_is_left_alone(SwapAt::SalvageRetryWait);
+    }
+
+    #[test]
+    fn a_previous_build_swapped_while_the_switch_plans_is_not_replaced() {
+        a_swapped_previous_build_is_left_alone(SwapAt::Planning);
+    }
+
+    #[test]
+    fn a_previous_build_swapped_after_the_journal_is_saved_is_not_replaced() {
+        a_swapped_previous_build_is_left_alone(SwapAt::JournalSaved);
+    }
+
+    #[test]
+    fn a_previous_build_swapped_while_its_move_waits_to_be_retried_is_not_replaced() {
+        a_swapped_previous_build_is_left_alone(SwapAt::RetryWait);
+    }
+
     #[test]
     fn a_switch_replaces_only_the_previous_build_agreed_to() {
         let root = tempfile::tempdir().unwrap();
@@ -3907,7 +4178,7 @@ mod tests {
         for agreed in [None, Some(&other)] {
             let err = switch_only(root, agreed).unwrap_err();
             assert!(
-                matches!(&err, SwitchError::NotAgreed { found } if **found == shown),
+                matches!(&err, SwitchError::NotAgreed { found } if found.as_deref() == Some(&shown)),
                 "{err}"
             );
             assert_eq!(snapshot(root), before);
