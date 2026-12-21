@@ -372,14 +372,48 @@ pub(super) fn begin_step(
     begin(state_file, root, backup, files, false, None).map_err(NotBegun::text)
 }
 
-/// [`begin_step`] for a step that swaps the game folder: the recovery of an
+/// [`begin_step`] for a step that swaps the game folder, with `tree` the
+/// mark of the tree it puts in use ([`tree_mark`]): the recovery of an
 /// interrupted switch settles it ([`settle_left_step`]).
 pub(super) fn begin_switch_step(
     state_file: &Path,
     root: &Path,
     backup: Option<&str>,
+    tree: Option<&str>,
 ) -> Result<StepUnderWay, String> {
-    begin(state_file, root, backup, &all_files(), true, None).map_err(NotBegun::text)
+    #[cfg(test)]
+    NOTED_WHILE_HELD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((state_file.to_path_buf(), super::install::slot_held()));
+    let files = all_files().into_iter().map(str::to_string).collect();
+    let (pending, _) = state::try_update(state_file, |s| {
+        Ok(s.begin_step(
+            root,
+            backup.map(str::to_string),
+            files,
+            true,
+            tree.map(str::to_string),
+        ))
+    })?;
+    tracing::info!(backup = ?pending.backup, tree = ?pending.tree, "settings step under way: the game folder is swapped");
+    Ok(StepUnderWay {
+        state_file: state_file.to_path_buf(),
+        pending,
+    })
+}
+
+/// The mark of the launcher's tree at `tree`: the nonce in its sentinel
+/// (a file, not a link), which stays with the tree when it is switched in.
+/// `None` when there is none or it can't be read.
+pub(super) fn tree_mark(tree: &Path) -> Option<String> {
+    let path = ncp_host::ut99::switch::sentinel(tree);
+    std::fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_file())?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// Every settings file, by name.
@@ -436,6 +470,7 @@ fn begin(
             backup.map(str::to_string),
             files,
             switch,
+            None,
         )))
     })
     .map_err(NotBegun::Failed)?;
@@ -520,10 +555,14 @@ fn retire_owed(state_file: &Path, root: &Path, files: &[&str]) {
 
 /// Settle a settings step left under way on the install at `root` by a
 /// launcher that stopped, once the install was put in order (`recovery`,
-/// with the slot held): one that swaps the game folder by which tree is in
-/// use now, when that is known; any other as having changed every file it
-/// may have changed. Never fails: what stops it is only logged, and the
-/// step then stays under way.
+/// with the slot held). One that swaps the game folder is settled by which
+/// tree is in use now: a switch the recovery finished or rolled back says
+/// so; with no journal (stopped before the switch began, or after it was
+/// done) it happened exactly when the game in use holds the mark of the
+/// tree it built, and otherwise, or when either can't be read, it didn't.
+/// Any other step counts as having changed every file it may have
+/// changed. Never fails: what stops it is only logged, and the step then
+/// stays under way.
 pub(super) fn settle_left_step(state_file: &Path, root: &Path, recovery: Recovery) {
     let Some(pending) = state::read(state_file)
         .ok()
@@ -534,7 +573,10 @@ pub(super) fn settle_left_step(state_file: &Path, root: &Path, recovery: Recover
     let changed = match (pending.switch, recovery) {
         (true, Recovery::Finished(Operation::Switch)) => true,
         (true, Recovery::RolledBack(Operation::Switch)) => false,
-        (true, _) => return,
+        (true, _) => {
+            let live = tree_mark(&ncp_host::ut99::switch::game_dir(root));
+            pending.tree.is_some() && live == pending.tree
+        }
         (false, _) => {
             let files: Vec<&str> = pending.files.iter().map(String::as_str).collect();
             retire_owed(state_file, root, &files);

@@ -195,6 +195,12 @@ pub struct PendingStep {
     /// interrupted switch settles it by which tree ends up in use.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub switch: bool,
+    /// For a step that swaps the game folder, the mark of the tree it puts
+    /// in use: the nonce in that tree's sentinel ([`super::switch::sentinel`]),
+    /// read once it is built. With no switch journal left, the step happened
+    /// exactly when the tree in use holds it. `None`: none could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     /// Dismiss hid it: nothing is offered to undo it, and once settled it
     /// stays hidden. The record itself stays for its settling.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -209,6 +215,7 @@ impl PendingStep {
             && self.before == other.before
             && self.files == other.files
             && self.switch == other.switch
+            && self.tree == other.tree
     }
 
     /// The step as the latest one, unless it took no backup or was
@@ -333,8 +340,9 @@ impl Ut99State {
 
     /// Record a settings step about to change the settings files `files`
     /// of the install at `root`, with the backup `backup` it took first
-    /// (`None`: none), before it changes any. A step still recorded as
-    /// under way counts as done. Returns the record, for
+    /// (`None`: none), before it changes any; `switch` with `tree` for one
+    /// that swaps the game folder ([`PendingStep::tree`]). A step still
+    /// recorded as under way counts as done. Returns the record, for
     /// [`Ut99State::settle_step`].
     pub fn begin_step(
         &mut self,
@@ -342,6 +350,7 @@ impl Ut99State {
         backup: Option<String>,
         files: BTreeSet<String>,
         switch: bool,
+        tree: Option<String>,
     ) -> PendingStep {
         let pending = PendingStep {
             root: root.to_path_buf(),
@@ -349,6 +358,7 @@ impl Ut99State {
             before: self.step_in_effect(),
             files,
             switch,
+            tree,
             dismissed: false,
         };
         self.pending_step = Some(Box::new(pending.clone()));
@@ -603,7 +613,7 @@ mod tests {
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
 
-        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false);
+        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false, None);
         assert_eq!(s.settings_step(root), Some("B"));
         let unchanged = s.clone();
         assert!(s.settle_step(&b, false));
@@ -616,7 +626,7 @@ mod tests {
         assert_eq!(s.settings_step(root), Some("B"));
 
         // Without a backup: nothing is offered while under way, nor after.
-        let none = s.begin_step(root, None, files(&["User.ini"]), false);
+        let none = s.begin_step(root, None, files(&["User.ini"]), false, None);
         assert_eq!(s.settings_step(root), None);
         let mut kept = s.clone();
         assert!(kept.settle_step(&none, false));
@@ -632,15 +642,15 @@ mod tests {
         let root = Path::new("D:/Games/PG-UT99");
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
-        let _left = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false);
-        let c = s.begin_step(root, Some("C".into()), files(&["User.ini"]), false);
+        let _left = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false, None);
+        let c = s.begin_step(root, Some("C".into()), files(&["User.ini"]), false, None);
         assert!(s.settle_step(&c, false));
         assert_eq!(s.settings_step(root), Some("B"));
 
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
-        let _left = s.begin_step(root, None, BTreeSet::new(), true);
-        let c = s.begin_step(root, Some("C".into()), files(&["User.ini"]), false);
+        let _left = s.begin_step(root, None, BTreeSet::new(), true, None);
+        let c = s.begin_step(root, Some("C".into()), files(&["User.ini"]), false, None);
         assert!(s.settle_step(&c, false));
         assert_eq!(s.settings_step(root), None, "never A");
     }
@@ -653,7 +663,7 @@ mod tests {
         let root = Path::new("D:/Games/PG-UT99");
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
-        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false);
+        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false, None);
         assert!(!s.forget_step(root, "A"), "not the latest");
         assert!(s.forget_step(root, "B"));
         assert_eq!(s.settings_step(root), None);
@@ -670,7 +680,7 @@ mod tests {
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
         assert!(s.forget_step(root, "A"));
-        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false);
+        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false, None);
         assert_eq!(s.settings_step(root), Some("B"));
         assert!(s.settle_step(&b, true));
         assert_eq!(s.settings_step(root), Some("B"));
@@ -687,6 +697,7 @@ mod tests {
             Some("B".into()),
             files(&["User.ini"]),
             true,
+            Some("0123456789abcdef0123456789abcdef".into()),
         );
         write(&path, &s).unwrap();
         assert_eq!(read(&path).unwrap(), s);
