@@ -49,6 +49,7 @@ pub mod aimtrainer;
 pub mod backup;
 pub mod check;
 pub mod content;
+pub mod fill;
 pub mod help;
 pub mod import;
 pub mod install;

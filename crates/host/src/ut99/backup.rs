@@ -34,6 +34,17 @@
 //! marked so (`restored_at` in its `backup.json`). Every state it can stop
 //! in is a valid one, so no journal is needed: Restore runs again.
 //!
+//! A backup made on the installed build is put back exactly: a file it
+//! didn't have is removed. One made on another build ([`restore_onto`]) puts
+//! each file it holds back with its bytes, plus each setting that is new in
+//! the installed build and that file lacks, with PG's value: new means in
+//! PG's settings list for the installed build and not in the one for the
+//! backup's build, whose setting names the backup recorded when it was made
+//! ([`Meta::pg_keys`]). Composed in memory and written once; a value the
+//! backup has is never changed, a setting both builds have stays absent
+//! when the backup lacks it, and a file it doesn't hold is left as it is.
+//! Without either list nothing is added.
+//!
 //! Folders `game/LauncherImport` and files `*.backup-*.ini` that earlier
 //! launchers made are never read or touched.
 
@@ -49,8 +60,10 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use super::boundary::Closed;
+use super::check::Index;
 use super::commit;
 use super::import::read::find_in;
+use super::ini::IniDoc;
 use super::links;
 use super::preset::SettingsFile;
 use super::record::BuildRecord;
@@ -134,7 +147,9 @@ pub struct Build {
 }
 
 impl Build {
-    fn of(record: &BuildRecord) -> Self {
+    /// The build `record` names.
+    #[must_use]
+    pub fn of(record: &BuildRecord) -> Self {
         Self {
             tag: record.tag.clone(),
             arch: record.arch,
@@ -181,6 +196,53 @@ pub struct Meta {
     /// When it was last put back; absent when never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored_at: Option<DateTime<Utc>>,
+    /// The settings PG's list had for the build it was made on, names only;
+    /// absent when no list was at hand then, and in backups of earlier
+    /// launchers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pg_keys: Option<Keys>,
+}
+
+/// The settings of a PG settings list by name only, no values: per file
+/// name, per section, its keys, each once (names compared with ASCII case
+/// ignored, kept as the list spells them).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Keys(std::collections::BTreeMap<String, Vec<(String, Vec<String>)>>);
+
+impl Keys {
+    /// The names of every setting `index` has.
+    #[must_use]
+    pub fn of(index: &Index) -> Self {
+        let mut keys = Self::default();
+        for known in &index.known {
+            let sections = keys.0.entry(known.file.name().to_string()).or_default();
+            let at = match sections
+                .iter()
+                .position(|(s, _)| s.eq_ignore_ascii_case(&known.section))
+            {
+                Some(at) => at,
+                None => {
+                    sections.push((known.section.clone(), Vec::new()));
+                    sections.len() - 1
+                }
+            };
+            let names = &mut sections[at].1;
+            if !names.iter().any(|k| k.eq_ignore_ascii_case(&known.key)) {
+                names.push(known.key.clone());
+            }
+        }
+        keys
+    }
+
+    /// It names the setting `key` of `section` in `file`.
+    #[must_use]
+    pub fn has(&self, file: SettingsFile, section: &str, key: &str) -> bool {
+        self.0.get(file.name()).is_some_and(|sections| {
+            sections.iter().any(|(s, keys)| {
+                s.eq_ignore_ascii_case(section) && keys.iter().any(|k| k.eq_ignore_ascii_case(key))
+            })
+        })
+    }
 }
 
 /// A complete backup, its copies checked against its [`Meta`].
@@ -206,10 +268,10 @@ impl Backup {
             .collect()
     }
 
-    /// Whether it was made on the build `installed` is, and so can be put
-    /// back on it.
+    /// Whether it was made on the build `installed` is: only then is it put
+    /// back exactly ([`restore_onto`]).
     #[must_use]
-    pub fn restorable(&self, installed: &BuildRecord) -> bool {
+    pub fn same_build(&self, installed: &BuildRecord) -> bool {
         self.meta.build == Build::of(installed)
     }
 
@@ -281,19 +343,52 @@ pub struct Plan<'a> {
     pub limit: &'a dyn Fn() -> usize,
     /// The free space of the drive a folder is on; `None` when unknown.
     pub free: &'a dyn Fn(&Path) -> Option<u64>,
+    /// The setting names of PG's verified settings list for the build the
+    /// settings files are of, recorded in the backup ([`Meta::pg_keys`]).
+    /// `None`: none recorded.
+    pub keys: Option<&'a Keys>,
 }
 
 impl<'a> Plan<'a> {
-    /// A plan that reads the drive's free space ([`crate::disk`]).
+    /// A plan that reads the drive's free space ([`crate::disk`]), with
+    /// `keys` as [`Plan::keys`].
     #[must_use]
-    pub fn new(now: DateTime<Utc>, stamp: &'a str, limit: &'a dyn Fn() -> usize) -> Self {
+    pub fn new(
+        now: DateTime<Utc>,
+        stamp: &'a str,
+        limit: &'a dyn Fn() -> usize,
+        keys: Option<&'a Keys>,
+    ) -> Self {
         Self {
             now,
             stamp,
             limit,
             free: &crate::disk::available_space,
+            keys,
         }
     }
+}
+
+/// What a restore did about the settings that are new in the installed
+/// build: in PG's settings list for it, not in the one for the build the
+/// backup was made on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NewSettings {
+    /// The backup was made on the installed build: put back exactly.
+    SameBuild,
+    /// Made on another build: the keys of the new settings its files lacked
+    /// that got PG's value, one per setting, in the order of PG's list (none
+    /// when nothing was missing or the files already were so).
+    Added(Vec<String>),
+    /// Made on another build, and PG's settings list for the installed
+    /// build wasn't at hand: the backup's files were put back exactly and no
+    /// setting got PG's value.
+    NoList,
+    /// Made on another build, and the backup holds no record of PG's
+    /// settings for the build it was made on ([`Meta::pg_keys`]): which
+    /// settings are new can't be told, so the backup's files were put back
+    /// exactly and no setting got PG's value.
+    NoRecord,
 }
 
 /// What [`restore`] put back.
@@ -312,6 +407,8 @@ pub struct Restored {
     /// The settings files already were as the backup holds them: nothing
     /// was taken or written, the backup is only marked as used.
     pub already: bool,
+    /// The settings the backup's files lacked ([`NewSettings`]).
+    pub new_settings: NewSettings,
 }
 
 /// Why a backup was not taken, listed or put back. Each message is the
@@ -333,14 +430,6 @@ pub enum BackupError {
     /// No complete backup of that name.
     #[error("This backup isn't complete any more, so it can't be put back.")]
     NotABackup,
-    /// It was made on another build.
-    #[error("This backup was made on {tag} ({bits}). It can't be put back on this build.")]
-    OtherBuild {
-        /// The build's tag.
-        tag: String,
-        /// "64-bit" or "32-bit".
-        bits: &'static str,
-    },
     /// A file changed while it was put back: it and the files after it are
     /// as they were.
     #[error("{}", part_way(&.0.file, &.0.restored, .0.error.as_deref()))]
@@ -506,6 +595,7 @@ pub(crate) fn capture_with(
         build: Build::of(&record),
         reason,
         restored_at: None,
+        pg_keys: plan.keys.cloned(),
         files: held
             .files
             .iter()
@@ -1074,17 +1164,11 @@ fn load(root: &Path, id: &str) -> Option<Backup> {
 }
 
 /// Put the settings files of the game in use back as the backup `id` holds
-/// them (see the module docs): with `plan`, a new backup of them as they
-/// are is taken first (reason [`Reason::Restore`]); without, each file is
-/// read right before its change. Once a file is put back, the backup `id`
-/// is marked as put back at `now`. Older backups beyond `limit()` are
-/// deleted after it (the plan's own limit is not used).
+/// them, without PG's settings list ([`restore_onto`]).
 ///
 /// # Errors
 ///
-/// [`BackupError::NotABackup`], [`BackupError::OtherBuild`] and
-/// [`BackupError::Space`] before anything is written; [`BackupError::Io`];
-/// [`BackupError::PartWay`] when a file changed meanwhile.
+/// As [`restore_onto`].
 pub fn restore(
     inside: &Closed<'_>,
     id: &str,
@@ -1104,24 +1188,56 @@ pub(crate) fn restore_with(
     plan: Option<&Plan<'_>>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
+    restore_onto_with(inside, id, now, limit, plan, None, step)
+}
+
+/// Put the settings files of the game in use back as the backup `id` holds
+/// them (see the module docs): with `plan`, a new backup of them as they
+/// are is taken first (reason [`Reason::Restore`]); without, each file is
+/// read right before its change. A backup made on another build gets PG's
+/// value for each setting new in the installed build (in `pg`, PG's
+/// settings list for it, and not in [`Meta::pg_keys`]) its files lack. Once a file is put back, the backup `id` is
+/// marked as put back at `now`. Older backups beyond `limit()` are deleted
+/// after it (the plan's own limit is not used).
+///
+/// # Errors
+///
+/// [`BackupError::NotABackup`] and [`BackupError::Space`] before anything
+/// is written; [`BackupError::Io`]; [`BackupError::PartWay`] when a file
+/// changed meanwhile.
+pub fn restore_onto(
+    inside: &Closed<'_>,
+    id: &str,
+    now: DateTime<Utc>,
+    limit: &dyn Fn() -> usize,
+    plan: Option<&Plan<'_>>,
+    pg: Option<&Index>,
+) -> Result<Restored, BackupError> {
+    restore_onto_with(inside, id, now, limit, plan, pg, &mut |_| Ok(()))
+}
+
+/// [`restore_onto`] with `step` asked right before each write.
+pub(crate) fn restore_onto_with(
+    inside: &Closed<'_>,
+    id: &str,
+    now: DateTime<Utc>,
+    limit: &dyn Fn() -> usize,
+    plan: Option<&Plan<'_>>,
+    pg: Option<&Index>,
+    step: &mut Step<'_>,
+) -> Result<Restored, BackupError> {
     let source = load(inside.root(), id).ok_or(BackupError::NotABackup)?;
     let installed = match inside.record() {
         Some(record) => record.clone(),
         None => BuildRecord::load(&inside.game()).map_err(|e| io_error(&e))?,
     };
-    if !source.restorable(&installed) {
-        return Err(BackupError::OtherBuild {
-            tag: source.meta.build.tag.clone(),
-            bits: source.meta.build.bits(),
-        });
-    }
+    let (wants, new_settings) = wanted(&source, source.same_build(&installed), pg);
     // Already as the backup holds them: no new backup, nothing written; the
     // backup is still marked as used.
     let now_held = read_now(inside)?;
-    if source
-        .copies
+    if wants
         .iter()
-        .all(|(file, want)| want.as_deref() == now_held.bytes(*file))
+        .all(|(file, want)| !want.differs(now_held.bytes(*file)))
     {
         let notes = match mark(inside, &source, now, step) {
             Ok(()) => Vec::new(),
@@ -1134,6 +1250,10 @@ pub(crate) fn restore_with(
             pruned: Vec::new(),
             notes,
             already: true,
+            new_settings: match new_settings {
+                NewSettings::Added(_) => NewSettings::Added(Vec::new()),
+                other => other,
+            },
         });
     }
     let taken = match plan {
@@ -1148,7 +1268,10 @@ pub(crate) fn restore_with(
         )?),
         None => None,
     };
-    let mut result = put_back(inside, &source, taken.as_ref(), step);
+    let mut result = put_back(inside, &wants, taken.as_ref(), step).map(|done| Restored {
+        new_settings,
+        ..done
+    });
     let changed = match &result {
         Ok(done) => !done.restored.is_empty() || !done.removed.is_empty(),
         Err(BackupError::PartWay(stop)) => !stop.restored.is_empty(),
@@ -1223,12 +1346,176 @@ fn mark(
     commit::persist_over(tmp, dest.path()).map_err(|e| io_error(&e))
 }
 
-/// The writes of [`restore_with`]: each file of `source` put back,
-/// conditional on the bytes `taken` holds (without: all three read first,
-/// so a link refuses before anything is written).
+/// What a restore makes of one settings file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Want {
+    /// These bytes.
+    Bytes(Vec<u8>),
+    /// No such file.
+    Absent,
+    /// As it is, whatever it holds.
+    Keep,
+}
+
+impl Want {
+    /// A file holding `have` (`None`: no file) needs a change.
+    fn differs(&self, have: Option<&[u8]>) -> bool {
+        match self {
+            Self::Bytes(bytes) => have != Some(bytes.as_slice()),
+            Self::Absent => have.is_some(),
+            Self::Keep => false,
+        }
+    }
+}
+
+/// What a restore of `source` makes of each settings file, in [`ORDER`]:
+/// made on the installed build (`same`), exactly its copies; otherwise each
+/// copy with the settings that are new in the installed build added (in
+/// `pg`, PG's list for it, and not in the record of the backup's own
+/// build), and a file it doesn't hold kept. Without either list, the copies
+/// exactly.
+fn wanted(
+    source: &Backup,
+    same: bool,
+    pg: Option<&Index>,
+) -> (Vec<(SettingsFile, Want)>, NewSettings) {
+    if same {
+        let wants = source
+            .copies
+            .iter()
+            .map(|(file, bytes)| (*file, bytes.clone().map_or(Want::Absent, Want::Bytes)))
+            .collect();
+        return (wants, NewSettings::SameBuild);
+    }
+    let lists = match (pg, &source.meta.pg_keys) {
+        (_, None) => Err(NewSettings::NoRecord),
+        (None, Some(_)) => Err(NewSettings::NoList),
+        (Some(index), Some(old)) => Ok((index, old)),
+    };
+    let mut added = Vec::new();
+    let wants = source
+        .copies
+        .iter()
+        .map(|(file, bytes)| {
+            let want = match (bytes, &lists) {
+                (None, _) => Want::Keep,
+                (Some(bytes), Err(_)) => Want::Bytes(bytes.clone()),
+                (Some(bytes), Ok((index, old))) => {
+                    Want::Bytes(with_pg(*file, bytes, (index, old), &mut added))
+                }
+            };
+            (*file, want)
+        })
+        .collect();
+    (
+        wants,
+        lists.map_or_else(|why| why, |_| NewSettings::Added(added)),
+    )
+}
+
+/// `bytes` of `file` with each setting that is new in `index` (PG's list
+/// for the installed build) and not named by `old` (PG's settings for the
+/// backup's build) added with PG's value when they lack it (every line of a
+/// repeated key); the key of each one added is pushed to `added`. A key the
+/// file has, under any value, is never touched, and neither is one both
+/// builds have that the file lacks; one the file can't take as written (its
+/// encoding can't hold it) is not added. Nothing added: `bytes` as they are.
+fn with_pg(
+    file: SettingsFile,
+    bytes: &[u8],
+    (index, old): (&Index, &Keys),
+    added: &mut Vec<String>,
+) -> Vec<u8> {
+    let mut settings: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+    let mut seen: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    let new = index
+        .known
+        .iter()
+        .filter(|k| k.file == file && !old.has(file, &k.section, &k.key));
+    for known in new {
+        let name = (
+            known.section.to_ascii_lowercase(),
+            known.key.to_ascii_lowercase(),
+        );
+        match seen.get(&name) {
+            Some(&at) => settings[at].2.push(&known.value),
+            None => {
+                seen.insert(name, settings.len());
+                settings.push((&known.section, &known.key, vec![&known.value]));
+            }
+        }
+    }
+    let mut doc = IniDoc::parse(bytes);
+    let before = added.len();
+    for (section, key, values) in settings {
+        if doc.get_all(section, key).is_empty() && doc.set_all(section, key, &values).is_ok() {
+            added.push(key.to_string());
+        }
+    }
+    if added.len() == before {
+        bytes.to_vec()
+    } else {
+        doc.to_bytes()
+    }
+}
+
+/// Add PG's value for each setting new in the installed build to the
+/// settings files of the game in use: in `pg`, PG's verified list for it,
+/// and not in `old`, the setting names recorded for the build the files
+/// came from, and absent from the file ([`with_pg`]). Each file is read,
+/// composed in memory and committed once, only while it still holds the
+/// bytes read ([`commit::replace_if`]); a value it has is never changed. A
+/// second run adds nothing. Returns the keys added, one per setting.
+///
+/// # Errors
+///
+/// [`BackupError::Io`]: a file is a link, changed meanwhile, or a read or
+/// write failed; the files before it keep what was added to them.
+pub fn fill_new(inside: &Closed<'_>, pg: &Index, old: &Keys) -> Result<Vec<String>, BackupError> {
+    fill_new_with(inside, pg, old, &mut |_| Ok(()))
+}
+
+/// [`fill_new`] with `step` asked right before each write.
+pub(crate) fn fill_new_with(
+    inside: &Closed<'_>,
+    pg: &Index,
+    old: &Keys,
+    step: &mut Step<'_>,
+) -> Result<Vec<String>, BackupError> {
+    inside
+        .recheck()
+        .map_err(|e| BackupError::Io(e.to_string()))?;
+    let system = inside
+        .folder("System")
+        .map_err(|e| io_error(&e))?
+        .into_path();
+    let held = read_now(inside)?;
+    let mut added = Vec::new();
+    for (file, path, bytes) in &held.files {
+        let Some(bytes) = bytes else { continue };
+        let mut keys = Vec::new();
+        let filled = with_pg(*file, bytes, (pg, old), &mut keys);
+        if keys.is_empty() {
+            continue;
+        }
+        step(&format!("fill {}", file.name()))?;
+        let dest = inside.file_at(path)?;
+        let mut tmp = NamedTempFile::new_in(&system)?;
+        tmp.write_all(&filled)?;
+        let tmp = commit::finish(tmp)?;
+        commit::replace_if(inside, tmp, &dest, Some(bytes))?;
+        added.extend(keys);
+    }
+    Ok(added)
+}
+
+/// The writes of [`restore_onto_with`]: each file changed to what `wants`
+/// says, conditional on the bytes `taken` holds (without: all three read
+/// first, so a link refuses before anything is written).
 fn put_back(
     inside: &Closed<'_>,
-    source: &Backup,
+    wants: &[(SettingsFile, Want)],
     taken: Option<&Taken>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
@@ -1251,9 +1538,10 @@ fn put_back(
         pruned: taken.as_ref().map(|t| t.pruned.clone()).unwrap_or_default(),
         notes: taken.as_ref().map(|t| t.notes.clone()).unwrap_or_default(),
         already: false,
+        new_settings: NewSettings::SameBuild,
     };
     let mut back: Vec<String> = Vec::new();
-    for (i, (file, want)) in source.copies.iter().enumerate() {
+    for (i, (file, want)) in wants.iter().enumerate() {
         let name = file.name();
         // The bytes this change is conditional on: as backed up, or as read
         // just now without a backup.
@@ -1261,9 +1549,12 @@ fn put_back(
             .path(*file)
             .map_or_else(|| system.join(name), Path::to_path_buf);
         let have = held.bytes(*file).map(<[u8]>::to_vec);
-        if want.as_deref() == have.as_deref() {
-            continue;
-        }
+        let want = match want {
+            Want::Keep => continue,
+            _ if !want.differs(have.as_deref()) => continue,
+            Want::Bytes(bytes) => Some(bytes),
+            Want::Absent => None,
+        };
         // Changed meanwhile, or any failure once an earlier file is back:
         // where it stopped. A failure before any write changes nothing.
         let stopped = |e: io::Error| {
@@ -1271,9 +1562,9 @@ fn put_back(
             if changed || !back.is_empty() {
                 let mut left = vec![name.to_string()];
                 left.extend(
-                    source.copies[i + 1..]
+                    wants[i + 1..]
                         .iter()
-                        .filter(|(f, w)| w.as_deref() != held.bytes(*f))
+                        .filter(|(f, w)| w.differs(held.bytes(*f)))
                         .map(|(f, _)| f.name().to_string()),
                 );
                 BackupError::PartWay(Box::new(PartWay {

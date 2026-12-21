@@ -15,6 +15,7 @@ use ncp_manifest::Sha256Digest;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use super::backup::{Build, Keys};
 use crate::error::{Result, StateError};
 
 /// File name of the UT99 state, next to the launcher's `state.json`.
@@ -110,6 +111,43 @@ pub struct Ut99State {
         deserialize_with = "capped_backups_kept"
     )]
     pub backups_kept: u32,
+
+    /// PG's values owed to the settings files carried into another build by
+    /// an update or Restore previous build: written right before the switch,
+    /// cleared once added, or when they can never be (see [`OwedFill`]).
+    /// Boxed: the state stays small while none is owed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed_fill: Option<Box<OwedFill>>,
+}
+
+/// The step that carried the settings files into another build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillStep {
+    /// An update, to another tag or architecture.
+    Update,
+    /// Restore previous build.
+    RestorePrevious,
+}
+
+/// PG's values owed to the settings files carried from the build `from`
+/// into the build `to` at `root`: each setting in PG's list for `to`, not
+/// among `from_keys` and absent from a file gets PG's value. Applied once
+/// `to` is the build in use; a root that went back to another build owes
+/// nothing. Without `from_keys` nothing can be added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedFill {
+    /// The install root.
+    pub root: PathBuf,
+    /// What carried the files.
+    pub step: FillStep,
+    /// The build the files came from.
+    pub from: Build,
+    /// The build they were carried into.
+    pub to: Build,
+    /// The setting names recorded for `from` ([`KEY_SETS_FILE`]); `None`
+    /// when none were.
+    pub from_keys: Option<Keys>,
 }
 
 /// The latest settings step ([`Ut99State::last_settings_step`]): the install
@@ -179,6 +217,7 @@ impl Default for Ut99State {
             last_settings_step: None,
             dismissed: None,
             backups_kept: DEFAULT_BACKUPS_KEPT,
+            owed_fill: None,
         }
     }
 }
@@ -283,17 +322,86 @@ pub fn read(path: &Path) -> Result<Ut99State> {
 /// [`StateError::NoParentDir`] for a path without a folder, [`StateError::Io`]
 /// for any I/O error.
 pub fn write(path: &Path, state: &Ut99State) -> Result<()> {
-    let json = serde_json::to_vec_pretty(state)?;
+    write_json(path, &serde_json::to_vec_pretty(state)?)
+}
+
+/// Write `json` to `path` atomically, as [`write`] does.
+fn write_json(path: &Path, json: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| StateError::NoParentDir(path.to_path_buf()))?;
     fs::create_dir_all(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(&json)?;
+    tmp.write_all(json)?;
     super::commit::finish(tmp)?
         .persist(path)
         .map_err(|e| StateError::Io(e.error))?;
     Ok(())
+}
+
+/// File name of the setting names of PG's settings lists the launcher
+/// verified, next to [`STATE_FILE`]: the source of what is new in a build
+/// when the build switched from is no longer named by the manifest.
+pub const KEY_SETS_FILE: &str = "ut99-pg-keys.json";
+
+/// How many builds' setting names [`KeySets`] keeps, the most recently
+/// verified first: the build in use, the previous one and the next ones
+/// tried.
+pub const KEY_SETS_KEPT: usize = 4;
+
+/// The setting names of PG's verified settings list per build tag, the most
+/// recently verified first ([`KEY_SETS_FILE`]). Names only, no values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeySets {
+    /// (tag, names), at most [`KEY_SETS_KEPT`].
+    #[serde(default)]
+    pub builds: Vec<(String, Keys)>,
+}
+
+impl KeySets {
+    /// The names recorded for the build `tag`.
+    #[must_use]
+    pub fn of(&self, tag: &str) -> Option<&Keys> {
+        self.builds.iter().find(|(t, _)| t == tag).map(|(_, k)| k)
+    }
+
+    /// Record `keys` as the names of the build `tag`, first; the oldest
+    /// beyond [`KEY_SETS_KEPT`] go. Whether anything changed.
+    pub fn remember(&mut self, tag: &str, keys: Keys) -> bool {
+        if self
+            .builds
+            .first()
+            .is_some_and(|(t, k)| t == tag && *k == keys)
+        {
+            return false;
+        }
+        self.builds.retain(|(t, _)| t != tag);
+        self.builds.insert(0, (tag.to_string(), keys));
+        self.builds.truncate(KEY_SETS_KEPT);
+        true
+    }
+}
+
+/// Read [`KeySets`] from `path` ([`KEY_SETS_FILE`]). No file: none.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_key_sets(path: &Path) -> Result<KeySets> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(KeySets::default()),
+        Err(e) => Err(StateError::Io(e)),
+    }
+}
+
+/// Write `sets` to `path` ([`KEY_SETS_FILE`]) atomically, compact.
+///
+/// # Errors
+///
+/// As [`write`].
+pub fn write_key_sets(path: &Path, sets: &KeySets) -> Result<()> {
+    write_json(path, &serde_json::to_vec(sets)?)
 }
 
 #[cfg(test)]
@@ -326,6 +434,7 @@ mod tests {
                 lines: [LINE_OLD_INI.to_string()].into(),
             })),
             backups_kept: 3,
+            owed_fill: None,
         }
     }
 

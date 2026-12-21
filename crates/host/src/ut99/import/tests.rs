@@ -1902,9 +1902,10 @@ fn the_backup_puts_back_the_exact_bytes_of_all_three_files() {
 }
 
 #[test]
-fn the_backup_is_not_put_back_while_the_game_runs_or_on_another_build() {
+fn the_backup_is_not_put_back_while_the_game_runs_and_is_on_another_build() {
     let fx = fixture();
     fx.write_old("User.ini", old_user_469e());
+    let before = fx.read("User.ini");
     let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
     let id = applied.backup.unwrap();
     let imported = fx.read("User.ini");
@@ -1913,11 +1914,9 @@ fn the_backup_is_not_put_back_while_the_game_runs_or_on_another_build() {
     let mut record = BuildRecord::load(&fx.game()).unwrap();
     record.tag = "v469f-rc8".into();
     record.save(&fx.game()).unwrap();
-    assert!(matches!(
-        restore(&fx.root, &id, None, &|| true).unwrap_err(),
-        BackupError::OtherBuild { .. }
-    ));
-    assert_eq!(fx.read("User.ini"), imported);
+    let done = restore(&fx.root, &id, None, &|| true).unwrap();
+    assert_eq!(done.new_settings, backup::NewSettings::NoRecord);
+    assert_eq!(fx.read("User.ini"), before);
 }
 
 #[test]

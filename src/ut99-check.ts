@@ -24,7 +24,7 @@ import { invoke } from "./ut99-log";
 import { resultHtml, showResult, startUt99Action } from "./ut99-result";
 import { CheckOrder, type Ticket } from "./ut99-check-wire";
 import { refreshUt99Mouse } from "./ut99-sens";
-import { NO_BACKUP, backsUpAutomatically, usePgAllCall, type Ut99Pruned } from "./ut99-wire";
+import { NO_BACKUP, backsUpAutomatically, filledText, usePgAllCall, type Ut99Filled, type Ut99Pruned } from "./ut99-wire";
 
 // What the tab gives this part: how many backups are kept as its status
 // says, and a read of the backups list after a step that may have taken one.
@@ -62,6 +62,8 @@ export interface Ut99SettingsCheck {
   flags: Flag[];
   unavailable: string | null;
   enforced: { count: number; reasons: string[] } | null;
+  // What was added to the settings new in the build in use, or why nothing was.
+  filled: Ut99Filled | null;
   // What the flags were worked out for; sent back with "Use PG's value".
   basis: string | null;
   // Why a "Use PG's value" wrote nothing, or not all of it.
@@ -74,6 +76,7 @@ export interface Ut99SettingsCheck {
 interface Ut99LocalCheck {
   check: Ut99SettingsCheck | null;
   enforced: Ut99SettingsCheck["enforced"];
+  filled: Ut99Filled | null;
 }
 
 const check = {
@@ -169,21 +172,22 @@ function redraw(): void {
   if (el) el.innerHTML = inner();
 }
 
-// What the launcher set to keep the required settings: shown whenever it
+// What the launcher set to keep the required settings, and what it added
+// to the settings new in the build in use (or why not): shown whenever it
 // comes, with any answer, also one that is not drawn.
-function notice(e: Ut99SettingsCheck["enforced"]): void {
-  if (e)
-    showResult(
-      "checkNotice",
-      `<div class="ok">${escape(`The launcher set ${e.count} setting${e.count === 1 ? "" : "s"} to PG's value: ${e.reasons.join(" ")}`)}</div>`,
-    );
+function notice(e: Ut99SettingsCheck["enforced"], f: Ut99Filled | null): void {
+  const lines = [
+    e ? `<div class="ok">${escape(`The launcher set ${e.count} setting${e.count === 1 ? "" : "s"} to PG's value: ${e.reasons.join(" ")}`)}</div>` : "",
+    f ? `<div class="${f.not_added === null ? "ok" : "warn"}">${escape(filledText(f))}</div>` : "",
+  ].join("");
+  if (lines !== "") showResult("checkNotice", lines);
 }
 
 // The note and the notice an answer brings: shown whether or not the
 // answer itself is drawn.
 function messages(r: Ut99SettingsCheck): void {
   if (r.note) showResult("check", `<div class="warn">${escape(r.note)}</div>`);
-  notice(r.enforced);
+  notice(r.enforced, r.filled);
 }
 
 // Keep `r`, the answer of `t`, unless the answer on screen was read later
@@ -220,7 +224,7 @@ async function checkLocal(why: string | null): Promise<void> {
   const t = order.begin();
   try {
     const a = await invoke<Ut99LocalCheck>("ut99_settings_check_local");
-    notice(a.enforced);
+    notice(a.enforced, a.filled);
     if (a.check !== null) take(t, a.check);
     else if (order.fails(t)) {
       if (why !== null) {

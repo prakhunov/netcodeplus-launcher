@@ -60,6 +60,10 @@ pub struct Ut99SettingsCheck {
     /// What the launcher set since the tab last asked, to keep the settings
     /// it keeps at PG's value; `None` when it set nothing.
     pub enforced: Option<Ut99Enforced>,
+    /// What was added to the settings new in the build in use since the
+    /// tab last asked, or why nothing was ([`super::fill`]); `None` when
+    /// there is nothing to say.
+    pub filled: Option<super::fill::Ut99Filled>,
     /// What the flags were worked out for and what they are: the installed
     /// tree, its build and the index ([`basis`]), and every flag as shown
     /// ([`shown_basis`]). The tab sends it back with "Use PG's value",
@@ -82,6 +86,9 @@ pub struct Ut99SettingsCheck {
 pub struct Ut99LocalCheck {
     pub check: Option<Ut99SettingsCheck>,
     pub enforced: Option<Ut99Enforced>,
+    /// What was added to the settings new in the build in use since the
+    /// tab last asked, or why nothing was ([`super::fill`]).
+    pub filled: Option<super::fill::Ut99Filled>,
 }
 
 /// What the launcher set to keep the settings it keeps at PG's value.
@@ -104,6 +111,7 @@ impl Ut99SettingsCheck {
             flags: Vec::new(),
             unavailable: Some(why.into()),
             enforced: None,
+            filled: None,
             basis: None,
             note: None,
             revision: 0,
@@ -327,6 +335,7 @@ fn with_notice(
 ) -> Result<Ut99SettingsCheck, String> {
     result.map(|check| Ut99SettingsCheck {
         enforced: take_notice(game),
+        filled: super::fill::take_notice(game),
         ..check
     })
 }
@@ -498,6 +507,7 @@ fn check_now(root: &Path, index: &Index, about: String) -> Result<Ut99SettingsCh
         flags,
         unavailable: None,
         enforced: None,
+        filled: None,
         basis: Some(basis),
         note: None,
         revision: 0,
@@ -532,6 +542,7 @@ fn enforce_held(state_file: &Path, game_running: impl Fn(&Path) -> bool) {
     if let Err(e) = kept {
         tracing::info!(error = %e, "required settings not checked");
     }
+    super::fill::settle_held(state_file, super::fill::session_list, &game_running);
 }
 
 /// Keep the required settings under the install slot, so the tree written
@@ -581,10 +592,25 @@ where
             return Ok(Ut99SettingsCheck::unavailable("UT99 isn't installed."));
         };
         let Some((digest, index)) = index_from(cache, manifest, &tag, fetch).await? else {
+            super::fill::settle_now(state_file, |t| {
+                if t == tag {
+                    super::fill::List::Unpublished
+                } else {
+                    super::fill::session_list(t)
+                }
+            });
             return Ok(Ut99SettingsCheck::unavailable(
             "PG's settings list for your game version isn't out yet, so your settings weren't checked.",
         ));
         };
+        state::remember_keys(state_file, &tag, &index);
+        super::fill::settle_now(state_file, |t| {
+            if t == tag {
+                super::fill::List::Held(Arc::clone(&index))
+            } else {
+                super::fill::session_list(t)
+            }
+        });
         check_now(&root, &index, basis(&root, &tag, &digest))
     };
     checked.await.map(|c| c.at(revision))
@@ -612,6 +638,7 @@ fn local_answer(game: Option<&Path>, checked: Option<Ut99SettingsCheck>) -> Ut99
     Ut99LocalCheck {
         check: checked,
         enforced: take_notice(game),
+        filled: super::fill::take_notice(game),
     }
 }
 
@@ -650,7 +677,11 @@ pub(super) async fn index_for_build(
     tag: &str,
 ) -> Result<Option<(Sha256Digest, Arc<Index>)>, String> {
     let (manifest, _) = fetch_verify(app).await?;
-    index_from(&INDEX, &manifest, tag, fetch_list).await
+    let found = index_from(&INDEX, &manifest, tag, fetch_list).await?;
+    if let Some((_, index)) = &found {
+        state::remember_keys(&state::path(app)?, tag, index);
+    }
+    Ok(found)
 }
 
 /// Download the settings index at `url`, at most `limit` bytes.
@@ -989,7 +1020,8 @@ pub fn ut99_settings_use_pg_all(
     let _slot = InstallSlot::claim()?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let limit = || state::backups_limit(&state_file);
-    let plan = ncp_host::ut99::backup::Plan::new(chrono::Utc::now(), &stamp, &limit);
+    let keys = super::backup::session_keys(&state_file);
+    let plan = ncp_host::ut99::backup::Plan::new(chrono::Utc::now(), &stamp, &limit, keys.as_ref());
     let answer = use_pg_all_held(
         &state_file,
         &basis,
@@ -2222,6 +2254,7 @@ mod tests {
             stamp,
             limit: &|| 20,
             free,
+            keys: None,
         }
     }
 

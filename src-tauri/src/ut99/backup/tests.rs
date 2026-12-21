@@ -32,6 +32,7 @@ fn plan<'a>(minutes: i64, stamp: &'a str, limit: &'a dyn Fn() -> usize) -> Plan<
         stamp,
         limit,
         free: &unknown,
+        keys: None,
     }
 }
 
@@ -64,9 +65,18 @@ impl Fx {
 
     /// A manual backup at minute `minutes`.
     fn take(&self, minutes: i64) -> String {
+        self.take_keyed(minutes, None)
+    }
+
+    /// [`Fx::take`], recording `keys` as the setting names of PG's list for
+    /// the build it is made on.
+    fn take_keyed(&self, minutes: i64, keys: Option<&backup::Keys>) -> String {
         let stamp = format!("20261220-{minutes:06}");
         let limit = || state::backups_limit(&self.state);
-        let plan = plan(minutes, &stamp, &limit);
+        let plan = Plan {
+            keys,
+            ..plan(minutes, &stamp, &limit)
+        };
         self.door(|inside| backup::capture(inside, Reason::Manual, &plan, &[]))
             .unwrap()
             .id
@@ -138,15 +148,18 @@ fn a_restore_with_a_backup_is_the_step_and_one_without_clears_it() {
 fn a_restore_refused_before_writing_leaves_the_step() {
     let fx = fixture();
     let first = fx.take(0);
+    let second = fx.take(1);
     note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
     fx.write("User.ini", b"changed");
-    // Another build: refused.
-    let mut other = record();
-    other.tag = "v469e".into();
-    other.save(&game_dir(&fx.root)).unwrap();
-    let err = fx.restore(&first, 2, true).unwrap_err();
-    assert!(matches!(err, BackupError::OtherBuild { .. }), "{err:?}");
-    record().save(&game_dir(&fx.root)).unwrap();
+    // No longer a complete backup: refused.
+    fs::remove_file(
+        backup::backups_dir(&fx.root)
+            .join(&second)
+            .join("backup.json"),
+    )
+    .unwrap();
+    let err = fx.restore(&second, 2, true).unwrap_err();
+    assert!(matches!(err, BackupError::NotABackup), "{err:?}");
     assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
 }
 
@@ -194,16 +207,17 @@ fn back_up_now_never_changes_the_step_and_a_pruned_step_is_not_offered() {
 }
 
 #[test]
-fn a_step_of_another_build_or_a_deleted_backup_is_not_offered() {
+fn a_step_of_another_build_is_offered_and_a_deleted_backup_is_not() {
     let fx = fixture();
     let first = fx.take(0);
     note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
     let mut other = record();
     other.tag = "v469e".into();
     other.save(&game_dir(&fx.root)).unwrap();
-    assert_eq!(fx.list().step, None);
-    assert!(!fx.list().backups[0].restorable);
+    assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
+    assert!(!fx.list().backups[0].same_build);
     record().save(&game_dir(&fx.root)).unwrap();
+    assert!(fx.list().backups[0].same_build);
     assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
     // Its folder no longer a complete backup.
     fs::remove_file(
@@ -255,7 +269,8 @@ fn restore_notes_its_step_while_it_holds_the_install_slot() {
     let first = fx.take(0);
     fx.write("User.ini", b"changed");
     let done =
-        tauri::async_runtime::block_on(restore_claimed(fx.state.clone(), first, true)).unwrap();
+        tauri::async_runtime::block_on(restore_claimed(fx.state.clone(), first, true, |_| None))
+            .unwrap();
     let noted: Vec<bool> = NOTED_WHILE_HELD
         .lock()
         .unwrap()
@@ -266,6 +281,103 @@ fn restore_notes_its_step_while_it_holds_the_install_slot() {
     assert_eq!(noted, [true]);
     assert!(!super::super::install::slot_held(), "released afterwards");
     assert_eq!(fx.list().step, done.backup);
+}
+
+/// A restore of a backup made on another build adds PG's values for the
+/// settings new in the installed build: from the list the session holds
+/// for it and the names the backup recorded for its own build. Without
+/// either it says why none were added.
+#[test]
+fn a_restore_of_another_build_adds_new_settings_or_says_why_it_did_not() {
+    use super::NotAdded;
+    let _turn = super::super::install::slot_turn();
+    let rc7 = backup::Keys::of(&rc8_list("v469f-rc8").unwrap().1);
+    let rc7 = {
+        // PG's list for the backup's build: everything but `NewKey`.
+        let mut index = (*rc8_list("v469f-rc8").unwrap().1).clone();
+        index.known.retain(|k| k.key != "NewKey");
+        assert_ne!(backup::Keys::of(&index), rc7);
+        backup::Keys::of(&index)
+    };
+    let cases: [(bool, bool, Option<NotAdded>); 3] = [
+        (true, true, None),
+        (false, true, Some(NotAdded::NoList)),
+        (true, false, Some(NotAdded::NoRecord)),
+    ];
+    for (held, recorded, why) in cases {
+        let fx = fixture();
+        let first = fx.take_keyed(0, recorded.then_some(&rc7));
+        let mut other = record();
+        other.tag = "v469f-rc8".into();
+        other.save(&game_dir(&fx.root)).unwrap();
+        let root = fx.root.clone();
+        state::update(&fx.state, |s| {
+            s.install_path = Some(root);
+            s.installed_build = Some(ncp_host::InstalledBuild {
+                tag: "v469f-rc8".into(),
+                arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+                sha256: ncp_manifest::Sha256Digest::from_bytes([1; 32]),
+            });
+        })
+        .unwrap();
+        // The names of the installed build's list, recorded when verified.
+        state::remember_keys(&fx.state, "v469f-rc8", &rc8_list("v469f-rc8").unwrap().1);
+        fx.write("User.ini", b"changed");
+        let list_for: super::ListFor = if held { rc8_list } else { |_| None };
+        let done = tauri::async_runtime::block_on(restore_claimed(
+            fx.state.clone(),
+            first.clone(),
+            true,
+            list_for,
+        ))
+        .unwrap();
+        let context = format!("held {held} recorded {recorded}");
+        let user = fs::read(game_dir(&fx.root).join("System/User.ini")).unwrap();
+        assert_eq!(done.pg_not_added, why, "{context}");
+        if why.is_none() {
+            assert_eq!(done.pg_added, ["NewKey"], "{context}");
+            assert_eq!(user, b"[Mine]\r\nUser.ini=1\r\nNewKey=1\r\n", "{context}");
+        } else {
+            assert!(done.pg_added.is_empty(), "{context}");
+            assert_eq!(user, b"[Mine]\r\nUser.ini=1\r\n", "{context}");
+        }
+        assert_eq!(fx.list().step, done.backup, "{context}");
+        // The backup taken first records the names of the installed build.
+        let list = fx.list();
+        let taken = list
+            .backups
+            .iter()
+            .find(|b| Some(&b.id) == done.backup.as_ref())
+            .unwrap();
+        assert!(taken.keys_recorded && taken.same_build, "{context}");
+        let restored = list.backups.iter().find(|b| b.id == first).unwrap();
+        assert_eq!(restored.keys_recorded, recorded, "{context}");
+        assert!(!restored.same_build, "{context}");
+    }
+}
+
+/// PG's list for `v469f-rc8`, with one setting for `User.ini`.
+fn rc8_list(
+    tag: &str,
+) -> Option<(
+    ncp_manifest::Sha256Digest,
+    std::sync::Arc<ncp_host::ut99::check::Index>,
+)> {
+    let index = ncp_host::ut99::check::Index {
+        known: vec![ncp_host::ut99::check::Known {
+            file: ncp_host::ut99::preset::SettingsFile::User,
+            section: "Mine".into(),
+            key: "NewKey".into(),
+            value: "1".into(),
+        }],
+        ..Default::default()
+    };
+    (tag == "v469f-rc8").then(|| {
+        (
+            ncp_manifest::Sha256Digest::from_bytes([7; 32]),
+            std::sync::Arc::new(index),
+        )
+    })
 }
 
 #[test]

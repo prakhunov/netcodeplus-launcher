@@ -6,7 +6,9 @@
 //! - [`ut99_backup_now`]: take one, with the install slot held and the game
 //!   closed.
 //! - [`ut99_backup_restore`]: put one back, under the same rules, after a
-//!   new backup when the tab asks for one.
+//!   new backup when the tab asks for one. One made on another build gets
+//!   PG's value for each setting the installed build's settings list has
+//!   and its files lack, from the list this session already verified.
 //! - [`ut99_backup_dismiss_step`]: forget the latest step the tab showed, so
 //!   it offers no Undo until the next one; a newer step stays.
 //!
@@ -14,17 +16,23 @@
 //! a value.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use chrono::{Local, SecondsFormat, Utc};
-use ncp_host::ut99::backup::{self, Backup, BackupError, Build, Plan, Reason, Restored};
+use ncp_host::ut99::backup::{
+    self, Backup, BackupError, Build, Keys, NewSettings, Plan, Reason, Restored,
+};
 use ncp_host::ut99::boundary::{Door, Ownership, Refused};
+use ncp_host::ut99::check::Index;
 use ncp_host::ut99::owner;
 use ncp_host::ut99::record::BuildRecord;
+use ncp_manifest::Sha256Digest;
 #[cfg(test)]
 use serde::Deserialize;
 use serde::Serialize;
 use tauri::AppHandle;
 
+use super::check::session_index;
 use super::install::{game_running_at, installed_root, InstallSlot, NOT_INSTALLED};
 use super::process::game_running_in;
 use super::state;
@@ -50,8 +58,12 @@ pub struct Ut99Backup {
     pub reason: Reason,
     /// The build it was made on.
     pub build: Build,
-    /// It can be put back on the installed build.
-    pub restorable: bool,
+    /// It was made on the installed build. One made on another build is put
+    /// back too, the tab shows its build.
+    pub same_build: bool,
+    /// It recorded which settings PG's list had for its build, so a restore
+    /// on another build can tell which settings are new there.
+    pub keys_recorded: bool,
     /// The settings files it holds.
     pub files: Vec<String>,
 }
@@ -63,7 +75,7 @@ pub struct Ut99Backups {
     /// Every complete backup, the most recently made or put back first.
     pub backups: Vec<Ut99Backup>,
     /// The backup the latest import, Restore PG settings or restore took,
-    /// while it is listed and restorable; `None` otherwise ([`step_of`]).
+    /// while it is listed; `None` otherwise ([`step_of`]).
     pub step: Option<String>,
 }
 
@@ -99,8 +111,28 @@ pub struct Ut99Restored {
     /// taken or written (the tab says "Your settings already are as they
     /// were on {date}.").
     pub already: bool,
+    /// The keys of the settings new in the installed build that a backup
+    /// of another build lacked and that got PG's value, one per setting.
+    pub pg_added: Vec<String>,
+    /// Why a backup of another build was put back exactly, with no PG
+    /// value for settings new in the installed build; `None` when that
+    /// didn't happen.
+    pub pg_not_added: Option<NotAdded>,
     /// The list afterwards.
     pub list: Ut99Backups,
+}
+
+/// Why settings new in the installed build got no PG value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "snake_case")]
+pub enum NotAdded {
+    /// The session holds no PG settings list for the installed build (Check
+    /// for updates reads it, then Restore adds them).
+    NoList,
+    /// The backup recorded no PG settings for its own build, so which
+    /// settings are new can't be told: they keep the game's own defaults.
+    NoRecord,
 }
 
 /// Why Restore did nothing or stopped part-way.
@@ -138,15 +170,15 @@ impl From<BackupError> for Ut99RestoreRefusal {
                 restored: stop.restored,
                 left: stop.left,
             },
-            BackupError::Io(_)
-            | BackupError::Space { .. }
-            | BackupError::NotABackup
-            | BackupError::OtherBuild { .. } => Self::from(message),
+            BackupError::Io(_) | BackupError::Space { .. } | BackupError::NotABackup => {
+                Self::from(message)
+            }
         }
     }
 }
 
-/// `backup` as the tab lists it, `restorable` on the installed build.
+/// `backup` as the tab lists it, with whether it was made on the installed
+/// build.
 fn listed(backup: &Backup, installed: &BuildRecord) -> Ut99Backup {
     Ut99Backup {
         id: backup.id.clone(),
@@ -157,19 +189,17 @@ fn listed(backup: &Backup, installed: &BuildRecord) -> Ut99Backup {
             .map(|r| r.to_rfc3339_opts(SecondsFormat::Secs, true)),
         reason: backup.meta.reason.clone(),
         build: backup.meta.build.clone(),
-        restorable: backup.restorable(installed),
+        same_build: backup.same_build(installed),
+        keys_recorded: backup.meta.pg_keys.is_some(),
         files: backup.files().into_iter().map(str::to_string).collect(),
     }
 }
 
 /// The latest step's backup `noted` (the UT99 state's, for this install),
-/// only while it is in `backups` and restorable; never another one.
+/// only while it is in `backups`; never another one.
 fn step_of(noted: Option<&str>, backups: &[Ut99Backup]) -> Option<String> {
     let noted = noted?;
-    backups
-        .iter()
-        .find(|b| b.id == noted && b.restorable)
-        .map(|b| b.id.clone())
+    backups.iter().find(|b| b.id == noted).map(|b| b.id.clone())
 }
 
 /// The list for the install at `root` with the state file `state_file`.
@@ -208,6 +238,14 @@ pub(super) fn note_step(
 /// The install root the state file names, for the commands that only read.
 fn recorded_root(state_file: &Path) -> Result<std::path::PathBuf, String> {
     Ok(state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?)
+}
+
+/// The setting names of PG's list recorded for the build the state file
+/// names as installed, for a backup to record ([`Plan::keys`]); `None` when
+/// none was recorded. No network.
+pub(super) fn session_keys(state_file: &Path) -> Option<Keys> {
+    let tag = state::read(state_file).ok()?.installed_build?.tag;
+    state::recorded_keys(state_file, &tag)
 }
 
 /// Every backup of the install, newest first, and the latest step's.
@@ -264,10 +302,11 @@ pub async fn ut99_backup_now(app: AppHandle) -> Result<Ut99BackedUp, String> {
     let file = state_file.clone();
     let held = slot.share();
     let taken = tauri::async_runtime::spawn_blocking(move || {
-        let (root, _) = installed_root(&file)?;
+        let (root, record) = installed_root(&file)?;
+        let keys = state::recorded_keys(&file, &record.tag);
         let door = Door::new(&root, &held, &game_running_in, Ownership::Installed);
         let limit = || state::backups_limit(&file);
-        let plan = Plan::new(Utc::now(), &stamp, &limit);
+        let plan = Plan::new(Utc::now(), &stamp, &limit, keys.as_ref());
         let taken = door
             .enter(|inside| backup::capture(inside, Reason::Manual, &plan, &[]))
             .map_err(|e| refused(&e, NOW_GAME_RUNNING))?
@@ -295,28 +334,44 @@ pub async fn ut99_backup_restore(
     backup: bool,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let state_file = state::path(&app)?;
-    restore_claimed(state_file, id, backup).await
+    restore_claimed(state_file, id, backup, session_index).await
 }
 
-/// [`ut99_backup_restore`] with the state file `state_file`. The install
-/// slot is held until the step is noted: no later settings step can run
-/// before this one is recorded.
+/// PG's settings list this session holds for a build tag, with its digest.
+type ListFor = fn(&str) -> Option<(Sha256Digest, Arc<Index>)>;
+
+/// [`ut99_backup_restore`] with the state file `state_file` and the
+/// session's settings list for a build from `index_for` (no download). The
+/// install slot is held until the step is noted: no later settings step can
+/// run before this one is recorded.
 async fn restore_claimed(
     state_file: std::path::PathBuf,
     id: String,
     backup: bool,
+    index_for: ListFor,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let slot = claim(|| game_running_at(&state_file), RESTORE_GAME_RUNNING)?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let file = state_file.clone();
     let held = slot.share();
     let done = tauri::async_runtime::spawn_blocking(move || {
-        let (root, _) = installed_root(&file)?;
+        let (root, record) = installed_root(&file)?;
+        let pg = index_for(&record.tag).map(|(_, index)| index);
         let door = Door::new(&root, &held, &game_running_in, Ownership::Installed);
         let limit = || state::backups_limit(&file);
-        let plan = Plan::new(Utc::now(), &stamp, &limit);
+        let keys = state::recorded_keys(&file, &record.tag);
+        let plan = Plan::new(Utc::now(), &stamp, &limit, keys.as_ref());
         let done = door
-            .enter(|inside| backup::restore(inside, &id, plan.now, &limit, backup.then_some(&plan)))
+            .enter(|inside| {
+                backup::restore_onto(
+                    inside,
+                    &id,
+                    plan.now,
+                    &limit,
+                    backup.then_some(&plan),
+                    pg.as_deref(),
+                )
+            })
             .map_err(|e| Ut99RestoreRefusal::from(refused(&e, RESTORE_GAME_RUNNING)))?;
         Ok::<_, Ut99RestoreRefusal>((root, id, done))
     })
@@ -338,6 +393,12 @@ fn finish_restore(
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     match done {
         Ok(done) => {
+            let (pg_added, pg_not_added) = match done.new_settings {
+                NewSettings::SameBuild => (Vec::new(), None),
+                NewSettings::Added(keys) => (keys, None),
+                NewSettings::NoList => (Vec::new(), Some(NotAdded::NoList)),
+                NewSettings::NoRecord => (Vec::new(), Some(NotAdded::NoRecord)),
+            };
             tracing::info!(
                 from = %id,
                 backup = ?done.backup,
@@ -345,6 +406,8 @@ fn finish_restore(
                 removed = ?done.removed,
                 pruned = ?done.pruned,
                 already = done.already,
+                pg_added = pg_added.len(),
+                pg_not_added = ?pg_not_added,
                 "settings backup restored"
             );
             // Already as in the backup: nothing changed, the step stays.
@@ -358,6 +421,8 @@ fn finish_restore(
                 pruned: done.pruned,
                 notes: done.notes,
                 already: done.already,
+                pg_added,
+                pg_not_added,
                 list: list_at(state_file, root)?,
             })
         }

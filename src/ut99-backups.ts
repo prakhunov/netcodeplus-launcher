@@ -24,7 +24,9 @@ import {
   dismissStepCall,
   otherBuildText,
   restoreCall,
+  restoreQuestion,
   restoreRefusal,
+  restoreStep,
   restoredText,
   setBackupsKeptCall,
   shownBackups,
@@ -127,10 +129,9 @@ export function notesHtml(notes: readonly string[]): string {
 
 function rowHtml(b: Ut99Backup, off: string): string {
   const what = escape(backupRowText(b, when));
-  const action = b.restorable
-    ? `<button type="button" class="ut99-secondary" data-ut99-backup="restore" data-id="${escape(b.id)}"${off}>Restore</button>`
-    : `<span class="src">${escape(otherBuildText(b))}</span>`;
-  return `<li><div><strong>${escape(when(b.at))}</strong><div class="src">${what}</div></div>${action}</li>`;
+  const build = b.same_build ? "" : `<div class="src">${escape(otherBuildText(b))}</div>`;
+  const action = `<button type="button" class="ut99-secondary" data-ut99-backup="restore" data-id="${escape(b.id)}"${off}>Restore</button>`;
+  return `<li><div><strong>${escape(when(b.at))}</strong><div class="src">${what}</div>${build}</div>${action}</li>`;
 }
 
 // The box. `locked` while the game runs or may run, or another change runs:
@@ -215,11 +216,8 @@ async function backUpNow(): Promise<void> {
 async function restore(id: string, fromNote: boolean): Promise<void> {
   const b = box.list?.backups.find((x) => x.id === id);
   if (!b || box.busy) return;
-  const backup = await askStep(backsUpAutomatically(hooks.backupsKept()), { kind: "restore", date: when(b.at) }, () =>
-    confirm(
-      `Put your settings back as they were on ${when(b.at)}?\n\nYour settings as they are now are saved as a new backup first.`,
-      { title: "Restore settings", kind: "warning", okLabel: "Restore", cancelLabel: "Cancel" },
-    ),
+  const backup = await askStep(backsUpAutomatically(hooks.backupsKept()), restoreStep(b, when(b.at)), () =>
+    confirm(restoreQuestion(b, when(b.at)), { title: "Restore settings", kind: "warning", okLabel: "Restore", cancelLabel: "Cancel" }),
   );
   if (backup === null) return;
   box.busy = true;
