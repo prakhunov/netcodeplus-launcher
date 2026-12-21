@@ -1435,6 +1435,9 @@ mod tests {
     /// the same list keeps it, and the write goes through.
     #[test]
     fn a_stale_apply_after_a_newer_manifest_writes_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _serial = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (p, q) = (
@@ -1493,6 +1496,9 @@ mod tests {
     /// downloaded once; the next refresh reads it from the session.
     #[test]
     fn the_settings_check_uses_the_refresh_manifest_and_reads_the_list_once() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (dir, state_file, _root) = installed_game(GAME, USER, None);
         let p = Sha256Digest::from_bytes([3; 32]);
         let (bytes, entry) = published(dir.path(), &p, "bNoMouseSmoothing");
@@ -1621,6 +1627,9 @@ mod tests {
 
     #[test]
     fn use_pg_changes_exactly_one_line() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = two_flags();
         let before = shown(&root, &index);
@@ -1644,6 +1653,9 @@ mod tests {
     /// nor PG's values, and is not checked.
     #[test]
     fn a_game_the_launcher_did_not_build_gets_no_write() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let game_ini = GAME.replace("LODBias=0.000000", "LODBias=2.000000");
         let (_dir, state_file, root) = installed_game(&game_ini, USER, None);
         let index = two_flags();
@@ -1666,6 +1678,9 @@ mod tests {
     /// check and a note.
     #[test]
     fn a_tree_changed_since_the_flags_gets_no_write() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = two_flags();
         let asked = shown(&root, &index).basis.unwrap();
@@ -1716,6 +1731,9 @@ mod tests {
 
     #[test]
     fn use_pg_for_all_fixes_every_listed_setting_and_adds_a_missing_one() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(
             GAME,
             "[Engine.PlayerPawn]\r\nbMaxMouseSmoothing=True\r\n",
@@ -1752,6 +1770,9 @@ mod tests {
     /// the answer is the new list to confirm.
     #[test]
     fn a_list_that_changed_since_the_check_gets_no_write() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let one_flag = USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True");
         let (_dir, state_file, root) = installed_game(GAME, &one_flag, None);
         let index = two_flags();
@@ -1791,6 +1812,9 @@ mod tests {
     /// One setting is written only while the list the tab showed has it.
     #[test]
     fn a_setting_that_is_not_listed_gets_no_write() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let one_flag = USER.replace("bNoMouseSmoothing=False", "bNoMouseSmoothing=True");
         let (_dir, state_file, root) = installed_game(GAME, &one_flag, None);
         let index = two_flags();
@@ -1808,6 +1832,9 @@ mod tests {
 
     #[test]
     fn use_pg_writes_nothing_while_the_game_runs() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = two_flags();
         let before = shown(&root, &index);
@@ -1836,6 +1863,9 @@ mod tests {
     /// from the built-in rules, and shown once in the tab.
     #[test]
     fn required_settings_are_kept_offline_and_shown_once() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
         let game = GAME.replace("LODBias=0.000000", "LODBias=2.0")
             + "\r\n[VulkanDrv.VulkanRenderDevice]\r\nLODBias=1\r\n";
@@ -1891,6 +1921,9 @@ mod tests {
     /// it (a Reinstall, an update, going back).
     #[test]
     fn a_notice_about_a_replaced_tree_is_dropped() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
         let game = GAME.replace("LODBias=0.000000", "LODBias=2.0");
         let (_dir, _state_file, root) = installed_game(&game, USER, None);
@@ -1929,6 +1962,9 @@ mod tests {
     /// button, and the file keeps its bytes.
     #[test]
     fn a_damaged_file_stops_play_and_keeps_its_bytes() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for name in ["InstaGibPlus.ini", "UnrealTournament.ini"] {
             let (_dir, _state_file, root) = installed_game(GAME, USER, None);
             let path = game_dir(&root).join("System").join(name);
@@ -1945,6 +1981,9 @@ mod tests {
     /// writes nothing into it.
     #[test]
     fn a_damaged_file_is_never_reported_as_matching() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let path = game_dir(&root).join("System/User.ini");
         fs::write(&path, DAMAGED).unwrap();
@@ -1978,6 +2017,9 @@ mod tests {
     /// value" for all has nothing to set, and no byte of the file changes.
     #[test]
     fn a_quoted_value_with_blanks_after_it_is_neither_flagged_nor_rewritten() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
         let game = GAME
             .replace("UseVSync=True", "UseVSync=\"True\"  ")
@@ -2013,6 +2055,9 @@ mod tests {
 
     #[test]
     fn the_practice_session_is_put_back_only_with_the_game_closed() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let game = format!("{GAME}\r\n[UTMenu.UTMenuBotmatchCW]\r\nGameType=AimTrainer.ATGame\r\nMap=DM-Agony.unr\r\n");
         let (_dir, _state_file, root) = installed_game(&game, USER, None);
         let path = game_dir(&root).join("System/UnrealTournament.ini");
@@ -2075,6 +2120,9 @@ mod tests {
     /// the local answer, which keeps the last check on screen.
     #[test]
     fn a_cold_offline_correction_is_shown_without_a_list() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _serial = NOTICES.lock().unwrap_or_else(PoisonError::into_inner);
         let game = GAME.replace("LODBias=0.000000", "LODBias=2.0");
         let (_dir, _state_file, root) = installed_game(&game, USER, None);
@@ -2112,6 +2160,9 @@ mod tests {
     /// write's answer is newer, so the late one never replaces it.
     #[test]
     fn a_check_that_began_before_a_fix_is_older_than_the_fix() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // The local check keeps the required settings under the install slot.
         let _turn = super::super::install::slot_turn();
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
@@ -2142,6 +2193,9 @@ mod tests {
     /// written are not shown as still to change.
     #[test]
     fn a_partial_use_pg_for_all_lists_what_is_left_and_keeps_the_error() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = vsync_too();
         let asked = shown(&root, &index).basis.unwrap();
@@ -2178,6 +2232,9 @@ mod tests {
     /// newer, so the tab keeps it whichever answer comes first.
     #[test]
     fn a_check_read_during_the_write_is_older_than_the_write_s_answer() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for partial in [false, true] {
             let (_dir, state_file, root) = installed_game(GAME, USER, None);
             let index = vsync_too();
@@ -2217,6 +2274,9 @@ mod tests {
     /// any check before it.
     #[test]
     fn a_partial_use_pg_whose_files_cant_be_read_again_says_so_and_keeps_the_error() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = vsync_too();
         let asked = shown(&root, &index).basis.unwrap();
@@ -2267,6 +2327,9 @@ mod tests {
 
     #[test]
     fn use_pg_for_all_backs_up_the_files_as_they_were_and_is_the_step() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = two_flags();
         let asked = shown(&root, &index).basis.unwrap();
@@ -2291,6 +2354,9 @@ mod tests {
 
     #[test]
     fn use_pg_for_all_without_a_backup_takes_none_and_clears_the_step() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = two_flags();
         let asked = shown(&root, &index).basis.unwrap();
@@ -2307,6 +2373,9 @@ mod tests {
 
     #[test]
     fn use_pg_for_all_with_too_little_space_writes_nothing_and_keeps_the_step() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, root) = installed_game(GAME, USER, None);
         let index = two_flags();
         let asked = shown(&root, &index).basis.unwrap();

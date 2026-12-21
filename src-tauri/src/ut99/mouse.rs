@@ -1092,6 +1092,9 @@ mod tests {
     /// Apply needs no DPI and keeps the sensitivity; nothing remembers one.
     #[test]
     fn with_no_dpi_only_up_down_typed_keeps_the_sensitivity() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let shown = mouse_status(&state_file, None).unwrap();
         set_mouse(
@@ -1128,6 +1131,9 @@ mod tests {
     /// turn the file gave, at every DPI.
     #[test]
     fn with_no_dpi_a_field_of_view_or_speed_keeps_the_turn() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for shared in [at_fov(100.0), speeds(Some(2.0), None)] {
             let (_dir, state_file, _ini) = installed_with(USER_INI);
             let shown = mouse_status(&state_file, None).unwrap();
@@ -1151,6 +1157,9 @@ mod tests {
     /// so is a kept turn with a DPI the row does not take.
     #[test]
     fn a_typed_distance_needs_a_dpi_the_row_takes() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let refused = "Type your mouse DPI, from 100 to 64000.";
         for target in [
@@ -1198,6 +1207,9 @@ mod tests {
 
     #[test]
     fn sets_the_sensitivity_for_the_file_s_field_of_view() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let msg = set_mouse(&state_file, cm(1600, 44.38), KEEP, None, |_| false).unwrap();
         // 44.38 cm/360 at 1600 DPI is 1.360128 at FOV 101; at 110 it is
@@ -1236,6 +1248,9 @@ mod tests {
 
     #[test]
     fn nothing_to_do_writes_nothing_and_does_not_look_for_the_game() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         set_mouse(&state_file, cm(800, 30.0), KEEP, None, |_| false).unwrap();
         let before = fs::read_to_string(&ini).unwrap();
@@ -1249,6 +1264,9 @@ mod tests {
 
     #[test]
     fn a_game_the_launcher_did_not_build_is_neither_read_nor_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let game = ini.parent().unwrap().parent().unwrap().to_path_buf();
         fs::remove_file(game.join(ncp_host::ut99::record::RECORD_FILE)).unwrap();
@@ -1260,6 +1278,9 @@ mod tests {
 
     #[test]
     fn a_change_is_refused_while_the_game_runs() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let err = set_mouse(&state_file, cm(800, 30.0), KEEP, None, |_| true).unwrap_err();
         assert!(err.contains("Close Unreal Tournament"), "{err}");
@@ -1268,6 +1289,9 @@ mod tests {
 
     #[test]
     fn ut4_sensitivity_needs_no_dpi() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         // UT4 0.5572519 at FOV 104 is 44.38 cm/360 at 1600 DPI (sens.alde.dev).
         let ut4 = |dpi| Target::Ut4 {
@@ -1323,6 +1347,9 @@ mod tests {
 
     #[test]
     fn a_hor_plus_file_shows_why_and_is_not_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let hor = USER_INI.replace("FOVFix=0", "FOVFix=2");
         let (_dir, state_file, ini) = installed_with(&hor);
         let s = mouse_status(&state_file, Some(800)).unwrap();
@@ -1347,6 +1374,9 @@ mod tests {
 
     #[test]
     fn the_preview_is_what_the_next_set_writes_and_writes_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let state_before = fs::read(&state_file).unwrap();
         let p = preview(&state_file, cm(1600, 44.38), KEEP).unwrap();
@@ -1380,6 +1410,9 @@ mod tests {
 
     #[test]
     fn the_preview_follows_the_file_s_field_of_view_and_ut4() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         fs::write(&ini, USER_INI.replace("FOV=110", "FOV=90")).unwrap();
         let p = preview(&state_file, cm(1600, 44.38), KEEP)
@@ -1407,6 +1440,9 @@ mod tests {
 
     #[test]
     fn a_refused_preview_says_what_the_button_would() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let hor = USER_INI.replace("FOVFix=0", "FOVFix=2");
         let no_speed = USER_INI.replace("aMouseX Speed=1.0", "aMouseX");
         for (ini, target) in [
@@ -1431,6 +1467,9 @@ mod tests {
 
     #[test]
     fn up_and_down_are_shown_when_mouse_y_has_another_speed() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, _ini) = installed_with(USER_INI);
         let s = mouse_status(&state_file, Some(800)).unwrap();
         assert_eq!(s.now.unwrap().look, None);
@@ -1468,6 +1507,9 @@ mod tests {
 
     #[test]
     fn a_typed_field_of_view_is_written_with_its_sensitivity_and_nothing_else() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let msg = set_mouse(&state_file, cm(1600, 44.38), at_fov(100.0), None, |_| false).unwrap();
         let expected =
@@ -1511,6 +1553,9 @@ mod tests {
 
     #[test]
     fn a_missing_desired_narrow_fov_is_added_with_the_other_two() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old = USER_INI.replace("DesiredNarrowFOV=110.000000\r\n", "");
         let (_dir, state_file, ini) = installed_with(&old);
         set_mouse(&state_file, cm(1600, 44.38), at_fov(90.0), None, |_| false).unwrap();
@@ -1522,6 +1567,9 @@ mod tests {
 
     #[test]
     fn the_preview_uses_the_typed_field_of_view_and_writes_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let after = preview(&state_file, cm(1600, 44.38), at_fov(90.0))
             .unwrap()
@@ -1556,6 +1604,9 @@ mod tests {
 
     #[test]
     fn a_field_of_view_out_of_range_is_refused_and_nothing_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         for fov in [79.9, 130.5, 0.0, f64::NAN] {
             let p = preview(&state_file, cm(1600, 44.38), at_fov(fov)).unwrap();
@@ -1577,6 +1628,9 @@ mod tests {
 
     #[test]
     fn a_field_of_view_change_is_refused_while_the_game_runs() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         // The sensitivity already gives this turn at 110; only the field of
         // view would change, and that is a write too.
@@ -1604,6 +1658,9 @@ mod tests {
     /// shows 110 and the change follows it.
     #[test]
     fn a_field_of_view_changed_in_the_game_since_it_was_shown_is_never_overwritten() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for target in [cm(1600, 44.38), ut4_match(Some(1600))] {
             let (_dir, state_file, ini) = installed_with(&user_ini_at("106.000000", "6.000000"));
             let shown = mouse_status(&state_file, Some(1600)).unwrap();
@@ -1640,6 +1697,9 @@ mod tests {
     /// left as shown) is still refused when the file changed.
     #[test]
     fn a_typed_field_of_view_is_written_though_the_game_s_changed() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for target in [cm(1600, 44.38), ut4_match(None)] {
             let (_dir, state_file, ini) = installed_with(&user_ini_at("106.000000", "6.000000"));
             let basis = mouse_status(&state_file, Some(1600))
@@ -1677,6 +1737,9 @@ mod tests {
     /// not remembered. Shown again at 1600, it applies.
     #[test]
     fn a_turn_shown_at_another_dpi_is_not_applied() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         set_mouse(&state_file, cm(800, 30.0), KEEP, None, |_| false).unwrap();
         let at_800 = mouse_status(&state_file, None).unwrap();
@@ -1734,6 +1797,9 @@ mod tests {
     /// shown: it is written, worked out at the new file's mouse speed.
     #[test]
     fn apply_after_a_restore_or_an_import_reads_the_file_first() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let own = user_ini_at("110.000000", "2.500000");
         let restored = user_ini_at("106.000000", "6.000000");
         let imported = user_ini_at("110.000000", "3.200000")
@@ -1778,6 +1844,9 @@ mod tests {
     /// does not show: the row says why, and nothing is written.
     #[test]
     fn a_missing_default_fov_shows_why_and_is_not_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let old = USER_INI.replace("DefaultFOV=110.000000\r\n", "");
         let (_dir, state_file, ini) = installed_with(&old);
         let s = mouse_status(&state_file, Some(1600)).unwrap();
@@ -1802,6 +1871,9 @@ mod tests {
     /// every cm/360 the row gives says "about", with the reason.
     #[test]
     fn a_turn_changing_setting_makes_every_turn_approximate() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let smoothing = USER_INI.replace("FOVFix=0\r\n", "FOVFix=0\r\nbNoMouseSmoothing=False\r\n");
         let accel = GAME_INI.replace(
             "RawEnhancedPointerPrecision=False",
@@ -1844,6 +1916,9 @@ mod tests {
 
     #[test]
     fn the_game_s_sensitivity_is_written_as_typed_and_nothing_else() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let after = preview(&state_file, game(2.5, Some(1600)), KEEP)
             .unwrap()
@@ -1872,6 +1947,9 @@ mod tests {
 
     #[test]
     fn each_typed_speed_changes_only_its_own_bind() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Left/right only, by the cm way: the sensitivity follows it.
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let msg = set_mouse(
@@ -1956,6 +2034,9 @@ mod tests {
 
     #[test]
     fn an_inverted_up_down_keeps_its_sign_and_can_be_typed() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Left/right typed: the MouseY bind stays byte for byte.
         let (_dir, state_file, ini) = installed_with(&inverted());
         let now = mouse_status(&state_file, Some(800)).unwrap().now.unwrap();
@@ -2023,6 +2104,9 @@ mod tests {
     /// speeds then differ.
     #[test]
     fn the_preview_is_what_set_writes_for_every_way_and_speed() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cases = [
             (KEEP, false),
             (speeds(Some(2.0), None), true),
@@ -2070,6 +2154,9 @@ mod tests {
     /// game and quit; Apply with that speed box untouched writes nothing.
     #[test]
     fn a_speed_changed_in_the_game_since_it_was_shown_is_never_overwritten() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let changes = [
             USER_INI.replace("aMouseX Speed=1.0", "aMouseX Speed=2.0"),
             USER_INI.replace("aMouseY Speed=1.0", "aMouseY Speed=2.0"),
@@ -2095,6 +2182,9 @@ mod tests {
 
     #[test]
     fn values_the_row_does_not_take_are_refused_and_nothing_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let bad: Vec<(Target, Ut99MouseShared)> = [0.0, -1.0, f64::NAN, f64::INFINITY, 1000.5]
             .map(|v| (cm(800, 30.0), speeds(Some(v), None)))
@@ -2132,6 +2222,9 @@ mod tests {
 
     #[test]
     fn a_speed_bind_the_launcher_can_not_rewrite_is_refused_and_nothing_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cases = [
             (
                 USER_INI.replace("MouseY=Axis aMouseY Speed=1.0\r\n", ""),
@@ -2168,6 +2261,9 @@ mod tests {
     /// before speeds could be typed; it is shown as the reason.
     #[test]
     fn a_negative_left_right_speed_in_the_file_is_refused_as_before() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let neg = USER_INI.replace("aMouseX Speed=1.0", "aMouseX Speed=-1.0");
         let (_dir, state_file, ini) = installed_with(&neg);
         let s = mouse_status(&state_file, Some(800)).unwrap();
@@ -2189,6 +2285,9 @@ mod tests {
     /// not take only means no turn is shown, and it is not remembered.
     #[test]
     fn the_game_s_sensitivity_needs_no_usable_dpi() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         for dpi in [None, Some(5), Some(64_001)] {
             let p = preview(&state_file, game(2.5, dpi), KEEP).unwrap();
@@ -2214,6 +2313,9 @@ mod tests {
     /// gives the same distance.
     #[test]
     fn only_a_field_of_view_or_speed_typed_keeps_the_shown_turn() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for shared in [
             at_fov(100.0),
             speeds(Some(2.0), None),
@@ -2250,6 +2352,9 @@ mod tests {
     /// shown turn: the file holds it already, nothing is written.
     #[test]
     fn the_untouched_shown_turn_writes_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for ini in [
             USER_INI.to_string(),
             user_ini_at("110.000000", "1.360128"),
@@ -2280,6 +2385,9 @@ mod tests {
     /// written with, and the way back gives the original file byte for byte.
     #[test]
     fn a_field_of_view_round_trip_returns_the_original_sensitivity() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let start = user_ini_at("110.000000", "1.360128");
         let (_dir, state_file, ini) = installed_with(&start);
         for fov in [100.0, 110.0] {
@@ -2309,6 +2417,9 @@ mod tests {
     /// changed), or a warn line with the refusal.
     #[test]
     fn each_apply_writes_one_line_to_the_log() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::ut99::log::{LogFile, Ut99Subscriber, CAP};
         use std::sync::Arc;
 
@@ -2362,6 +2473,9 @@ mod tests {
     /// only a field of view, is not refused. The same distance typed is.
     #[test]
     fn a_turn_from_the_file_past_the_typed_limit_is_kept() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (sensitivity, shared) in [
             ("0.191717", KEEP),
             ("0.191717", at_fov(110.0)),
@@ -2400,6 +2514,9 @@ mod tests {
     /// nor is remembered.
     #[test]
     fn match_ut4_ignores_a_dpi_out_of_range() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(USER_INI);
         let target = Target::Ut4 {
             sensitivity: 0.557_251_9,

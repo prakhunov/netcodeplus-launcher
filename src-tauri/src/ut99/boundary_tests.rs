@@ -107,6 +107,9 @@ fn unpacked(root: &Path) -> bool {
 
 #[test]
 fn restore_pg_settings_looks_for_the_game_after_unpacking() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let plan =
         ncp_host::ut99::backup::Plan::new(chrono::Utc::now(), "20261219-120000", &|| 20, None);
     let dir = tempfile::tempdir().unwrap();

@@ -111,6 +111,9 @@ impl Fx {
 
 #[test]
 fn a_restored_backup_carries_restored_at_and_is_listed_first() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let ids: Vec<String> = (0..5).map(|m| fx.take(m)).collect();
     fx.write("User.ini", b"changed");
@@ -132,6 +135,9 @@ fn a_restored_backup_carries_restored_at_and_is_listed_first() {
 
 #[test]
 fn a_restore_with_a_backup_is_the_step_and_one_without_clears_it() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let first = fx.take(0);
     fx.write("User.ini", b"changed");
@@ -146,6 +152,9 @@ fn a_restore_with_a_backup_is_the_step_and_one_without_clears_it() {
 
 #[test]
 fn a_restore_refused_before_writing_leaves_the_step() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let first = fx.take(0);
     let second = fx.take(1);
@@ -165,6 +174,9 @@ fn a_restore_refused_before_writing_leaves_the_step() {
 
 #[test]
 fn a_restore_that_stops_after_a_file_is_the_step() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let first = fx.take(0);
     let taken = fx.take(1);
@@ -193,6 +205,9 @@ fn a_restore_that_stops_after_a_file_is_the_step() {
 
 #[test]
 fn back_up_now_never_changes_the_step_and_a_pruned_step_is_not_offered() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let first = fx.take(0);
     note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
@@ -208,6 +223,9 @@ fn back_up_now_never_changes_the_step_and_a_pruned_step_is_not_offered() {
 
 #[test]
 fn a_step_of_another_build_is_offered_and_a_deleted_backup_is_not() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let first = fx.take(0);
     note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
@@ -231,6 +249,9 @@ fn a_step_of_another_build_is_offered_and_a_deleted_backup_is_not() {
 
 #[test]
 fn dismiss_clears_the_step_and_keeps_every_backup() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let first = fx.take(0);
     note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
@@ -241,6 +262,9 @@ fn dismiss_clears_the_step_and_keeps_every_backup() {
 
 #[test]
 fn a_state_file_without_the_step_reads_as_none() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     fx.take(0);
     fs::write(&fx.state, br#"{"install_path":null}"#).unwrap();
@@ -251,6 +275,9 @@ fn a_state_file_without_the_step_reads_as_none() {
 /// settings step can run in between and then be overwritten by it.
 #[test]
 fn restore_notes_its_step_while_it_holds_the_install_slot() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _turn = super::super::install::slot_turn();
     let fx = fixture();
     ncp_host::ut99::state::write(
@@ -289,6 +316,9 @@ fn restore_notes_its_step_while_it_holds_the_install_slot() {
 /// either it says why none were added.
 #[test]
 fn a_restore_of_another_build_adds_new_settings_or_says_why_it_did_not() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     use super::NotAdded;
     let _turn = super::super::install::slot_turn();
     let rc7 = backup::Keys::of(&rc8_list("v469f-rc8").unwrap().1);
@@ -382,6 +412,9 @@ fn rc8_list(
 
 #[test]
 fn dismiss_clears_only_the_step_the_tab_showed() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let shown = fx.take(0);
     let newer = fx.take(1);
@@ -398,6 +431,9 @@ fn dismiss_clears_only_the_step_the_tab_showed() {
 
 #[test]
 fn a_restore_to_what_the_files_already_hold_leaves_the_step() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let first = fx.take(0);
     note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
@@ -409,6 +445,9 @@ fn a_restore_to_what_the_files_already_hold_leaves_the_step() {
 
 #[test]
 fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_not() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let first = fx.take(0);
     let taken = fx.take(1);
@@ -452,6 +491,9 @@ fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_no
 
 #[test]
 fn the_number_saved_before_a_backup_decides_how_many_it_keeps() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     for m in 0..5 {
         fx.take(m);

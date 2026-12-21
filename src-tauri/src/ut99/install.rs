@@ -2120,6 +2120,57 @@ fn judge_previous(
     Ok(found.filter(|found| !agreed.is_some_and(|agreed| found.is_the_one(agreed))))
 }
 
+/// What [`switch_and_settle`] needs about the player's settings files: the
+/// tab's state file, whether nothing of the player's is carried (`fresh`: a
+/// first install or a clean reinstall), the build switched to, and PG's
+/// settings list for a build tag.
+struct Carry<'a> {
+    state_file: &'a Path,
+    fresh: bool,
+    to: ncp_host::ut99::backup::Build,
+    list_for: &'a dyn Fn(&str) -> super::fill::List,
+}
+
+/// [`build_and_switch`] for the tab: right before the switch, what is owed
+/// to the settings files carried into another build is noted
+/// ([`super::fill::owe`]); once switched, the state records the build and
+/// the owed fill is settled ([`super::fill::settle_held`]), which never
+/// fails the switch.
+#[allow(clippy::too_many_arguments)]
+fn switch_and_settle(
+    carry: &Carry<'_>,
+    root: &Path,
+    reinstall: bool,
+    may: MayReplace<'_>,
+    slot: &dyn SlotHeld,
+    game_running: impl Fn() -> bool,
+    build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
+    switching: impl Fn(u64),
+) -> Result<BuildRecord, String> {
+    let record = build_and_switch(root, reinstall, may, slot, &game_running, build, |done| {
+        if done == 0 {
+            let from = (!carry.fresh)
+                .then(|| owner::installed(root).ok())
+                .flatten();
+            super::fill::owe(
+                carry.state_file,
+                root,
+                FillStep::Update,
+                from.as_ref(),
+                carry.to.clone(),
+            );
+        }
+        switching(done);
+    })?;
+    state::update(carry.state_file, |s| {
+        s.install_path = Some(root.to_path_buf());
+        s.installed_build = Some(installed_from(&record));
+        take_settings_origin(s, &record);
+    })?;
+    super::fill::settle_held(carry.state_file, carry.list_for, |_| game_running());
+    Ok(record)
+}
+
 /// The build step of an install in `root`, on a thread of its own: put a
 /// pending switch in order ([`recover_owned`]), check that a previous build
 /// there is the launcher's ([`previous_build_ours`]; `reinstall` picks the
@@ -3285,7 +3336,7 @@ async fn make_and_switch(
         tag: exact.tag.clone(),
         arch: exact.arch,
     };
-    let carried = !exact.fresh;
+    let fresh = exact.fresh;
     let owe_file = state_file.to_path_buf();
     let inputs = BuildInputs {
         image: image.path.clone(),
@@ -3309,7 +3360,14 @@ async fn make_and_switch(
     let record = on_worker(slot, move |held| {
         let root = root_bg;
         let open = || !first_install && game_running_in(&root);
-        build_and_switch(
+        let carry = Carry {
+            state_file: &owe_file,
+            fresh,
+            to,
+            list_for: &super::fill::session_list,
+        };
+        switch_and_settle(
+            &carry,
             &root,
             reinstall,
             agreed.may(),
@@ -3320,19 +3378,7 @@ async fn make_and_switch(
                 pg_list,
                 super::content::authorized,
             ),
-            |done| {
-                if done == 0 {
-                    let from = carried.then(|| owner::installed(&root).ok()).flatten();
-                    super::fill::owe(
-                        &owe_file,
-                        &root,
-                        FillStep::Update,
-                        from.as_ref(),
-                        to.clone(),
-                    );
-                }
-                emit(&app_bg, "switch", done, 1);
-            },
+            |done| emit(&app_bg, "switch", done, 1),
         )
     })
     .await
@@ -3346,13 +3392,7 @@ async fn make_and_switch(
         }
     })?;
 
-    state::update(state_file, |s| {
-        s.install_path = Some(root.clone());
-        s.installed_build = Some(installed_from(&record));
-        take_settings_origin(s, &record);
-    })?;
     tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), settings_from = ?record.settings_from, "UT99 build switched in");
-    super::fill::settle_held(state_file, super::fill::session_list, game_running_in);
     prune_downloads(&root, &downloads, patch_name);
     Ok(Made { downloads, client })
 }
@@ -3969,6 +4009,26 @@ fn revert_held(
     free: fn(&Path) -> Option<u64>,
     game_running: fn(&Path) -> bool,
 ) -> Result<(PathBuf, ncp_host::ut99::switch::SwitchSummary), String> {
+    revert_listing(
+        state_file,
+        slot,
+        backup,
+        free,
+        game_running,
+        &super::fill::session_list,
+    )
+}
+
+/// [`revert_held`] with PG's settings list for a build tag from `list_for`,
+/// for the settings owed after going back ([`super::fill::settle_held`]).
+fn revert_listing(
+    state_file: &Path,
+    slot: &dyn SlotHeld,
+    backup: bool,
+    free: fn(&Path) -> Option<u64>,
+    game_running: fn(&Path) -> bool,
+    list_for: &dyn Fn(&str) -> super::fill::List,
+) -> Result<(PathBuf, ncp_host::ut99::switch::SwitchSummary), String> {
     let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
     if game_running(&root) {
         return Err(REVERT_WHILE_OPEN.into());
@@ -4009,7 +4069,7 @@ fn revert_held(
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     state::update(state_file, |s| went_back_to(s, &record))?;
     tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 went back to the previous build");
-    super::fill::settle_held(state_file, super::fill::session_list, game_running);
+    super::fill::settle_held(state_file, list_for, game_running);
     Ok((root, summary))
 }
 
@@ -4946,6 +5006,9 @@ mod tests {
 
     #[test]
     fn the_priority_box_is_saved_only_while_the_game_is_closed() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
@@ -4966,6 +5029,9 @@ mod tests {
 
     #[test]
     fn a_dismissed_line_is_saved_for_this_install_and_refused_when_unknown() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
@@ -4999,6 +5065,9 @@ mod tests {
 
     #[test]
     fn the_number_of_backups_is_saved_even_while_the_slot_is_held() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
@@ -5017,6 +5086,9 @@ mod tests {
 
     #[test]
     fn a_number_of_backups_that_isnt_a_whole_number_from_0_to_100_is_refused() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
         set_backups_kept_with(&state_file, &serde_json::json!(7)).unwrap();
@@ -5038,6 +5110,9 @@ mod tests {
 
     #[test]
     fn a_dismiss_waits_for_an_install_in_progress() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
@@ -5052,6 +5127,9 @@ mod tests {
 
     #[test]
     fn the_priority_box_waits_for_a_start_in_progress() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
@@ -5067,6 +5145,9 @@ mod tests {
 
     #[test]
     fn a_start_after_the_box_is_changed_uses_the_new_value() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let (_dir, state_file, ini) = installed_with(GAME_INI);
         fs::write(ini.parent().unwrap().join("UnrealTournament.exe"), b"MZ").unwrap();
@@ -5114,6 +5195,9 @@ mod tests {
 
     #[test]
     fn fresh_root_absent_or_empty_is_accepted() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         assert!(check_fresh_root(&abs(&dir, "new/UnrealTournament99")).is_ok());
         assert!(check_fresh_root(dir.path()).is_ok());
@@ -5138,6 +5222,9 @@ mod tests {
 
     #[test]
     fn a_folder_the_launcher_never_used_is_refused_and_left_intact() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let state_file = abs(&dir, STATE_FILE);
         // A `game.new` and a `downloads` of the player's, each alone and both.
@@ -5163,6 +5250,9 @@ mod tests {
 
     #[test]
     fn a_whole_drive_is_never_the_install_folder() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for drive in [
             "C:\\",
             "C:",
@@ -5206,6 +5296,9 @@ mod tests {
 
     #[test]
     fn the_launchers_own_folder_is_retried_by_its_marker_only() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let state_file = abs(&dir, STATE_FILE);
         let root = abs(&dir, "UnrealTournament99");
@@ -5236,6 +5329,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linked_leftover_folder_is_not_the_launchers() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         prepare_fresh_root(&abs(&dir, STATE_FILE), &root).unwrap();
@@ -5251,6 +5347,9 @@ mod tests {
 
     #[test]
     fn network_shares_and_device_paths_are_refused() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for path in [
             r"\\server\share\UT99",
             "//server/share/UT99",
@@ -5273,6 +5372,9 @@ mod tests {
 
     #[test]
     fn fresh_root_refuses_non_empty_file_relative_and_ut4() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         fs::write(abs(&dir, "notes.txt"), b"x").unwrap();
         assert!(check_fresh_root(dir.path())
@@ -5297,6 +5399,9 @@ mod tests {
 
     #[test]
     fn default_root_is_in_the_players_own_folder() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(
             default_root(Path::new("/base")),
             Path::new("/base/UnrealTournament99")
@@ -5384,6 +5489,9 @@ mod tests {
 
     #[test]
     fn prune_leaves_every_file_of_the_players_alone() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let downloads = root.join(DOWNLOADS);
@@ -5621,6 +5729,9 @@ mod tests {
     /// next try resumes from it.
     #[test]
     fn a_failed_last_mirror_keeps_the_partial_for_the_next_try() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let bytes: Vec<u8> = (0..100u8).collect();
@@ -5659,6 +5770,9 @@ mod tests {
     /// is dropped, not resumed.
     #[test]
     fn a_mirror_sending_too_much_drops_the_partial() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let bytes: Vec<u8> = (0..100u8).collect();
@@ -5681,6 +5795,9 @@ mod tests {
     /// finishes from them.
     #[test]
     fn a_cancel_ends_a_stalled_download_at_once_and_the_next_try_finishes() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::ut99::stalled::{self, BODY};
         use std::time::{Duration, Instant};
         let _flags = flags();
@@ -5728,6 +5845,9 @@ mod tests {
 
     #[test]
     fn status_reflects_state_and_recovery() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = Ut99State {
             install_path: Some(PathBuf::from("/games/UnrealTournament99")),
             installed_build: Some(installed_from(&record(&[]))),
@@ -5769,6 +5889,9 @@ mod tests {
     /// the new build.
     #[test]
     fn a_recovered_switch_says_where_the_files_are() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let finished = Recovered {
             recovery: Recovery::Finished(Operation::Switch),
             ..Recovered::NOTHING
@@ -5805,6 +5928,9 @@ mod tests {
     /// stays the bare word the tab looks for.
     #[test]
     fn an_update_that_did_not_get_everything_names_what_went_in() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let a = moved_in(&["Maps/CTF-A.unr"], &[]);
         assert_eq!(
             files_step_text("Update", Err("cancelled".into()), &a),
@@ -5844,6 +5970,9 @@ mod tests {
     /// that moved files keeps naming them.
     #[test]
     fn a_cancelled_install_that_put_nothing_in_says_so() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let nothing = files_step_text("Install", Err("cancelled".into()), &moved_in(&[], &[]));
         assert_eq!(
             after_build_files_note("Install", nothing).as_deref(),
@@ -5867,6 +5996,9 @@ mod tests {
     /// in the clean tree.
     #[test]
     fn a_recovered_going_back_names_only_where_files_went() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = Path::new("/games/UT99");
         let folder = root.join("kept").join("v469f-clean-reinstall-1");
         let went_back = |carried, kept_in: Option<&PathBuf>| {
@@ -6066,6 +6198,9 @@ mod tests {
 
     #[test]
     fn recover_with_nothing_pending_syncs_the_live_build() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         fs::create_dir_all(game_dir(&root)).unwrap();
@@ -6082,6 +6217,9 @@ mod tests {
 
     #[test]
     fn options_write_leaves_other_state_alone() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let path = abs(&dir, STATE_FILE);
         let before = state::update(&path, |s| {
@@ -6116,6 +6254,9 @@ mod tests {
     /// the build: the next status finds the game and records it.
     #[test]
     fn restart_between_switch_and_state_write_is_recovered_by_status() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let state_file = abs(&dir, STATE_FILE);
@@ -6382,6 +6523,9 @@ mod tests {
 
     #[test]
     fn pending_root_is_retried_or_moved_while_it_holds_no_game() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let other = abs(&dir, "Other");
@@ -6435,6 +6579,9 @@ mod tests {
 
     #[test]
     fn a_recorded_root_is_used_by_what_it_holds() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let other = abs(&dir, "Other");
@@ -6488,6 +6635,9 @@ mod tests {
 
     #[test]
     fn a_folder_an_earlier_install_made_is_taken_over_as_it_is() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let state_file = abs(&dir, STATE_FILE);
@@ -6521,6 +6671,9 @@ mod tests {
 
     #[test]
     fn a_folder_an_earlier_install_left_mid_switch_is_finished_and_taken_over() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, _) = interrupted_switch(&dir);
         let state_file = abs(&dir, "other").join(STATE_FILE);
@@ -6554,6 +6707,9 @@ mod tests {
 
     #[test]
     fn a_foreign_folder_at_the_recorded_path_is_refused_and_left_byte_for_byte() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let journals: [&[u8]; 3] = [
             b"not a journal",
             br#"{"operation":"switch","incoming":"game.new","outgoing":"game.old","moves":[]}"#,
@@ -6607,6 +6763,9 @@ mod tests {
 
     #[test]
     fn a_game_the_launcher_did_not_build_gets_no_setting_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(GAME_INI);
         let game = ini.parent().unwrap().parent().unwrap().to_path_buf();
         fs::remove_file(game.join(RECORD_FILE)).unwrap();
@@ -6619,6 +6778,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linked_game_folder_gets_no_setting_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (dir, state_file, ini) = installed_with(GAME_INI);
         let root = state::read(&state_file).unwrap().install_path.unwrap();
         let elsewhere = abs(&dir, "elsewhere");
@@ -6633,6 +6795,9 @@ mod tests {
     /// `game.retired` leaves it byte for byte and says which folder.
     #[test]
     fn an_update_leaves_a_foreign_game_new_or_game_retired_and_names_it() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for tree in [staging_dir, retired_dir] {
             let (_dir, state_file, _) = installed_with(GAME_INI);
             let root = state::read(&state_file).unwrap().install_path.unwrap();
@@ -6656,6 +6821,9 @@ mod tests {
     /// go into the game first.
     #[test]
     fn an_update_clears_the_launchers_own_unfinished_trees() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, _) = installed_with(GAME_INI);
         let root = state::read(&state_file).unwrap().install_path.unwrap();
         let demo = |tree: &Path, name: &str| {
@@ -6696,6 +6864,9 @@ mod tests {
 
     #[test]
     fn a_failed_state_write_before_download_leaves_nothing_live() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         // The state file's folder is a file, so the write fails.
@@ -6750,6 +6921,9 @@ mod tests {
 
     #[test]
     fn play_finishes_an_interrupted_switch_before_the_start() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = interrupted_switch(&dir);
 
@@ -6767,6 +6941,9 @@ mod tests {
 
     #[test]
     fn play_is_refused_while_the_game_runs_with_a_switch_pending() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = interrupted_switch(&dir);
 
@@ -6780,6 +6957,9 @@ mod tests {
 
     #[test]
     fn play_is_refused_while_an_interrupted_switch_cant_be_finished() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = interrupted_switch(&dir);
         // The player's file is now in both trees, so neither way is safe.
@@ -6807,6 +6987,9 @@ mod tests {
     /// finishes the switch.
     #[test]
     fn a_journal_that_cant_be_looked_at_leaves_everything_for_a_retry() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, _) = interrupted_switch(&dir);
         let trees = snapshot(&root);
@@ -6834,6 +7017,9 @@ mod tests {
     /// leave the journal and both trees alone until it is closed.
     #[test]
     fn a_pending_switch_waits_for_the_game_to_close() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = interrupted_switch(&dir);
@@ -6891,6 +7077,9 @@ mod tests {
     /// into the game in use: it waits for the game to close.
     #[test]
     fn delete_previous_build_waits_for_the_game_to_close() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = interrupted_switch(&dir);
         status_recovery(&state_file, &root, || false).unwrap();
@@ -6922,6 +7111,9 @@ mod tests {
     /// there.
     #[test]
     fn only_the_operation_that_moved_a_file_into_kept_says_so() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = interrupted_switch(&dir);
         status_recovery(&state_file, &root, || false).unwrap();
@@ -6996,6 +7188,9 @@ mod tests {
     /// refused either way; the right one is read.
     #[test]
     fn every_build_needs_pg_s_file_list_before_anything_is_downloaded() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let fetched = std::cell::Cell::new(0);
         let list_for = |m: &Ut99Manifest, reference: bool, body: Vec<u8>| {
@@ -7057,6 +7252,9 @@ mod tests {
     /// record is gone; one that matches is.
     #[test]
     fn a_built_tree_that_differs_from_pg_s_list_is_refused_before_the_switch() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let (entry, body) = published(dir.path(), digest(2), &GAME_FILES);
@@ -7135,6 +7333,9 @@ mod tests {
     /// the damaged tree stays as the previous build.
     #[test]
     fn a_same_build_repair_keeps_settings_and_own_files_and_the_previous_tree() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
@@ -7181,6 +7382,9 @@ mod tests {
     /// build, the one before is gone but for its demo, which is kept.
     #[test]
     fn a_repair_replaces_the_previous_build_only_when_agreed() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
@@ -7363,6 +7567,9 @@ mod tests {
     /// stops it, the installer never runs and the tab asks again.
     #[test]
     fn the_installer_never_runs_for_a_previous_build_swapped_while_it_was_prepared() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
@@ -7431,6 +7638,9 @@ mod tests {
     /// Repair of the game's files alone, goes through.
     #[test]
     fn a_changed_pg_list_starts_neither_the_installer_nor_the_switch() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
@@ -7514,6 +7724,9 @@ mod tests {
     /// so, and never asks the question again.
     #[test]
     fn a_stop_after_the_runtime_went_in_says_it_went_in() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         for e in [
@@ -7540,6 +7753,9 @@ mod tests {
     /// says the game's files weren't changed.
     #[test]
     fn a_switch_not_put_back_after_the_runtime_went_in_is_not_called_unchanged() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         fs::create_dir_all(&root).unwrap();
@@ -7567,6 +7783,9 @@ mod tests {
     /// that switches in all leave them there byte for byte.
     #[test]
     fn files_made_on_a_clean_reinstall_outlive_restore_and_every_rebuild_after() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
@@ -7766,6 +7985,9 @@ mod tests {
     /// not make, as an Update does; nothing in the root changes.
     #[test]
     fn a_repair_refuses_a_foreign_previous_build_before_anything_else() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let live = record(&["System/UnrealTournament.exe"]);
@@ -7823,6 +8045,9 @@ mod tests {
     /// manifest). Each refusal names what is true.
     #[test]
     fn a_repair_names_the_patch_or_the_list_that_is_gone() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let never = |_: String, _: u64| -> std::future::Ready<Result<Vec<u8>, ncp_net::NetError>> {
             panic!("nothing is fetched")
@@ -7875,6 +8100,9 @@ mod tests {
     /// tree is built, but it is not switched in.
     #[test]
     fn a_game_started_during_the_build_stops_the_switch() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
@@ -7920,6 +8148,9 @@ mod tests {
     /// and Reinstall stop before anything is cleared, built or switched.
     #[test]
     fn update_and_reinstall_stop_at_a_foreign_previous_build() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
@@ -7976,6 +8207,9 @@ mod tests {
     /// nothing is taken over, put in order or recorded.
     #[test]
     fn a_cancel_during_the_fetch_takes_no_folder_over() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let (root, _) = interrupted_switch(&dir);
@@ -8021,6 +8255,9 @@ mod tests {
     /// steps up, is refused and nothing is taken over or recorded.
     #[test]
     fn a_picked_path_of_a_shape_never_used_is_not_taken_over() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let (root, _) = interrupted_switch(&dir);
@@ -8046,6 +8283,9 @@ mod tests {
     /// A copy of the game somewhere else does not stop the take-over.
     #[test]
     fn a_picked_folder_is_guarded_by_the_game_running_from_it() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use super::super::process::{running_in, Running};
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
@@ -8106,6 +8346,9 @@ mod tests {
     /// switch is put in order.
     #[test]
     fn a_cancel_during_the_fetch_prepares_and_recovers_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _flags = flags();
         let dir = tempfile::tempdir().unwrap();
         let fresh = abs(&dir, "new").join("UnrealTournament99");
@@ -8156,6 +8399,9 @@ mod tests {
 
     #[test]
     fn a_setting_change_is_refused_while_the_game_runs() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(GAME_INI);
         let edits = tune::renderer_edits("VulkanDrv.VulkanRenderDevice").unwrap();
         let err = write_installed(&state_file, &edits, |_| true).unwrap_err();
@@ -8178,6 +8424,9 @@ mod tests {
 
     #[test]
     fn a_setting_change_without_an_install_is_refused() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let state_file = abs(&dir, STATE_FILE);
         let err = write_installed(&state_file, &[tune::hrtf_edit(true)], |_| {
@@ -8189,6 +8438,9 @@ mod tests {
 
     #[test]
     fn status_reads_a_custom_renderer_and_autodetect_from_the_ini() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let custom = GAME_INI
             .replace("D3D11Drv.D3D11RenderDevice", "SoftDrv.SoftwareRenderDevice")
             .replace("UseHRTF=Enable", "UseHRTF=Autodetect");
@@ -8238,6 +8490,9 @@ mod tests {
 
     #[test]
     fn the_frame_rate_limit_writes_both_client_sections_and_nothing_else() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(CAPPED_INI);
         write_installed(&state_file, &limit_edits(Some(240.0)), |_| false).unwrap();
         assert_eq!(
@@ -8276,6 +8531,9 @@ mod tests {
 
     #[test]
     fn a_frame_rate_limit_change_is_refused_while_the_game_runs() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(CAPPED_INI);
         let err = write_installed(&state_file, &limit_edits(Some(240.0)), |_| true).unwrap_err();
         assert!(err.contains("Close Unreal Tournament"), "{err}");
@@ -8306,6 +8564,9 @@ mod tests {
 
     #[test]
     fn status_carries_the_frame_rate_note_of_the_installed_build() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(CAPPED_INI);
         let root = state::read(&state_file).unwrap().install_path.unwrap();
         recover_and_sync(&state_file, &root).unwrap();
@@ -8366,6 +8627,9 @@ mod tests {
     /// without any network call.
     #[test]
     fn missing_runtime_files_are_reported_refused_by_play_and_repaired_by_update() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         use super::super::net_count;
         let wine = Some(RuntimeState::WineBuiltin);
@@ -8434,6 +8698,9 @@ mod tests {
     /// another folder is neither Playing nor its end.
     #[test]
     fn launching_playing_and_closing_make_no_network_call() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use super::super::net_count;
         use super::super::process::{running_in, Running};
         // The settings check below keeps the required settings under the
@@ -8494,6 +8761,9 @@ mod tests {
     /// click, without "couldn't change the setting" in front.
     #[test]
     fn a_missing_settings_file_is_one_sentence() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_dir, state_file, ini) = installed_with(GAME_INI);
         fs::remove_file(&ini).unwrap();
         let err = write_installed(&state_file, &[tune::hrtf_edit(true)], |_| false).unwrap_err();
@@ -8510,6 +8780,9 @@ mod tests {
     /// closed, the next Update places them.
     #[test]
     fn runtime_files_wait_for_a_game_started_during_their_download() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         let game = game_dir(&root);
@@ -8565,6 +8838,9 @@ mod tests {
     /// nothing: no answer of the recovery's look is reused for it.
     #[test]
     fn a_game_started_after_the_recovery_gets_no_setting_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = interrupted_switch(&dir);
         let ini = game_dir(&root).join("System").join("UnrealTournament.ini");
@@ -8584,6 +8860,9 @@ mod tests {
     /// second game.
     #[test]
     fn a_game_started_inside_plays_entry_gets_nothing_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
         let (_dir, state_file, ini) = installed_with(&broken);
@@ -8646,6 +8925,9 @@ mod tests {
     /// check. A game running from another folder does not stop them.
     #[test]
     fn play_and_the_trainer_refuse_while_this_install_s_game_runs() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
         let (_dir, state_file, ini) = installed_with(&broken);
@@ -8689,6 +8971,9 @@ mod tests {
     /// build already current.
     #[test]
     fn a_missing_game_program_points_to_verify_and_repair() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let (_dir, state_file, _) = installed_with(GAME_INI);
         let closed = |_: &Path| false;
@@ -8739,6 +9024,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn play_refuses_a_linked_game_program_or_system_folder_before_anything_changes() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let outside = tempfile::tempdir().unwrap();
         let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
@@ -8780,6 +9068,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn play_refuses_a_linked_settings_file_before_anything_changes() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = slot_turn();
         let broken = format!("{GAME_INI}\r\n[D3D11Drv.D3D11RenderDevice]\r\nLODBias=2\r\n");
         for file in SettingsFile::ALL {
@@ -8835,6 +9126,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn play_refuses_a_linked_runtime_file_without_reading_it() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::os::unix::fs::PermissionsExt;
         let _turn = slot_turn();
         let outside = tempfile::tempdir().unwrap();
@@ -8904,6 +9198,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linked_downloads_folder_is_refused_and_nothing_behind_it_changes() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = abs(&dir, "UnrealTournament99");
         fs::create_dir_all(&root).unwrap();
@@ -8974,6 +9271,9 @@ mod switch_backup_tests {
 
     #[test]
     fn the_backup_is_complete_before_the_first_download() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = installed(dir.path());
         let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
@@ -9012,6 +9312,9 @@ mod switch_backup_tests {
 
     #[test]
     fn a_backup_that_fails_refuses_before_any_download() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = installed(dir.path());
         let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
@@ -9038,6 +9341,9 @@ mod switch_backup_tests {
 
     #[test]
     fn without_a_backup_or_any_settings_file_the_step_runs_with_none() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = installed(dir.path());
         let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
@@ -9063,6 +9369,9 @@ mod switch_backup_tests {
 
     #[test]
     fn the_reinstall_step_is_published_only_once_the_switch_succeeded() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let root = installed(dir.path());
         let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
@@ -9151,6 +9460,9 @@ mod switch_backup_tests {
 
     #[test]
     fn a_repair_that_asks_takes_and_prunes_no_backup() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = at_the_limit(dir.path());
         let current = previous_build(&root);
@@ -9189,6 +9501,9 @@ mod switch_backup_tests {
 
     #[test]
     fn a_repair_with_every_answer_backs_up_once_then_prunes() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = at_the_limit(dir.path());
         let current = previous_build(&root);
@@ -9218,6 +9533,9 @@ mod switch_backup_tests {
 
     #[test]
     fn restore_previous_build_backs_up_the_game_it_leaves() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = at_the_limit(dir.path());
         previous_build(&root);
@@ -9248,6 +9566,9 @@ mod switch_backup_tests {
 
     #[test]
     fn restore_previous_build_refused_for_space_or_without_a_backup_changes_nothing_else() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = at_the_limit(dir.path());
         previous_build(&root);
@@ -9280,6 +9601,9 @@ mod switch_backup_tests {
 
     #[test]
     fn an_update_that_fails_after_its_backup_keeps_it_and_the_step() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = at_the_limit(dir.path());
         let game = crate::ut99::boundary_tests::snapshot(&game_dir(&root));
@@ -9306,5 +9630,271 @@ mod switch_backup_tests {
             game
         );
         assert_eq!(step(&state_file, &root).as_deref(), Some("20261219-100000"));
+    }
+}
+
+/// The settings owed after a switch, through the functions the Update and
+/// Restore previous build commands run: noted, switched, settled.
+#[cfg(test)]
+mod fill_switch_tests {
+    use std::cell::Cell;
+    use std::fs;
+    use std::sync::Arc;
+
+    use ncp_host::ut99::backup::Build;
+    use ncp_host::ut99::check::{Index, Known};
+    use ncp_host::ut99::switch::{game_dir, old_dir};
+
+    use super::super::fill::{self, List};
+    use super::*;
+
+    /// PG's list for a build: settings of `User.ini`, section `Mine`.
+    fn list(settings: &[(&str, &str)]) -> Index {
+        Index {
+            known: settings
+                .iter()
+                .map(|(key, value)| Known {
+                    file: SettingsFile::User,
+                    section: "Mine".into(),
+                    key: (*key).into(),
+                    value: (*value).into(),
+                })
+                .collect(),
+            ..Index::default()
+        }
+    }
+
+    /// Build A's list: `OldGone`, which the player's file deliberately
+    /// lacks, and `Present`, which it has with another value than PG's.
+    fn list_a() -> Index {
+        list(&[("OldGone", "1"), ("Present", "9")])
+    }
+
+    /// Build B's list: A's and `NewKey`, new in B.
+    fn list_b() -> Index {
+        list(&[("OldGone", "1"), ("Present", "9"), ("NewKey", "7")])
+    }
+
+    const PLAYER: &[u8] = b"[Mine]\r\nPresent=1\r\n";
+    const FILLED: &[u8] = b"[Mine]\r\nPresent=1\r\nNewKey=7\r\n";
+
+    fn record_of(tag: &str, sha: u8) -> BuildRecord {
+        BuildRecord {
+            tag: tag.into(),
+            arch: Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([sha; 32]),
+            files: ["System/UnrealTournament.exe".to_string()].into(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: false,
+            settings_from: None,
+            placed: Default::default(),
+        }
+    }
+
+    fn tree(at: &Path, record: &BuildRecord) {
+        fs::create_dir_all(at.join("System")).unwrap();
+        fs::write(at.join("System/UnrealTournament.exe"), b"MZ").unwrap();
+        record.save(at).unwrap();
+    }
+
+    /// An install on build A (`v469f-rc7`) with the player's `User.ini`,
+    /// A's list verified (its names recorded as a verification records
+    /// them), and automatic backups off.
+    fn on_a(dir: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+        let root = dir.path().join("UnrealTournament99");
+        let a = record_of("v469f-rc7", 1);
+        tree(&game_dir(&root), &a);
+        fs::write(game_dir(&root).join("System/User.ini"), PLAYER).unwrap();
+        let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(installed_from(&a));
+            s.backups_kept = 0;
+        })
+        .unwrap();
+        state::remember_keys(&state_file, "v469f-rc7", &list_a());
+        (root, state_file)
+    }
+
+    fn to_b() -> Build {
+        Build {
+            tag: "v469f-rc8".into(),
+            arch: Arch::WindowsAmd64,
+        }
+    }
+
+    fn build_b(staging: &Path) -> Result<BuildRecord, String> {
+        let b = record_of("v469f-rc8", 2);
+        tree(staging, &b);
+        Ok(b)
+    }
+
+    /// B's list once the session holds it; none before.
+    fn holds_b(tag: &str) -> List {
+        if tag == "v469f-rc8" {
+            List::Held(Arc::new(list_b()))
+        } else {
+            List::Unknown
+        }
+    }
+
+    fn user(root: &Path) -> Vec<u8> {
+        fs::read(game_dir(root).join("System/User.ini")).unwrap()
+    }
+
+    fn owed(state_file: &Path) -> bool {
+        state::read(state_file).unwrap().owed_fill.is_some()
+    }
+
+    /// Switch to B as the Update command does, `running` asked for the game.
+    fn update(
+        root: &Path,
+        state_file: &Path,
+        running: impl Fn() -> bool,
+        switching: impl Fn(u64),
+    ) -> Result<BuildRecord, String> {
+        let carry = Carry {
+            state_file,
+            fresh: false,
+            to: to_b(),
+            list_for: &holds_b,
+        };
+        switch_and_settle(
+            &carry,
+            root,
+            false,
+            MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
+            running,
+            build_b,
+            switching,
+        )
+    }
+
+    #[test]
+    fn an_update_adds_pg_s_value_for_the_settings_new_in_the_build_it_switches_to() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = on_a(&dir);
+        update(&root, &state_file, || false, |_| {}).unwrap();
+        assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc8");
+        assert_eq!(
+            state::read(&state_file)
+                .unwrap()
+                .installed_build
+                .unwrap()
+                .tag,
+            "v469f-rc8"
+        );
+        // `NewKey` got PG's value; `OldGone` is still absent; `Present`
+        // keeps the player's value.
+        assert_eq!(user(&root), FILLED);
+        let notice = fill::take_notice(Some(&game_dir(&root))).unwrap();
+        assert_eq!(notice.added, ["NewKey"]);
+        assert_eq!(notice.not_added, None);
+        assert!(!owed(&state_file));
+        // No backup was needed for it.
+        assert!(!ncp_host::ut99::backup::backups_dir(&root).exists());
+    }
+
+    #[test]
+    fn a_fill_stopped_after_the_switch_is_owed_and_the_next_keep_pass_adds_it_once() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = on_a(&dir);
+        // The game starts right after the switch: the fill can't run then.
+        let started = Cell::new(false);
+        update(
+            &root,
+            &state_file,
+            || started.get(),
+            |done| started.set(done == 1),
+        )
+        .unwrap();
+        assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc8");
+        assert_eq!(user(&root), PLAYER);
+        assert!(owed(&state_file));
+        // The next pass with the game closed adds it, once.
+        fill::settle_held(&state_file, holds_b, |_| false);
+        assert_eq!(user(&root), FILLED);
+        assert!(!owed(&state_file));
+        assert!(fill::take_notice(Some(&game_dir(&root))).is_some());
+        fill::settle_held(&state_file, holds_b, |_| false);
+        assert_eq!(user(&root), FILLED);
+        assert_eq!(fill::take_notice(Some(&game_dir(&root))), None);
+    }
+
+    #[test]
+    fn a_switch_that_did_not_happen_leaves_the_install_on_a_and_owes_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = on_a(&dir);
+        // The game starts once the fill is noted: the switch is refused.
+        let err = update(&root, &state_file, || owed(&state_file), |_| {}).unwrap_err();
+        assert_eq!(err, STARTED_DURING_INSTALL);
+        assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc7");
+        // The next pass drops what was noted.
+        fill::settle_held(&state_file, holds_b, |_| false);
+        assert!(!owed(&state_file));
+        assert_eq!(user(&root), PLAYER);
+        assert_eq!(fill::take_notice(Some(&game_dir(&root))), None);
+    }
+
+    #[test]
+    fn restore_previous_build_adds_pg_s_value_for_the_settings_only_the_build_it_goes_back_to_has()
+    {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        // On B, A kept as the previous build with the player's files of then.
+        let root = dir.path().join("UnrealTournament99");
+        let b = record_of("v469f-rc8", 2);
+        tree(&game_dir(&root), &b);
+        fs::write(game_dir(&root).join("System/User.ini"), PLAYER).unwrap();
+        tree(&old_dir(&root), &record_of("v469f-rc7", 1));
+        fs::write(old_dir(&root).join("System/User.ini"), PLAYER).unwrap();
+        let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(installed_from(&b));
+            s.backups_kept = 0;
+        })
+        .unwrap();
+        // B's list has no `OnlyA`; A's has it.
+        state::remember_keys(&state_file, "v469f-rc8", &list(&[("Present", "9")]));
+        let holds_a = |tag: &str| {
+            if tag == "v469f-rc7" {
+                List::Held(Arc::new(list(&[("Present", "9"), ("OnlyA", "3")])))
+            } else {
+                List::Unknown
+            }
+        };
+        revert_listing(
+            &state_file,
+            &crate::ut99::boundary_tests::Slot,
+            false,
+            |_| None,
+            |_| false,
+            &holds_a,
+        )
+        .unwrap();
+        assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc7");
+        assert_eq!(user(&root), b"[Mine]\r\nPresent=1\r\nOnlyA=3\r\n");
+        let notice = fill::take_notice(Some(&game_dir(&root))).unwrap();
+        assert_eq!(
+            notice.step,
+            ncp_host::ut99::state::FillStep::RestorePrevious
+        );
+        assert_eq!(notice.added, ["OnlyA"]);
+        assert!(!owed(&state_file));
     }
 }
