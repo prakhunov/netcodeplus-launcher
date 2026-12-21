@@ -233,13 +233,17 @@ export interface Ut99Backup {
   restored_at: string | null;
   reason: Ut99BackupReason;
   build: { tag: string; arch: Ut99Arch };
-  // Made on the installed build: only then can it be put back.
-  restorable: boolean;
+  // Made on the installed build. One made on another build is restored
+  // too; its row shows the build.
+  same_build: boolean;
+  // It recorded which settings PG's list had for its build, so a restore on
+  // another build can tell which settings are new there.
+  keys_recorded: boolean;
   files: string[];
 }
 
-// Newest first. `step`: the newest restorable backup made before an
-// import, a Restore PG settings or a restore; null when there is none.
+// Newest first. `step`: the backup taken by the latest import, Restore PG
+// settings or restore; null when there is none.
 export interface Ut99Backups {
   backups: Ut99Backup[];
   step: string | null;
@@ -266,6 +270,13 @@ export interface Ut99Restored extends Ut99Pruned {
   // The settings files already were as the backup holds them: nothing was
   // taken or written.
   already: boolean;
+  // The keys of the settings new in the installed build that a backup of
+  // another build lacked and that got PG's value, one per setting.
+  pg_added: string[];
+  // Why a backup of another build got no PG value for settings new in the
+  // installed build: no settings list for it at hand, or no record of its
+  // own build's settings; null otherwise.
+  pg_not_added: "no_list" | "no_record" | null;
   list: Ut99Backups;
 }
 
@@ -345,10 +356,60 @@ export function backupReasonText(r: Ut99BackupReason, date: (at: string) => stri
   }
 }
 
-// What the row of a backup of another build says instead of Restore.
+// What the row of a backup of another build adds: the build it was made on.
 export function otherBuildText(b: Ut99Backup): string {
-  return `Made on ${b.build.tag} (${archLabel(b.build.arch)}). It can't be put back on this build.`;
+  return `Made on ${b.build.tag} (${archLabel(b.build.arch)})`;
 }
+
+// What the confirmation of a restore of a backup made on another build
+// says about it (`build` named as a row names it), before the backup line.
+function otherBuildRestore(build: string, recorded: boolean): string {
+  const fresh = recorded ? "get PG's values" : "keep the game's own defaults";
+  return `This backup was made on ${build}. Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now ${fresh}.`;
+}
+
+// The restore step of `b` for [`backupPrompt`], `date` its date as shown.
+export function restoreStep(b: Ut99Backup, date: string): BackupStep {
+  return b.same_build
+    ? { kind: "restore", date }
+    : { kind: "restore", date, other: { build: `${b.build.tag} (${archLabel(b.build.arch)})`, recorded: b.keys_recorded } };
+}
+
+// What Restore of `b` asks when the launcher backs up without asking.
+export function restoreQuestion(b: Ut99Backup, date: string): string {
+  const ask = `Put your settings back as they were on ${date}?`;
+  if (b.same_build) return `${ask}\n\nYour settings as they are now are saved as a new backup first.`;
+  const build = `${b.build.tag} (${archLabel(b.build.arch)})`;
+  return `${ask}\n\n${otherBuildRestore(build, b.keys_recorded)} Your current settings are backed up first.`;
+}
+
+// What a step that added PG's values for settings new in the build in use
+// says (`step` names it, e.g. "Update"); `keys` one per setting. At most a
+// few names, then how many more.
+export function newSettingsText(step: string, keys: readonly string[]): string {
+  const shown = [...new Set(keys)].slice(0, NAMES_SHOWN);
+  const more = keys.length - shown.length;
+  const names =
+    more > 0
+      ? `${shown.join(", ")} and ${more} more`
+      : shown.length === 1
+        ? shown[0]
+        : `${shown.slice(0, -1).join(", ")} and ${shown[shown.length - 1]}`;
+  return keys.length === 1
+    ? `${step} added PG's value for 1 setting that is new in this build: ${names}.`
+    : `${step} added PG's values for ${keys.length} settings that are new in this build: ${names}.`;
+}
+
+// How many setting names a result names before "and N more".
+const NAMES_SHOWN = 3;
+
+// What a restore says when settings new in this build got no PG value.
+export const PG_NOT_ADDED = {
+  no_list:
+    "Settings that are new in this build didn't get PG's values, because the launcher doesn't have PG's settings list for this build right now. Click Check for updates, then Restore this backup again.",
+  no_record:
+    "Settings that are new in this build didn't get PG's values, because this backup doesn't say which settings its build had. They keep the game's own defaults.",
+} as const;
 
 // The note's line about the step backup `b` (plain text) and its button;
 // null for a backup no step made.
@@ -431,7 +492,9 @@ export interface BackupPrompt {
 
 export type BackupStep =
   | { kind: "reset"; file: string }
-  | { kind: "restore"; date: string }
+  // `other`: the backup was made on another build (`build` named as a row
+  // names it); `recorded`: it recorded its build's settings.
+  | { kind: "restore"; date: string; other?: { build: string; recorded: boolean } }
   // `settings`: how many, as the Import button says it ("12 settings").
   | { kind: "import"; settings: string }
   | { kind: "use_pg_all" }
@@ -458,7 +521,7 @@ export function backupPrompt(step: BackupStep): BackupPrompt {
     case "restore":
       return {
         title: "Restore settings",
-        text: `Put your settings back as they were on ${step.date}?\n\n${ASK}`,
+        text: `Put your settings back as they were on ${step.date}?\n\n${step.other ? `${otherBuildRestore(step.other.build, step.other.recorded)}\n\n` : ""}${ASK}`,
         yes: "Back up and restore",
         no: "Restore without a backup",
         cancel: "Cancel",
@@ -541,6 +604,8 @@ export function backupRowText(b: Ut99Backup, date: (at: string) => string): stri
 
 // What a finished restore of the backup made at `at` says (plain text).
 export function restoredText(r: Ut99Restored, at: string, date: (at: string) => string): string {
-  if (r.already) return `Your settings already are as they were on ${date(at)}.`;
-  return `✓ Your settings are back as they were on ${date(at)}.${r.backup === null ? ` ${NO_BACKUP}` : ""}`;
+  const fresh =
+    r.pg_not_added !== null ? ` ${PG_NOT_ADDED[r.pg_not_added]}` : r.pg_added.length > 0 ? ` ${newSettingsText("Restore", r.pg_added)}` : "";
+  if (r.already) return `Your settings already are as they were on ${date(at)}.${fresh}`;
+  return `✓ Your settings are back as they were on ${date(at)}.${fresh}${r.backup === null ? ` ${NO_BACKUP}` : ""}`;
 }

@@ -585,6 +585,7 @@ where
             "PG's settings list for your game version isn't out yet, so your settings weren't checked.",
         ));
         };
+        state::remember_keys(state_file, &tag, &index);
         check_now(&root, &index, basis(&root, &tag, &digest))
     };
     checked.await.map(|c| c.at(revision))
@@ -650,7 +651,11 @@ pub(super) async fn index_for_build(
     tag: &str,
 ) -> Result<Option<(Sha256Digest, Arc<Index>)>, String> {
     let (manifest, _) = fetch_verify(app).await?;
-    index_from(&INDEX, &manifest, tag, fetch_list).await
+    let found = index_from(&INDEX, &manifest, tag, fetch_list).await?;
+    if let Some((_, index)) = &found {
+        state::remember_keys(&state::path(app)?, tag, index);
+    }
+    Ok(found)
 }
 
 /// Download the settings index at `url`, at most `limit` bytes.
@@ -989,7 +994,8 @@ pub fn ut99_settings_use_pg_all(
     let _slot = InstallSlot::claim()?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let limit = || state::backups_limit(&state_file);
-    let plan = ncp_host::ut99::backup::Plan::new(chrono::Utc::now(), &stamp, &limit);
+    let keys = super::backup::session_keys(&state_file);
+    let plan = ncp_host::ut99::backup::Plan::new(chrono::Utc::now(), &stamp, &limit, keys.as_ref());
     let answer = use_pg_all_held(
         &state_file,
         &basis,
@@ -2222,6 +2228,7 @@ mod tests {
             stamp,
             limit: &|| 20,
             free,
+            keys: None,
         }
     }
 

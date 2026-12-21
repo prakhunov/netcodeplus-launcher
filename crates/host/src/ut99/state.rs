@@ -15,6 +15,7 @@ use ncp_manifest::Sha256Digest;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use super::backup::Keys;
 use crate::error::{Result, StateError};
 
 /// File name of the UT99 state, next to the launcher's `state.json`.
@@ -283,17 +284,86 @@ pub fn read(path: &Path) -> Result<Ut99State> {
 /// [`StateError::NoParentDir`] for a path without a folder, [`StateError::Io`]
 /// for any I/O error.
 pub fn write(path: &Path, state: &Ut99State) -> Result<()> {
-    let json = serde_json::to_vec_pretty(state)?;
+    write_json(path, &serde_json::to_vec_pretty(state)?)
+}
+
+/// Write `json` to `path` atomically, as [`write`] does.
+fn write_json(path: &Path, json: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| StateError::NoParentDir(path.to_path_buf()))?;
     fs::create_dir_all(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(&json)?;
+    tmp.write_all(json)?;
     super::commit::finish(tmp)?
         .persist(path)
         .map_err(|e| StateError::Io(e.error))?;
     Ok(())
+}
+
+/// File name of the setting names of PG's settings lists the launcher
+/// verified, next to [`STATE_FILE`]: the source of what is new in a build
+/// when the build switched from is no longer named by the manifest.
+pub const KEY_SETS_FILE: &str = "ut99-pg-keys.json";
+
+/// How many builds' setting names [`KeySets`] keeps, the most recently
+/// verified first: the build in use, the previous one and the next ones
+/// tried.
+pub const KEY_SETS_KEPT: usize = 4;
+
+/// The setting names of PG's verified settings list per build tag, the most
+/// recently verified first ([`KEY_SETS_FILE`]). Names only, no values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeySets {
+    /// (tag, names), at most [`KEY_SETS_KEPT`].
+    #[serde(default)]
+    pub builds: Vec<(String, Keys)>,
+}
+
+impl KeySets {
+    /// The names recorded for the build `tag`.
+    #[must_use]
+    pub fn of(&self, tag: &str) -> Option<&Keys> {
+        self.builds.iter().find(|(t, _)| t == tag).map(|(_, k)| k)
+    }
+
+    /// Record `keys` as the names of the build `tag`, first; the oldest
+    /// beyond [`KEY_SETS_KEPT`] go. Whether anything changed.
+    pub fn remember(&mut self, tag: &str, keys: Keys) -> bool {
+        if self
+            .builds
+            .first()
+            .is_some_and(|(t, k)| t == tag && *k == keys)
+        {
+            return false;
+        }
+        self.builds.retain(|(t, _)| t != tag);
+        self.builds.insert(0, (tag.to_string(), keys));
+        self.builds.truncate(KEY_SETS_KEPT);
+        true
+    }
+}
+
+/// Read [`KeySets`] from `path` ([`KEY_SETS_FILE`]). No file: none.
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_key_sets(path: &Path) -> Result<KeySets> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(KeySets::default()),
+        Err(e) => Err(StateError::Io(e)),
+    }
+}
+
+/// Write `sets` to `path` ([`KEY_SETS_FILE`]) atomically, compact.
+///
+/// # Errors
+///
+/// As [`write`].
+pub fn write_key_sets(path: &Path, sets: &KeySets) -> Result<()> {
+    write_json(path, &serde_json::to_vec(sets)?)
 }
 
 #[cfg(test)]

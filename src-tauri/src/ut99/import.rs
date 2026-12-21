@@ -510,7 +510,8 @@ pub async fn ut99_import_apply(
             |root, request, ctx| {
                 let door = Door::new(root, &held, &game_running_in, Ownership::Installed);
                 let limit = || state::backups_limit(&file);
-                let plan = BackupPlan::new(Utc::now(), &stamp, &limit);
+                let keys = super::backup::session_keys(&file);
+                let plan = BackupPlan::new(Utc::now(), &stamp, &limit, keys.as_ref());
                 apply::apply(&door, request, ctx, backup.then_some(&plan))
             },
         )
@@ -965,7 +966,7 @@ mod tests {
         move |root, request, ctx| {
             let probe = |_: &Path| game_running();
             let door = Door::new(root, &Slot, &probe, Ownership::Installed);
-            let plan = BackupPlan::new(Utc::now(), stamp, &default_limit);
+            let plan = BackupPlan::new(Utc::now(), stamp, &default_limit, None);
             apply::apply(&door, request, ctx, Some(&plan))
         }
     }
@@ -994,7 +995,7 @@ mod tests {
                 Ok(())
             };
             let closed = |_: &Path| false;
-            let plan = BackupPlan::new(Utc::now(), STAMP, &default_limit);
+            let plan = BackupPlan::new(Utc::now(), STAMP, &default_limit, None);
             apply::apply_with(
                 &Door::new(root, &Slot, &closed, Ownership::Installed),
                 request,

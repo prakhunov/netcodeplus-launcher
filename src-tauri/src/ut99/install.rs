@@ -2427,11 +2427,13 @@ fn switch_backup(
 ) -> Result<Option<ncp_host::ut99::backup::Taken>, String> {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let limit = || state::backups_limit(state_file);
+    let keys = super::backup::session_keys(state_file);
     let plan = ncp_host::ut99::backup::Plan {
         now: chrono::Utc::now(),
         stamp: &stamp,
         limit: &limit,
         free: &free,
+        keys: keys.as_ref(),
     };
     let taken = boundary::with_closed_owned_game(
         root,
@@ -4139,6 +4141,7 @@ pub async fn ut99_reset_settings(
     let sha256 = preset.sha256;
     let limit_file = state_file.clone();
     let held = slot.share();
+    let keys = super::backup::session_keys(&state_file);
     emit(&app, "preset", 0, 0);
     let reset = tauri::async_runtime::spawn_blocking(move || {
         let limit = || state::backups_limit(&limit_file);
@@ -4156,7 +4159,7 @@ pub async fn ut99_reset_settings(
             file,
             &pc,
             backup
-                .then(|| ncp_host::ut99::backup::Plan::new(now, &stamp, &limit))
+                .then(|| ncp_host::ut99::backup::Plan::new(now, &stamp, &limit, keys.as_ref()))
                 .as_ref(),
         )
     })
@@ -9085,6 +9088,7 @@ mod switch_backup_tests {
                 stamp: &stamp,
                 limit: &three,
                 free: &room,
+                keys: None,
             };
             boundary::with_closed_owned_game(
                 &root,

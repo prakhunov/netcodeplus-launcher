@@ -125,7 +125,15 @@ retirement or `kept` move touches them. Each copy and then `backup.json` is
 placed with a no-replace move; a link at `backups` or below refuses. Import,
 Restore PG settings and Restore take one first when the player wants one;
 Restore puts each file back with `replace_if` / `remove_if`, conditional on
-the bytes just backed up (or read first, without a backup). Only as many as the
+the bytes just backed up (or read first, without a backup). A backup made on
+another build is put back too: each file it holds gets its bytes plus PG's
+value for each setting new in the installed build that it lacks (in the
+installed build's verified settings list, not among the setting names the
+backup recorded for its own build in `backup.json`), composed in memory and
+committed once with `replace_if`; a file it doesn't hold is left as it is.
+The setting names come from `ut99-pg-keys.json` beside the tab's state file,
+written when a settings list is verified, never inside the install root.
+Only as many as the
 player sets (most recently made or put back first; the number is read
 right before each retention pass) are kept: a verified backup is renamed to
 `<id>.removing` and emptied, and the next backup finishes a deletion that

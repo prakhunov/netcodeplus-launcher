@@ -8,6 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use ncp_host::ut99::backup::Keys;
+use ncp_host::ut99::check::Index;
 use ncp_host::ut99::state::STATE_FILE;
 use ncp_host::Ut99State;
 use tauri::AppHandle;
@@ -76,4 +78,45 @@ pub(crate) fn update(
         Ok(())
     })
     .map(|((), state)| state)
+}
+
+/// The setting-names file beside the tab's state file at `path`.
+fn key_sets_path(path: &Path) -> PathBuf {
+    path.with_file_name(ncp_host::ut99::state::KEY_SETS_FILE)
+}
+
+/// The setting names of PG's list recorded for the build `tag`, beside the
+/// state file at `path`, under [`STATE_LOCK`]; `None` when none is
+/// recorded or the file can't be read.
+pub(crate) fn recorded_keys(path: &Path, tag: &str) -> Option<Keys> {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    match ncp_host::ut99::state::read_key_sets(&key_sets_path(path)) {
+        Ok(sets) => sets.of(tag).cloned(),
+        Err(e) => {
+            tracing::warn!(error = %e, "the recorded setting names can't be read");
+            None
+        }
+    }
+}
+
+/// Record the setting names of `index`, PG's list just verified for the
+/// build `tag`, beside the state file at `path`, under [`STATE_LOCK`].
+/// Never fails: what stops it is only logged.
+pub(crate) fn remember_keys(path: &Path, tag: &str, index: &Index) {
+    let _guard = STATE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = key_sets_path(path);
+    let written = ncp_host::ut99::state::read_key_sets(&file)
+        .or_else(|e| {
+            tracing::warn!(error = %e, "the recorded setting names can't be read; written anew");
+            Ok::<_, ncp_host::StateError>(ncp_host::ut99::state::KeySets::default())
+        })
+        .and_then(|mut sets| {
+            if sets.remember(tag, Keys::of(index)) {
+                ncp_host::ut99::state::write_key_sets(&file, &sets)?;
+            }
+            Ok(())
+        });
+    if let Err(e) = written {
+        tracing::warn!(error = %e, "the setting names of PG's list couldn't be recorded");
+    }
 }

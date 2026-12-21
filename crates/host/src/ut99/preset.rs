@@ -1436,6 +1436,7 @@ mod tests {
             stamp: STAMP,
             limit: &default_limit,
             free: &unknown_space,
+            keys: None,
         }
     }
 
@@ -2013,6 +2014,7 @@ mod tests {
             stamp: STAMP,
             limit: &default_limit,
             free: &tight,
+            keys: None,
         };
         let err = crate::ut99::boundary::testing::guarded(&root, |g| {
             commit_reset(g, &prepared, Some(&plan))

@@ -47,6 +47,9 @@ import {
   backupsListCall,
   otherBuildText,
   restoreCall,
+  restoreQuestion,
+  restoreStep,
+  newSettingsText,
   restoreRefusal,
   restoredText,
   stepBackup,
@@ -224,6 +227,7 @@ const backupsWire = read("backups.json") as {
     requests: { name: string; args: { id: string; backup: boolean } }[];
     returns: { name: string; value: Ut99Restored }[];
     refusals: { name: string; value: Ut99RestoreRefusal }[];
+    other_build: { name: string; args: { id: string; backup: boolean } };
   };
   restore_pg: {
     command: string;
@@ -242,7 +246,7 @@ const PRUNED_KEYS = { pruned: 1, notes: 1 } satisfies Record<keyof Ut99Pruned, 1
 
 // Every field the tab reads, tied to its types: a field the backend doesn't
 // send (or names otherwise) fails here.
-const BACKUP_KEYS = { id: 1, at: 1, restored_at: 1, reason: 1, build: 1, restorable: 1, files: 1 } satisfies Record<keyof Ut99Backup, 1>;
+const BACKUP_KEYS = { id: 1, at: 1, restored_at: 1, reason: 1, build: 1, same_build: 1, keys_recorded: 1, files: 1 } satisfies Record<keyof Ut99Backup, 1>;
 const LIST_KEYS = { backups: 1, step: 1 } satisfies Record<keyof Ut99Backups, 1>;
 const REASON_KEYS: Record<Ut99BackupReason["kind"], string[]> = {
   import: ["kind", "source"],
@@ -275,7 +279,7 @@ test("the backups the backend sends have exactly the fields the tab reads", () =
   for (const r of backupsWire.restore.returns) {
     assert.deepEqual(
       keys(r.value),
-      keys({ ...PRUNED_KEYS, backup: 1, restored: 1, removed: 1, already: 1, list: 1 } satisfies Record<keyof Ut99Restored, 1>),
+      keys({ ...PRUNED_KEYS, backup: 1, restored: 1, removed: 1, already: 1, pg_added: 1, pg_not_added: 1, list: 1 } satisfies Record<keyof Ut99Restored, 1>),
     );
     checkList(r.value.list, "restore");
   }
@@ -346,7 +350,7 @@ test("Undo in the note puts back the step backup, and says what made it", () => 
   assert.equal(backupReasonText(imported.reason, date), "Before the import from C:\\UnrealTournament");
   assert.equal(backupReasonText(manual.reason, date), "You made this backup");
   assert.equal(backupReasonText(pg.reason, date), "Before Restore PG settings (User.ini)");
-  assert.equal(otherBuildText(other), "Made on v469e (32-bit). It can't be put back on this build.");
+  assert.equal(otherBuildText(other), "Made on v469e (32-bit)");
 });
 
 
@@ -403,6 +407,9 @@ test("a restore says what it did: put back, put back without a backup, or alread
     "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>.",
     "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. No backup was made, so the launcher can't undo this.",
     "Your settings already are as they were on <2026-12-20T09:15:00Z>.",
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Restore added PG's values for 3 settings that are new in this build: UseVSync, FrameRateLimit and bUseNewNetcode.",
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Settings that are new in this build didn't get PG's values, because the launcher doesn't have PG's settings list for this build right now. Click Check for updates, then Restore this backup again.",
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Settings that are new in this build didn't get PG's values, because this backup doesn't say which settings its build had. They keep the game's own defaults.",
   ]);
   // Already: the backend leaves the step as it was, so the note's Undo line doesn't change.
   const already = backupsWire.restore.returns[2].value;
@@ -648,4 +655,47 @@ test("the rows of those backups say which step made them, and the note never off
     "Before Repair rebuilt the game",
     "Before going back to the previous build",
   ]);
+});
+
+test("a backup of another build is restored like any other: the tab sends it, and the row and the question name its build", () => {
+  const other = backupsWire.restore.other_build;
+  const backups = backupsWire.list.returns[1].value.backups;
+  const b = backups.find((x) => x.id === other.args.id);
+  if (!b) throw new Error("the backup of another build is not in the list");
+  assert.equal(b.same_build, false);
+  assert.deepEqual(restoreCall(b, other.args.backup), { command: backupsWire.restore.command, args: other.args });
+  assert.equal(otherBuildText(b), "Made on v469e (32-bit)");
+  const date = "10 Dec 2026 at 21:30";
+  // Automatic backups on: one confirmation.
+  assert.equal(
+    restoreQuestion(b, date),
+    "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now get PG's values. Your current settings are backed up first.",
+  );
+  const unrecorded = { ...b, keys_recorded: false };
+  assert.equal(
+    restoreQuestion(unrecorded, date),
+    "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now keep the game's own defaults. Your current settings are backed up first.",
+  );
+  // Automatic backups off: the one question with three buttons, which claims no backup.
+  const asked = backupPrompt(restoreStep(b, date));
+  assert.equal(
+    asked.text,
+    "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now get PG's values.\n\nBack up your current settings first?",
+  );
+  assert.equal(asked.yes, "Back up and restore");
+  assert.equal(asked.no, "Restore without a backup");
+  // A backup of the installed build asks as before.
+  const same = backups.find((x) => x.same_build);
+  if (!same) throw new Error("the fixture has no backup of the installed build");
+  assert.deepEqual(restoreStep(same, date), { kind: "restore", date });
+  assert.equal(restoreQuestion(same, date), "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nYour settings as they are now are saved as a new backup first.");
+});
+
+test("a step names the settings new in this build that got PG's values: a few, then how many more", () => {
+  assert.equal(newSettingsText("Update", ["VkLowLatency"]), "Update added PG's value for 1 setting that is new in this build: VkLowLatency.");
+  assert.equal(newSettingsText("Update", ["A", "B"]), "Update added PG's values for 2 settings that are new in this build: A and B.");
+  assert.equal(
+    newSettingsText("Update", ["A", "B", "C", "D", "E"]),
+    "Update added PG's values for 5 settings that are new in this build: A, B, C and 2 more.",
+  );
 });

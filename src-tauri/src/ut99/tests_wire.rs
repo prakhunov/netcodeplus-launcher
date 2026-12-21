@@ -167,8 +167,8 @@ fn listed_in_order(name: &str, list: &super::backup::Ut99Backups) {
     );
     if let Some(step) = &list.step {
         assert!(
-            list.backups.iter().any(|b| &b.id == step && b.restorable),
-            "{name}: the step is a listed, restorable backup"
+            list.backups.iter().any(|b| &b.id == step),
+            "{name}: the step is a listed backup"
         );
     }
 }
@@ -212,11 +212,6 @@ fn the_backup_refusals_the_tab_shows_are_the_backends_sentences() {
     for (name, value) in cases("restore", "refusals") {
         let refusal: super::backup::Ut99RestoreRefusal = round_trips(&name, &value);
         let made = match name.as_str() {
-            "a backup of another build" => BackupError::OtherBuild {
-                tag: "v469e".into(),
-                bits: "32-bit",
-            }
-            .into(),
             "the game runs" => super::backup::Ut99RestoreRefusal::from(
                 super::backup::RESTORE_GAME_RUNNING.to_string(),
             ),
@@ -558,4 +553,23 @@ fn the_steps_that_swap_the_game_folder_say_whether_to_back_up_first() {
             Reason::RestorePrevious,
         ]
     );
+}
+
+/// Restore of a backup made on another build sends what any restore sends:
+/// the backend takes it, and the backup is listed as one of another build.
+#[test]
+fn a_restore_of_another_build_is_sent_as_any_restore() {
+    let all = read("backups.json");
+    let other = &all["restore"]["other_build"];
+    let args: RestoreArgs = serde_json::from_value(other["args"].clone()).expect("args");
+    assert!(args.backup);
+    let id = other["args"]["id"].as_str().expect("id");
+    let listed: super::backup::Ut99Backups =
+        round_trips("list", &all["list"]["returns"][1]["value"]);
+    let b = listed
+        .backups
+        .iter()
+        .find(|b| b.id == id)
+        .expect("the backup is listed");
+    assert!(!b.same_build);
 }

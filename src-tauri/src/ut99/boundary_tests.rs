@@ -107,7 +107,8 @@ fn unpacked(root: &Path) -> bool {
 
 #[test]
 fn restore_pg_settings_looks_for_the_game_after_unpacking() {
-    let plan = ncp_host::ut99::backup::Plan::new(chrono::Utc::now(), "20261219-120000", &|| 20);
+    let plan =
+        ncp_host::ut99::backup::Plan::new(chrono::Utc::now(), "20261219-120000", &|| 20, None);
     let dir = tempfile::tempdir().unwrap();
     let root = installed(dir.path());
     let (zip, sha) = preset_zip(dir.path());

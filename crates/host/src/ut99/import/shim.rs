@@ -52,6 +52,7 @@ pub(crate) fn plan(stamp: &str, now: DateTime<Utc>) -> crate::ut99::backup::Plan
         stamp,
         limit: &limit,
         free: &unknown,
+        keys: None,
     }
 }
 
@@ -107,6 +108,7 @@ pub(crate) fn apply_short_of_space(
         stamp: "20261218-150000",
         limit: &limit,
         free: &tight,
+        keys: None,
     };
     with_door(root, &|| true, |d| {
         super::apply::apply(d, request, ctx, Some(&plan))
