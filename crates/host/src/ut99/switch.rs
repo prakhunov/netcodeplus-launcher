@@ -2372,6 +2372,9 @@ where
         return Ok(Recovered::NOTHING);
     };
     let moves = journal.checked_moves().map_err(bad)?;
+    // Where the plan puts the player's files, said once it is finished.
+    let carried = moves.iter().filter(|planned| !planned.kept).count();
+    let kept_in = kept_folder(root, &moves);
     let displaced = journal.checked_displaced().map_err(bad)?;
     let unresolved = |reason: String| SwitchError::Unresolved {
         journal: journal_file.clone(),
@@ -2644,8 +2647,8 @@ where
     Ok(if forward {
         Recovered {
             recovery: Recovery::Finished(operation),
-            carried: moves.iter().filter(|planned| !planned.kept).count(),
-            kept_in: kept_folder(root, &moves),
+            carried,
+            kept_in,
         }
     } else {
         Recovered {
