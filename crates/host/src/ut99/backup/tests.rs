@@ -715,7 +715,7 @@ fn stage(root: &Path, tag: &str, clean: bool) {
 }
 
 fn switch_in(root: &Path) {
-    guarded(root, |g| crate::ut99::switch::switch(g)).unwrap();
+    guarded(root, crate::ut99::switch::switch).unwrap();
 }
 
 #[test]
@@ -733,7 +733,7 @@ fn backups_outlive_a_clean_reinstall_deleting_the_previous_build_and_build_chang
     assert_eq!(files_under(&base), before);
 
     // Delete previous build.
-    guarded(&root, |g| crate::ut99::switch::discard_old(g)).unwrap();
+    guarded(&root, crate::ut99::switch::discard_old).unwrap();
     assert!(!crate::ut99::switch::old_dir(&root).exists());
     assert_eq!(files_under(&base), before);
     let listed = list(&root).unwrap();
@@ -751,7 +751,7 @@ fn backups_outlive_a_clean_reinstall_deleting_the_previous_build_and_build_chang
     assert!(matches!(err, BackupError::OtherBuild { .. }), "{err:?}");
 
     // Restore previous build: restorable again.
-    guarded(&root, |g| crate::ut99::switch::revert(g)).unwrap();
+    guarded(&root, crate::ut99::switch::revert).unwrap();
     let installed = BuildRecord::load(&game_dir(&root)).unwrap();
     assert_eq!(installed.tag, "v469f-rc7");
     assert!(list(&root)
