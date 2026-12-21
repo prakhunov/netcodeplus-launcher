@@ -1507,15 +1507,7 @@ fn download_noting(
         standings[i] = Standing::Ready(Source::Zip(zip.clone()));
         if interleave && !in_set.contains(&i) {
             // A game started meanwhile: the rest piles up for later.
-            interleave = place_at(
-                file,
-                &Source::Zip(zip),
-                i,
-                &mut standings,
-                layout,
-                enter,
-                c,
-            )?;
+            interleave = place_at(file, &Source::Zip(zip), i, &mut standings, layout, enter, c)?;
         }
         progress.files_done += 1;
         progress.bytes_done = base + file.download.size_bytes;
@@ -7921,7 +7913,10 @@ mod tests {
         };
         let (done, end) = into_game(&s, &index, &mut fetch, &AtomicBool::new(false));
         end.unwrap();
-        assert!(done.placed.is_empty() && done.updated.is_empty(), "{done:?}");
+        assert!(
+            done.placed.is_empty() && done.updated.is_empty(),
+            "{done:?}"
+        );
         assert!(!s.game().join("Maps/DM-AimRange.unr").exists());
         assert_eq!(fs::read(&moves).unwrap(), b"my new moves");
         let t = totals_of_game(&s, &index);
@@ -7946,7 +7941,10 @@ mod tests {
         };
         let (done, end) = into_game(&s, &index, &mut fetch, &AtomicBool::new(false));
         end.unwrap();
-        assert!(done.placed.is_empty() && done.updated.is_empty(), "{done:?}");
+        assert!(
+            done.placed.is_empty() && done.updated.is_empty(),
+            "{done:?}"
+        );
         assert!(!s.game().join("Maps/DM-AimRange.unr").exists());
         assert!(!int.exists());
         assert!(none_of_ours(&s.game()));

@@ -2501,7 +2501,10 @@ mod tests {
         );
         assert_eq!(update_stop_text("cancelled".into(), &done), "cancelled");
         assert_eq!(
-            update_stop_text("Couldn't get PG's files: x. Click Check for updates to try again.".into(), &nothing()),
+            update_stop_text(
+                "Couldn't get PG's files: x. Click Check for updates to try again.".into(),
+                &nothing()
+            ),
             "Couldn't get PG's files: x. Click Check for updates to try again."
         );
     }
@@ -2571,7 +2574,13 @@ mod tests {
             absent: vec!["System/AimTrainer.int".into()],
             ..Totals::default()
         };
-        let out = repair_outcome(&content::Replaced::default(), None, Some(&held), &nothing(), &asked);
+        let out = repair_outcome(
+            &content::Replaced::default(),
+            None,
+            Some(&held),
+            &nothing(),
+            &asked,
+        );
         assert!(!out.finished);
         assert_eq!(
             out.note.as_deref(),
