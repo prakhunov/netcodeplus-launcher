@@ -1544,7 +1544,7 @@ fn crosshair_fx_with_own_pack() -> Fx {
     fs::write(
         fx.old.join("System/User.ini"),
         "[Engine.Input]\r\nF=Jump\r\n\r\n[Engine.HUD]\r\nCrosshair=1\r\n\r\n\
-         [Botpack.ChallengeHUD]\r\nCrosshairCount=15\r\nCrossHairs[1]=MyXhair.Ring\r\n",
+         [Botpack.ChallengeHUD]\r\nCrosshairCount=15\r\nCrossHairs[3]=MyXhair.Ring\r\n",
     )
     .unwrap();
     fx

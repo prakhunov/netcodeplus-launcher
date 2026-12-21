@@ -542,7 +542,7 @@ fn commit_reset_with(
         .map_err(io_error("place file", &current))?;
     // What the backup holds is what is replaced, at every try.
     let expected = fs::read(&backup).map_err(io_error("read", &backup))?;
-    match commit::replace_if_with(inside, tmp, &dest, Some(&expected), rename) {
+    match commit::replace_if_with(inside, tmp, &dest, Some(expected.as_slice()), rename) {
         Ok(()) => {}
         Err(e) if commit::is_changed(&e) => return Err(changed()),
         Err(e) => return Err(io_error("place file", &current)(e)),

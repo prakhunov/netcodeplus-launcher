@@ -1,77 +1,11 @@
 {
-  "yes": {
-    "rows": [
-      {
-        "id": "unit:igplus_crosshair",
-        "entries": [
-          {
-            "file": "InstaGibPlus.ini",
-            "key": "CrosshairLayers[1]",
-            "now": "(bUse=False)",
-            "old": "(bUse=True)",
-            "section": "ClientSettings",
-            "yours": "(bUse=True)"
-          }
-        ],
-        "packs": []
-      },
-      {
-        "id": "unit:crosshairs",
-        "entries": [
-          {
-            "file": "User.ini",
-            "key": "Crosshair",
-            "now": "3",
-            "old": "1",
-            "section": "Engine.HUD",
-            "yours": "1"
-          },
-          {
-            "file": "User.ini",
-            "key": "CrosshairCount",
-            "now": "12",
-            "old": "15",
-            "section": "Botpack.ChallengeHUD",
-            "yours": "15"
-          },
-          {
-            "file": "User.ini",
-            "key": "CrossHairs[1]",
-            "now": "CrossDot.CrossDot0",
-            "old": "MyXhair.Ring",
-            "section": "Botpack.ChallengeHUD",
-            "yours": "MyXhair.Ring"
-          }
-        ],
-        "packs": [
-          {
-            "bytes": 2048,
-            "folder": "Textures",
-            "name": "MyXhair.utx"
-          }
-        ]
-      },
-      {
-        "id": "Botpack.ChallengeHUD/Opacity",
-        "entries": [
-          {
-            "file": "User.ini",
-            "key": "Opacity",
-            "now": "16",
-            "old": "12",
-            "section": "Botpack.ChallengeHUD",
-            "yours": "12"
-          }
-        ],
-        "packs": []
-      }
-    ],
-    "settings": 5
+  "group unticked": {
+    "rows": [],
+    "settings": 0
   },
   "no": {
     "rows": [
       {
-        "id": "unit:igplus_crosshair",
         "entries": [
           {
             "file": "InstaGibPlus.ini",
@@ -98,10 +32,10 @@
             "yours": "20"
           }
         ],
+        "id": "unit:igplus_crosshair",
         "packs": []
       },
       {
-        "id": "Botpack.ChallengeHUD/Opacity",
         "entries": [
           {
             "file": "User.ini",
@@ -112,15 +46,15 @@
             "yours": "12"
           }
         ],
+        "id": "Botpack.ChallengeHUD/Opacity",
         "packs": []
       }
     ],
     "settings": 4
   },
-  "unanswered": {
+  "no question": {
     "rows": [
       {
-        "id": "Botpack.ChallengeHUD/Opacity",
         "entries": [
           {
             "file": "User.ini",
@@ -131,6 +65,7 @@
             "yours": "12"
           }
         ],
+        "id": "Botpack.ChallengeHUD/Opacity",
         "packs": []
       }
     ],
@@ -139,7 +74,6 @@
   "question unticked": {
     "rows": [
       {
-        "id": "Botpack.ChallengeHUD/Opacity",
         "entries": [
           {
             "file": "User.ini",
@@ -150,19 +84,15 @@
             "yours": "12"
           }
         ],
+        "id": "Botpack.ChallengeHUD/Opacity",
         "packs": []
       }
     ],
     "settings": 1
   },
-  "group unticked": {
-    "rows": [],
-    "settings": 0
-  },
-  "no question": {
+  "unanswered": {
     "rows": [
       {
-        "id": "Botpack.ChallengeHUD/Opacity",
         "entries": [
           {
             "file": "User.ini",
@@ -173,9 +103,79 @@
             "yours": "12"
           }
         ],
+        "id": "Botpack.ChallengeHUD/Opacity",
         "packs": []
       }
     ],
     "settings": 1
+  },
+  "yes": {
+    "rows": [
+      {
+        "entries": [
+          {
+            "file": "InstaGibPlus.ini",
+            "key": "CrosshairLayers[1]",
+            "now": "(bUse=False)",
+            "old": "(bUse=True)",
+            "section": "ClientSettings",
+            "yours": "(bUse=True)"
+          }
+        ],
+        "id": "unit:igplus_crosshair",
+        "packs": []
+      },
+      {
+        "entries": [
+          {
+            "file": "User.ini",
+            "key": "Crosshair",
+            "now": "3",
+            "old": "1",
+            "section": "Engine.HUD",
+            "yours": "1"
+          },
+          {
+            "file": "User.ini",
+            "key": "CrosshairCount",
+            "now": "12",
+            "old": "15",
+            "section": "Botpack.ChallengeHUD",
+            "yours": "15"
+          },
+          {
+            "file": "User.ini",
+            "key": "CrossHairs[1]",
+            "now": "CrossDot.CrossDot0",
+            "old": "MyXhair.Ring",
+            "section": "Botpack.ChallengeHUD",
+            "yours": "MyXhair.Ring"
+          }
+        ],
+        "id": "unit:crosshairs",
+        "packs": [
+          {
+            "bytes": 2048,
+            "folder": "Textures",
+            "name": "MyXhair.utx"
+          }
+        ]
+      },
+      {
+        "entries": [
+          {
+            "file": "User.ini",
+            "key": "Opacity",
+            "now": "16",
+            "old": "12",
+            "section": "Botpack.ChallengeHUD",
+            "yours": "12"
+          }
+        ],
+        "id": "Botpack.ChallengeHUD/Opacity",
+        "packs": []
+      }
+    ],
+    "settings": 5
   }
 }

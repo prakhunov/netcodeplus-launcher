@@ -801,7 +801,7 @@ mod tests {
         let mut tries = 0;
         let err = guarded(dir.path(), |g| {
             let dest = g.file("System/User.ini").unwrap();
-            replace_if_with(g, tmp, &dest, Some(b"old"), &mut |from, to| {
+            replace_if_with(g, tmp, &dest, Some(b"old".as_slice()), &mut |from, to| {
                 tries += 1;
                 if tries == 1 {
                     // An editor holds the file, and saves it meanwhile.
@@ -827,7 +827,7 @@ mod tests {
         let mut tries = 0;
         guarded(dir.path(), |g| {
             let dest = g.file("System/User.ini").unwrap();
-            replace_if_with(g, tmp, &dest, Some(b"old"), &mut |from, to| {
+            replace_if_with(g, tmp, &dest, Some(b"old".as_slice()), &mut |from, to| {
                 tries += 1;
                 if tries == 1 {
                     return Err(io::ErrorKind::PermissionDenied.into());
@@ -843,7 +843,7 @@ mod tests {
         let (_, tmp) = conditional(&system, b"theirs");
         let err = guarded(dir.path(), |g| {
             let dest = g.file("System/User.ini").unwrap();
-            replace_if(g, tmp, &dest, Some(b"old"))
+            replace_if(g, tmp, &dest, Some(b"old".as_slice()))
         })
         .unwrap_err();
         assert!(is_changed(&err), "{err}");
