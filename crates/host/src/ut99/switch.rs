@@ -1238,7 +1238,32 @@ pub fn keep_aside(inside: &Closed<'_>, relatives: &[String]) -> Result<Vec<KeptF
     Ok(kept)
 }
 
-/// What [`recover`] did.
+/// What [`recover`] did, and where a finished operation put the player's
+/// files that were in its journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recovered {
+    /// Which way it went.
+    pub recovery: Recovery,
+    /// Finished: how many of the player's files the journal carried into the
+    /// tree in use now (going back from a clean reinstall: its demos and
+    /// screenshots). `0` otherwise.
+    pub carried: usize,
+    /// Finished: the folder in [`kept_dir`] the journal's kept files went
+    /// to, or [`kept_dir`] itself when they needed more than one folder.
+    /// `None` when none went there, or nothing was finished.
+    pub kept_in: Option<PathBuf>,
+}
+
+impl Recovered {
+    /// Nothing was pending.
+    pub const NOTHING: Self = Self {
+        recovery: Recovery::Nothing,
+        carried: 0,
+        kept_in: None,
+    };
+}
+
+/// Which way [`recover`] went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {
     /// There was no journal, so nothing had been interrupted; nothing was
@@ -1306,7 +1331,7 @@ pub enum Recovery {
 /// both before anything is touched; [`SwitchError::NotRecovered`] when a step
 /// fails part-way. The journal is kept in every case, so a later call can try
 /// again.
-pub fn recover(inside: &Closed<'_>) -> Result<Recovery, SwitchError> {
+pub fn recover(inside: &Closed<'_>) -> Result<Recovered, SwitchError> {
     recover_checked(inside.root(), move_entry, &|| recheck(inside))
 }
 
@@ -1629,22 +1654,7 @@ where
             // Where the clean tree's files went: its one folder, or the kept
             // folder when names that differ only in case needed more.
             let set_aside = (scope == Scope::SetAside)
-                .then(|| {
-                    let folders: HashSet<_> = plan
-                        .moves
-                        .iter()
-                        .filter(|planned| planned.kept)
-                        .filter_map(|planned| planned.to.components().next())
-                        .collect();
-                    match folders.len() {
-                        0 => None,
-                        1 => folders
-                            .into_iter()
-                            .next()
-                            .map(|folder| kept_root.join(folder)),
-                        _ => Some(kept_root.clone()),
-                    }
-                })
+                .then(|| kept_folder(root, &plan.moves))
                 .flatten();
             let kept: Vec<KeptFile> = plan
                 .moves
@@ -2341,11 +2351,15 @@ fn recover_with<F>(root: &Path, rename: F) -> Result<Recovery, SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    recover_checked(root, rename, &unchecked)
+    recover_checked(root, rename, &unchecked).map(|recovered| recovered.recovery)
 }
 
 /// [`recover`] with `still` asked right before the moves after a long step.
-fn recover_checked<F>(root: &Path, mut rename: F, still: Still<'_>) -> Result<Recovery, SwitchError>
+fn recover_checked<F>(
+    root: &Path,
+    mut rename: F,
+    still: Still<'_>,
+) -> Result<Recovered, SwitchError>
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
@@ -2355,7 +2369,7 @@ where
         source,
     };
     let Some(journal) = Journal::load(&journal_file).map_err(bad)? else {
-        return Ok(Recovery::Nothing);
+        return Ok(Recovered::NOTHING);
     };
     let moves = journal.checked_moves().map_err(bad)?;
     let displaced = journal.checked_displaced().map_err(bad)?;
@@ -2628,10 +2642,36 @@ where
         unmark(root, &trees.outgoing);
     }
     Ok(if forward {
-        Recovery::Finished(operation)
+        Recovered {
+            recovery: Recovery::Finished(operation),
+            carried: moves.iter().filter(|planned| !planned.kept).count(),
+            kept_in: kept_folder(root, &moves),
+        }
     } else {
-        Recovery::RolledBack(operation)
+        Recovered {
+            recovery: Recovery::RolledBack(operation),
+            ..Recovered::NOTHING
+        }
     })
+}
+
+/// Where the planned `moves` into [`kept_dir`] under `root` go: their one
+/// folder there, or [`kept_dir`] itself when they need more than one; `None`
+/// when none goes there.
+fn kept_folder(root: &Path, moves: &[Move]) -> Option<PathBuf> {
+    let folders: HashSet<_> = moves
+        .iter()
+        .filter(|planned| planned.kept)
+        .filter_map(|planned| planned.to.components().next())
+        .collect();
+    match folders.len() {
+        0 => None,
+        1 => folders
+            .into_iter()
+            .next()
+            .map(|folder| kept_dir(root).join(folder)),
+        _ => Some(kept_dir(root)),
+    }
 }
 
 /// A path inside a tree: relative, and as a `/`-separated string.
@@ -4800,7 +4840,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{context}: the journal has no note"));
         assert_eq!(planned.before.as_deref(), Some(BEFORE_NOTE), "{context}");
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
             expected,
             "{context}"
         );
@@ -4955,7 +4995,7 @@ mod tests {
         assert!(matches!(err, SwitchError::NotRestored { .. }), "{err}");
         assert!(journal_path(root.path()).is_file());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert_eq!(snapshot(root.path()), finished);
@@ -4975,7 +5015,7 @@ mod tests {
         assert!(matches!(err, SwitchError::NotRecovered { .. }), "{err}");
         assert!(journal_path(root.path()).is_file());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert_eq!(snapshot(root.path()), finished);
@@ -4987,7 +5027,7 @@ mod tests {
         switched(root.path());
         let before = snapshot(root.path());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
             Recovery::Nothing
         );
         assert_eq!(snapshot(root.path()), before);
@@ -4999,12 +5039,12 @@ mod tests {
         installed(root.path());
         crash(root.path(), Operation::Switch, 4);
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
             Recovery::Finished(Operation::Switch)
         );
         let after = snapshot(root.path());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
             Recovery::Nothing
         );
         assert_eq!(snapshot(root.path()), after);
@@ -5043,7 +5083,7 @@ mod tests {
         }
         fs::write(&path, &original).unwrap();
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
             Recovery::Finished(Operation::Switch)
         );
     }
@@ -5160,7 +5200,7 @@ mod tests {
 
         // Recovery leaves the staged build alone, and it can go in next.
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
             Recovery::Finished(Operation::Switch)
         );
         let files = installed_players_files();
@@ -5417,7 +5457,7 @@ mod tests {
         }
         fs::write(&path, &original).unwrap();
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert_kept_once(root.path(), &colliding_players_files(), true, "recovered");
@@ -5839,7 +5879,7 @@ mod tests {
                 (Recovery::Finished(operation), &finished)
             };
             assert_eq!(
-                crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+                crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
                 expected,
                 "{context}"
             );
@@ -5850,7 +5890,7 @@ mod tests {
         setup(root.path());
         crash_before_removing_the_journal(root.path(), operation);
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
             Recovery::Finished(operation)
         );
         assert_eq!(snapshot(root.path()), finished);
@@ -5864,6 +5904,58 @@ mod tests {
     #[test]
     fn going_back_from_a_reinstall_killed_at_any_step_is_put_in_order() {
         kill_clean_at_every_step(reinstalled, Operation::Revert);
+    }
+
+    /// Going back from a reinstall, killed after the trees moved: the
+    /// recovery says where the journal's files went, the clean tree's into
+    /// their kept folder and its screenshot into the game. With no file of
+    /// the player's in the clean tree, none went anywhere.
+    #[test]
+    fn a_finished_going_back_says_where_the_files_went() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstalled(root);
+        crash(root, Operation::Revert, 3);
+        let recovered = recover_checked(root, move_entry, &unchecked).unwrap();
+        assert_eq!(
+            recovered,
+            Recovered {
+                recovery: Recovery::Finished(Operation::Revert),
+                carried: 1,
+                kept_in: Some(kept_dir(root).join("v469f-clean-reinstall-1")),
+            }
+        );
+        assert!(kept_dir(root)
+            .join("v469f-clean-reinstall-1/Maps/NewOnly.unr")
+            .is_file());
+
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        build(&game_dir(root), "v469e", OLD_OWNED, &[]);
+        build(&staging_dir(root), "v469f", NEW_OWNED, &[]);
+        mark_clean(&staging_dir(root));
+        crate::ut99::boundary::testing::guarded(root, switch).unwrap();
+        crash_before_removing_the_journal(root, Operation::Revert);
+        assert_eq!(
+            recover_checked(root, move_entry, &unchecked).unwrap(),
+            Recovered {
+                recovery: Recovery::Finished(Operation::Revert),
+                ..Recovered::NOTHING
+            }
+        );
+        assert!(!kept_dir(root).exists());
+        // Undone, nothing went anywhere either.
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        reinstalled(root);
+        crash(root, Operation::Revert, 1);
+        assert_eq!(
+            recover_checked(root, move_entry, &unchecked).unwrap(),
+            Recovered {
+                recovery: Recovery::RolledBack(Operation::Revert),
+                ..Recovered::NOTHING
+            }
+        );
     }
 
     #[test]
@@ -6191,7 +6283,7 @@ mod tests {
                 _ => Recovery::Finished(Operation::Switch),
             };
             assert_eq!(
-                crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+                crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
                 expected,
                 "{context}"
             );
@@ -6222,7 +6314,7 @@ mod tests {
         .unwrap();
         assert!(retired_dir(root).is_dir());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert!(!retired_dir(root).exists());
@@ -6296,7 +6388,7 @@ mod tests {
         assert!(retired_dir(root).is_dir());
         assert!(!old_dir(root).exists());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+            crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
             Recovery::RolledBack(Operation::Switch)
         );
         assert_eq!(snapshot(root), before);
@@ -6636,7 +6728,7 @@ mod tests {
                 _ => Recovery::Finished(Operation::Switch),
             };
             assert_eq!(
-                crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+                crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
                 expected,
                 "{context}"
             );
@@ -6922,7 +7014,7 @@ mod tests {
                 Recovery::Finished(Operation::Revert)
             };
             assert_eq!(
-                crate::ut99::boundary::testing::guarded(root, recover).unwrap(),
+                crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
                 expected,
                 "{context}"
             );

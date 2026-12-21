@@ -94,8 +94,8 @@ use ncp_host::ut99::stage::{
 use ncp_host::ut99::switch::{
     begin_staging, check_previous_build, discard_old, discard_staged, game_dir, journal_path,
     kept_dir, old_dir, previous_build_now, recover, retired_dir, retiring_mark, revert,
-    staging_dir, staging_mark, switch_replacing, MayReplace, Operation, PreviousBuild, Recovery,
-    SwitchError,
+    staging_dir, staging_mark, switch_replacing, MayReplace, Operation, PreviousBuild, Recovered,
+    Recovery, SwitchError,
 };
 use ncp_host::ut99::tree::{self, ListedBuild, TreeList, TreeListError};
 use ncp_host::ut99::tune::{self, Edit, GameSettings, PcSettings, Renderer};
@@ -944,22 +944,23 @@ fn check_space(free: Option<u64>, needed: u64, doing: &str) -> Result<(), String
     }
 }
 
-/// One plain sentence for what [`recover`] did, or `None` when it did nothing.
-/// `clean` is whether a Reinstall's clean tree ([`BuildRecord::clean_install`])
-/// took part: for a finished switch the tree in use now, into which only the
-/// player's demos and screenshots were carried; for a finished going back
-/// the tree left, whose other files of the player's were moved into `kept`.
-fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
-    let text = match recovery {
+/// One plain sentence for what [`recover`] did in `root`, or `None` when it
+/// did nothing. `clean` is whether a Reinstall's clean tree
+/// ([`BuildRecord::clean_install`]) took part: for a finished switch the tree
+/// in use now, into which only the player's demos and screenshots were
+/// carried; for a finished going back the tree left, whose files the
+/// recovery says it carried into the game or kept ([`Recovered`]).
+fn recovery_sentence(recovered: &Recovered, root: &Path, clean: bool) -> Option<String> {
+    if let (Recovery::Finished(Operation::Revert), true) = (recovered.recovery, clean) {
+        return Some(went_back_from_clean(recovered, root));
+    }
+    let text = match recovered.recovery {
         Recovery::Nothing => return None,
         Recovery::Finished(Operation::Switch) if clean => {
             "A Reinstall that was interrupted has been finished. Your demos and screenshots are in the new install. Your settings, maps and other files are still in the previous build. They stay there until you click Delete previous build, or until a later update or Reinstall replaces that build."
         }
         Recovery::Finished(Operation::Switch) => {
             "An update that was interrupted has been finished. Your files were carried over to the new build; any that clashed with it are in the kept folder."
-        }
-        Recovery::Finished(Operation::Revert) if clean => {
-            "Going back to the previous build was interrupted and has now been finished. Your settings, maps and other files from the clean reinstall are in the kept folder in your install folder, and its demos and screenshots are in the game. Click Open folder to find them."
         }
         Recovery::Finished(Operation::Revert) => {
             "Going back to the previous build was interrupted and has now been finished."
@@ -972,6 +973,29 @@ fn recovery_sentence(recovery: Recovery, clean: bool) -> Option<String> {
         }
     };
     Some(text.to_string())
+}
+
+/// What a finished going back from a clean reinstall in `root` says: where
+/// the recovery put the clean tree's files, only the places it used.
+fn went_back_from_clean(recovered: &Recovered, root: &Path) -> String {
+    let done = "Going back to the previous build was interrupted and has now been finished.";
+    let kept = recovered.kept_in.as_deref().map(|folder| {
+        let shown = folder.strip_prefix(root).unwrap_or(folder);
+        format!(
+            "Your settings, maps and other files from the clean reinstall are in {} in your install folder",
+            shown.display()
+        )
+    });
+    match (kept, recovered.carried > 0) {
+        (Some(kept), true) => format!(
+            "{done} {kept}, and its demos and screenshots are in the game. Click Open folder to find them."
+        ),
+        (Some(kept), false) => format!("{done} {kept}. Click Open folder to find them."),
+        (None, true) => {
+            format!("{done} The demos and screenshots from the clean reinstall are in the game.")
+        }
+        (None, false) => done.to_string(),
+    }
 }
 
 /// The installed build named by `record`.
@@ -1178,7 +1202,7 @@ impl From<RecoverError> for String {
 /// and a running game holds files in them open and writes its settings back
 /// when it closes. `game_running` is asked only while a journal is pending,
 /// so a root with nothing to put in order never looks for the game.
-fn recover_owned(root: &Path, game_running: impl Fn() -> bool) -> Result<Recovery, RecoverError> {
+fn recover_owned(root: &Path, game_running: impl Fn() -> bool) -> Result<Recovered, RecoverError> {
     recover_owned_in(root, &CallerHolds, game_running)
 }
 
@@ -1187,7 +1211,7 @@ fn recover_owned_in(
     root: &Path,
     slot: &dyn SlotHeld,
     game_running: impl Fn() -> bool,
-) -> Result<Recovery, RecoverError> {
+) -> Result<Recovered, RecoverError> {
     recover_owned_looking(root, slot, game_running, |path| {
         std::fs::symlink_metadata(path).map(drop)
     })
@@ -1203,7 +1227,7 @@ fn recover_owned_looking(
     slot: &dyn SlotHeld,
     game_running: impl Fn() -> bool,
     look: impl FnOnce(&Path) -> io::Result<()>,
-) -> Result<Recovery, RecoverError> {
+) -> Result<Recovered, RecoverError> {
     owner::check(root).map_err(|e| not_ours(root, &e))?;
     // Anything at the journal's name counts as pending, a broken link
     // included: `recover` decides what it is, and only with the game closed.
@@ -1213,7 +1237,7 @@ fn recover_owned_looking(
     // trees stay for the next try.
     match look(&journal_path(root)) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Recovery::Nothing),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Recovered::NOTHING),
         Err(e) => {
             tracing::warn!(root = %root.display(), error = %e, "UT99 switch journal can't be looked at");
             return Err(RecoverError::Failed(JOURNAL_UNREADABLE.into()));
@@ -1234,7 +1258,7 @@ fn recover_owned_looking(
         }
         Err(e) => return Err(e.to_string().into()),
     };
-    if recovery != Recovery::Nothing {
+    if recovery.recovery != Recovery::Nothing {
         super::content::tree_changed();
     }
     Ok(recovery)
@@ -1249,7 +1273,8 @@ fn recover_and_sync_with(
     root: &Path,
     game_running: impl Fn() -> bool,
 ) -> Result<Option<String>, RecoverError> {
-    let recovery = recover_owned(root, game_running)?;
+    let recovered = recover_owned(root, game_running)?;
+    let recovery = recovered.recovery;
     let live = owner::installed(root).ok();
     if let Some(live) = &live {
         // After a revert the tree that was left sits where a staged one would.
@@ -1266,7 +1291,7 @@ fn recover_and_sync_with(
         }
         _ => live.is_some_and(|live| live.clean_install),
     };
-    Ok(recovery_sentence(recovery, clean))
+    Ok(recovery_sentence(&recovered, root, clean))
 }
 
 /// [`recover_and_sync_with`], looking for the game in `root` itself, for
@@ -5081,7 +5106,11 @@ mod tests {
             testing_channel: true,
             ..Ut99State::default()
         };
-        let recovered = recovery_sentence(Recovery::Finished(Operation::Switch), false);
+        let finished = Recovered {
+            recovery: Recovery::Finished(Operation::Switch),
+            ..Recovered::NOTHING
+        };
+        let recovered = recovery_sentence(&finished, Path::new("/d"), false);
         let s = build_status(
             &state,
             Path::new("/d"),
@@ -5103,7 +5132,7 @@ mod tests {
         assert!(s.recovered.as_deref().unwrap().contains("finished"));
         let json = serde_json::to_value(&s).unwrap();
         assert_eq!(json["installed"]["arch"], "windows-amd64");
-        assert!(recovery_sentence(Recovery::Nothing, false).is_none());
+        assert!(recovery_sentence(&Recovered::NOTHING, Path::new("/d"), false).is_none());
     }
 
     /// After a recovered Reinstall the tab says where the player's files
@@ -5112,18 +5141,55 @@ mod tests {
     /// the new build.
     #[test]
     fn a_recovered_switch_says_where_the_files_are() {
-        let finished = Recovery::Finished(Operation::Switch);
-        let reinstall = recovery_sentence(finished, true).unwrap();
+        let finished = Recovered {
+            recovery: Recovery::Finished(Operation::Switch),
+            ..Recovered::NOTHING
+        };
+        let reinstall = recovery_sentence(&finished, Path::new("/d"), true).unwrap();
         assert!(reinstall.contains("Reinstall"), "{reinstall}");
         assert!(
             reinstall.contains("still in the previous build"),
             "{reinstall}"
         );
-        let update = recovery_sentence(finished, false).unwrap();
+        let update = recovery_sentence(&finished, Path::new("/d"), false).unwrap();
         assert!(update.contains("kept folder"), "{update}");
         for text in [&reinstall, &update] {
             assert!(!text.contains("all in the new build"), "{text}");
         }
+    }
+
+    /// A going back from a clean reinstall finished by the recovery names
+    /// only the places it put files: the kept folder it used, the game for
+    /// demos and screenshots, and nothing when no file of the player's was
+    /// in the clean tree.
+    #[test]
+    fn a_recovered_going_back_names_only_where_files_went() {
+        let root = Path::new("/games/UT99");
+        let folder = root.join("kept").join("v469f-clean-reinstall-1");
+        let went_back = |carried, kept_in: Option<&PathBuf>| {
+            let recovered = Recovered {
+                recovery: Recovery::Finished(Operation::Revert),
+                carried,
+                kept_in: kept_in.cloned(),
+            };
+            recovery_sentence(&recovered, root, true).unwrap()
+        };
+        let both = went_back(1, Some(&folder));
+        let shown = Path::new("kept").join("v469f-clean-reinstall-1");
+        assert!(both.contains(&shown.display().to_string()), "{both}");
+        assert!(both.contains("demos and screenshots are in the game"), "{both}");
+        assert!(both.contains("Open folder"), "{both}");
+        let kept_only = went_back(0, Some(&folder));
+        assert!(kept_only.contains(&shown.display().to_string()), "{kept_only}");
+        assert!(!kept_only.contains("demos"), "{kept_only}");
+        let carried_only = went_back(2, None);
+        assert!(!carried_only.contains("kept"), "{carried_only}");
+        assert!(carried_only.contains("in the game"), "{carried_only}");
+        let nothing = went_back(0, None);
+        assert_eq!(
+            nothing,
+            "Going back to the previous build was interrupted and has now been finished."
+        );
     }
 
     /// The cancel flags are process-wide: every test that reaches a cancel
@@ -5364,7 +5430,7 @@ mod tests {
         assert_eq!(owner::check(&root), Ok(Owned::Prepared));
         assert_eq!(
             recover_owned(&root, || panic!("looked for the game")),
-            Ok(Recovery::Nothing)
+            Ok(Recovered::NOTHING)
         );
         boundary::with_closed_owned_game(
             &root,
@@ -6048,7 +6114,7 @@ mod tests {
             assert_eq!(snapshot(&root), trees);
         }
         assert_eq!(
-            recover_owned_in(&root, &slot, || false).unwrap(),
+            recover_owned_in(&root, &slot, || false).unwrap().recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert!(!journal_path(&root).exists());
