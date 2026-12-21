@@ -108,6 +108,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use super::process::game_running_in;
+use super::verify::PG_CHANGED_SINCE_VERIFY;
 use super::{fetch_verify, machine_64bit, state};
 
 /// Set by [`ut99_cancel`], polled by the downloads and between the steps of a
@@ -2495,6 +2496,7 @@ async fn install(
             state_preset: state.preset_applied,
             reinstall,
             agreed: Agreed::Any,
+            pg_list: None,
             installer: Installer::Allowed,
             first_install,
         },
@@ -2774,14 +2776,24 @@ pub(super) enum Installer {
 }
 
 /// What a stop says once the runtime installer ran at the player's request
-/// and the build then stopped with the tab's text `error`: Windows has
-/// changed, the game's files have not.
-fn after_runtime_installed(error: &str) -> String {
-    let what = "Microsoft's Visual C++ runtime was installed in Windows, but the game's files weren't changed";
+/// and the build then stopped with the tab's text `error`. Windows has
+/// changed. The game's files have not, unless a switch in `root` stopped
+/// part-way and left its journal: then the switch's own text says where
+/// everything is, and Windows' change is told after it, apart.
+fn after_runtime_installed(error: &str, root: &Path) -> String {
+    let windows = "Microsoft's Visual C++ runtime was installed in Windows";
+    if std::fs::symlink_metadata(journal_path(root)).is_ok() {
+        return format!("{error} Separately, {windows}.");
+    }
+    let what = format!("{windows}, but the game's files weren't changed");
     if error == "cancelled" {
         format!("Repair was cancelled. {what}. Click Verify to check again.")
     } else if error == PREVIOUS_CHANGED {
         format!("{what}: the previous build changed meanwhile. Click Verify to check again.")
+    } else if error == PG_CHANGED_SINCE_VERIFY {
+        format!(
+            "{what}: PG's list of maps and files changed meanwhile. Click Verify to check again."
+        )
     } else {
         format!("{error} {what}. Click Verify to check again.")
     }
@@ -2816,18 +2828,59 @@ pub(super) const RUNTIME_NOT_AGREED: &str =
 type BeforeStart = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 /// The check that the previous build the switch may replace is still the
-/// one `agreed` in `root`, so Windows is never changed for a Repair the
-/// player would be asked about again: [`PREVIOUS_CHANGED`] when it is not.
-fn still_agreed(root: &Path, agreed: &Agreed) -> BeforeStart {
-    match agreed {
-        Agreed::Any => no_check(),
-        Agreed::Only(agreed) => {
-            let (root, agreed) = (root.to_path_buf(), agreed.clone());
-            Box::new(move || match unagreed_previous(&root, agreed.as_ref())? {
+/// one `agreed` in `root`, and that PG's list a Repair checked PG's files
+/// against (`pg_list`) is still the session's ([`still_listed`] with
+/// `authorized`), so Windows is never changed for a Repair the player would
+/// be asked about again or that could not finish: [`PREVIOUS_CHANGED`] or
+/// [`PG_CHANGED_SINCE_VERIFY`] when it is not.
+fn still_agreed(
+    root: &Path,
+    agreed: &Agreed,
+    pg_list: Option<Sha256Digest>,
+    authorized: fn(&Sha256Digest) -> bool,
+) -> BeforeStart {
+    let previous = match agreed {
+        Agreed::Any => None,
+        Agreed::Only(agreed) => Some((root.to_path_buf(), agreed.clone())),
+    };
+    Box::new(move || {
+        still_listed(pg_list, authorized)?;
+        match previous {
+            Some((root, agreed)) => match unagreed_previous(&root, agreed.as_ref())? {
                 Some(_) => Err(PREVIOUS_CHANGED.into()),
                 None => Ok(()),
-            })
+            },
+            None => Ok(()),
         }
+    })
+}
+
+/// Whether PG's list with the digest `pg_list` (`None`: no PG work was
+/// asked for) is still the one the newest verified manifest of the session
+/// names, as `authorized` answers from what is known: a newer manifest that
+/// names the same list is fine, another list or none is
+/// [`PG_CHANGED_SINCE_VERIFY`].
+fn still_listed(
+    pg_list: Option<Sha256Digest>,
+    authorized: fn(&Sha256Digest) -> bool,
+) -> Result<(), String> {
+    match pg_list {
+        Some(digest) if !authorized(&digest) => Err(PG_CHANGED_SINCE_VERIFY.into()),
+        _ => Ok(()),
+    }
+}
+
+/// `build`, then [`still_listed`]: a tree built while PG's list changed is
+/// not switched in, and waits in `game.new` like any build that stopped.
+fn built_then_listed(
+    build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
+    pg_list: Option<Sha256Digest>,
+    authorized: fn(&Sha256Digest) -> bool,
+) -> impl FnOnce(&Path) -> Result<BuildRecord, String> {
+    move |staging| {
+        let record = build(staging)?;
+        still_listed(pg_list, authorized)?;
+        Ok(record)
     }
 }
 
@@ -2880,6 +2933,11 @@ struct Exact<'a> {
     /// A Clean reinstall, for the wording of a previous build refused.
     reinstall: bool,
     agreed: Agreed,
+    /// The digest of PG's list a Repair checked PG's files against, when
+    /// PG's files are repaired with the game's: still the session's list
+    /// right before Microsoft's installer starts and before the switch, or
+    /// neither happens. `None` otherwise.
+    pg_list: Option<Sha256Digest>,
     /// Whether Microsoft's runtime installer may run before the build.
     installer: Installer,
     /// No game in the root yet: one started from another folder holds none
@@ -2988,13 +3046,21 @@ async fn make_and_switch(
     if CANCEL.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
+    // PG's list a Repair checked against changed or was withdrawn while the
+    // downloads ran: nothing is built.
+    still_listed(exact.pg_list, super::content::authorized)?;
     if let Some(redist) = runtime_first {
         runtime_before_build(
             app,
             redist,
             &downloads,
             &client,
-            still_agreed(&root, &exact.agreed),
+            still_agreed(
+                &root,
+                &exact.agreed,
+                exact.pg_list,
+                super::content::authorized,
+            ),
         )
         .await?;
     }
@@ -3017,6 +3083,7 @@ async fn make_and_switch(
         state_preset: exact.state_preset,
     };
     let (reinstall, first_install, agreed) = (exact.reinstall, exact.first_install, exact.agreed);
+    let pg_list = exact.pg_list;
     let app_bg = app.clone();
     let root_bg = root.clone();
     let record = on_worker(slot, move |held| {
@@ -3028,7 +3095,11 @@ async fn make_and_switch(
             agreed.may(),
             held,
             open,
-            |staging| build_tree(&app_bg, &root, staging, &inputs),
+            built_then_listed(
+                |staging| build_tree(&app_bg, &root, staging, &inputs),
+                pg_list,
+                super::content::authorized,
+            ),
             |done| emit(&app_bg, "switch", done, 1),
         )
     })
@@ -3037,7 +3108,7 @@ async fn make_and_switch(
     .and_then(|built| built)
     .map_err(|e| {
         if installed_on_request {
-            after_runtime_installed(&e)
+            after_runtime_installed(&e, &root)
         } else {
             e
         }
@@ -3134,7 +3205,10 @@ fn repair_start(
 /// request, and only while the agreed previous build is still there.
 /// Both are decided together before anything is downloaded
 /// ([`repair_questions`]); when either is missing nothing is changed and
-/// the answer holds the questions.
+/// the answer holds the questions. When PG's files are repaired with the
+/// game's, `pg_list` is the digest of PG's list Verify checked them against:
+/// another list or none in the session stops it before Microsoft's
+/// installer starts and before the switch.
 ///
 /// The patch is the one kept in the downloads folder, else downloaded from
 /// the manifest when it still offers that exact archive; else nothing is
@@ -3148,6 +3222,7 @@ pub(super) async fn repair_game(
     slot: &InstallSlot,
     agreed: Option<&PreviousBuild>,
     runtime_agreed: bool,
+    pg_list: Option<Sha256Digest>,
 ) -> Result<GameRepair, String> {
     let (root, record, unagreed) = repair_start(state_file, agreed)?;
     if let Some(questions) =
@@ -3200,6 +3275,7 @@ pub(super) async fn repair_game(
             state_preset: state.preset_applied,
             reinstall: false,
             agreed: Agreed::Only(agreed.cloned()),
+            pg_list,
             installer: Installer::Asked(runtime_agreed),
             first_install: false,
         },
@@ -6692,7 +6768,7 @@ mod tests {
         let agreed = Agreed::Only(Some(shown.clone()));
         let out = tauri::async_runtime::block_on(start_installer(
             swapping,
-            still_agreed(&root, &agreed),
+            still_agreed(&root, &agreed, None, |_| false),
             run(&ran),
         ));
         assert_eq!(out.unwrap_err(), PREVIOUS_CHANGED);
@@ -6707,7 +6783,7 @@ mod tests {
             let ready = std::future::ready(Ok(()));
             tauri::async_runtime::block_on(start_installer(
                 ready,
-                still_agreed(&root, &agreed),
+                still_agreed(&root, &agreed, None, |_| false),
                 run(&ran),
             ))
             .unwrap()
@@ -6716,20 +6792,139 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst));
     }
 
+    /// PG's list a combined Repair checked against changed or was withdrawn
+    /// while the downloads ran: Microsoft's installer is not started and the
+    /// tree built is not switched in. The same list at a newer manifest, or a
+    /// Repair of the game's files alone, goes through.
+    #[test]
+    fn a_changed_pg_list_starts_neither_the_installer_nor_the_switch() {
+        let _flags = flags();
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        let live = record(&["System/UnrealTournament.exe"]);
+        built(&game_dir(&root), &live);
+        let checked = Some(Sha256Digest::from_bytes([7; 32]));
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let start = |pg_list, authorized: fn(&Sha256Digest) -> bool| {
+            let ran = std::sync::Arc::clone(&ran);
+            tauri::async_runtime::block_on(start_installer(
+                std::future::ready(Ok(())),
+                still_agreed(&root, &Agreed::Any, pg_list, authorized),
+                move || {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            ))
+        };
+        assert_eq!(
+            start(checked, |_| false).unwrap_err(),
+            PG_CHANGED_SINCE_VERIFY
+        );
+        assert!(!ran.load(Ordering::SeqCst), "Windows was not changed");
+        assert_eq!(
+            runtime_failed_before_build(PG_CHANGED_SINCE_VERIFY),
+            format!(
+                "The 64-bit game needs Microsoft's Visual C++ runtime, and it wasn't installed: {PG_CHANGED_SINCE_VERIFY}. Nothing was built and your downloads are kept. Try again, or tick the 32-bit box, which doesn't need it."
+            )
+        );
+        start(checked, |_| true).unwrap().unwrap();
+        assert!(ran.load(Ordering::SeqCst));
+        ran.store(false, Ordering::SeqCst);
+        start(None, |_| false).unwrap().unwrap();
+        assert!(ran.load(Ordering::SeqCst));
+
+        let switch = |pg_list, authorized: fn(&Sha256Digest) -> bool| {
+            COMMITTED.store(false, Ordering::Release);
+            build_and_switch(
+                &root,
+                false,
+                MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
+                || false,
+                built_then_listed(
+                    |staging| Ok(staged(staging, &GAME_FILES)),
+                    pg_list,
+                    authorized,
+                ),
+                |_| panic!("switched while PG's list changed"),
+            )
+        };
+        assert_eq!(
+            switch(checked, |_| false).unwrap_err(),
+            PG_CHANGED_SINCE_VERIFY
+        );
+        assert_eq!(BuildRecord::load(&game_dir(&root)).unwrap(), live);
+        assert!(!old_dir(&root).exists());
+        assert!(!journal_path(&root).exists());
+        let switch = |pg_list, authorized: fn(&Sha256Digest) -> bool| {
+            COMMITTED.store(false, Ordering::Release);
+            build_and_switch(
+                &root,
+                false,
+                MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
+                || false,
+                built_then_listed(
+                    |staging| Ok(staged(staging, &GAME_FILES)),
+                    pg_list,
+                    authorized,
+                ),
+                |_| {},
+            )
+        };
+        switch(checked, |_| true).unwrap();
+        assert!(old_dir(&root).exists());
+        switch(None, |_| false).unwrap();
+    }
+
     /// Once the runtime went in at the player's request, a later stop says
     /// so, and never asks the question again.
     #[test]
     fn a_stop_after_the_runtime_went_in_says_it_went_in() {
-        for e in ["cancelled", PREVIOUS_CHANGED, "The build failed."] {
-            let text = after_runtime_installed(e);
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        for e in [
+            "cancelled",
+            PREVIOUS_CHANGED,
+            PG_CHANGED_SINCE_VERIFY,
+            "The build failed.",
+        ] {
+            let text = after_runtime_installed(e, &root);
             assert!(
                 text.contains("Visual C++ runtime was installed in Windows"),
                 "{text}"
             );
             assert!(text.contains("game's files weren't changed"), "{text}");
+            assert!(!text.contains("Nothing was changed"), "{text}");
             assert_ne!(text, PREVIOUS_CHANGED);
             assert_ne!(text, "cancelled");
         }
+    }
+
+    /// The runtime went in, then the switch failed and putting the trees
+    /// back failed too: the switch's own text, with where everything is,
+    /// stands as it is, Windows' change is told apart after it, and nothing
+    /// says the game's files weren't changed.
+    #[test]
+    fn a_switch_not_put_back_after_the_runtime_went_in_is_not_called_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = abs(&dir, "UnrealTournament99");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(journal_path(&root), b"{}").unwrap();
+        let error = SwitchError::NotRestored {
+            error: io::Error::other("disk full"),
+            rollback: io::Error::other("locked"),
+            previous: old_dir(&root),
+            incoming: game_dir(&root),
+            stranded: vec![game_dir(&root).join("System/User.ini")],
+        }
+        .to_string();
+        let text = after_runtime_installed(&error, &root);
+        assert_eq!(
+            text,
+            format!("{error} Separately, Microsoft's Visual C++ runtime was installed in Windows.")
+        );
+        assert!(!text.contains("weren't changed"), "{text}");
     }
 
     /// Install A, Clean reinstall B, play on B (a unique bind, a mod, a
