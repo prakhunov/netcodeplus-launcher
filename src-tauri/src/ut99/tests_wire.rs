@@ -190,7 +190,9 @@ fn the_backups_list_the_tab_reads_is_what_the_backend_sends() {
     }
     for (name, value) in cases("restore", "returns") {
         let done: super::backup::Ut99Restored = round_trips(&name, &value);
-        listed_in_order(&name, &done.list);
+        if let Some(list) = &done.list {
+            listed_in_order(&name, list);
+        }
     }
 }
 
