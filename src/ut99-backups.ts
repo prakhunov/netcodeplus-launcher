@@ -20,8 +20,10 @@ import { clearResult, flashResult, resultHtml, showResult, startUt99Action } fro
 import {
   BACKUPS_KEPT_REFUSAL,
   BACKUP_GONE,
+  RESTORE_LIST_UNREAD,
   STEP_MOVED,
   archLabel,
+  askedPgValues,
   backsUpAutomatically,
   backupNowCall,
   backupAria,
@@ -46,9 +48,8 @@ import {
   overwriteQuestion,
   otherBuildText,
   restoreQuestion,
-  refusalShown,
+  restoreRefusalShown,
   renameCall,
-  restoreRefusal,
   restoreRequest,
   restoreStep,
   restoredText,
@@ -442,12 +443,21 @@ function notSent(undo: boolean): void {
 }
 
 // `undo`: the Undo of the note at the top, for the step it showed (`id`);
-// the box, with the result, is brought into view. An Undo is sent only
-// while the step still names `id`, checked at the click and again once the
-// question is answered, and the backend checks it once more. The files the
-// question names as deleted are the ones sent: the backend restores
-// nothing when they are no longer the ones it would delete.
+// the box, with the result, is brought into view. The list is read again
+// right before the question, so it says what the restore does now. An Undo
+// is sent only while the step still names `id`, checked at the click and
+// again once the question is answered, and the backend checks it once
+// more. What the question names (the files deleted, and PG's values for
+// settings new in this build) is what is sent: the backend restores nothing
+// when that is no longer what it would do.
 async function restore(id: string, undo: boolean): Promise<void> {
+  if (box.busy) return;
+  if (restoreRequest(id, undo, true, box.list, box.stepStale, []) === null) return notSent(undo);
+  if ((await readUt99Backups()) === undefined) {
+    showResult(undo ? "tab" : "backups", `<span class="warn">${escape(RESTORE_LIST_UNREAD)}</span>`);
+    hooks.redraw();
+    return;
+  }
   if (box.busy) return;
   if (restoreRequest(id, undo, true, box.list, box.stepStale, []) === null) return notSent(undo);
   const b = box.list?.backups.find((x) => x.id === id);
@@ -459,7 +469,7 @@ async function restore(id: string, undo: boolean): Promise<void> {
   );
   if (backup === null || box.busy) return;
   // A list or a change that answered while the question was open counts.
-  const call = restoreRequest(id, undo, backup, box.list, box.stepStale, step.removes);
+  const call = restoreRequest(id, undo, backup, box.list, box.stepStale, step.removes, askedPgValues(step));
   if (call === null) return notSent(undo);
   box.busy = true;
   startUt99Action();
@@ -480,7 +490,7 @@ async function restore(id: string, undo: boolean): Promise<void> {
     // Already as in the backup: no file changed.
     if (!r.already) hooks.filesChanged();
   } catch (err) {
-    const shown = refusalShown(restoreRefusal(err));
+    const shown = restoreRefusalShown(err);
     showResult(shown.top ? "tab" : place, `<span class="${shown.top ? "warn" : "ut99-danger"}">${escape(shown.message)}</span>`);
     inBox = !shown.top;
     // A refusal that touched nothing comes with the list as it is now.

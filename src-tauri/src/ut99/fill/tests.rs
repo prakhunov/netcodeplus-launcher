@@ -728,3 +728,104 @@ fn a_restore_stopped_before_its_step_was_settled_still_retires_the_fill_owed() {
     assert!(s.step_under_way(&fx.root).is_none());
     assert_eq!(s.settings_step(&fx.root), None);
 }
+
+/// The fill owed after an update waits for PG's list; Use PG's value for
+/// all then sets `User.ini=9` in `User.ini`, the file the fill is owed to.
+/// That edit keeps every other line, so `NewKey`, new in the build and
+/// unrelated to it, still gets PG's value once the list is at hand; the
+/// value it set stays.
+#[test]
+fn use_pg_s_value_for_all_leaves_an_unrelated_new_setting_owed() {
+    use super::super::install::{write_installed_backed, AsStep};
+    use ncp_host::ut99::tune::{Edit, When};
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fx = fixture();
+    let _ = take_notice(Some(&game_dir(&fx.root)));
+    fx.owe(FillStep::Update, &rc8());
+    fx.switched(&rc8());
+    fx.settle(|| List::Unknown, false);
+    assert!(fx.owed());
+    let edits = [Edit {
+        file: SettingsFile::User,
+        section: "Mine",
+        when: When::KeyPresent,
+        key: "User.ini",
+        value: "9".into(),
+    }];
+    let done = write_installed_backed(&fx.state, &edits, |_| false, AsStep::Unbacked);
+    done.result.unwrap();
+    assert_eq!(done.written, ["User.ini"]);
+    assert_eq!(fx.user(), b"[Mine]\r\nUser.ini=9\r\n");
+    assert!(fx.owed(), "still owed to User.ini");
+    fx.settle(held, false);
+    assert_eq!(fx.user(), b"[Mine]\r\nUser.ini=9\r\nNewKey=7\r\n");
+    assert!(!fx.owed());
+    assert_eq!(
+        take_notice(Some(&game_dir(&fx.root))),
+        Some(Ut99Filled {
+            step: FillStep::Update,
+            added: vec!["NewKey".into()],
+            not_added: None,
+        })
+    );
+}
+
+/// A restore still puts the whole file in place: once its step is settled
+/// the fill owed to that file is dropped, and `NewKey` is never appended to
+/// the restored file.
+#[test]
+fn a_settled_restore_still_retires_the_fill_owed_to_its_file() {
+    use super::super::backup::{restore_inside, Restoring};
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fx = fixture();
+    let _ = take_notice(Some(&game_dir(&fx.root)));
+    fx.owe(FillStep::Update, &rc8());
+    fx.switched(&rc8());
+    fx.settle(|| List::Unknown, false);
+    let user = game_dir(&fx.root).join("System/User.ini");
+    let restored = b"[Mine]\r\nUser.ini=4\r\n";
+    fs::write(&user, restored).unwrap();
+    let probe = |_: &Path| false;
+    let door = Door::new(&fx.root, &Slot, &probe, Ownership::Installed);
+    let limit = || 5;
+    let none = |_: &Path| None;
+    let keys = Keys::of(&newer());
+    let plan = Plan {
+        now: chrono::Utc::now(),
+        stamp: "20261220-090000",
+        limit: &limit,
+        free: &none,
+        keys: Some(&keys),
+    };
+    let taken = door
+        .enter(|inside| backup::capture(inside, Reason::Manual, &plan, &[]))
+        .unwrap()
+        .unwrap();
+    fs::write(&user, b"[Mine]\r\nUser.ini=5\r\n").unwrap();
+    let restoring = door
+        .enter(|inside| {
+            restore_inside(
+                &fx.state,
+                inside,
+                &taken.id,
+                (chrono::Utc::now(), &limit),
+                None,
+                (Some(&newer()), None),
+                None,
+            )
+        })
+        .unwrap();
+    let Restoring::Done(done) = restoring else {
+        panic!("not an Undo");
+    };
+    let (done, step) = *done;
+    assert_eq!(done.unwrap().restored, ["User.ini"]);
+    step.expect("recorded").settle(&["User.ini"]).unwrap();
+    fx.settle(held, false);
+    assert_eq!(fx.user(), restored);
+    assert!(!fx.owed());
+}

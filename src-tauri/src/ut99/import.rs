@@ -259,10 +259,18 @@ const NOT_SHOWN: &str = "That list was closed. Choose the folder or file again."
 /// What Import did.
 #[derive(Debug, Clone, Serialize)]
 pub struct Ut99ImportDone {
-    /// The tab's status afterwards.
-    pub status: Ut99Status,
+    /// The tab's status afterwards; `None` when it couldn't be read (the
+    /// import itself is done; [`Self::status_warning`] says so and the tab
+    /// reads it again).
+    pub status: Option<Ut99Status>,
+    /// The sentence about the status that couldn't be read after the
+    /// import; `None` when it was read.
+    pub status_warning: Option<String>,
     /// The settings backup taken first; `None` when the tab asked for none.
     pub backup: Option<String>,
+    /// When that backup was made, RFC 3339 in UTC as the backups list says
+    /// it; `None` without one.
+    pub backup_at: Option<String>,
     /// Older backups deleted to keep the limit.
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
@@ -271,6 +279,47 @@ pub struct Ut99ImportDone {
     pub settings: usize,
     /// Sentences about what an answer did and what was left out.
     pub lines: Vec<String>,
+}
+
+/// What Import answers once it ran (`applied`), with its backup (if any)
+/// made at `at`, and the tab's status read by `status` after a written
+/// import: a status that can't be read is a warning beside the import,
+/// never in place of it.
+fn import_done(
+    applied: Result<Applied, Ut99ImportRefusal>,
+    at: chrono::DateTime<Utc>,
+    status: impl FnOnce() -> Result<Ut99Status, String>,
+) -> Result<Ut99ImportDone, Ut99ImportRefusal> {
+    let applied = applied?;
+    let (status, status_warning) = match status() {
+        Ok(status) => (Some(status), None),
+        Err(e) => {
+            tracing::warn!(error = %e, "settings import: done, but the status couldn't be read after it");
+            (None, Some(status_unread(&e)))
+        }
+    };
+    Ok(Ut99ImportDone {
+        status,
+        status_warning,
+        backup_at: applied
+            .backup
+            .as_ref()
+            .map(|_| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        backup: applied.backup,
+        pruned: applied.pruned,
+        notes: applied.notes,
+        settings: applied.settings,
+        lines: applied.lines,
+    })
+}
+
+/// The sentence for an import that is done when the tab's status couldn't
+/// be read after it (`e`).
+pub(super) fn status_unread(e: &str) -> String {
+    format!(
+        "The import is done, but the launcher couldn't check the game afterwards ({}).",
+        e.trim_end_matches('.')
+    )
 }
 
 /// The installed root and build tag, proved the launcher's. Reads only.
@@ -473,7 +522,7 @@ fn apply_held(
     let step: std::cell::RefCell<Option<super::backup::StepUnderWay>> =
         std::cell::RefCell::new(None);
     let begin = |backup: Option<&str>, files: &[&str]| -> Result<(), String> {
-        let begun = super::backup::begin_step(state_file, &root, backup, files)
+        let begun = super::backup::begin_edit_step(state_file, &root, backup, files)
             .map_err(|e| super::backup::unrecorded(&e, None))?;
         *step.borrow_mut() = Some(begun);
         Ok(())
@@ -575,6 +624,8 @@ pub async fn ut99_import_apply(
     let state_file = state::path(&app)?;
     let slot = claim(|| game_running_at(&state_file))?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    // The time the backup taken first records.
+    let now = Utc::now();
     let file = state_file.clone();
     let held = slot.share();
     let applied = tauri::async_runtime::spawn_blocking(move || {
@@ -588,7 +639,7 @@ pub async fn ut99_import_apply(
                 let door = Door::new(root, &held, &game_running_in, Ownership::Installed);
                 let limit = || state::backups_limit(&file);
                 let keys = super::backup::session_keys(&file);
-                let plan = BackupPlan::new(Utc::now(), &stamp, &limit, keys.as_ref());
+                let plan = BackupPlan::new(now, &stamp, &limit, keys.as_ref());
                 apply::apply(&door, request, ctx, backup.then_some(&plan))
             },
         )
@@ -597,15 +648,7 @@ pub async fn ut99_import_apply(
     .map_err(|e| Ut99ImportRefusal::from(format!("the import failed to run: {e}")))?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
-    let applied = applied?;
-    Ok(Ut99ImportDone {
-        status: current_status(&state_file, None)?,
-        backup: applied.backup,
-        pruned: applied.pruned,
-        notes: applied.notes,
-        settings: applied.settings,
-        lines: applied.lines,
-    })
+    import_done(applied, now, || current_status(&state_file, None))
 }
 
 /// What the ticked rows `rows` with their answers would write in the list
@@ -1734,5 +1777,223 @@ mod tests {
         )
         .unwrap();
         assert!(user(&fx).contains("HudMode=2"));
+    }
+
+    // ---- PG's values owed after an update, and an import ----
+
+    const RC8: &str = "v469f-rc8";
+
+    /// PG's list for `v469f-rc8`: this module's list, and in `User.ini`
+    /// `NewKey` and `Existing`, both new in that build.
+    fn index_rc8() -> Index {
+        let mut index = index();
+        for (key, value) in [("NewKey", "7"), ("Existing", "5")] {
+            index.known.push(Known {
+                file: SettingsFile::User,
+                section: "Engine.HUD".into(),
+                key: key.into(),
+                value: value.into(),
+            });
+        }
+        index
+    }
+
+    fn session_rc8(tag: &str) -> Option<(Sha256Digest, Arc<Index>)> {
+        (tag == RC8).then(|| (Sha256Digest::from_bytes([7; 32]), Arc::new(index_rc8())))
+    }
+
+    /// [`fixture`] updated from `v469f-rc7` (whose list's names were
+    /// recorded) to `v469f-rc8` while PG's list for `v469f-rc8` couldn't be
+    /// read: PG's values for the settings new in it are still owed. The
+    /// player's `User.ini` has `Existing=3` and binds F to Fire; the other
+    /// folder binds F to Jump. Returns the preview of the other folder and
+    /// the bind's row alone.
+    fn updated_with_values_owed(fx: &Fx) -> (Preview, Vec<Pick>) {
+        use ncp_host::ut99::state::FillStep;
+        let user = "[Engine.HUD]\r\nHudMode=0\r\nExisting=3\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=16\r\n\r\n[Engine.Input]\r\nF=Fire\r\n";
+        fs::write(system(fx).join("User.ini"), user).unwrap();
+        let old = fs::read_to_string(fx.old.join("System/User.ini")).unwrap();
+        fs::write(
+            fx.old.join("System/User.ini"),
+            format!("{old}\r\n[Engine.Input]\r\nF=Jump\r\n"),
+        )
+        .unwrap();
+        state::remember_keys(&fx.state, TAG, &index());
+        let from = owner::installed(&fx.root).unwrap();
+        let to = ncp_host::ut99::backup::Build {
+            tag: RC8.into(),
+            arch: Arch::WindowsAmd64,
+        };
+        super::super::fill::owe(&fx.state, &fx.root, FillStep::Update, Some(&from), to);
+        let mut record = from;
+        record.tag = RC8.into();
+        record.save(&game_dir(&fx.root)).unwrap();
+        state::update(&fx.state, |s| {
+            if let Some(b) = s.installed_build.as_mut() {
+                b.tag = RC8.into();
+            }
+        })
+        .unwrap();
+        // PG's list for the build switched to can't be read yet.
+        super::super::fill::settle_held(
+            &fx.state,
+            |_| super::super::fill::List::Unknown,
+            |_| false,
+        );
+        assert!(state::read(&fx.state).unwrap().owed_fill.is_some());
+        let preview = scan_held(
+            &fx.root,
+            &fx.old,
+            &index_rc8(),
+            Some(&Reserved::new([])),
+            || false,
+        )
+        .unwrap()
+        .preview;
+        let bind: Vec<Pick> = picks(&preview)
+            .into_iter()
+            .filter(|p| p.entries.iter().any(|e| e.section == "Engine.Input"))
+            .collect();
+        assert_eq!(bind.len(), 1, "{:?}", picks(&preview));
+        (preview, bind)
+    }
+
+    /// PG's list for `v469f-rc8` is at hand now: the owed values are
+    /// settled as the tab's next status does.
+    fn settle_with_rc8(fx: &Fx) {
+        super::super::fill::settle_held(
+            &fx.state,
+            |tag| match session_rc8(tag) {
+                Some((_, index)) => super::super::fill::List::Held(index),
+                None => super::super::fill::List::Unknown,
+            },
+            |_| false,
+        );
+    }
+
+    /// After the import, and after PG's values were added: the bind
+    /// imported, `NewKey` added, and nothing the player had overwritten.
+    fn bind_and_value_added(fx: &Fx) {
+        let now = user(fx);
+        assert!(now.contains("F=Jump") && !now.contains("F=Fire"), "{now}");
+        assert!(now.contains("NewKey=7"), "{now}");
+        assert!(
+            now.contains("Existing=3") && !now.contains("Existing=5"),
+            "{now}"
+        );
+        assert!(
+            now.contains("HudMode=0") && now.contains("Opacity=16"),
+            "{now}"
+        );
+        assert!(state::read(&fx.state).unwrap().owed_fill.is_none());
+    }
+
+    /// An import of one bind into `User.ini` while PG's values for the
+    /// settings new in the build are still owed to that file: it edits one
+    /// line, so `NewKey` still gets PG's value once the list is at hand.
+    #[test]
+    fn importing_a_bind_leaves_pg_s_values_owed_to_new_settings() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fx = fixture();
+        let (preview, bind) = updated_with_values_owed(&fx);
+        let applied = apply_held(
+            &fx.state,
+            &shown_of(&fx, &preview),
+            (&preview.digest, &bind, &[]),
+            session_rc8,
+            |_| Some(Reserved::new([])),
+            plain(STAMP, &|| false),
+        )
+        .unwrap();
+        assert_eq!(applied.files, ["User.ini"]);
+        assert!(state::read(&fx.state).unwrap().owed_fill.is_some());
+        settle_with_rc8(&fx);
+        bind_and_value_added(&fx);
+    }
+
+    /// The same import, with the launcher stopped after `User.ini` was
+    /// written and before the step was settled: the recovery at the next
+    /// start settles the step and still leaves PG's values owed.
+    #[test]
+    fn an_import_left_under_way_still_leaves_pg_s_values_owed() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fx = fixture();
+        let (preview, bind) = updated_with_values_owed(&fx);
+        // The write that settles the step fails: it stays under way.
+        state::refuse_writes(
+            &fx.state,
+            Some(|before, after| before.pending_step.is_some() && after.pending_step.is_none()),
+        );
+        let applied = apply_held(
+            &fx.state,
+            &shown_of(&fx, &preview),
+            (&preview.digest, &bind, &[]),
+            session_rc8,
+            |_| Some(Reserved::new([])),
+            plain(STAMP, &|| false),
+        );
+        state::refuse_writes(&fx.state, None);
+        let id = applied.unwrap().backup.unwrap();
+        let pending = state::read(&fx.state).unwrap().pending_step.unwrap();
+        assert!(pending.edit);
+        assert!(user(&fx).contains("F=Jump"));
+        // The next start: recovery, then PG's values.
+        settle_with_rc8(&fx);
+        bind_and_value_added(&fx);
+        let s = state::read(&fx.state).unwrap();
+        assert!(s.pending_step.is_none());
+        assert_eq!(s.settings_step(&fx.root), Some(id.as_str()));
+    }
+
+    /// An import written in full whose last read, the tab's status, fails:
+    /// what it did (settings, backup and when it was made, lines) is still
+    /// answered, with a warning about the status.
+    #[test]
+    fn an_import_whose_status_cannot_be_read_afterwards_is_still_reported_done() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fx = fixture();
+        let preview = list(&fx);
+        let now = Utc::now();
+        let applied = import_with(&fx, &preview, move |root, request, ctx| {
+            let probe = |_: &Path| false;
+            let door = Door::new(root, &Slot, &probe, Ownership::Installed);
+            let plan = BackupPlan::new(now, STAMP, &default_limit, None);
+            apply::apply(&door, request, ctx, Some(&plan))
+        })
+        .map_err(Ut99ImportRefusal::from);
+        let done = import_done(applied, now, || {
+            Err("the launcher's state couldn't be read.".to_string())
+        })
+        .expect("the import is reported done");
+        assert!(done.status.is_none());
+        assert_eq!(
+            done.status_warning.as_deref(),
+            Some("The import is done, but the launcher couldn't check the game afterwards (the launcher's state couldn't be read).")
+        );
+        assert_eq!(done.settings, 2);
+        let id = done.backup.clone().expect("the backup taken first");
+        // Its time is the one the backups list shows for it.
+        let listed = ncp_host::ut99::backup::list(&fx.root).unwrap();
+        let b = listed.iter().find(|b| b.id == id).unwrap();
+        assert_eq!(
+            done.backup_at,
+            Some(b.meta.at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        );
+        assert!(user(&fx).contains("HudMode=2"));
+        // Without a backup there is no time either.
+        let fx = fixture();
+        let applied =
+            import_with(&fx, &list(&fx), unsaved(&|| false)).map_err(Ut99ImportRefusal::from);
+        let done = import_done(applied, now, || Err("no".into())).unwrap();
+        assert_eq!((done.backup, done.backup_at), (None, None));
+        // A refused import stays refused.
+        let refused = import_done(Err(ImportError::Changed.into()), now, || Err("no".into()));
+        assert_eq!(refused.unwrap_err().kind, Ut99ImportRefusalKind::Changed);
     }
 }

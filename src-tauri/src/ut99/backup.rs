@@ -10,7 +10,8 @@
 //! - [`ut99_backup_restore`]: put one back, under the same rules, after a
 //!   new backup when the tab asks for one. One made on another build gets
 //!   PG's value for each setting the installed build's settings list has
-//!   and its files lack, from the list this session already verified.
+//!   and its files lack, from the list this session already verified; when
+//!   that is no longer what its question said, nothing is touched.
 //! - [`ut99_backup_dismiss_step`]: forget the latest step the tab showed, so
 //!   it offers no Undo until the next one; a newer step stays.
 //! - [`ut99_backup_set_locked`]: lock or unlock one, with the install slot
@@ -32,12 +33,10 @@ use ncp_host::ut99::check::Index;
 use ncp_host::ut99::owner;
 use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::record::BuildRecord;
-use ncp_host::ut99::state::PendingStep;
+use ncp_host::ut99::state::{PendingStep, StepKind};
 use ncp_host::ut99::switch::{Operation, Recovery};
 use ncp_manifest::Sha256Digest;
-#[cfg(test)]
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use super::check::session_index;
@@ -102,9 +101,9 @@ pub struct Ut99Backup {
 }
 
 /// What a restore of a backup of another build does about the settings new
-/// in the installed build ([`NewSettings`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(test, derive(Deserialize))]
+/// in the installed build ([`NewSettings`]). The tab sends back the one its
+/// question showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PgValues {
     /// They get PG's values.
@@ -204,8 +203,13 @@ pub struct Ut99RestoreRefusal {
     /// question named: nothing was touched. Left out otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removals_changed: bool,
-    /// With [`Self::removals_changed`], the list as it is now; left out when
-    /// it couldn't be read.
+    /// What the restore would do about the settings new in the installed
+    /// build ([`PgValues`]) is no longer what the question said: nothing was
+    /// touched. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pg_values_changed: bool,
+    /// With [`Self::removals_changed`] or [`Self::pg_values_changed`], the
+    /// list as it is now; left out when it couldn't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<Box<Ut99Backups>>,
 }
@@ -240,6 +244,7 @@ impl From<String> for Ut99RestoreRefusal {
             left: Vec::new(),
             step_changed: None,
             removals_changed: false,
+            pg_values_changed: false,
             list: None,
         }
     }
@@ -256,6 +261,7 @@ impl From<BackupError> for Ut99RestoreRefusal {
                 left: stop.left,
                 step_changed: None,
                 removals_changed: false,
+                pg_values_changed: false,
                 list: None,
             },
             BackupError::Io(_)
@@ -298,16 +304,22 @@ fn listed(
                 .map(str::to_string)
                 .collect()
         }),
-        pg_values: match backup.new_settings(installed, pg) {
-            NewSettings::SameBuild => None,
-            NewSettings::Added(_) => Some(PgValues::Added),
-            NewSettings::NoList => Some(PgValues::NoList),
-            NewSettings::NoRecord => Some(PgValues::NoRecord),
-        },
+        pg_values: pg_values(&backup.new_settings(installed, pg)),
         locked: backup.meta.locked,
         name: backup.meta.name.clone(),
         pinned: backup.is_pinned,
         older: !backup.is_newest,
+    }
+}
+
+/// What a restore does about the settings new in the installed build, as
+/// the tab is told ([`Ut99Backup::pg_values`]).
+fn pg_values(new: &NewSettings) -> Option<PgValues> {
+    match new {
+        NewSettings::SameBuild => None,
+        NewSettings::Added(_) => Some(PgValues::Added),
+        NewSettings::NoList => Some(PgValues::NoList),
+        NewSettings::NoRecord => Some(PgValues::NoRecord),
     }
 }
 
@@ -374,11 +386,12 @@ pub(super) struct StepUnderWay {
     pending: PendingStep,
 }
 
-/// Record that a settings step is about to change the settings files
-/// `files` (by name) of the install at `root`, with the backup `backup` it
-/// took first (`None`: none). Called with the install slot held, right
-/// before the first change, after the install was put in order
-/// ([`installed_root`]).
+/// Record that a settings step is about to put whole settings files in
+/// place or remove them (`files`, by name) in the install at `root`, with
+/// the backup `backup` it took first (`None`: none). Called with the install
+/// slot held, right before the first change, after the install was put in
+/// order ([`installed_root`]). Once it changed a file, PG's values still
+/// owed to that file are dropped: it holds what the step put there.
 ///
 /// # Errors
 ///
@@ -389,7 +402,23 @@ pub(super) fn begin_step(
     backup: Option<&str>,
     files: &[&str],
 ) -> Result<StepUnderWay, String> {
-    begin(state_file, root, backup, files, false, None).map_err(NotBegun::text)
+    begin(state_file, root, backup, files, StepKind::Replaces, None).map_err(NotBegun::text)
+}
+
+/// [`begin_step`] for a step that edits some settings in `files` and keeps
+/// every other line: PG's values still owed to settings new in the build
+/// stay owed to those files.
+///
+/// # Errors
+///
+/// As [`begin_step`].
+pub(super) fn begin_edit_step(
+    state_file: &Path,
+    root: &Path,
+    backup: Option<&str>,
+    files: &[&str],
+) -> Result<StepUnderWay, String> {
+    begin(state_file, root, backup, files, StepKind::Edits, None).map_err(NotBegun::text)
 }
 
 /// [`begin_step`] for a step that swaps the game folder, with `tree` the
@@ -412,7 +441,7 @@ pub(super) fn begin_switch_step(
             root,
             backup.map(str::to_string),
             files,
-            true,
+            StepKind::Swaps,
             tree.map(str::to_string),
         ))
     })?;
@@ -472,7 +501,7 @@ fn begin(
     root: &Path,
     backup: Option<&str>,
     files: &[&str],
-    switch: bool,
+    kind: StepKind,
     expect: Option<&str>,
 ) -> Result<StepUnderWay, NotBegun> {
     #[cfg(test)]
@@ -489,7 +518,7 @@ fn begin(
             root,
             backup.map(str::to_string),
             files,
-            switch,
+            kind,
             None,
         )))
     })
@@ -505,7 +534,9 @@ fn begin(
 impl StepUnderWay {
     /// Settle the step: `changed` names the settings files it changed
     /// (none: it changed nothing, and the step before it is the latest
-    /// again). With any changed it is the latest step.
+    /// again). With any changed it is the latest step. A step that put whole
+    /// files in place drops PG's values still owed to those it changed; an
+    /// edit leaves them owed.
     ///
     /// # Errors
     ///
@@ -513,7 +544,7 @@ impl StepUnderWay {
     /// step did ([`unrecorded`]). The step stays recorded as under way, so
     /// no older step is offered.
     pub(super) fn settle(self, changed: &[&str]) -> Result<(), String> {
-        if !changed.is_empty() && !self.pending.switch {
+        if !changed.is_empty() && !self.pending.switch && !self.pending.edit {
             retire_owed(&self.state_file, &self.pending.root, changed);
         }
         self.settle_as(!changed.is_empty())
@@ -581,7 +612,8 @@ fn retire_owed(state_file: &Path, root: &Path, files: &[&str]) {
 /// done) it happened exactly when the game in use holds the mark of the
 /// tree it built, and otherwise, or when either can't be read, it didn't.
 /// Any other step counts as having changed every file it may have
-/// changed. Never fails: what stops it is only logged, and the step then
+/// changed; PG's values owed to those files are dropped unless it was an
+/// edit. Never fails: what stops it is only logged, and the step then
 /// stays under way.
 pub(super) fn settle_left_step(state_file: &Path, root: &Path, recovery: Recovery) {
     let Some(pending) = state::read(state_file)
@@ -598,8 +630,10 @@ pub(super) fn settle_left_step(state_file: &Path, root: &Path, recovery: Recover
             pending.tree.is_some() && live == pending.tree
         }
         (false, _) => {
-            let files: Vec<&str> = pending.files.iter().map(String::as_str).collect();
-            retire_owed(state_file, root, &files);
+            if !pending.edit {
+                let files: Vec<&str> = pending.files.iter().map(String::as_str).collect();
+                retire_owed(state_file, root, &files);
+            }
             true
         }
     };
@@ -919,8 +953,11 @@ pub(super) async fn back_up_claimed(
 /// the one that took `id`; otherwise nothing is touched and the refusal
 /// carries the list as it is now. A Restore from the list has no such
 /// condition. `removes`: the settings files the question named as deleted;
-/// when the restore would delete others, nothing is touched and the
-/// refusal carries the list as it is now.
+/// `pg_values`: what the question said the restore does about the settings
+/// new in the installed build (`None`: nothing, a backup of this build).
+/// When the restore would delete other files or do otherwise about those
+/// settings, nothing is touched and the refusal carries the list as it is
+/// now.
 #[tauri::command]
 pub async fn ut99_backup_restore(
     app: AppHandle,
@@ -928,24 +965,40 @@ pub async fn ut99_backup_restore(
     backup: bool,
     undo: bool,
     removes: Vec<String>,
+    pg_values: Option<PgValues>,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let state_file = state::path(&app)?;
     let asked = Asked {
         backup,
         undo,
         removes,
+        pg_values,
     };
     restore_claimed(state_file, id, asked, session_index).await
 }
 
 /// What a restore request asks: a backup first, whether it is an Undo, and
-/// the files its question named as deleted.
+/// what its question said: the files deleted and what is done about the
+/// settings new in the installed build.
 #[derive(Debug, Clone)]
 pub(super) struct Asked {
     pub(super) backup: bool,
     pub(super) undo: bool,
     pub(super) removes: Vec<String>,
+    pub(super) pg_values: Option<PgValues>,
 }
+
+/// What the player agreed to in a restore's question: the files it deletes
+/// and what it does about the settings new in the installed build.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Agreed<'a> {
+    pub(super) removes: &'a [&'a str],
+    pub(super) pg_values: Option<PgValues>,
+}
+
+/// What Restore says when what it would do about the settings new in the
+/// installed build is no longer what its question said.
+pub(super) const PG_VALUES_CHANGED: &str = "What this restore does with settings that are new in this build changed since the launcher asked, so nothing was restored. Click Restore again to see what it does now.";
 
 /// PG's settings list this session holds for a build tag, with its digest.
 type ListFor = fn(&str) -> Option<(Sha256Digest, Arc<Index>)>;
@@ -974,7 +1027,11 @@ async fn restore_claimed(
         // Undo: refused before anything is taken when its step is gone, and
         // checked again where the step is recorded, before the first write.
         let expect = asked.undo.then_some(id.as_str());
-        let agreed: Vec<&str> = asked.removes.iter().map(String::as_str).collect();
+        let removes: Vec<&str> = asked.removes.iter().map(String::as_str).collect();
+        let agreed = Agreed {
+            removes: &removes,
+            pg_values: asked.pg_values,
+        };
         if expect.is_some_and(|id| {
             state::read(&file).map_or(true, |s| s.settings_step(&root) != Some(id))
         }) {
@@ -988,7 +1045,7 @@ async fn restore_claimed(
                     &id,
                     (plan.now, &limit),
                     asked.backup.then_some(&plan),
-                    (pg.as_deref(), Some(agreed.as_slice())),
+                    (pg.as_deref(), Some(&agreed)),
                     expect,
                 )
             })
@@ -1005,11 +1062,14 @@ async fn restore_claimed(
 
 /// How a restore ended ([`restore_inside`]): what the host did and the
 /// settings step it recorded right before its first write, if it got
-/// there; or an Undo whose step is gone, with nothing touched.
+/// there; an Undo whose step is gone, or a restore that would do otherwise
+/// about the settings new in the installed build than its question said,
+/// with nothing touched.
 #[derive(Debug)]
 pub(super) enum Restoring {
     Done(Box<(Result<Restored, BackupError>, Option<StepUnderWay>)>),
     StepChanged,
+    PgValuesChanged,
 }
 
 impl Restoring {
@@ -1023,22 +1083,34 @@ impl Restoring {
 /// `limit` old backups kept, after a backup as `plan` says: the settings
 /// step is recorded right before the first write (with `expect`, only while
 /// the latest step is still the one that took `expect`); a record that
-/// fails writes nothing. With `agreed`, the files the player was shown as
-/// to be deleted: any other set refuses before anything is taken.
+/// fails writes nothing. With `agreed`, what the player was shown: the files
+/// to be deleted (any other set refuses before anything is taken) and what
+/// is done about the settings new in the installed build with `pg` (when it
+/// would be otherwise, nothing is taken or written).
 pub(super) fn restore_inside(
     state_file: &Path,
     inside: &ncp_host::ut99::boundary::Closed<'_>,
     id: &str,
     (now, limit): (chrono::DateTime<Utc>, &dyn Fn() -> usize),
     plan: Option<&Plan<'_>>,
-    (pg, agreed): (Option<&Index>, Option<&[&str]>),
+    (pg, agreed): (Option<&Index>, Option<&Agreed<'_>>),
     expect: Option<&str>,
 ) -> Restoring {
+    if agreed.is_some_and(|a| pg_values_now(inside, id, pg).is_some_and(|now| now != a.pg_values)) {
+        return Restoring::PgValuesChanged;
+    }
     let root = inside.root();
     let mut under_way = None;
     let mut gone = false;
     let mut writing = |taken: Option<&str>| {
-        match begin(state_file, root, taken, &all_files(), false, expect) {
+        match begin(
+            state_file,
+            root,
+            taken,
+            &all_files(),
+            StepKind::Replaces,
+            expect,
+        ) {
             Ok(step) => under_way = Some(step),
             Err(NotBegun::StepChanged) => {
                 gone = true;
@@ -1048,11 +1120,31 @@ pub(super) fn restore_inside(
         }
         Ok(())
     };
-    let done = backup::restore_onto(inside, id, now, limit, plan, pg, agreed, &mut writing);
+    let removes = agreed.map(|a| a.removes);
+    let done = backup::restore_onto(inside, id, now, limit, plan, pg, removes, &mut writing);
     if gone {
         return Restoring::StepChanged;
     }
     Restoring::done(done, under_way)
+}
+
+/// What a restore of the backup `id` would do now about the settings new in
+/// the installed build with `pg` ([`pg_values`]); `None` when the backup or
+/// the installed build can't be read (the restore itself then says why).
+fn pg_values_now(
+    inside: &ncp_host::ut99::boundary::Closed<'_>,
+    id: &str,
+    pg: Option<&Index>,
+) -> Option<Option<PgValues>> {
+    let installed = match inside.record() {
+        Some(record) => record.clone(),
+        None => BuildRecord::load(&inside.game()).ok()?,
+    };
+    let source = backup::list(inside.root())
+        .ok()?
+        .into_iter()
+        .find(|b| b.id == id)?;
+    Some(pg_values(&source.new_settings(&installed, pg)))
 }
 
 /// Settle the step with what the restore changed and answer the tab: a
@@ -1075,6 +1167,17 @@ fn finish_restore(
             return Err(Ut99RestoreRefusal {
                 step_changed: Some(Box::new(list()?)),
                 ..Ut99RestoreRefusal::from(UNDO_STEP_CHANGED.to_string())
+            });
+        }
+        Restoring::PgValuesChanged => {
+            tracing::info!(from = %id, "restore refused: what it does about new settings changed since it was asked");
+            return Err(Ut99RestoreRefusal {
+                pg_values_changed: true,
+                list: list()
+                    .inspect_err(|e| tracing::warn!(error = %e, "the backups couldn't be listed after a refused restore"))
+                    .ok()
+                    .map(Box::new),
+                ..Ut99RestoreRefusal::from(PG_VALUES_CHANGED.to_string())
             });
         }
     };

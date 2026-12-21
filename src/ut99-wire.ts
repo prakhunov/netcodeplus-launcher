@@ -511,22 +511,33 @@ export const NO_PINNED = "No profiles yet. Use Save as profile to keep your curr
 // in the note's line about the step, so the backend restores it only while
 // the step still names it. `removes`: the settings files the question named
 // as deleted, so the backend restores only while those are what it would
-// delete.
+// delete. `pgValues`: for a backup of another build, what the question said
+// about PG's values for settings new in this build (left out for a backup of
+// this build), so the backend restores only while that is what it would do.
 export interface RestoreCall {
   command: "ut99_backup_restore";
-  args: { id: string; backup: boolean; undo: boolean; removes: string[] };
+  args: { id: string; backup: boolean; undo: boolean; removes: string[]; pgValues?: Ut99PgValues };
 }
 
-export function restoreCall(b: Ut99Backup, backup: boolean, undo: boolean, removes: readonly string[]): RestoreCall {
-  return { command: "ut99_backup_restore", args: { id: b.id, backup, undo, removes: [...removes] } };
+// `pg`: what the question said about PG's values; by default the row's own.
+export function restoreCall(
+  b: Ut99Backup,
+  backup: boolean,
+  undo: boolean,
+  removes: readonly string[],
+  pg: Ut99PgValues | null = b.pg_values,
+): RestoreCall {
+  const args = { id: b.id, backup, undo, removes: [...removes] };
+  return { command: "ut99_backup_restore", args: pg === null ? args : { ...args, pgValues: pg } };
 }
 
 // What a Restore click on the backup `id` sends once its question is
 // answered (`backup`), from the list as the tab holds it now (`stale`: the
-// step may have changed since it was read), with `removes` exactly as the
-// question named them, whatever the list says now. An Undo (`undo`) is
-// sent only while the step still names `id`; a restore from the list is
-// sent while the list has `id`. null: nothing is sent.
+// step may have changed since it was read), with `removes` and `pg` exactly
+// as the question named them, whatever the list says now (`pg` left out:
+// the row's own). An Undo (`undo`) is sent only while the step still names
+// `id`; a restore from the list is sent while the list has `id`. null:
+// nothing is sent.
 export function restoreRequest(
   id: string,
   undo: boolean,
@@ -534,9 +545,16 @@ export function restoreRequest(
   list: Ut99Backups | null,
   stale: boolean,
   removes: readonly string[],
+  pg?: Ut99PgValues | null,
 ): RestoreCall | null {
   const b = undo ? shownStep(list, stale) : (list?.backups.find((x) => x.id === id) ?? null);
-  return b && b.id === id ? restoreCall(b, backup, undo, removes) : null;
+  return b && b.id === id ? restoreCall(b, backup, undo, removes, pg === undefined ? b.pg_values : pg) : null;
+}
+
+// What a restore question said about PG's values ([`restoreStep`]): sent
+// back with the request.
+export function askedPgValues(step: RestoreStep): Ut99PgValues | null {
+  return step.other?.pg ?? null;
 }
 
 // What the tab says when the backend refused because the files a restore
@@ -546,6 +564,17 @@ export const REMOVALS_CHANGED =
 
 // What the tab says when an Undo is no longer for the last change.
 export const STEP_MOVED = "Your latest settings change isn't the one this Undo was for any more, so nothing was put back.";
+
+// What the tab says when the backend refused because what the restore does
+// about PG's values for settings new in this build changed after the
+// question (the backend's own sentence).
+export const PG_VALUES_CHANGED =
+  "What this restore does with settings that are new in this build changed since the launcher asked, so nothing was restored. Click Restore again to see what it does now.";
+
+// What the tab says when the list couldn't be read right before a restore
+// question: nothing is asked or sent.
+export const RESTORE_LIST_UNREAD =
+  "Nothing was restored, because the list of backups couldn't be read just now. Click Check for updates to read it again.";
 
 // What the tab says when the backup clicked in the list is gone from it.
 export const BACKUP_GONE = "Nothing was restored, because that backup is no longer in the list.";
@@ -595,6 +624,18 @@ export function refusalShown(r: Ut99RestoreRefusal): RefusalShown {
   if (r.removals_changed) return { message: REMOVALS_CHANGED, top: false, list: r.list, filesChanged: false, reread: r.list === null };
   // Part-way: files may have been put back, and the step moved.
   return { message: r.message, top: false, list: null, filesChanged: r.restored.length > 0, reread: true };
+}
+
+// What the tab does with a restore's error `err` ([`refusalShown`]); a
+// refusal because what the restore does about PG's values changed since the
+// question touched nothing and comes with the list as it is now (read again
+// when none came).
+export function restoreRefusalShown(err: unknown): RefusalShown {
+  if (typeof err === "object" && err !== null && "pg_values_changed" in err && err.pg_values_changed === true) {
+    const list = restoreRefusal(err).list;
+    return { message: PG_VALUES_CHANGED, top: false, list, filesChanged: false, reread: list === null };
+  }
+  return refusalShown(restoreRefusal(err));
 }
 
 // The backup the note's Undo puts back, from the list.
@@ -760,7 +801,9 @@ export function filledText(f: Ut99Filled): string {
     case "unpublished":
       return `${step} didn't add PG's values for settings that are new in this build, because PG has no settings list for this build. They keep the game's own defaults.`;
     case "not_written":
-      return `${step} couldn't add PG's values for settings that are new in this build yet. The launcher tries again the next time it checks your settings while the game is closed.`;
+      return f.added.length === 0
+        ? `${step} couldn't add PG's values for settings that are new in this build yet. The launcher tries again the next time it checks your settings while the game is closed.`
+        : `${newSettingsText(step, f.added)} It couldn't add PG's values to your other settings files yet. The launcher tries again the next time it checks your settings while the game is closed.`;
   }
 }
 
@@ -970,6 +1013,41 @@ export function backupArg(auto: boolean, answer: string | null, prompt: BackupPr
 
 // Added to the result of a step that ran without a backup.
 export const NO_BACKUP = "No backup was made, so the launcher can't undo this.";
+
+// After an import with a backup, when the list read again shows it as the
+// step Undo puts back.
+export const UNDO_IMPORT = "To go back to your settings from before, click <strong>Undo the import</strong> at the top of the tab.";
+
+// What a finished import says about going back to the settings from before
+// (HTML). `backup`: the backup it took first and when it was made, null for
+// none. `read`: the list was read again after it, showing `step` as the
+// step. Undo the import only when that step is this import's backup;
+// otherwise that backup is named by its time as `date` says it (never as the
+// newest: a later one may be newer by then), and when the list couldn't be
+// read, Check for updates reads it again.
+export function importBackHtml(
+  backup: { id: string; at: string } | null,
+  read: boolean,
+  step: string | null,
+  date: (at: string) => string,
+): string {
+  if (backup === null) return NO_BACKUP;
+  if (read && step === backup.id) return UNDO_IMPORT;
+  const saved = `Your settings from before are saved in the backup from <strong>${escape(date(backup.at))}</strong>.`;
+  return read
+    ? `${saved} To go back to them, click <strong>Show backups</strong>, then <strong>Restore</strong> on that backup.`
+    : `${saved} The list of backups couldn't be read just now. To go back to them, click <strong>Check for updates</strong>, then <strong>Show backups</strong>, then <strong>Restore</strong> on that backup.`;
+}
+
+// What a finished import shows (HTML, the notes aside): done, how many
+// `settings` (as "12 settings"), how to go back (`back`, [`importBackHtml`]),
+// its `lines`, and the sentence about the status it couldn't read after
+// (`warning`; null when it was read).
+export function importDoneHtml(settings: string, back: string, lines: readonly string[], warning: string | null): string {
+  return `<span class="ok">✓ Imported ${escape(settings)}. Start the game to try them. ${back}</span>${lines
+    .map((l) => `<div class="src">${escape(l)}</div>`)
+    .join("")}${warning === null ? "" : `<div class="warn">${escape(warning)}</div>`}`;
+}
 
 // Whether Use PG's value for all, sent with `backup`, says it can't be
 // undone: it ran without a backup, wrote settings files (`written`), and

@@ -4740,7 +4740,7 @@ pub(super) fn write_installed_backed(
             let mut writing = || {
                 if !matches!(step, AsStep::No) {
                     let id = taken.as_ref().map(|t| t.id.as_str());
-                    let begun = super::backup::begin_step(state_file, &root, id, &files)
+                    let begun = super::backup::begin_edit_step(state_file, &root, id, &files)
                         .map_err(|e| not_noted(&e))?;
                     under_way = Some(begun);
                 }

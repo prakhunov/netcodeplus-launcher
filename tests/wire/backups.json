@@ -969,7 +969,8 @@
         "id": "20261210-213000-2",
         "backup": true,
         "undo": false,
-        "removes": []
+        "removes": [],
+        "pgValues": "added"
       }
     },
     "note": "A backup made on another build (same_build false) is restored too: each settings file it holds is put back with its bytes, plus every setting new in the installed build that file lacks, with PG's value (pg_added: their keys, one per setting); a value the backup has is never changed, and a settings file the backup does not hold is left as it is. New means: in the settings list this session already verified for the installed build, and not among the setting names the backup recorded for its own build when it was made (keys_recorded). Without that list the files are put back exactly and pg_not_added is \"no_list\" (Check for updates reads it, then Restore again adds them); without a record it is \"no_record\" (nothing adds them). A backup of the installed build is put back exactly, a file it did not hold removed; pg_added is then empty and pg_not_added null."

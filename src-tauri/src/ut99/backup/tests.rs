@@ -13,8 +13,8 @@ use super::super::boundary_tests::{installed, record, Slot};
 use super::super::state;
 use super::{
     back_up_claimed, begin_step, change_claimed, dismiss_at, finish_restore, list_at,
-    overwrite_claimed, restore_claimed, restore_inside, settle_left_step, Asked, Change, Restoring,
-    Ut99Backups, NOTED_WHILE_HELD, RETIRED,
+    overwrite_claimed, restore_claimed, restore_inside, settle_left_step, Asked, Change, PgValues,
+    Restoring, Ut99Backups, NOTED_WHILE_HELD, PG_VALUES_CHANGED, RETIRED,
 };
 
 /// Record in the state that the latest settings step on `root` took the
@@ -23,12 +23,13 @@ fn note_step(state_file: &Path, root: &Path, backup: Option<String>) -> Result<(
     state::update(state_file, |s| s.set_settings_step(root, backup)).map(drop)
 }
 
-/// A restore request deleting nothing.
+/// A restore request deleting nothing, for a backup of the installed build.
 fn asked(backup: bool, undo: bool) -> Asked {
     Asked {
         backup,
         undo,
         removes: Vec::new(),
+        pg_values: None,
     }
 }
 
@@ -370,12 +371,12 @@ fn a_restore_of_another_build_adds_new_settings_or_says_why_it_did_not() {
         assert_ne!(backup::Keys::of(&index), rc7);
         backup::Keys::of(&index)
     };
-    let cases: [(bool, bool, Option<NotAdded>); 3] = [
-        (true, true, None),
-        (false, true, Some(NotAdded::NoList)),
-        (true, false, Some(NotAdded::NoRecord)),
+    let cases: [(bool, bool, Option<NotAdded>, PgValues); 3] = [
+        (true, true, None, PgValues::Added),
+        (false, true, Some(NotAdded::NoList), PgValues::NoList),
+        (true, false, Some(NotAdded::NoRecord), PgValues::NoRecord),
     ];
-    for (held, recorded, why) in cases {
+    for (held, recorded, why, shown) in cases {
         let fx = fixture();
         let first = fx.take_keyed(0, recorded.then_some(&rc7));
         let mut other = record();
@@ -395,10 +396,17 @@ fn a_restore_of_another_build_adds_new_settings_or_says_why_it_did_not() {
         state::remember_keys(&fx.state, "v469f-rc8", &rc8_list("v469f-rc8").unwrap().1);
         fx.write("User.ini", b"changed");
         let list_for: super::ListFor = if held { rc8_list } else { |_| None };
+        // The question said what the list says now.
+        let listed = list_at(&fx.state, &fx.root, Some(&Slot), list_for).unwrap();
+        let row = listed.backups.iter().find(|b| b.id == first).unwrap();
+        assert_eq!(row.pg_values, Some(shown));
         let done = tauri::async_runtime::block_on(restore_claimed(
             fx.state.clone(),
             first.clone(),
-            asked(true, false),
+            Asked {
+                pg_values: row.pg_values,
+                ..asked(true, false)
+            },
             list_for,
         ))
         .unwrap();
@@ -449,6 +457,133 @@ fn rc8_list(
             std::sync::Arc::new(index),
         )
     })
+}
+
+/// An install of `v469f-rc8` with a backup made on `v469f-rc7` that
+/// recorded the names of that build's list (all but `NewKey`), the latest
+/// step's backup, and `User.ini` changed since. Returns the backup.
+fn backup_of_rc7(fx: &Fx) -> String {
+    let mut index = (*rc8_list("v469f-rc8").unwrap().1).clone();
+    index.known.retain(|k| k.key != "NewKey");
+    let first = fx.take_keyed(0, Some(&backup::Keys::of(&index)));
+    let mut other = record();
+    other.tag = "v469f-rc8".into();
+    other.save(&game_dir(&fx.root)).unwrap();
+    let root = fx.root.clone();
+    state::update(&fx.state, |s| {
+        s.install_path = Some(root);
+        s.installed_build = Some(ncp_host::InstalledBuild {
+            tag: "v469f-rc8".into(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: ncp_manifest::Sha256Digest::from_bytes([1; 32]),
+        });
+    })
+    .unwrap();
+    state::remember_keys(&fx.state, "v469f-rc8", &rc8_list("v469f-rc8").unwrap().1);
+    note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
+    fx.write("User.ini", b"changed");
+    first
+}
+
+/// The question of a Restore or an Undo of a backup of another build was
+/// asked from a list read before PG's list was at hand ("no list": the new
+/// settings keep the game's defaults); by the time it is answered the list
+/// is at hand and the restore would add PG's values. Nothing is taken or
+/// written, the step stays, and the refusal carries the list as it is now.
+/// Sent with what that list says, it goes through; the reverse (the list
+/// gone since) is refused too.
+#[test]
+fn a_restore_whose_question_said_otherwise_about_pg_s_values_touches_nothing() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = super::super::install::slot_turn();
+    for undo in [false, true] {
+        let fx = fixture();
+        let first = backup_of_rc7(&fx);
+        let cold = list_at(&fx.state, &fx.root, Some(&Slot), |_| None).unwrap();
+        let asked_cold = cold
+            .backups
+            .iter()
+            .find(|b| b.id == first)
+            .unwrap()
+            .pg_values;
+        assert_eq!(asked_cold, Some(PgValues::NoList));
+        let before = fx.ids();
+        let refusal = tauri::async_runtime::block_on(restore_claimed(
+            fx.state.clone(),
+            first.clone(),
+            Asked {
+                pg_values: asked_cold,
+                ..asked(true, undo)
+            },
+            rc8_list,
+        ))
+        .unwrap_err();
+        let context = format!("undo {undo}");
+        assert!(refusal.pg_values_changed, "{context}");
+        assert!(!refusal.removals_changed, "{context}");
+        assert_eq!(refusal.message, PG_VALUES_CHANGED, "{context}");
+        assert_eq!(refusal.backup, None, "{context}");
+        assert!(refusal.restored.is_empty(), "{context}");
+        assert_eq!(user_ini(&fx), b"changed", "{context}: no file written");
+        assert_eq!(fx.ids(), before, "{context}: no backup taken");
+        let s = state::read(&fx.state).unwrap();
+        assert!(s.pending_step.is_none(), "{context}");
+        assert_eq!(s.settings_step(&fx.root), Some(first.as_str()), "{context}");
+        // The list as it is now: PG's values are added.
+        let now = refusal.list.expect("the list as it is now");
+        let row = now.backups.iter().find(|b| b.id == first).unwrap();
+        assert_eq!(row.pg_values, Some(PgValues::Added), "{context}");
+        // Asked again from that list: it goes through and adds them.
+        let done = tauri::async_runtime::block_on(restore_claimed(
+            fx.state.clone(),
+            first.clone(),
+            Asked {
+                pg_values: row.pg_values,
+                ..asked(true, undo)
+            },
+            rc8_list,
+        ))
+        .unwrap();
+        assert_eq!(done.pg_added, ["NewKey"], "{context}");
+        assert_eq!(
+            user_ini(&fx),
+            b"[Mine]\r\nUser.ini=1\r\nNewKey=1\r\n",
+            "{context}"
+        );
+    }
+    // Asked while the list was at hand; answered once it is gone.
+    let fx = fixture();
+    let first = backup_of_rc7(&fx);
+    let before = fx.ids();
+    let refusal = tauri::async_runtime::block_on(restore_claimed(
+        fx.state.clone(),
+        first.clone(),
+        Asked {
+            pg_values: Some(PgValues::Added),
+            ..asked(false, false)
+        },
+        |_| None,
+    ))
+    .unwrap_err();
+    assert!(refusal.pg_values_changed);
+    assert_eq!(user_ini(&fx), b"changed");
+    assert_eq!(fx.ids(), before);
+    let now = refusal.list.expect("the list as it is now");
+    let row = now.backups.iter().find(|b| b.id == first).unwrap();
+    assert_eq!(row.pg_values, Some(PgValues::NoList));
+    // A backup of the installed build is asked with none, and goes.
+    let same = fx.take(5);
+    fx.write("User.ini", b"changed again");
+    let done = tauri::async_runtime::block_on(restore_claimed(
+        fx.state.clone(),
+        same,
+        asked(false, false),
+        |_| None,
+    ))
+    .unwrap();
+    assert_eq!(done.restored, ["User.ini"]);
 }
 
 #[test]

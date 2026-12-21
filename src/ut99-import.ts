@@ -43,9 +43,9 @@ import {
   type Show,
 } from "./ut99-import-pick";
 import { askStep } from "./ut99-ask";
-import { notesHtml, stepUt99Backup } from "./ut99-backups";
+import { backupDate, notesHtml, stepUt99Backup } from "./ut99-backups";
 import { invoke } from "./ut99-log";
-import { NO_BACKUP, backsUpAutomatically, withBackup, type Ut99Pruned } from "./ut99-wire";
+import { backsUpAutomatically, importBackHtml, importDoneHtml, withBackup, type Ut99Pruned } from "./ut99-wire";
 import { clearResult, resultHtml, resultOf, showResult, startUt99Action } from "./ut99-result";
 import { refreshUt99Mouse } from "./ut99-sens";
 import "./ut99-import.css";
@@ -98,9 +98,14 @@ interface Preview {
 type ImportStatus = unknown;
 
 interface Done<S> extends Ut99Pruned {
-  status: S;
-  // The backup taken first; null when none was asked for.
+  // null: the import is done, but the tab's status couldn't be read after
+  // it; `status_warning` says so, and the tab reads it again.
+  status: S | null;
+  status_warning: string | null;
+  // The backup taken first and when it was made; null when none was asked
+  // for.
   backup: string | null;
+  backup_at: string | null;
   settings: number;
   // What an answer did and what was left out.
   lines: string[];
@@ -175,14 +180,9 @@ function refusal(err: unknown): Refusal {
 // to how the list starts them.
 const RESET_LINE = "Some items changed, so their ticks were reset. Check the list before you click Import again.";
 
-// After an import with a backup, when the list read again shows it as the
-// step Undo puts back.
-const UNDO_IMPORT = "To go back to your settings from before, click <strong>Undo the import</strong> at the top of the tab.";
-
-// After an import with a backup, when the list couldn't be read again or
-// doesn't show it as the step.
-const RESTORE_IMPORT =
-  "Your settings from before are saved as a backup. To go back to them, click <strong>Show backups</strong>, then <strong>Restore</strong> on the newest backup.";
+// When the tab's status couldn't be read again after an import.
+const STATUS_UNREAD =
+  "The launcher couldn't read your settings files afterwards. To read them again, click UT99 in the launcher's menu.";
 
 const imp = {
   // A list is being read.
@@ -815,16 +815,19 @@ function redraw(): void {
 // failure said under the result shown. The newest backup's folder name, or
 // `undefined` when the backups can't be read.
 async function refreshStatus(): Promise<string | null | undefined> {
+  if (!(await readStatus())) showResult("import", `${resultOf("import")}<div class="warn">${STATUS_UNREAD}</div>`);
+  return hooks.readBackups();
+}
+
+// Reads the tab's status again and hands it to the tab; false when it
+// couldn't be read (invoke logged it).
+async function readStatus(): Promise<boolean> {
   try {
     hooks.changed(await invoke<ImportStatus>("ut99_status"));
+    return true;
   } catch {
-    // invoke logged it.
-    showResult(
-      "import",
-      `${resultOf("import")}<div class="warn">The launcher couldn't read your settings files afterwards. To read them again, click UT99 in the launcher's menu.</div>`,
-    );
+    return false;
   }
-  return hooks.readBackups();
 }
 
 // Ask for the other folder, then read it. Also called from the message
@@ -1088,22 +1091,21 @@ async function apply(): Promise<void> {
     const done = await invoke<Done<ImportStatus>>("ut99_import_apply", withBackup(req, backup));
     dropList();
     imp.busy = false;
-    hooks.changed(done.status);
+    // The import is done either way; a status that couldn't be read with it
+    // is read again.
+    let statusRead = true;
+    if (done.status !== null) hooks.changed(done.status);
+    else statusRead = await readStatus();
     // Undo the import is promised only once the list read again shows this
-    // import as the step it undoes; otherwise the backup is named in the
-    // list.
+    // import as the step it undoes; otherwise its own backup is named.
     const read = await hooks.readBackups();
-    const back =
-      done.backup === null
-        ? NO_BACKUP
-        : read !== undefined && stepUt99Backup()?.id === done.backup
-          ? UNDO_IMPORT
-          : RESTORE_IMPORT;
+    const taken = done.backup === null ? null : { id: done.backup, at: done.backup_at ?? "" };
+    const back = importBackHtml(taken, read !== undefined, stepUt99Backup()?.id ?? null, backupDate());
     showResult(
       "import",
-      `<span class="ok">✓ Imported ${settings(done.settings)}. Start the game to try them. ${back}</span>${done.lines
-        .map((l) => `<div class="src">${escape(l)}</div>`)
-        .join("")}${notesHtml(done.notes)}`,
+      `${importDoneHtml(settings(done.settings), back, done.lines, done.status_warning)}${
+        statusRead ? "" : `<div class="warn">${STATUS_UNREAD}</div>`
+      }${notesHtml(done.notes)}`,
     );
     redraw();
   } catch (err) {
