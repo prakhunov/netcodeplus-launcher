@@ -721,9 +721,10 @@ fn write_retiring(base: &Path, entries: &[Retiring]) -> io::Result<()> {
     commit::persist_over(commit::finish(tmp)?, &path)
 }
 
-/// Delete the backups of `root` beyond the `limit()` most recently used
-/// (asked right before they are chosen),
-/// oldest first, never one of `keep`; deletions an earlier prune started
+/// Delete the backups of `root` beyond the `limit()` most recently used,
+/// oldest first, never one of `keep`. `limit()` is asked again before
+/// every single deletion, so a number saved while this runs decides the
+/// deletions that are still to come; deletions an earlier prune started
 /// are finished first ([`finish_recorded`]). Returns the ones deleted and a
 /// sentence for each one that couldn't be. `step` is asked before each
 /// change.
@@ -758,7 +759,10 @@ fn prune(
     };
     finish_recorded(root, &mut record, &mut notes, step);
     let mut pruned = Vec::new();
-    for old in all.iter().skip(limit()).rev() {
+    for (at, old) in all.iter().enumerate().rev() {
+        if at < limit() {
+            break;
+        }
         if keep.contains(&old.id.as_str()) {
             continue;
         }

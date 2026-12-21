@@ -1243,6 +1243,28 @@ fn a_limit_lowered_while_a_backup_is_made_decides_its_retention() {
 }
 
 #[test]
+fn a_limit_raised_between_two_deletions_stops_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    for m in 0..4 {
+        take_keeping(&root, m, &|| 20, &mut |_| Ok(()));
+    }
+    // 1 when the first deletion is decided, 20 from then on.
+    let asked = std::cell::Cell::new(0);
+    let read = || {
+        asked.set(asked.get() + 1);
+        if asked.get() == 1 {
+            1
+        } else {
+            20
+        }
+    };
+    let next = take_keeping(&root, 4, &read, &mut |_| Ok(()));
+    assert_eq!(next.pruned.len(), 1);
+    assert_eq!(ids_of(&root).len(), 4);
+}
+
+#[test]
 fn a_limit_raised_while_a_restore_runs_decides_its_retention() {
     let dir = tempfile::tempdir().unwrap();
     let root = install(dir.path());
