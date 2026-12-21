@@ -321,6 +321,7 @@ impl BuildRecord {
         inside: &super::boundary::Closed<'_>,
         placed: &[(String, FileHash)],
     ) -> io::Result<()> {
+        count_note_write();
         let game = inside.game();
         // Only into a tree the launcher built: one without its record has
         // nothing for the notes to be about.
@@ -340,6 +341,68 @@ impl BuildRecord {
         super::commit::replace_atomic(inside, tmp, &dest)
             .map_err(|e| annotate(e, "write notes", &at))
     }
+}
+
+/// The notes of what one operation places, held in memory and written to
+/// [`PLACED_FILE`] a batch at a time ([`BuildRecord::note_placed`]): the
+/// notes and the record are read and the notes written once per batch, not
+/// once per file. Each batch is written inside the boundary of a commit;
+/// what is still held when the operation ends is written by the caller
+/// ([`Self::write`]) inside the boundary once more. Notes that are never
+/// written (the game started, the launcher stopped) only make their files
+/// the player's to a later switch, which sets them aside, never loses them.
+#[derive(Debug, Default)]
+pub struct PlacedBatch {
+    pending: Vec<(String, FileHash)>,
+}
+
+impl PlacedBatch {
+    /// How many notes are held before they are written.
+    pub const SIZE: usize = 64;
+
+    /// Hold the note of a file just committed (`/`-separated path, size and
+    /// digest of the bytes put there); written with the batch once
+    /// [`Self::SIZE`] are held.
+    pub fn add(&mut self, inside: &super::boundary::Closed<'_>, placed: (String, FileHash)) {
+        self.pending.push(placed);
+        if self.pending.len() >= Self::SIZE {
+            self.write(inside);
+        }
+    }
+
+    /// Write every note held, in one write.
+    pub fn write(&mut self, inside: &super::boundary::Closed<'_>) {
+        let pending = std::mem::take(&mut self.pending);
+        BuildRecord::note_placed(inside, &pending);
+    }
+
+    /// Whether no note is held.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how often the notes file was written on this thread.
+    static NOTE_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_note_write() {
+    NOTE_WRITES.with(|n| n.set(n.get() + 1));
+}
+
+/// Nothing happens outside tests.
+#[cfg(not(test))]
+#[inline]
+fn count_note_write() {}
+
+/// Tests: how often the notes file was written on this thread.
+#[cfg(test)]
+pub(crate) fn note_writes() -> usize {
+    NOTE_WRITES.with(std::cell::Cell::get)
 }
 
 /// The notes of what the launcher placed in the tree at `tree` after it was
