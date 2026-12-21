@@ -125,8 +125,9 @@ retirement or `kept` move touches them. Each copy and then `backup.json` is
 placed with a no-replace move; a link at `backups` or below refuses. Import,
 Restore PG settings and Restore take one first when the player wants one;
 Restore puts each file back with `replace_if` / `remove_if`, conditional on
-the bytes just backed up (or read first, without a backup). Only the 5 most
-recently made or put back are kept: a verified backup is renamed to
+the bytes just backed up (or read first, without a backup). Only as many as the
+player sets (most recently made or put back first; the number is read
+right before each retention pass) are kept: a verified backup is renamed to
 `<id>.removing` and emptied, and the next backup finishes a deletion that
 stopped. `game/LauncherImport` folders and `*.backup-*.ini` files of earlier
 launchers are never read or touched.

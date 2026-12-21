@@ -58,6 +58,7 @@ import {
   noteLines,
   NO_BACKUP,
   resetSettingsCall,
+  backsUpAutomatically,
   type Ut99ResetBackup,
   stepLine,
   offerOf,
@@ -118,8 +119,8 @@ interface Ut99Status {
   adopted: boolean;
   // Lines of the note at the top dismissed for this install.
   dismissed: string[];
-  // The automatic backups box.
-  auto_backup: boolean;
+  // How many settings backups are kept; 0: none without asking.
+  backups_kept: number;
   // Our copy of the game runs now (from this install folder); looked for on
   // every status, no network.
   game_running: boolean;
@@ -288,7 +289,7 @@ export async function initUt99(): Promise<void> {
   // A refused start re-reads the local status: a game started outside the
   // launcher then shows as Playing.
   initUt99AimTrainer({ starting: startLaunching, failed: () => { stopLaunching(); void refreshAfterGame(); } });
-  initUt99SettingsCheck();
+  initUt99SettingsCheck({ backupsKept: () => ut99.status?.backups_kept, readBackups: readUt99Backups });
   // After an Import: the tab's status, then the settings check and the
   // mouse card read the files again, without the network.
   initUt99Import({
@@ -300,14 +301,14 @@ export async function initUt99(): Promise<void> {
       drawUt99();
     },
     newestBackup: newestUt99Backup,
-    autoBackup: () => !!ut99.status?.auto_backup,
+    backupsKept: () => ut99.status?.backups_kept,
     readBackups: readUt99Backups,
   });
   // After a restore the settings files are others: read as after the game.
   initUt99Backups({
     redraw: drawUt99,
     filesChanged: () => void refreshAfterGame(),
-    autoBackup: () => !!ut99.status?.auto_backup,
+    backupsKept: () => ut99.status?.backups_kept,
     statusChanged: (status) => keepRecovered(status as Ut99Status),
   });
   initUt99Verify({ redraw: drawUt99, repair: repairUt99 });
@@ -1167,10 +1168,10 @@ async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
 }
 
 // Puts one settings file back to PG's, backing the settings files up first
-// as the automatic backups box or the player's answer says.
+// as the number of backups kept or the player's answer says.
 async function resetUt99Settings(file: string): Promise<void> {
   if (ut99.resetting || !SETTINGS_FILES.has(file)) return;
-  const backup = await askStep(!!ut99.status?.auto_backup, { kind: "reset", file }, () =>
+  const backup = await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "reset", file }, () =>
     confirm(
       `Replace ${file} with PG's settings?\n\nYour settings are saved as a backup first. Your other settings files are not changed.`,
       { title: `Restore PG's ${file}`, kind: "warning", okLabel: "Replace", cancelLabel: "Cancel" },

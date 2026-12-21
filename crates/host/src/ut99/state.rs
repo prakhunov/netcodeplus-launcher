@@ -101,11 +101,15 @@ pub struct Ut99State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dismissed: Option<Box<Dismissed>>,
 
-    /// Back the settings files up before an import, a Restore PG settings
-    /// or a restore changes them, without asking. On by default, and a
-    /// state file from before the box loads as on.
-    #[serde(default = "on")]
-    pub auto_backup: bool,
+    /// How many settings backups are kept; 0: no backup without asking.
+    /// Read only through [`Ut99State::backs_up_automatically`] and
+    /// [`Ut99State::backups_limit`]. A state file without it loads as
+    /// [`DEFAULT_BACKUPS_KEPT`].
+    #[serde(
+        default = "default_backups_kept",
+        deserialize_with = "capped_backups_kept"
+    )]
+    pub backups_kept: u32,
 }
 
 /// The latest settings step ([`Ut99State::last_settings_step`]): the install
@@ -139,6 +143,23 @@ pub fn dismissable(line: &str) -> bool {
     line == LINE_OLD_INI || line == LINE_FRAME_DRIVER
 }
 
+/// How many settings backups are kept unless the player sets another number.
+pub const DEFAULT_BACKUPS_KEPT: u32 = 20;
+
+/// The most settings backups the player can ask to keep.
+pub const MOST_BACKUPS_KEPT: u32 = 100;
+
+fn default_backups_kept() -> u32 {
+    DEFAULT_BACKUPS_KEPT
+}
+
+/// A stored number above [`MOST_BACKUPS_KEPT`] reads as it.
+fn capped_backups_kept<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<u32, D::Error> {
+    u32::deserialize(d).map(|n| n.min(MOST_BACKUPS_KEPT))
+}
+
 /// Serde default of the boxes that start ticked.
 fn on() -> bool {
     true
@@ -157,12 +178,32 @@ impl Default for Ut99State {
             high_priority: true,
             last_settings_step: None,
             dismissed: None,
-            auto_backup: true,
+            backups_kept: DEFAULT_BACKUPS_KEPT,
         }
     }
 }
 
 impl Ut99State {
+    /// The launcher backs the settings files up before it changes them,
+    /// without asking.
+    #[must_use]
+    pub fn backs_up_automatically(&self) -> bool {
+        self.backups_kept > 0
+    }
+
+    /// How many backups are kept: the player's number, or with 0 (no
+    /// automatic backup, but one the player asks for is still made) the
+    /// default.
+    #[must_use]
+    pub fn backups_limit(&self) -> usize {
+        let kept = if self.backups_kept > 0 {
+            self.backups_kept
+        } else {
+            DEFAULT_BACKUPS_KEPT
+        };
+        kept as usize
+    }
+
     /// The backup the latest settings step took on the install at `root`;
     /// `None` when it took none, or the step was on another install.
     #[must_use]
@@ -284,7 +325,7 @@ mod tests {
                 install_path: Some("D:/Games/PG-UT99".into()),
                 lines: [LINE_OLD_INI.to_string()].into(),
             })),
-            auto_backup: false,
+            backups_kept: 3,
         }
     }
 
@@ -349,11 +390,41 @@ mod tests {
     }
 
     #[test]
-    fn automatic_backups_are_on_by_default_and_in_a_file_from_before_the_box() {
-        assert!(Ut99State::default().auto_backup);
+    fn twenty_backups_are_kept_by_default_and_in_a_file_from_before_the_number() {
+        assert_eq!(Ut99State::default().backups_kept, DEFAULT_BACKUPS_KEPT);
         let (_dir, path) = file();
         fs::write(&path, r#"{"install_path":"D:/Games/PG-UT99"}"#).unwrap();
-        assert!(read(&path).unwrap().auto_backup);
+        assert_eq!(read(&path).unwrap().backups_kept, 20);
+        // The old box's field, ticked or not, is ignored.
+        fs::write(&path, r#"{"auto_backup":false}"#).unwrap();
+        let old = read(&path).unwrap();
+        assert_eq!(old.backups_kept, 20);
+        assert!(old.backs_up_automatically());
+    }
+
+    #[test]
+    fn a_stored_number_above_the_most_reads_as_the_most() {
+        let (_dir, path) = file();
+        fs::write(&path, r#"{"backups_kept":5000}"#).unwrap();
+        assert_eq!(read(&path).unwrap().backups_kept, 100);
+        fs::write(&path, r#"{"backups_kept":100}"#).unwrap();
+        assert_eq!(read(&path).unwrap().backups_limit(), 100);
+    }
+
+    #[test]
+    fn zero_backs_nothing_up_by_itself_and_keeps_the_default() {
+        let none = Ut99State {
+            backups_kept: 0,
+            ..Ut99State::default()
+        };
+        assert!(!none.backs_up_automatically());
+        assert_eq!(none.backups_limit(), 20);
+        let three = Ut99State {
+            backups_kept: 3,
+            ..Ut99State::default()
+        };
+        assert!(three.backs_up_automatically());
+        assert_eq!(three.backups_limit(), 3);
     }
 
     #[test]

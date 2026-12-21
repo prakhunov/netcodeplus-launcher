@@ -222,7 +222,7 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::install::ut99_dismiss,
             #[cfg(feature = "ut99")]
-            ut99::install::ut99_set_auto_backup,
+            ut99::install::ut99_set_backups_kept,
             #[cfg(feature = "ut99")]
             ut99::install::ut99_install,
             #[cfg(feature = "ut99")]

@@ -23,7 +23,7 @@ import { afterValue, answer, answersFor, applyRequest, chooseRequest, groupBox, 
 import { askStep } from "./ut99-ask";
 import { notesHtml } from "./ut99-backups";
 import { invoke } from "./ut99-log";
-import { NO_BACKUP, withBackup, type Ut99Pruned } from "./ut99-wire";
+import { NO_BACKUP, backsUpAutomatically, withBackup, type Ut99Pruned } from "./ut99-wire";
 import { clearResult, resultHtml, resultOf, showResult, startUt99Action } from "./ut99-result";
 import { refreshUt99Mouse } from "./ut99-sens";
 import "./ut99-import.css";
@@ -91,7 +91,7 @@ interface Done<S> extends Ut99Pruned {
 export interface ImportHooks {
   changed: (status: unknown) => void;
   newestBackup: () => string | null;
-  autoBackup: () => boolean;
+  backupsKept: () => number | undefined;
   readBackups: () => Promise<string | null | undefined>;
 }
 
@@ -188,7 +188,7 @@ let wired = false;
 let hooks: ImportHooks = {
   changed: () => {},
   newestBackup: () => null,
-  autoBackup: () => true,
+  backupsKept: () => undefined,
   readBackups: () => Promise.resolve(undefined),
 };
 // Bumped by every read and by leaving the list: a read that answers after
@@ -876,7 +876,7 @@ async function apply(): Promise<void> {
   const req = applyRequest(imp.list, p, imp.ticked, imp.answers);
   if (req.rows.length === 0) return;
   // Import has no confirmation of its own: only the backup question asks.
-  const backup = await askStep(hooks.autoBackup(), { kind: "import", settings: settings(imp.choice?.settings ?? 0) }, null);
+  const backup = await askStep(backsUpAutomatically(hooks.backupsKept()), { kind: "import", settings: settings(imp.choice?.settings ?? 0) }, null);
   if (backup === null) return;
   const before = hooks.newestBackup();
   let relist = false;

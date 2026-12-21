@@ -242,6 +242,8 @@
 }
 .ut99-backups-head { justify-content: space-between; }
 .ut99-backups-list { list-style: none; margin: 8px 0 0; padding: 0; }
+.ut99-backups-kept { gap: 8px; align-items: center; }
+.ut99-backups-kept input { width: 5em; }
 .ut99-backups-list li {
   display: flex;
   align-items: center;

@@ -161,7 +161,10 @@ fn listed_in_order(name: &str, list: &super::backup::Ut99Backups) {
     for pair in list.backups.windows(2) {
         assert!(used(&pair[0]) >= used(&pair[1]), "{name}: {pair:?}");
     }
-    assert!(list.backups.len() <= 5, "{name}");
+    assert!(
+        list.backups.len() <= ncp_host::ut99::state::MOST_BACKUPS_KEPT as usize,
+        "{name}"
+    );
     if let Some(step) = &list.step {
         assert!(
             list.backups.iter().any(|b| &b.id == step && b.restorable),
@@ -359,4 +362,95 @@ fn dismiss_names_the_line_the_tab_showed() {
     let returns = cases("dismiss", "returns");
     assert!(returns[0].1["step"].is_null());
     assert_eq!(returns[1].1["step"].as_str(), Some(shown.id.as_str()));
+}
+
+/// What Save of the number of backups kept sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptArgs {
+    count: Value,
+}
+
+/// The number the tab sends is the one the backend saves and answers in
+/// the status; what it refuses is refused with the tab's sentence.
+#[test]
+fn the_number_of_backups_kept_is_saved_as_the_tab_sends_it() {
+    let all = read("backups.json");
+    let kept = &all["backups_kept"];
+    let dir = tempfile::tempdir().expect("temp dir");
+    let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+    let saved: Vec<u64> = cases("backups_kept", "requests")
+        .into_iter()
+        .map(|(name, args)| {
+            let a: KeptArgs =
+                serde_json::from_value(args).unwrap_or_else(|e| panic!("{name}: {e}"));
+            super::install::set_backups_kept_with(&state_file, &a.count).expect(&name);
+            let status =
+                serde_json::to_value(super::state::read(&state_file).expect("state").backups_kept)
+                    .expect("JSON");
+            status.as_u64().expect("a number")
+        })
+        .collect();
+    assert_eq!(saved, [0, 20, 100]);
+    assert_eq!(kept["status_field"], "backups_kept");
+    for refusal in kept["refusals"].as_array().expect("refusals") {
+        let a: KeptArgs = serde_json::from_value(refusal["args"].clone()).expect("args");
+        assert_eq!(
+            super::install::set_backups_kept_with(&state_file, &a.count).unwrap_err(),
+            refusal["value"].as_str().expect("a sentence")
+        );
+        assert_eq!(refusal["value"], super::install::NOT_A_COUNT);
+    }
+}
+
+/// What Use PG's value for all sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsePgAllArgs {
+    #[allow(dead_code)]
+    basis: String,
+    backup: bool,
+}
+
+/// Use PG's value for all says whether to back up first, answers the
+/// backup as the tab reads it, and its backup row is one the list sends.
+#[test]
+fn use_pg_for_all_says_whether_to_back_up_first() {
+    let all = read("backups.json");
+    let section = &all["use_pg_all"];
+    let asked: Vec<bool> = cases("use_pg_all", "requests")
+        .into_iter()
+        .map(|(name, a)| {
+            serde_json::from_value::<UsePgAllArgs>(a)
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .backup
+        })
+        .collect();
+    assert_eq!(asked, [true, false]);
+    let mut lacking = section["args"].clone();
+    lacking.as_object_mut().expect("args").remove("backup");
+    assert!(serde_json::from_value::<UsePgAllArgs>(lacking).is_err());
+    let returned: Vec<bool> = cases("use_pg_all", "returns")
+        .iter()
+        .map(|(name, v)| {
+            round_trips::<super::check::Ut99UsePgBackup>(name, v)
+                .backup
+                .is_some()
+        })
+        .collect();
+    assert_eq!(returned, [true, false]);
+    let row: super::backup::Ut99Backup = round_trips("use_pg_all backup", &section["backup"]);
+    assert_eq!(
+        row.reason,
+        ncp_host::ut99::backup::Reason::UsePgAll,
+        "the reason kind"
+    );
+    let space = ncp_host::ut99::backup::BackupError::Space {
+        need: 1_153_434,
+        free: 524_288,
+    }
+    .to_string();
+    for (name, v) in cases("use_pg_all", "refusals") {
+        assert_eq!(v.as_str(), Some(space.as_str()), "{name}");
+    }
 }

@@ -228,7 +228,7 @@ pub struct Ut99ImportDone {
     pub status: Ut99Status,
     /// The settings backup taken first; `None` when the tab asked for none.
     pub backup: Option<String>,
-    /// Older backups deleted to keep five.
+    /// Older backups deleted to keep the limit.
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
@@ -509,7 +509,8 @@ pub async fn ut99_import_apply(
             reserved_for,
             |root, request, ctx| {
                 let door = Door::new(root, &held, &game_running_in, Ownership::Installed);
-                let plan = BackupPlan::new(Utc::now(), &stamp);
+                let limit = || state::backups_limit(&file);
+                let plan = BackupPlan::new(Utc::now(), &stamp, &limit);
                 apply::apply(&door, request, ctx, backup.then_some(&plan))
             },
         )
@@ -801,6 +802,10 @@ mod tests {
 
     const TAG: &str = "v469f-rc7";
     const STAMP: &str = "20261218-140200";
+
+    fn default_limit() -> usize {
+        ncp_host::ut99::state::DEFAULT_BACKUPS_KEPT as usize
+    }
     const USER: &str = "[Engine.HUD]\r\nHudMode=0\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=16\r\n";
     const GAME: &str = "[URL]\r\nName=Player\r\n\r\n[ALAudio.ALAudioSubsystem]\r\nSoundVolume=128\r\nMusicVolume=0\r\n";
 
@@ -960,7 +965,7 @@ mod tests {
         move |root, request, ctx| {
             let probe = |_: &Path| game_running();
             let door = Door::new(root, &Slot, &probe, Ownership::Installed);
-            let plan = BackupPlan::new(Utc::now(), stamp);
+            let plan = BackupPlan::new(Utc::now(), stamp, &default_limit);
             apply::apply(&door, request, ctx, Some(&plan))
         }
     }
@@ -989,7 +994,7 @@ mod tests {
                 Ok(())
             };
             let closed = |_: &Path| false;
-            let plan = BackupPlan::new(Utc::now(), STAMP);
+            let plan = BackupPlan::new(Utc::now(), STAMP, &default_limit);
             apply::apply_with(
                 &Door::new(root, &Slot, &closed, Ownership::Installed),
                 request,
@@ -1278,9 +1283,11 @@ mod tests {
         // this install didn't have) taken away.
         let probe = |_: &Path| false;
         let door = Door::new(&fx.root, &Slot, &probe, Ownership::Installed);
-        door.enter(|inside| ncp_host::ut99::backup::restore(inside, &id, chrono::Utc::now(), None))
-            .unwrap()
-            .unwrap();
+        door.enter(|inside| {
+            ncp_host::ut99::backup::restore(inside, &id, chrono::Utc::now(), &default_limit, None)
+        })
+        .unwrap()
+        .unwrap();
         assert_eq!(settings(&fx), before);
 
         // Without a backup: it says the import can't be undone, and nothing

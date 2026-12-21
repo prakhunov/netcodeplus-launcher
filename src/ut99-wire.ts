@@ -198,6 +198,7 @@ export type Ut99BackupReason =
   | { kind: "import"; source: string }
   | { kind: "restore_pg"; file: string }
   | { kind: "restore"; from: string }
+  | { kind: "use_pg_all" }
   | { kind: "manual" };
 
 export interface Ut99Backup {
@@ -221,7 +222,7 @@ export interface Ut99Backups {
 }
 
 // Carried by every result that made a backup (or could have): the backups
-// deleted to keep five, and sentences about any that couldn't be.
+// deleted when the launcher removed old backups, and sentences about any that couldn't be.
 export interface Ut99Pruned {
   pruned: string[];
   notes: string[];
@@ -272,6 +273,11 @@ export function restoreCall(b: Ut99Backup, backup: boolean): { command: "ut99_ba
   return { command: "ut99_backup_restore", args: { id: b.id, backup } };
 }
 
+// What Use PG's value for all sends: the basis of the flags the tab showed.
+export function usePgAllCall(basis: string, backup: boolean): { command: "ut99_settings_use_pg_all"; args: { basis: string; backup: boolean } } {
+  return { command: "ut99_settings_use_pg_all", args: { basis, backup } };
+}
+
 // What Restore PG settings of `file` sends.
 export function resetSettingsCall(file: string, backup: boolean): { command: "ut99_reset_settings"; args: { file: string; backup: boolean } } {
   return { command: "ut99_reset_settings", args: { file, backup } };
@@ -300,6 +306,8 @@ export function backupReasonText(r: Ut99BackupReason, date: (at: string) => stri
       return `Before Restore PG settings (${r.file})`;
     case "restore":
       return `Before restoring the backup from ${date(r.from)}`;
+    case "use_pg_all":
+      return "Before Use PG's value for all";
     case "manual":
       return "You made this backup";
   }
@@ -320,6 +328,8 @@ export function stepLine(b: Ut99Backup, date: (at: string) => string): { text: s
       return { text: `You restored PG's ${b.reason.file} on ${date(b.at)}.`, button: "Undo" };
     case "restore":
       return { text: `You put back your settings from ${date(b.reason.from)} on ${date(b.at)}.`, button: "Undo" };
+    case "use_pg_all":
+      return { text: `You set your settings to PG's values on ${date(b.at)}.`, button: "Undo" };
     case "manual":
       return null;
   }
@@ -327,7 +337,46 @@ export function stepLine(b: Ut99Backup, date: (at: string) => string): { text: s
 
 // ---- UT99 tab: whether a step backs the settings up first -------------------
 
-// With automatic backups off, a step that changes the settings files asks
+// How many settings backups the launcher keeps, as the tab's status says.
+// Above 0 it backs the settings up before a step without asking; 0 (or no
+// status yet) asks every time. The one place this rule lives in the tab.
+export function backsUpAutomatically(backupsKept: number | null | undefined): boolean {
+  return typeof backupsKept === "number" && backupsKept > 0;
+}
+
+// The most backups the player can ask to keep.
+export const MOST_BACKUPS_KEPT = 100;
+
+// What the tab says, and sends nothing, for a number of backups that isn't one.
+export const BACKUPS_KEPT_REFUSAL = "Type a whole number from 0 to 100.";
+
+// The number typed in the box as the tab sends it; null when it isn't a
+// whole number from 0 to 100.
+export function backupsKeptOf(text: string): number | null {
+  const t = text.trim();
+  if (!/^\d+$/.test(t)) return null;
+  const n = Number(t);
+  return n <= MOST_BACKUPS_KEPT ? n : null;
+}
+
+// What Save of the number of backups to keep sends.
+export function setBackupsKeptCall(count: number): { command: "ut99_set_backups_kept"; args: { count: number } } {
+  return { command: "ut99_set_backups_kept", args: { count } };
+}
+
+// How many rows the list shows before Show all.
+export const BACKUP_ROWS_SHOWN = 5;
+
+// The rows the list shows: all when `all`, else the newest few; `more` is
+// the Show all button's text, or null when every row shows anyway.
+export function shownBackups<T>(backups: readonly T[], all: boolean): { rows: readonly T[]; more: string | null } {
+  if (backups.length <= BACKUP_ROWS_SHOWN) return { rows: backups, more: null };
+  return all
+    ? { rows: backups, more: "Show fewer" }
+    : { rows: backups.slice(0, BACKUP_ROWS_SHOWN), more: `Show all (${backups.length})` };
+}
+
+// With 0 backups kept, a step that changes the settings files asks
 // ONE question that both confirms it and asks about the backup: a dialog
 // with three buttons. `yes` does the step with a backup, `no` without one,
 // `cancel` nothing.
@@ -343,11 +392,12 @@ export type BackupStep =
   | { kind: "reset"; file: string }
   | { kind: "restore"; date: string }
   // `settings`: how many, as the Import button says it ("12 settings").
-  | { kind: "import"; settings: string };
+  | { kind: "import"; settings: string }
+  | { kind: "use_pg_all" };
 
 const ASK = "Back up your current settings first?";
 
-// The question a step asks with automatic backups off.
+// The question a step asks with 0 backups kept.
 export function backupPrompt(step: BackupStep): BackupPrompt {
   switch (step.kind) {
     case "reset":
@@ -374,10 +424,18 @@ export function backupPrompt(step: BackupStep): BackupPrompt {
         no: "Import without a backup",
         cancel: "Cancel",
       };
+    case "use_pg_all":
+      return {
+        title: "PG's settings",
+        text: `Set these settings to PG's values?\n\n${ASK}`,
+        yes: "Back up and set them",
+        no: "Set them without a backup",
+        cancel: "Cancel",
+      };
   }
 }
 
-// What a step sends as `backup`: true with automatic backups on (no
+// What a step sends as `backup`: true when it backs up without asking (no
 // question is asked then); otherwise the button pressed in `prompt`: its
 // `yes` true, its `no` false. Anything else (Cancel, or the dialog closed,
 // which the dialog reports as no button or as Cancel) is null: no request

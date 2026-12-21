@@ -11,7 +11,7 @@
 //! `backup.json`, with no link in it, is a backup ([`list`]); anything else
 //! under `backups` is never listed, counted, restored or deleted.
 //!
-//! Only the [`KEEP`] most recently used backups are kept, by the later of
+//! Only the [`Plan::limit`] most recently used backups are kept, by the later of
 //! when each was made and when it was last put back ([`Backup::used`]):
 //! once a new one is complete, older ones are deleted, oldest first, never
 //! the one just made nor one a restore reads from. A backup put back is
@@ -68,9 +68,6 @@ const COPIES: &str = "System";
 /// The schema of [`Meta`] this launcher writes and reads.
 const SCHEMA: u32 = 1;
 
-/// How many backups are kept.
-pub const KEEP: usize = 5;
-
 /// What a backup needs on top of its copies: its `backup.json` and room to
 /// spare on the drive.
 const MARGIN: u64 = 1024 * 1024;
@@ -108,6 +105,8 @@ pub enum Reason {
         /// When the backup restored was made.
         from: DateTime<Utc>,
     },
+    /// Use PG's value for all, in the settings check.
+    UsePgAll,
     /// The player clicked Back up now.
     Manual,
 }
@@ -248,7 +247,7 @@ pub struct Taken {
     pub id: String,
     /// The files as backed up.
     pub held: Held,
-    /// Older backups deleted to keep [`KEEP`].
+    /// Older backups deleted to keep [`Plan::limit`].
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
@@ -256,12 +255,17 @@ pub struct Taken {
 
 /// When and how a backup is taken: its time, its folder's name (`stamp`,
 /// local time as `YYYYMMDD-HHMMSS`, `stamp-2` and up when that is taken),
-/// and how the free space of a folder is read.
+/// how many backups are kept after it (asked right before the old ones are
+/// chosen, so a limit saved meanwhile decides), and how the free space of a
+/// folder is read.
+#[derive(Clone, Copy)]
 pub struct Plan<'a> {
     /// When.
     pub now: DateTime<Utc>,
     /// The folder's name.
     pub stamp: &'a str,
+    /// How many backups are kept once it is complete.
+    pub limit: &'a dyn Fn() -> usize,
     /// The free space of the drive a folder is on; `None` when unknown.
     pub free: &'a dyn Fn(&Path) -> Option<u64>,
 }
@@ -269,10 +273,11 @@ pub struct Plan<'a> {
 impl<'a> Plan<'a> {
     /// A plan that reads the drive's free space ([`crate::disk`]).
     #[must_use]
-    pub fn new(now: DateTime<Utc>, stamp: &'a str) -> Self {
+    pub fn new(now: DateTime<Utc>, stamp: &'a str, limit: &'a dyn Fn() -> usize) -> Self {
         Self {
             now,
             stamp,
+            limit,
             free: &crate::disk::available_space,
         }
     }
@@ -287,7 +292,7 @@ pub struct Restored {
     pub restored: Vec<String>,
     /// The files removed: the backup didn't have them.
     pub removed: Vec<String>,
-    /// Older backups deleted to keep [`KEEP`].
+    /// Older backups deleted to keep the limit.
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
@@ -341,7 +346,7 @@ pub struct PartWay {
     /// The files not put back: the one that changed, and those after it
     /// that needed a change.
     pub left: Vec<String>,
-    /// Older backups deleted to keep [`KEEP`].
+    /// Older backups deleted to keep the limit.
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
@@ -439,8 +444,8 @@ fn read_one(
 }
 
 /// Take a backup of the settings files of the game in use (see the module
-/// docs), for `reason`, as `plan` says; older backups beyond [`KEEP`] are
-/// deleted after it, never one named in `keep`.
+/// docs), for `reason`, as `plan` says; older backups beyond
+/// [`Plan::limit`] are deleted after it, never one named in `keep`.
 ///
 /// # Errors
 ///
@@ -534,7 +539,12 @@ pub(crate) fn capture_with(
         take_away(&base.join(&id), &made);
         return Err(e);
     }
-    let (pruned, notes) = prune(inside.root(), &[&[id.as_str()], keep].concat(), step);
+    let (pruned, notes) = prune(
+        inside.root(),
+        plan.limit,
+        &[&[id.as_str()], keep].concat(),
+        step,
+    );
     Ok(Taken {
         id,
         held,
@@ -698,12 +708,18 @@ fn write_retiring(base: &Path, entries: &[Retiring]) -> io::Result<()> {
     commit::persist_over(commit::finish(tmp)?, &path)
 }
 
-/// Delete the backups of `root` beyond the [`KEEP`] most recently used,
+/// Delete the backups of `root` beyond the `limit()` most recently used
+/// (asked right before they are chosen),
 /// oldest first, never one of `keep`; deletions an earlier prune started
 /// are finished first ([`finish_recorded`]). Returns the ones deleted and a
 /// sentence for each one that couldn't be. `step` is asked before each
 /// change.
-fn prune(root: &Path, keep: &[&str], step: &mut Step<'_>) -> (Vec<String>, Vec<String>) {
+fn prune(
+    root: &Path,
+    limit: &dyn Fn() -> usize,
+    keep: &[&str],
+    step: &mut Step<'_>,
+) -> (Vec<String>, Vec<String>) {
     let base = backups_dir(root);
     let all = match list(root) {
         Ok(all) => all,
@@ -729,7 +745,7 @@ fn prune(root: &Path, keep: &[&str], step: &mut Step<'_>) -> (Vec<String>, Vec<S
     };
     finish_recorded(root, &mut record, &mut notes, step);
     let mut pruned = Vec::new();
-    for old in all.iter().skip(KEEP).rev() {
+    for old in all.iter().skip(limit()).rev() {
         if keep.contains(&old.id.as_str()) {
             continue;
         }
@@ -748,7 +764,7 @@ fn prune(root: &Path, keep: &[&str], step: &mut Step<'_>) -> (Vec<String>, Vec<S
 /// emptied and deleted only while its identity is the one recorded. An
 /// entry whose folder is gone, or was never renamed (stopped between the
 /// record and the rename: the backup is still complete at its own name, and
-/// a later prune retires it again if it is still beyond [`KEEP`]), is
+/// a later prune retires it again if it is still beyond the limit), is
 /// cleared. A folder of that name with another identity is left as it is,
 /// with a note, and its entry cleared.
 fn finish_recorded(
@@ -1044,7 +1060,8 @@ fn load(root: &Path, id: &str) -> Option<Backup> {
 /// them (see the module docs): with `plan`, a new backup of them as they
 /// are is taken first (reason [`Reason::Restore`]); without, each file is
 /// read right before its change. Once a file is put back, the backup `id`
-/// is marked as put back at `now`.
+/// is marked as put back at `now`. Older backups beyond `limit()` are
+/// deleted after it (the plan's own limit is not used).
 ///
 /// # Errors
 ///
@@ -1055,9 +1072,10 @@ pub fn restore(
     inside: &Closed<'_>,
     id: &str,
     now: DateTime<Utc>,
+    limit: &dyn Fn() -> usize,
     plan: Option<&Plan<'_>>,
 ) -> Result<Restored, BackupError> {
-    restore_with(inside, id, now, plan, &mut |_| Ok(()))
+    restore_with(inside, id, now, limit, plan, &mut |_| Ok(()))
 }
 
 /// [`restore`] with `step` asked right before each write.
@@ -1065,6 +1083,7 @@ pub(crate) fn restore_with(
     inside: &Closed<'_>,
     id: &str,
     now: DateTime<Utc>,
+    limit: &dyn Fn() -> usize,
     plan: Option<&Plan<'_>>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
@@ -1106,7 +1125,7 @@ pub(crate) fn restore_with(
             Reason::Restore {
                 from: source.meta.at,
             },
-            plan,
+            &Plan { limit, ..*plan },
             &[id],
             step,
         )?),
@@ -1127,6 +1146,7 @@ pub(crate) fn restore_with(
     let (pruned, mut notes) = match mark(inside, &source, now, step) {
         Ok(()) => prune(
             inside.root(),
+            limit,
             &[taken.as_ref().map_or(id, |t| t.id.as_str())],
             step,
         ),
@@ -1150,7 +1170,7 @@ pub(crate) fn restore_with(
 fn not_marked(id: &str, e: &BackupError) -> String {
     tracing::warn!(backup = %id, error = %e, "a restored backup couldn't be marked");
     format!(
-        "The backup you put back couldn't be marked as used ({e}), so it may be deleted when the launcher keeps your 5 newest backups."
+        "The backup you put back couldn't be marked as used ({e}), so it may be deleted when the launcher removes old backups."
     )
 }
 

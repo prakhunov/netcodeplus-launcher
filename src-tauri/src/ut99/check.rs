@@ -38,12 +38,13 @@ use ncp_host::ut99::switch::game_dir;
 use ncp_host::ut99::tune::{Edit, TuneError, When};
 use ncp_manifest::ut99::Ut99Manifest;
 use ncp_manifest::Sha256Digest;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use super::fetch_verify;
 use super::install::{
-    installed_root, linked_settings, write_installed, CallerHolds, InstallSlot, NOT_INSTALLED,
+    installed_root, linked_settings, write_installed, write_installed_backed, CallerHolds,
+    InstallSlot, NOT_INSTALLED,
 };
 use super::process::game_running_in;
 use super::state;
@@ -951,24 +952,96 @@ pub fn ut99_settings_use_pg(
     with_notice(installed_game(&state_file).as_deref(), answer)
 }
 
+/// The backup "Use PG's value for all" took first, and the older backups
+/// deleted after it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ut99UsePgBackup {
+    /// The backup's folder name; `None` when the request said no backup or
+    /// nothing was written.
+    pub backup: Option<String>,
+    /// Older backups deleted to keep the limit.
+    pub pruned: Vec<String>,
+    /// Sentences about older backups that couldn't be deleted.
+    pub notes: Vec<String>,
+}
+
+/// What "Use PG's value for all" answers: the check after it and the
+/// backup it took.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Ut99UsedPgAll {
+    #[serde(flatten)]
+    pub check: Ut99SettingsCheck,
+    #[serde(flatten)]
+    pub taken: Ut99UsePgBackup,
+}
+
 /// Set every setting the check lists now to PG's value (the renderer lines
-/// are the renderer picker's). `basis` is the one of the flags the tab
-/// showed. Refused while the game runs.
+/// are the renderer picker's), after a settings backup when `backup`.
+/// `basis` is the one of the flags the tab showed. Refused while the game
+/// runs.
 #[tauri::command]
 pub fn ut99_settings_use_pg_all(
     app: AppHandle,
     basis: String,
-) -> Result<Ut99SettingsCheck, String> {
+    backup: bool,
+) -> Result<Ut99UsedPgAll, String> {
     let state_file = state::path(&app)?;
     let _slot = InstallSlot::claim()?;
-    let answer = use_pg_held(
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let limit = || state::backups_limit(&state_file);
+    let plan = ncp_host::ut99::backup::Plan::new(chrono::Utc::now(), &stamp, &limit);
+    let answer = use_pg_all_held(
         &state_file,
         &basis,
-        &Pick::All,
+        backup.then_some(&plan),
         session_index,
         game_running_in,
     );
-    with_notice(installed_game(&state_file).as_deref(), answer)
+    let done = answer?;
+    let check = with_notice(installed_game(&state_file).as_deref(), Ok(done.check))?;
+    Ok(Ut99UsedPgAll {
+        check,
+        taken: done.taken,
+    })
+}
+
+/// [`ut99_settings_use_pg_all`] under the install slot the caller holds,
+/// with a backup as `plan` says first. Once the write was reached, the
+/// latest settings step is the backup (cleared without one).
+fn use_pg_all_held(
+    state_file: &Path,
+    asked: &str,
+    plan: Option<&ncp_host::ut99::backup::Plan<'_>>,
+    index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
+    game_running: impl Fn(&Path) -> bool,
+) -> Result<Ut99UsedPgAll, String> {
+    let backed = std::cell::RefCell::new(None);
+    let write = |edits: &[Edit<'_>]| {
+        let done = write_installed_backed(
+            state_file,
+            edits,
+            &game_running,
+            plan.map(|p| (p, ncp_host::ut99::backup::Reason::UsePgAll)),
+        );
+        let result = done.result.clone();
+        *backed.borrow_mut() = Some(done);
+        result
+    };
+    let check = use_pg_files(state_file, asked, &Pick::All, index_for, write)?;
+    let mut taken = Ut99UsePgBackup::default();
+    if let Some(done) = backed.into_inner() {
+        if let (true, Some(root)) = (done.started, done.root.as_deref()) {
+            super::backup::note_step(state_file, root, done.taken.as_ref().map(|t| t.id.clone()))?;
+        }
+        if let Some(t) = done.taken {
+            taken = Ut99UsePgBackup {
+                backup: Some(t.id),
+                pruned: t.pruned,
+                notes: t.notes,
+            };
+        }
+    }
+    Ok(Ut99UsedPgAll { check, taken })
 }
 
 #[cfg(test)]
@@ -2137,5 +2210,91 @@ mod tests {
         assert_eq!(after.basis, None);
         assert!(after.revision > earlier);
         assert_ne!(user_ini(&root), USER);
+    }
+
+    /// A backup plan at `stamp` keeping 20, the free space `free`.
+    fn backup_plan<'a>(
+        stamp: &'a str,
+        free: &'a dyn Fn(&Path) -> Option<u64>,
+    ) -> ncp_host::ut99::backup::Plan<'a> {
+        ncp_host::ut99::backup::Plan {
+            now: chrono::Utc::now(),
+            stamp,
+            limit: &|| 20,
+            free,
+        }
+    }
+
+    fn step_of(state_file: &Path, root: &Path) -> Option<String> {
+        state::read(state_file)
+            .unwrap()
+            .settings_step(root)
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn use_pg_for_all_backs_up_the_files_as_they_were_and_is_the_step() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        let room = |_: &Path| None;
+        let plan = backup_plan("20261220-120000", &room);
+        let done =
+            use_pg_all_held(&state_file, &asked, Some(&plan), session(&index), |_| false).unwrap();
+        let id = done.taken.backup.clone().expect("a backup");
+        assert_ne!(user_ini(&root), USER, "written");
+        // The backup holds the files as they were before the first write.
+        let copy = ncp_host::ut99::backup::backups_dir(&root)
+            .join(&id)
+            .join("System/User.ini");
+        assert_eq!(fs::read_to_string(copy).unwrap(), USER);
+        let listed = ncp_host::ut99::backup::list(&root).unwrap();
+        assert_eq!(
+            listed[0].meta.reason,
+            ncp_host::ut99::backup::Reason::UsePgAll
+        );
+        assert_eq!(step_of(&state_file, &root), Some(id));
+    }
+
+    #[test]
+    fn use_pg_for_all_without_a_backup_takes_none_and_clears_the_step() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        state::update(&state_file, |s| {
+            s.set_settings_step(&root, Some("20261219-100000".into()));
+        })
+        .unwrap();
+        let done = use_pg_all_held(&state_file, &asked, None, session(&index), |_| false).unwrap();
+        assert_eq!(done.taken.backup, None);
+        assert_ne!(user_ini(&root), USER, "written");
+        assert!(!ncp_host::ut99::backup::backups_dir(&root).exists());
+        assert_eq!(step_of(&state_file, &root), None);
+    }
+
+    #[test]
+    fn use_pg_for_all_with_too_little_space_writes_nothing_and_keeps_the_step() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        state::update(&state_file, |s| {
+            s.set_settings_step(&root, Some("20261219-100000".into()));
+        })
+        .unwrap();
+        let tight = |_: &Path| Some(512 * 1024);
+        let plan = backup_plan("20261220-120000", &tight);
+        let done =
+            use_pg_all_held(&state_file, &asked, Some(&plan), session(&index), |_| false).unwrap();
+        let note = done.check.note.expect("the refusal");
+        assert!(
+            note.starts_with("There isn't enough free disk space"),
+            "{note}"
+        );
+        assert_eq!(done.taken.backup, None);
+        assert_eq!(user_ini(&root), USER);
+        assert_eq!(
+            step_of(&state_file, &root).as_deref(),
+            Some("20261219-100000")
+        );
     }
 }

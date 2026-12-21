@@ -36,6 +36,19 @@ pub(crate) fn read(path: &Path) -> Result<Ut99State, String> {
     load(path)
 }
 
+/// How many settings backups are kept, read from the tab's file at `path`
+/// under [`STATE_LOCK`] right when a retention pass asks. A file that can't
+/// be read deletes no backup.
+pub(crate) fn backups_limit(path: &Path) -> usize {
+    read(path).map_or_else(
+        |e| {
+            tracing::warn!(error = %e, "the number of backups to keep can't be read; none deleted");
+            usize::MAX
+        },
+        |s| s.backups_limit(),
+    )
+}
+
 /// Change the tab's state at `path`: lock, read, apply `change`, write, with
 /// no await in between. Writes only when `change` succeeds and changed
 /// something. Returns what `change` returned and the state after it.

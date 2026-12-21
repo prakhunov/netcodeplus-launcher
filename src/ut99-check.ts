@@ -16,12 +16,24 @@
 
 import { confirm } from "@tauri-apps/plugin-dialog";
 
+import { askStep } from "./ut99-ask";
+import { notesHtml } from "./ut99-backups";
 import { openUt99Help } from "./ut99-help";
 import { escape } from "./ut99-format";
 import { invoke } from "./ut99-log";
 import { resultHtml, showResult, startUt99Action } from "./ut99-result";
 import { CheckOrder, type Ticket } from "./ut99-check-wire";
 import { refreshUt99Mouse } from "./ut99-sens";
+import { NO_BACKUP, backsUpAutomatically, usePgAllCall, type Ut99Pruned } from "./ut99-wire";
+
+// What the tab gives this part: how many backups are kept as its status
+// says, and a read of the backups list after a step that may have taken one.
+export interface CheckHooks {
+  backupsKept: () => number | undefined;
+  readBackups: () => Promise<unknown>;
+}
+
+let hooks: CheckHooks = { backupsKept: () => undefined, readBackups: () => Promise.resolve() };
 
 // Mirrors src-tauri ncp_host::ut99::check::Flag.
 type Flag =
@@ -244,14 +256,16 @@ export function resetUt99SettingsCheck(): void {
 // files couldn't be checked after it). It is shown unless a check read
 // later is on screen. The mouse summary is read again whatever the answer:
 // a mouse smoothing setting changes its turn.
-async function usePg(command: string, args?: Record<string, string>): Promise<void> {
-  if (check.writing) return;
+async function usePg(command: string, args?: Record<string, unknown>): Promise<(Ut99SettingsCheck & Partial<Ut99Pruned>) | null> {
+  if (check.writing) return null;
   check.writing = true;
   startUt99Action();
   redraw();
   const t = order.begin();
+  let answer: (Ut99SettingsCheck & Partial<Ut99Pruned>) | null = null;
   try {
-    take(t, await invoke<Ut99SettingsCheck>(command, args));
+    answer = await invoke<Ut99SettingsCheck & Partial<Ut99Pruned>>(command, args);
+    take(t, answer);
   } catch (err) {
     showResult("check", `<div class="warn">${escape(String(err))}</div>`);
   } finally {
@@ -259,6 +273,7 @@ async function usePg(command: string, args?: Record<string, string>): Promise<vo
     void refreshUt99Mouse();
   }
   redraw();
+  return answer;
 }
 
 async function useOne(i: number): Promise<void> {
@@ -273,15 +288,25 @@ async function useAll(): Promise<void> {
   if (!r?.basis) return;
   const basis = r.basis;
   const n = fixable(r);
-  const ok = await confirm(`Set all ${n} settings to PG's values? The game must be closed.`, {
-    title: "PG's settings",
-    kind: "warning",
-  });
-  if (ok) await usePg("ut99_settings_use_pg_all", { basis });
+  const backup = await askStep(backsUpAutomatically(hooks.backupsKept()), { kind: "use_pg_all" }, () =>
+    confirm(`Set all ${n} settings to PG's values? The game must be closed.\n\nYour settings are saved as a backup first.`, {
+      title: "PG's settings",
+      kind: "warning",
+    }),
+  );
+  if (backup === null) return;
+  const call = usePgAllCall(basis, backup);
+  const done = await usePg(call.command, call.args);
+  // The latest step and the list changed.
+  await hooks.readBackups();
+  if (!done) return;
+  const extra = `${!backup && done.note === null ? `<div class="src">${escape(NO_BACKUP)}</div>` : ""}${notesHtml(done.notes ?? [])}`;
+  if (extra !== "") showResult("check", extra);
 }
 
 // Wires the buttons. Called once from initUt99.
-export function initUt99SettingsCheck(): void {
+export function initUt99SettingsCheck(given: CheckHooks): void {
+  hooks = given;
   if (wired) return;
   wired = true;
   document.getElementById("view-ut99")?.addEventListener("click", (ev) => {

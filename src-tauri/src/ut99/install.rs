@@ -396,8 +396,9 @@ pub struct Ut99Status {
     /// The top note's lines the player dismissed for this install
     /// ([`ut99_dismiss`]).
     pub dismissed: Vec<String>,
-    /// The automatic backups box ([`ut99_set_auto_backup`]).
-    pub auto_backup: bool,
+    /// How many settings backups are kept; 0: none without asking
+    /// ([`ut99_set_backups_kept`]).
+    pub backups_kept: u32,
     /// Nothing was done: the Repair would replace this previous build, and
     /// the player has not agreed to replace it. The tab asks, naming it,
     /// and sends it back with the next Repair.
@@ -1098,7 +1099,7 @@ fn build_status(
         adopted: false,
         game_running: false,
         dismissed: state.dismissed_lines().into_iter().collect(),
-        auto_backup: state.auto_backup,
+        backups_kept: state.backups_kept,
         confirm_previous: None,
         offer_changed: None,
         files_only: false,
@@ -3861,7 +3862,7 @@ pub struct Ut99Reset {
     pub status: Ut99Status,
     /// The settings backup taken first; `None` when the request said no.
     pub backup: Option<String>,
-    /// Older backups deleted to keep five.
+    /// Older backups deleted to keep the limit.
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
@@ -3922,9 +3923,11 @@ pub async fn ut99_reset_settings(
     let archive = download.path.clone();
     let step_root = root.clone();
     let sha256 = preset.sha256;
+    let limit_file = state_file.clone();
     let held = slot.share();
     emit(&app, "preset", 0, 0);
     let reset = tauri::async_runtime::spawn_blocking(move || {
+        let limit = || state::backups_limit(&limit_file);
         // Only the game's own file holds this PC's values.
         let pc = if file == SettingsFile::UnrealTournament {
             PcSettings::detect()
@@ -3939,7 +3942,7 @@ pub async fn ut99_reset_settings(
             file,
             &pc,
             backup
-                .then(|| ncp_host::ut99::backup::Plan::new(now, &stamp))
+                .then(|| ncp_host::ut99::backup::Plan::new(now, &stamp, &limit))
                 .as_ref(),
         )
     })
@@ -4022,16 +4025,75 @@ pub(super) fn write_installed(
     edits: &[Edit],
     game_running: impl Fn(&Path) -> bool,
 ) -> Result<(), String> {
-    let (root, _) = installed_root_with(state_file, &game_running)?;
-    boundary::with_closed_owned_game(
+    write_installed_backed(state_file, edits, game_running, None).result
+}
+
+/// What [`write_installed_backed`] did: the install root, the backup taken
+/// first, whether the edit was reached (the boundary let it in and the
+/// backup asked for is complete), and how the edit ended.
+pub(super) struct Backed {
+    pub root: Option<PathBuf>,
+    pub taken: Option<ncp_host::ut99::backup::Taken>,
+    pub started: bool,
+    pub result: Result<(), String>,
+}
+
+/// [`write_installed`] with a settings backup for `backup` first, inside
+/// the same boundary and complete before the first write: a backup that
+/// fails writes nothing.
+pub(super) fn write_installed_backed(
+    state_file: &Path,
+    edits: &[Edit],
+    game_running: impl Fn(&Path) -> bool,
+    backup: Option<(
+        &ncp_host::ut99::backup::Plan<'_>,
+        ncp_host::ut99::backup::Reason,
+    )>,
+) -> Backed {
+    let root = match installed_root_with(state_file, &game_running) {
+        Ok((root, _)) => root,
+        Err(e) => {
+            return Backed {
+                root: None,
+                taken: None,
+                started: false,
+                result: Err(e),
+            }
+        }
+    };
+    let entered = boundary::with_closed_owned_game(
         &root,
         &CallerHolds,
         &game_running,
         Ownership::Installed,
-        |inside| tune::apply(inside, edits),
-    )
-    .map_err(|e| refused_text(&root, &e, GAME_RUNNING_CHANGE))?
-    .map_err(|e| tune_text(&root, e))
+        |inside| {
+            let taken = match backup {
+                Some((plan, reason)) => {
+                    match ncp_host::ut99::backup::capture(inside, reason, plan, &[]) {
+                        Ok(taken) => Some(taken),
+                        Err(e) => return (None, false, Err(e.to_string())),
+                    }
+                }
+                None => None,
+            };
+            let written = tune::apply(inside, edits).map_err(|e| tune_text(&root, e));
+            (taken, true, written)
+        },
+    );
+    match entered {
+        Ok((taken, started, result)) => Backed {
+            root: Some(root),
+            taken,
+            started,
+            result,
+        },
+        Err(e) => Backed {
+            result: Err(refused_text(&root, &e, GAME_RUNNING_CHANGE)),
+            root: Some(root),
+            taken: None,
+            started: false,
+        },
+    }
 }
 
 /// What a settings change says when [`tune::apply`] wrote nothing.
@@ -4484,19 +4546,34 @@ fn set_high_priority_with(
     Ok(())
 }
 
-/// Save the automatic backups box. Only the launcher's state changes, so it
-/// is taken at any time, also while the game runs or an install works.
+/// What a number of backups to keep that isn't one says.
+pub(super) const NOT_A_COUNT: &str = "Type a whole number from 0 to 100.";
+
+/// Save how many settings backups are kept (0: none without asking). Only
+/// the launcher's state changes, so it is taken at any time, also while
+/// the game runs or an install works.
 #[tauri::command]
-pub fn ut99_set_auto_backup(app: AppHandle, on: bool) -> Result<Ut99Status, String> {
+pub fn ut99_set_backups_kept(
+    app: AppHandle,
+    count: serde_json::Value,
+) -> Result<Ut99Status, String> {
     let path = state::path(&app)?;
-    set_auto_backup_with(&path, on)?;
+    set_backups_kept_with(&path, &count)?;
     current_status(&path, None)
 }
 
-/// [`ut99_set_auto_backup`] with the state file at `state_file`.
-fn set_auto_backup_with(state_file: &Path, on: bool) -> Result<(), String> {
-    state::update(state_file, |s| s.auto_backup = on)?;
-    tracing::info!(auto_backup = on, "UT99 automatic backups box saved");
+/// [`ut99_set_backups_kept`] with the state file at `state_file`.
+pub(super) fn set_backups_kept_with(
+    state_file: &Path,
+    count: &serde_json::Value,
+) -> Result<(), String> {
+    let count = count
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n <= ncp_host::ut99::state::MOST_BACKUPS_KEPT)
+        .ok_or(NOT_A_COUNT)?;
+    state::update(state_file, |s| s.backups_kept = count)?;
+    tracing::info!(backups_kept = count, "UT99 number of backups to keep saved");
     Ok(())
 }
 
@@ -4667,18 +4744,42 @@ mod tests {
     }
 
     #[test]
-    fn the_automatic_backups_box_is_saved_even_while_the_slot_is_held() {
+    fn the_number_of_backups_is_saved_even_while_the_slot_is_held() {
         let _turn = slot_turn();
         let dir = tempfile::tempdir().unwrap();
         let state_file = dir.path().join(STATE_FILE);
         let held = InstallSlot::claim().unwrap();
-        set_auto_backup_with(&state_file, false).unwrap();
+        set_backups_kept_with(&state_file, &serde_json::json!(0)).unwrap();
         let read = state::read(&state_file).unwrap();
-        assert!(!read.auto_backup);
-        assert!(!build_status(&read, dir.path(), false, false, None, Remedy::Nothing).auto_backup);
-        set_auto_backup_with(&state_file, true).unwrap();
+        assert_eq!(read.backups_kept, 0);
+        assert_eq!(
+            build_status(&read, dir.path(), false, false, None, Remedy::Nothing).backups_kept,
+            0
+        );
+        set_backups_kept_with(&state_file, &serde_json::json!(100)).unwrap();
         drop(held);
-        assert!(state::read(&state_file).unwrap().auto_backup);
+        assert_eq!(state::read(&state_file).unwrap().backups_kept, 100);
+    }
+
+    #[test]
+    fn a_number_of_backups_that_isnt_a_whole_number_from_0_to_100_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        set_backups_kept_with(&state_file, &serde_json::json!(7)).unwrap();
+        for bad in [
+            serde_json::json!(101),
+            serde_json::json!(2.5),
+            serde_json::json!(-1),
+            serde_json::json!("20"),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(
+                set_backups_kept_with(&state_file, &bad).unwrap_err(),
+                "Type a whole number from 0 to 100.",
+                "{bad}"
+            );
+        }
+        assert_eq!(state::read(&state_file).unwrap().backups_kept, 7);
     }
 
     #[test]

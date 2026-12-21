@@ -10,6 +10,7 @@ use ncp_host::ut99::boundary::{Door, Ownership};
 use ncp_host::ut99::switch::game_dir;
 
 use super::super::boundary_tests::{installed, record, Slot};
+use super::super::state;
 use super::{
     dismiss_at, finish_restore, list_at, note_step, restore_claimed, Ut99Backups, NOTED_WHILE_HELD,
 };
@@ -25,10 +26,11 @@ fn unknown(_: &Path) -> Option<u64> {
     None
 }
 
-fn plan(minutes: i64, stamp: &str) -> Plan<'_> {
+fn plan<'a>(minutes: i64, stamp: &'a str, limit: &'a dyn Fn() -> usize) -> Plan<'a> {
     Plan {
         now: at(minutes),
         stamp,
+        limit,
         free: &unknown,
     }
 }
@@ -43,6 +45,8 @@ fn fixture() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let root = installed(dir.path());
     let state = dir.path().join("ut99-state.json");
+    // The tests below count on five kept.
+    state::update(&state, |s| s.backups_kept = 5).unwrap();
     Fx {
         _dir: dir,
         root,
@@ -61,7 +65,8 @@ impl Fx {
     /// A manual backup at minute `minutes`.
     fn take(&self, minutes: i64) -> String {
         let stamp = format!("20261220-{minutes:06}");
-        let plan = plan(minutes, &stamp);
+        let limit = || state::backups_limit(&self.state);
+        let plan = plan(minutes, &stamp, &limit);
         self.door(|inside| backup::capture(inside, Reason::Manual, &plan, &[]))
             .unwrap()
             .id
@@ -71,9 +76,11 @@ impl Fx {
     /// and note it as the tab's command does.
     fn restore(&self, id: &str, minutes: i64, backed_up: bool) -> Result<Restored, BackupError> {
         let stamp = format!("20261220-{minutes:06}");
-        let plan = plan(minutes, &stamp);
-        let done = self
-            .door(|inside| backup::restore(inside, id, at(minutes), backed_up.then_some(&plan)));
+        let limit = || state::backups_limit(&self.state);
+        let plan = plan(minutes, &stamp, &limit);
+        let done = self.door(|inside| {
+            backup::restore(inside, id, at(minutes), &limit, backed_up.then_some(&plan))
+        });
         let answer = done.clone();
         let _ = finish_restore(&self.state, &self.root, id, done);
         answer
@@ -329,4 +336,22 @@ fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_no
         failed(None, vec!["UnrealTournament.ini".into()]),
     );
     assert_eq!(fx.list().step, None);
+}
+
+#[test]
+fn the_number_saved_before_a_backup_decides_how_many_it_keeps() {
+    let fx = fixture();
+    for m in 0..5 {
+        fx.take(m);
+    }
+    state::update(&fx.state, |s| s.backups_kept = 3).unwrap();
+    assert_eq!(fx.ids().len(), 5, "saving the number deletes nothing");
+    fx.take(5);
+    assert_eq!(fx.ids().len(), 3);
+    // 0: the default number is kept.
+    state::update(&fx.state, |s| s.backups_kept = 0).unwrap();
+    for m in 6..30 {
+        fx.take(m);
+    }
+    assert_eq!(fx.ids().len(), 20);
 }
