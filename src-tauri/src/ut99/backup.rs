@@ -73,7 +73,7 @@ pub struct Ut99Backups {
 pub struct Ut99BackedUp {
     /// The new backup.
     pub id: String,
-    /// Older backups deleted to keep five.
+    /// Older backups deleted to keep the limit.
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
@@ -91,7 +91,7 @@ pub struct Ut99Restored {
     pub restored: Vec<String>,
     /// The files removed: the backup didn't have them.
     pub removed: Vec<String>,
-    /// Older backups deleted to keep five.
+    /// Older backups deleted to keep the limit.
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
@@ -266,7 +266,8 @@ pub async fn ut99_backup_now(app: AppHandle) -> Result<Ut99BackedUp, String> {
     let taken = tauri::async_runtime::spawn_blocking(move || {
         let (root, _) = installed_root(&file)?;
         let door = Door::new(&root, &held, &game_running_in, Ownership::Installed);
-        let plan = Plan::new(Utc::now(), &stamp);
+        let limit = || state::backups_limit(&file);
+        let plan = Plan::new(Utc::now(), &stamp, &limit);
         let taken = door
             .enter(|inside| backup::capture(inside, Reason::Manual, &plan, &[]))
             .map_err(|e| refused(&e, NOW_GAME_RUNNING))?
@@ -312,9 +313,10 @@ async fn restore_claimed(
     let done = tauri::async_runtime::spawn_blocking(move || {
         let (root, _) = installed_root(&file)?;
         let door = Door::new(&root, &held, &game_running_in, Ownership::Installed);
-        let plan = Plan::new(Utc::now(), &stamp);
+        let limit = || state::backups_limit(&file);
+        let plan = Plan::new(Utc::now(), &stamp, &limit);
         let done = door
-            .enter(|inside| backup::restore(inside, &id, plan.now, backup.then_some(&plan)))
+            .enter(|inside| backup::restore(inside, &id, plan.now, &limit, backup.then_some(&plan)))
             .map_err(|e| Ut99RestoreRefusal::from(refused(&e, RESTORE_GAME_RUNNING)))?;
         Ok::<_, Ut99RestoreRefusal>((root, id, done))
     })

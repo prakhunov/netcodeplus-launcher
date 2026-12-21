@@ -35,7 +35,7 @@ const state = {
   open: { game: false, pg: false, runtime: false } as Record<"game" | "pg" | "runtime", boolean>,
 };
 
-let hooks: { redraw: () => void; repair: () => Promise<void> } | null = null;
+let hooks: { redraw: () => void; repair: (rebuild: boolean) => Promise<void> } | null = null;
 
 function escape(value: string): string {
   return value.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -66,7 +66,7 @@ function progressPct(p: Progress | null): number {
 
 // Wire the Verify and Repair buttons and the progress of a Verify. `redraw`
 // draws the tab again; `repair` runs Repair as ut99.ts runs an install.
-export function initUt99Verify(h: { redraw: () => void; repair: () => Promise<void> }): void {
+export function initUt99Verify(h: { redraw: () => void; repair: (rebuild: boolean) => Promise<void> }): void {
   hooks = h;
   void listen<Progress>("ut99-progress", (e) => {
     if (!state.running || !e.payload.phase.startsWith("verify_")) return;
@@ -81,7 +81,7 @@ export function initUt99Verify(h: { redraw: () => void; repair: () => Promise<vo
     if (!btn || btn.disabled) return;
     const action = btn.dataset.ut99Verify;
     if (action === "run") return void runVerify();
-    if (action === "repair") return void hooks?.repair();
+    if (action === "repair") return void hooks?.repair(!!state.result && (state.result.game.missing.length > 0 || state.result.game.changed.length > 0));
     if (action === "game" || action === "pg" || action === "runtime") {
       state.open[action] = !state.open[action];
       hooks?.redraw();

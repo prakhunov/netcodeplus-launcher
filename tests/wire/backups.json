@@ -825,5 +825,264 @@
     "status_fields": [
       "last_import"
     ]
+  },
+  "backups_kept": {
+    "command": "ut99_set_backups_kept",
+    "args": {
+      "count": 20
+    },
+    "note": "How many settings backups are kept; 0: no backup without asking (Back up now still makes one, kept within the default number). Answers the tab status, whose backups_kept field is the saved number. Allowed while the game runs.",
+    "status_field": "backups_kept",
+    "requests": [
+      {
+        "name": "off",
+        "args": {
+          "count": 0
+        }
+      },
+      {
+        "name": "the default",
+        "args": {
+          "count": 20
+        }
+      },
+      {
+        "name": "the most",
+        "args": {
+          "count": 100
+        }
+      }
+    ],
+    "refusals": [
+      {
+        "name": "above 100",
+        "args": {
+          "count": 101
+        },
+        "value": "Type a whole number from 0 to 100."
+      },
+      {
+        "name": "not a whole number",
+        "args": {
+          "count": 2.5
+        },
+        "value": "Type a whole number from 0 to 100."
+      }
+    ]
+  },
+  "use_pg_all": {
+    "command": "ut99_settings_use_pg_all",
+    "args": {
+      "basis": "tree-v469f-rc7-abc-0",
+      "backup": true
+    },
+    "note": "Use PG's value for all: the settings check answer (as before) with backup (the backup taken first; null when the request said backup: false), pruned and notes. Once the write was reached, the latest step is that backup (cleared without one). A backup that fails writes nothing and is refused with its sentence.",
+    "requests": [
+      {
+        "name": "with a backup",
+        "args": {
+          "basis": "tree-v469f-rc7-abc-0",
+          "backup": true
+        }
+      },
+      {
+        "name": "without a backup",
+        "args": {
+          "basis": "tree-v469f-rc7-abc-0",
+          "backup": false
+        }
+      }
+    ],
+    "returns": [
+      {
+        "name": "with a backup",
+        "value": {
+          "backup": "20261220-120000",
+          "pruned": [
+            "20261101-080000"
+          ],
+          "notes": []
+        }
+      },
+      {
+        "name": "without a backup",
+        "value": {
+          "backup": null,
+          "pruned": [],
+          "notes": []
+        }
+      }
+    ],
+    "refusals": [
+      {
+        "name": "too little disk space",
+        "value": "There isn't enough free disk space for a settings backup (1.1 MB needed, 512 KB free), so nothing was changed."
+      }
+    ],
+    "backup": {
+      "id": "20261220-120000",
+      "at": "2026-12-20T11:00:00Z",
+      "restored_at": null,
+      "reason": {
+        "kind": "use_pg_all"
+      },
+      "build": {
+        "tag": "v469f-rc7",
+        "arch": "windows-amd64"
+      },
+      "restorable": true,
+      "files": [
+        "UnrealTournament.ini",
+        "User.ini"
+      ]
+    }
+  },
+  "clean_reinstall": {
+    "command": "ut99_reinstall",
+    "args": {
+      "offer": {
+        "kind": "build",
+        "tag": "v469f-rc7",
+        "arch": "windows-amd64",
+        "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+      },
+      "backup": true
+    },
+    "note": "Clean reinstall with backup: the settings of the install in use are backed up first, before anything is downloaded or built; a backup that fails refuses the reinstall with its sentence and nothing done. Once the new build is switched in, that backup is the latest step (the list offers it only while it can be put back on the build installed). A reinstall that fails or is cancelled leaves the step as it was; the backup stays listed.",
+    "requests": [
+      {
+        "name": "with a backup",
+        "args": {
+          "offer": {
+            "kind": "build",
+            "tag": "v469f-rc7",
+            "arch": "windows-amd64",
+            "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+          },
+          "backup": true
+        }
+      },
+      {
+        "name": "without a backup",
+        "args": {
+          "offer": {
+            "kind": "build",
+            "tag": "v469f-rc7",
+            "arch": "windows-amd64",
+            "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+          },
+          "backup": false
+        }
+      }
+    ],
+    "backup": {
+      "id": "20261220-130000",
+      "at": "2026-12-20T12:00:00Z",
+      "restored_at": null,
+      "reason": {
+        "kind": "clean_reinstall"
+      },
+      "build": {
+        "tag": "v469f-rc7",
+        "arch": "windows-amd64"
+      },
+      "restorable": true,
+      "files": [
+        "UnrealTournament.ini",
+        "User.ini",
+        "InstaGibPlus.ini"
+      ]
+    }
+  },
+  "switch_steps": {
+    "note": "Update to another build, Repair that makes the game files again, and Restore previous build back the settings of the game in use up first when backup is true: once every question of the step is answered, before anything is downloaded, installed or moved. A backup that fails refuses the step with its sentence and nothing done; a game without any settings file gets none. A Repair or Update that only puts PG files or runtime files back takes none. These backups never become the latest step.",
+    "requests": [
+      {
+        "name": "update",
+        "command": "ut99_install",
+        "args": {
+          "path": null,
+          "offer": {
+            "kind": "build",
+            "tag": "v469f-rc7",
+            "arch": "windows-amd64",
+            "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+          },
+          "backup": true
+        }
+      },
+      {
+        "name": "repair",
+        "command": "ut99_repair",
+        "args": {
+          "consent": null,
+          "runtimeConsent": false,
+          "backup": true
+        }
+      },
+      {
+        "name": "restore previous build",
+        "command": "ut99_revert",
+        "args": {
+          "backup": false
+        }
+      }
+    ],
+    "backups": [
+      {
+        "id": "20261220-140000",
+        "at": "2026-12-20T13:00:00Z",
+        "restored_at": null,
+        "reason": {
+          "kind": "update",
+          "tag": "v469f-rc8",
+          "arch": "windows-amd64"
+        },
+        "build": {
+          "tag": "v469f-rc7",
+          "arch": "windows-amd64"
+        },
+        "restorable": false,
+        "files": [
+          "UnrealTournament.ini",
+          "User.ini"
+        ]
+      },
+      {
+        "id": "20261220-140500",
+        "at": "2026-12-20T13:05:00Z",
+        "restored_at": null,
+        "reason": {
+          "kind": "repair_game"
+        },
+        "build": {
+          "tag": "v469f-rc8",
+          "arch": "windows-amd64"
+        },
+        "restorable": true,
+        "files": [
+          "UnrealTournament.ini",
+          "User.ini"
+        ]
+      },
+      {
+        "id": "20261220-141000",
+        "at": "2026-12-20T13:10:00Z",
+        "restored_at": null,
+        "reason": {
+          "kind": "restore_previous"
+        },
+        "build": {
+          "tag": "v469f-rc8",
+          "arch": "windows-amd64"
+        },
+        "restorable": false,
+        "files": [
+          "UnrealTournament.ini",
+          "User.ini",
+          "InstaGibPlus.ini"
+        ]
+      }
+    ]
   }
 }

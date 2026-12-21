@@ -50,12 +50,18 @@ pub(crate) fn plan(stamp: &str, now: DateTime<Utc>) -> crate::ut99::backup::Plan
     crate::ut99::backup::Plan {
         now,
         stamp,
+        limit: &limit,
         free: &unknown,
     }
 }
 
 fn unknown(_: &Path) -> Option<u64> {
     None
+}
+
+/// The default number of backups kept.
+fn limit() -> usize {
+    crate::ut99::state::DEFAULT_BACKUPS_KEPT as usize
 }
 
 /// Put the backup `id` of `root` back, after a new backup named `stamp`
@@ -69,7 +75,7 @@ pub(crate) fn restore(
     with_door(root, game_closed, |d| {
         d.enter(|inside| {
             let plan = stamp.map(|s| plan(s, Utc::now()));
-            crate::ut99::backup::restore(inside, id, Utc::now(), plan.as_ref())
+            crate::ut99::backup::restore(inside, id, Utc::now(), &limit, plan.as_ref())
         })
         .map_err(|e| crate::ut99::backup::BackupError::Io(format!("{e:?}")))?
     })
@@ -82,8 +88,10 @@ pub(crate) fn restore_stepping(
     step: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> Result<crate::ut99::backup::Restored, crate::ut99::backup::BackupError> {
     with_door(root, &|| true, |d| {
-        d.enter(|inside| crate::ut99::backup::restore_with(inside, id, Utc::now(), None, step))
-            .map_err(|e| crate::ut99::backup::BackupError::Io(format!("{e:?}")))?
+        d.enter(|inside| {
+            crate::ut99::backup::restore_with(inside, id, Utc::now(), &limit, None, step)
+        })
+        .map_err(|e| crate::ut99::backup::BackupError::Io(format!("{e:?}")))?
     })
 }
 
@@ -97,6 +105,7 @@ pub(crate) fn apply_short_of_space(
     let plan = crate::ut99::backup::Plan {
         now: Utc::now(),
         stamp: "20261218-150000",
+        limit: &limit,
         free: &tight,
     };
     with_door(root, &|| true, |d| {

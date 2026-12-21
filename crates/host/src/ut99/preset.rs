@@ -354,7 +354,7 @@ impl SettingsFile {
 pub struct Reset {
     /// The settings backup taken first; `None` when the player wanted none.
     pub backup: Option<String>,
-    /// Older backups deleted to keep five.
+    /// Older backups deleted to keep the limit.
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
@@ -1425,11 +1425,16 @@ mod tests {
         None
     }
 
+    fn default_limit() -> usize {
+        crate::ut99::state::DEFAULT_BACKUPS_KEPT as usize
+    }
+
     /// A backup named [`STAMP`], the free space not looked at.
     fn plan() -> super::super::backup::Plan<'static> {
         super::super::backup::Plan {
             now: chrono::DateTime::from_timestamp(1_766_000_000, 0).unwrap(),
             stamp: STAMP,
+            limit: &default_limit,
             free: &unknown_space,
         }
     }
@@ -2006,6 +2011,7 @@ mod tests {
         let plan = super::super::backup::Plan {
             now: chrono::Utc::now(),
             stamp: STAMP,
+            limit: &default_limit,
             free: &tight,
         };
         let err = crate::ut99::boundary::testing::guarded(&root, |g| {

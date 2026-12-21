@@ -51,12 +51,20 @@ fn room(_: &Path) -> Option<u64> {
     None
 }
 
+/// How many backups the tests keep.
+const KEPT: usize = 5;
+
+fn kept() -> usize {
+    KEPT
+}
+
 /// A backup of `root` at minute `minutes`, named after it.
 fn take(root: &Path, minutes: i64) -> Taken {
     let stamp = format!("20261220-{:06}", minutes);
     let plan = Plan {
         now: at(minutes),
         stamp: &stamp,
+        limit: &kept,
         free: &room,
     };
     guarded(root, |g| capture(g, Reason::Manual, &plan, &[])).unwrap()
@@ -114,9 +122,13 @@ fn restore_puts_back_what_it_held_and_removes_what_it_didnt_have() {
     let plan = Plan {
         now: at(1),
         stamp: "20261220-000001",
+        limit: &kept,
         free: &room,
     };
-    let done = guarded(&root, |g| restore(g, &first.id, at(900), Some(&plan))).unwrap();
+    let done = guarded(&root, |g| {
+        restore(g, &first.id, at(900), &kept, Some(&plan))
+    })
+    .unwrap();
     assert_eq!(done.restored, ["User.ini"]);
     assert_eq!(done.removed, ["InstaGibPlus.ini"]);
     assert_eq!(read(&root, "User.ini").unwrap(), USER);
@@ -163,6 +175,7 @@ fn a_file_saved_while_restore_runs_stops_it_there_and_restore_runs_again() {
         let plan = Plan {
             now: at(1),
             stamp: "20261220-000001",
+            limit: &kept,
             free: &room,
         };
         let user = game_dir(&root).join("System/User.ini");
@@ -171,6 +184,7 @@ fn a_file_saved_while_restore_runs_stops_it_there_and_restore_runs_again() {
                 g,
                 &first.id,
                 at(900),
+                &kept,
                 backup.then_some(&plan),
                 &mut |step| {
                     if step == "put back User.ini" {
@@ -197,10 +211,11 @@ fn a_file_saved_while_restore_runs_stops_it_there_and_restore_runs_again() {
         let plan = Plan {
             now: at(2),
             stamp: "20261220-000002",
+            limit: &kept,
             free: &room,
         };
         guarded(&root, |g| {
-            restore(g, &first.id, at(900), backup.then_some(&plan))
+            restore(g, &first.id, at(900), &kept, backup.then_some(&plan))
         })
         .unwrap();
         assert_eq!(read(&root, "User.ini").unwrap(), USER);
@@ -220,12 +235,13 @@ fn a_stop_before_any_step_leaves_valid_files_whole_backups_and_restore_finishes(
             let plan = Plan {
                 now: at(1),
                 stamp: "20261220-000001",
+                limit: &kept,
                 free: &room,
             };
             let mut n = 0;
             let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 guarded(&root, |g| {
-                    restore_with(g, &first.id, at(900), Some(&plan), &mut |_| {
+                    restore_with(g, &first.id, at(900), &kept, Some(&plan), &mut |_| {
                         n += 1;
                         if n == stop_at {
                             if crash {
@@ -261,9 +277,13 @@ fn a_stop_before_any_step_leaves_valid_files_whole_backups_and_restore_finishes(
             let plan = Plan {
                 now: at(2),
                 stamp: "20261220-000002",
+                limit: &kept,
                 free: &room,
             };
-            guarded(&root, |g| restore(g, &first.id, at(900), Some(&plan))).unwrap();
+            guarded(&root, |g| {
+                restore(g, &first.id, at(900), &kept, Some(&plan))
+            })
+            .unwrap();
             assert_eq!(read(&root, "User.ini").unwrap(), USER, "{context}");
             assert_eq!(read(&root, "InstaGibPlus.ini"), None, "{context}");
         }
@@ -271,7 +291,7 @@ fn a_stop_before_any_step_leaves_valid_files_whole_backups_and_restore_finishes(
 }
 
 #[test]
-fn only_the_five_newest_are_kept_and_nothing_else_is_counted_or_deleted() {
+fn only_the_newest_up_to_the_limit_are_kept_and_nothing_else_is_counted_or_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let root = install(dir.path());
     let base = backups_dir(&root);
@@ -315,6 +335,7 @@ fn take_with(root: &Path, minutes: i64, step: &mut Step<'_>) -> Result<Taken, Ba
     let plan = Plan {
         now: at(minutes),
         stamp: &stamp,
+        limit: &kept,
         free: &room,
     };
     guarded(root, |g| capture_with(g, Reason::Manual, &plan, &[], step))
@@ -528,9 +549,10 @@ fn the_oldest_of_five_put_back_with_a_backup_is_kept_and_first() {
     let plan = Plan {
         now: at(10),
         stamp: "20261220-000010",
+        limit: &kept,
         free: &room,
     };
-    let done = guarded(&root, |g| restore(g, &ids[0], at(10), Some(&plan))).unwrap();
+    let done = guarded(&root, |g| restore(g, &ids[0], at(10), &kept, Some(&plan))).unwrap();
     let listed = list(&root).unwrap();
     let order: Vec<&str> = listed.iter().map(|b| b.id.as_str()).collect();
     let new = done.backup.clone().unwrap();
@@ -550,7 +572,7 @@ fn the_oldest_of_five_put_back_without_a_backup_moves_first_and_all_five_stay() 
     let dir = tempfile::tempdir().unwrap();
     let root = install(dir.path());
     let ids = five_and_changed(&root);
-    let done = guarded(&root, |g| restore(g, &ids[0], at(10), None)).unwrap();
+    let done = guarded(&root, |g| restore(g, &ids[0], at(10), &kept, None)).unwrap();
     assert!(done.pruned.is_empty());
     assert_eq!(
         ids_of(&root),
@@ -572,11 +594,12 @@ fn a_restore_that_stops_part_way_still_marks_the_backup() {
     let plan = Plan {
         now: at(10),
         stamp: "20261220-000010",
+        limit: &kept,
         free: &room,
     };
     let user = game_dir(&root).join("System/User.ini");
     let err = guarded(&root, |g| {
-        restore_with(g, &ids[0], at(10), Some(&plan), &mut |step| {
+        restore_with(g, &ids[0], at(10), &kept, Some(&plan), &mut |step| {
             if step == "put back User.ini" {
                 fs::write(&user, b"saved meanwhile")?;
             }
@@ -601,10 +624,11 @@ fn a_mark_that_fails_leaves_the_restore_done_with_a_note() {
     let plan = Plan {
         now: at(10),
         stamp: "20261220-000010",
+        limit: &kept,
         free: &room,
     };
     let done = guarded(&root, |g| {
-        restore_with(g, &ids[0], at(10), Some(&plan), &mut |step| {
+        restore_with(g, &ids[0], at(10), &kept, Some(&plan), &mut |step| {
             if step == "mark" {
                 return Err(io::Error::other("the disk is full"));
             }
@@ -615,7 +639,7 @@ fn a_mark_that_fails_leaves_the_restore_done_with_a_note() {
     assert_eq!(done.restored, ["UnrealTournament.ini", "User.ini"]);
     assert_eq!(
         done.notes,
-        ["The backup you put back couldn't be marked as used (the disk is full), so it may be deleted when the launcher keeps your 5 newest backups."]
+        ["The backup you put back couldn't be marked as used (the disk is full), so it may be deleted when the launcher removes old backups."]
     );
     assert_eq!(read(&root, "User.ini").unwrap(), USER);
     let listed = list(&root).unwrap();
@@ -631,11 +655,12 @@ fn a_stop_between_the_last_write_and_the_mark_leaves_six_and_the_next_backup_pru
     let plan = Plan {
         now: at(10),
         stamp: "20261220-000010",
+        limit: &kept,
         free: &room,
     };
     let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         guarded(&root, |g| {
-            restore_with(g, &ids[0], at(10), Some(&plan), &mut |step| {
+            restore_with(g, &ids[0], at(10), &kept, Some(&plan), &mut |step| {
                 if step == "mark" {
                     panic!("stopped");
                 }
@@ -671,6 +696,7 @@ fn too_little_disk_space_refuses_before_anything_is_written() {
     let plan = Plan {
         now: at(0),
         stamp: "20261220-000000",
+        limit: &kept,
         free: &tight,
     };
     let err = guarded(&root, |g| capture(g, Reason::Manual, &plan, &[])).unwrap_err();
@@ -688,7 +714,7 @@ fn a_backup_of_another_build_is_listed_but_not_put_back() {
     let root = install(dir.path());
     let first = take(&root, 0);
     record("v469e").save(&game_dir(&root)).unwrap();
-    let err = guarded(&root, |g| restore(g, &first.id, at(900), None)).unwrap_err();
+    let err = guarded(&root, |g| restore(g, &first.id, at(900), &kept, None)).unwrap_err();
     assert_eq!(
         err.to_string(),
         "This backup was made on v469f-rc7 (64-bit). It can't be put back on this build."
@@ -708,6 +734,7 @@ fn a_backups_folder_that_is_a_link_is_refused_and_not_read_through() {
     let plan = Plan {
         now: at(0),
         stamp: "20261220-000000",
+        limit: &kept,
         free: &room,
     };
     assert!(guarded(&root, |g| capture(g, Reason::Manual, &plan, &[])).is_err());
@@ -736,7 +763,7 @@ fn old_import_snapshots_and_dated_copies_are_never_read_or_touched() {
     ];
     let first = take(&root, 0);
     fs::write(game.join("System/User.ini"), b"changed").unwrap();
-    guarded(&root, |g| restore(g, &first.id, at(900), None)).unwrap();
+    guarded(&root, |g| restore(g, &first.id, at(900), &kept, None)).unwrap();
     assert_eq!(files_under(&game.join("LauncherImport")), old[0]);
     assert_eq!(
         fs::read(game.join("System/User.backup-20261201-100000.ini")).unwrap(),
@@ -753,16 +780,18 @@ fn a_restore_with_a_backup_gives_back_what_was_there_before_it() {
     let plan = Plan {
         now: at(10),
         stamp: "20261220-000010",
+        limit: &kept,
         free: &room,
     };
-    let done = guarded(&root, |g| restore(g, &ids[0], at(10), Some(&plan))).unwrap();
+    let done = guarded(&root, |g| restore(g, &ids[0], at(10), &kept, Some(&plan))).unwrap();
     let plan = Plan {
         now: at(11),
         stamp: "20261220-000011",
+        limit: &kept,
         free: &room,
     };
     let newest = done.backup.unwrap();
-    guarded(&root, |g| restore(g, &newest, at(11), Some(&plan))).unwrap();
+    guarded(&root, |g| restore(g, &newest, at(11), &kept, Some(&plan))).unwrap();
     assert_eq!(read(&root, "UnrealTournament.ini").unwrap(), b"ut now");
     assert_eq!(read(&root, "User.ini").unwrap(), b"user now");
     assert_eq!(list(&root).unwrap().len(), 5);
@@ -779,9 +808,10 @@ fn a_restore_refused_before_its_backup_is_complete_deletes_nothing() {
     let plan = Plan {
         now: at(10),
         stamp: "20261220-000010",
+        limit: &kept,
         free: &tight,
     };
-    let err = guarded(&root, |g| restore(g, &ids[0], at(900), Some(&plan))).unwrap_err();
+    let err = guarded(&root, |g| restore(g, &ids[0], at(900), &kept, Some(&plan))).unwrap_err();
     assert!(matches!(err, BackupError::Space { .. }), "{err:?}");
     assert_eq!(files_under(&root), before, "nothing written anywhere");
     let listed: Vec<String> = list(&root).unwrap().into_iter().map(|b| b.id).collect();
@@ -836,7 +866,7 @@ fn backups_outlive_a_clean_reinstall_deleting_the_previous_build_and_build_chang
     let listed = list(&root).unwrap();
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().all(|b| !b.restorable(&installed)));
-    let err = guarded(&root, |g| restore(g, &ids[0], at(900), None)).unwrap_err();
+    let err = guarded(&root, |g| restore(g, &ids[0], at(900), &kept, None)).unwrap_err();
     assert!(matches!(err, BackupError::OtherBuild { .. }), "{err:?}");
 
     // Restore previous build: restorable again.
@@ -885,7 +915,7 @@ fn a_linked_backups_folder_with_a_backup_behind_it_is_not_read() {
     let outside = files_under(&elsewhere);
     fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
     assert!(list(&root).is_err());
-    let err = guarded(&root, |g| restore(g, &first.id, at(900), None)).unwrap_err();
+    let err = guarded(&root, |g| restore(g, &first.id, at(900), &kept, None)).unwrap_err();
     assert_eq!(err, BackupError::NotABackup);
     assert_eq!(read(&root, "User.ini").unwrap(), b"changed");
     assert_eq!(files_under(&elsewhere), outside);
@@ -900,9 +930,10 @@ fn a_restore_to_what_the_files_already_hold_takes_no_backup_and_marks_it() {
     let plan = Plan {
         now: at(10),
         stamp: "20261220-000010",
+        limit: &kept,
         free: &room,
     };
-    let done = guarded(&root, |g| restore(g, &ids[0], at(10), Some(&plan))).unwrap();
+    let done = guarded(&root, |g| restore(g, &ids[0], at(10), &kept, Some(&plan))).unwrap();
     assert!(done.already);
     assert_eq!(done.backup, None);
     assert!(done.restored.is_empty() && done.removed.is_empty() && done.pruned.is_empty());
@@ -923,10 +954,11 @@ fn a_restore_refused_at_its_first_write_after_its_backup_still_keeps_five() {
     let plan = Plan {
         now: at(10),
         stamp: "20261220-000010",
+        limit: &kept,
         free: &room,
     };
     let err = guarded(&root, |g| {
-        restore_with(g, &ids[0], at(10), Some(&plan), &mut |step| {
+        restore_with(g, &ids[0], at(10), &kept, Some(&plan), &mut |step| {
             if step == "put back User.ini" {
                 fs::write(&user, b"saved meanwhile")?;
             }
@@ -1074,16 +1106,24 @@ fn restore_failing(
     let plan = Plan {
         now: at(10),
         stamp: "20261220-000010",
+        limit: &kept,
         free: &room,
     };
     let wanted = format!("put back {file}");
     let done = guarded(&root, |g| {
-        restore_with(g, &first, at(10), backup.then_some(&plan), &mut |step| {
-            if step == wanted {
-                return Err(io::Error::other("the drive is full"));
-            }
-            Ok(())
-        })
+        restore_with(
+            g,
+            &first,
+            at(10),
+            &kept,
+            backup.then_some(&plan),
+            &mut |step| {
+                if step == wanted {
+                    return Err(io::Error::other("the drive is full"));
+                }
+                Ok(())
+            },
+        )
     });
     (root, dir, first, done)
 }
@@ -1122,4 +1162,100 @@ fn a_failure_at_the_first_write_changes_nothing() {
     let listed = list(&root).unwrap();
     assert_eq!(listed[0].id, first);
     assert_eq!(listed[0].meta.restored_at, None);
+}
+
+/// A backup of `root` at minute `minutes` keeping `limit()`, `step` asked
+/// before each change.
+fn take_keeping(
+    root: &Path,
+    minutes: i64,
+    limit: &dyn Fn() -> usize,
+    step: &mut Step<'_>,
+) -> Taken {
+    let stamp = format!("20261220-{:06}", minutes);
+    let plan = Plan {
+        now: at(minutes),
+        stamp: &stamp,
+        limit,
+        free: &room,
+    };
+    guarded(root, |g| capture_with(g, Reason::Manual, &plan, &[], step)).unwrap()
+}
+
+#[test]
+fn a_limit_of_twenty_keeps_twenty_and_removes_the_oldest_beyond() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let twenty = || 20;
+    let ids: Vec<String> = (0..20)
+        .map(|m| take_keeping(&root, m, &twenty, &mut |_| Ok(())).id)
+        .collect();
+    assert_eq!(ids_of(&root).len(), 20);
+    let next = take_keeping(&root, 20, &twenty, &mut |_| Ok(()));
+    assert_eq!(next.pruned, [ids[0].clone()]);
+    assert_eq!(ids_of(&root).len(), 20);
+}
+
+#[test]
+fn a_lower_limit_deletes_nothing_until_the_next_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+    // Lowered to 3: the five stay until a backup's retention pass.
+    assert_eq!(ids_of(&root).len(), 5);
+    let next = take_keeping(&root, 5, &|| 3, &mut |_| Ok(()));
+    assert_eq!(
+        next.pruned,
+        [ids[0].clone(), ids[1].clone(), ids[2].clone()]
+    );
+    assert_eq!(ids_of(&root), [next.id, ids[4].clone(), ids[3].clone()]);
+}
+
+/// Three backups, then a fourth begun at `from` whose limit is set to `to`
+/// once it starts writing; returns what it deleted.
+fn limit_changed_during_a_backup(from: usize, to: usize) -> (Vec<String>, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    for m in 0..3 {
+        take(&root, m);
+    }
+    let limit = std::cell::Cell::new(from);
+    let read = || limit.get();
+    let next = take_keeping(&root, 3, &read, &mut |_| {
+        limit.set(to);
+        Ok(())
+    });
+    (next.pruned, ids_of(&root).len())
+}
+
+#[test]
+fn a_limit_raised_while_a_backup_is_made_decides_its_retention() {
+    let (pruned, left) = limit_changed_during_a_backup(1, 20);
+    assert!(pruned.is_empty());
+    assert_eq!(left, 4);
+}
+
+#[test]
+fn a_limit_lowered_while_a_backup_is_made_decides_its_retention() {
+    let (pruned, left) = limit_changed_during_a_backup(20, 1);
+    assert_eq!(pruned.len(), 3);
+    assert_eq!(left, 1);
+}
+
+#[test]
+fn a_limit_raised_while_a_restore_runs_decides_its_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids = five_and_changed(&root);
+    let limit = std::cell::Cell::new(1);
+    let read = || limit.get();
+    let done = guarded(&root, |g| {
+        restore_with(g, &ids[0], at(10), &read, None, &mut |_| {
+            limit.set(20);
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert!(done.pruned.is_empty());
+    assert_eq!(ids_of(&root).len(), 5);
 }

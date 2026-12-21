@@ -42,20 +42,33 @@ export function offerOf(m: OfferSource | null, error: string | null, filesOnly: 
 
 // The command and arguments of an Install or Update (`path`: the folder
 // picked for a fresh install, null for the recorded one) or a Clean
-// reinstall, with `offer`.
+// reinstall, with `offer` and `backup` (whether to back the settings up
+// before a step that swaps the game folder).
 export function installRequest(
   reinstall: boolean,
   path: string | null,
   offer: Ut99Offer,
-): { command: "ut99_reinstall"; args: { offer: Ut99Offer } } | { command: "ut99_install"; args: { path: string | null; offer: Ut99Offer } } {
-  return reinstall ? { command: "ut99_reinstall", args: { offer } } : { command: "ut99_install", args: { path, offer } };
+  backup: boolean,
+):
+  | { command: "ut99_reinstall"; args: { offer: Ut99Offer; backup: boolean } }
+  | { command: "ut99_install"; args: { path: string | null; offer: Ut99Offer; backup: boolean } } {
+  return reinstall
+    ? { command: "ut99_reinstall", args: { offer, backup } }
+    : { command: "ut99_install", args: { path, offer, backup } };
+}
+
+// What Restore previous build sends.
+export function revertCall(backup: boolean): { command: "ut99_revert"; args: { backup: boolean } } {
+  return { command: "ut99_revert", args: { backup } };
 }
 
 // What a Repair sends: the previous build the player agreed to replace, as
-// the backend sent it, and the yes to installing the runtime first.
+// the backend sent it, the yes to installing the runtime first, and whether
+// to back the settings up before the game's files are made again.
 export interface RepairArgs {
   consent: Ut99PreviousBuild | null;
   runtimeConsent: boolean;
+  backup: boolean;
 }
 
 // What a Repair that did nothing asks before it can go on.
@@ -64,13 +77,15 @@ export interface RepairAsk {
   runtime: boolean;
 }
 
-// The first Repair request: nothing agreed to yet.
-export const FIRST_REPAIR: RepairArgs = { consent: null, runtimeConsent: false };
+// The first Repair request: nothing agreed to yet, the backup answer given.
+export function firstRepair(backup: boolean): RepairArgs {
+  return { consent: null, runtimeConsent: false, backup };
+}
 
 // The next Repair request after the player said yes to what `ask` asked;
 // earlier answers stay.
 export function repairAgain(sent: RepairArgs, ask: RepairAsk): RepairArgs {
-  return { consent: ask.previous ?? sent.consent, runtimeConsent: sent.runtimeConsent || ask.runtime };
+  return { consent: ask.previous ?? sent.consent, runtimeConsent: sent.runtimeConsent || ask.runtime, backup: sent.backup };
 }
 
 // How the tab names an architecture.
@@ -94,6 +109,11 @@ export function reinstallOffer(
 // The question Clean reinstall asks, naming the build `offer` it installs.
 export function reinstallQuestion(offer: Extract<Ut99Offer, { kind: "build" }>): string {
   return `Make a clean install of ${offer.tag} (${archLabel(offer.arch)}) with PG's settings?\n\nYour settings and downloaded maps are not carried over to the new install. Your demos and screenshots are.\n\nYour current install is kept as the previous build, so you can go back to it, until you delete it or the next change replaces it.`;
+}
+
+// The Clean reinstall question when the launcher backs up without asking.
+export function reinstallBackedUpQuestion(offer: Extract<Ut99Offer, { kind: "build" }>): string {
+  return `${reinstallQuestion(offer)}\n\nYour settings are saved as a backup first.`;
 }
 
 // What Clean reinstall sends once the player said yes: the offer named in
@@ -198,6 +218,11 @@ export type Ut99BackupReason =
   | { kind: "import"; source: string }
   | { kind: "restore_pg"; file: string }
   | { kind: "restore"; from: string }
+  | { kind: "use_pg_all" }
+  | { kind: "clean_reinstall" }
+  | { kind: "update"; tag: string; arch: Ut99Arch }
+  | { kind: "repair_game" }
+  | { kind: "restore_previous" }
   | { kind: "manual" };
 
 export interface Ut99Backup {
@@ -221,7 +246,7 @@ export interface Ut99Backups {
 }
 
 // Carried by every result that made a backup (or could have): the backups
-// deleted to keep five, and sentences about any that couldn't be.
+// deleted when the launcher removed old backups, and sentences about any that couldn't be.
 export interface Ut99Pruned {
   pruned: string[];
   notes: string[];
@@ -272,6 +297,11 @@ export function restoreCall(b: Ut99Backup, backup: boolean): { command: "ut99_ba
   return { command: "ut99_backup_restore", args: { id: b.id, backup } };
 }
 
+// What Use PG's value for all sends: the basis of the flags the tab showed.
+export function usePgAllCall(basis: string, backup: boolean): { command: "ut99_settings_use_pg_all"; args: { basis: string; backup: boolean } } {
+  return { command: "ut99_settings_use_pg_all", args: { basis, backup } };
+}
+
 // What Restore PG settings of `file` sends.
 export function resetSettingsCall(file: string, backup: boolean): { command: "ut99_reset_settings"; args: { file: string; backup: boolean } } {
   return { command: "ut99_reset_settings", args: { file, backup } };
@@ -300,6 +330,16 @@ export function backupReasonText(r: Ut99BackupReason, date: (at: string) => stri
       return `Before Restore PG settings (${r.file})`;
     case "restore":
       return `Before restoring the backup from ${date(r.from)}`;
+    case "use_pg_all":
+      return "Before Use PG's value for all";
+    case "clean_reinstall":
+      return "Before the clean reinstall";
+    case "update":
+      return `Before the update to ${r.tag} (${archLabel(r.arch)})`;
+    case "repair_game":
+      return "Before Repair rebuilt the game";
+    case "restore_previous":
+      return "Before going back to the previous build";
     case "manual":
       return "You made this backup";
   }
@@ -320,6 +360,17 @@ export function stepLine(b: Ut99Backup, date: (at: string) => string): { text: s
       return { text: `You restored PG's ${b.reason.file} on ${date(b.at)}.`, button: "Undo" };
     case "restore":
       return { text: `You put back your settings from ${date(b.reason.from)} on ${date(b.at)}.`, button: "Undo" };
+    case "use_pg_all":
+      return { text: `You set your settings to PG's values on ${date(b.at)}.`, button: "Undo" };
+    case "clean_reinstall":
+      return {
+        text: `You made a clean reinstall on ${date(b.at)}. Your settings from before are saved as a backup.`,
+        button: "Restore my settings",
+      };
+    // Those steps carry the settings over: nothing to undo.
+    case "update":
+    case "repair_game":
+    case "restore_previous":
     case "manual":
       return null;
   }
@@ -327,7 +378,46 @@ export function stepLine(b: Ut99Backup, date: (at: string) => string): { text: s
 
 // ---- UT99 tab: whether a step backs the settings up first -------------------
 
-// With automatic backups off, a step that changes the settings files asks
+// How many settings backups the launcher keeps, as the tab's status says.
+// Above 0 it backs the settings up before a step without asking; 0 (or no
+// status yet) asks every time. The one place this rule lives in the tab.
+export function backsUpAutomatically(backupsKept: number | null | undefined): boolean {
+  return typeof backupsKept === "number" && backupsKept > 0;
+}
+
+// The most backups the player can ask to keep.
+export const MOST_BACKUPS_KEPT = 100;
+
+// What the tab says, and sends nothing, for a number of backups that isn't one.
+export const BACKUPS_KEPT_REFUSAL = "Type a whole number from 0 to 100.";
+
+// The number typed in the box as the tab sends it; null when it isn't a
+// whole number from 0 to 100.
+export function backupsKeptOf(text: string): number | null {
+  const t = text.trim();
+  if (!/^\d+$/.test(t)) return null;
+  const n = Number(t);
+  return n <= MOST_BACKUPS_KEPT ? n : null;
+}
+
+// What Save of the number of backups to keep sends.
+export function setBackupsKeptCall(count: number): { command: "ut99_set_backups_kept"; args: { count: number } } {
+  return { command: "ut99_set_backups_kept", args: { count } };
+}
+
+// How many rows the list shows before Show all.
+export const BACKUP_ROWS_SHOWN = 5;
+
+// The rows the list shows: all when `all`, else the newest few; `more` is
+// the Show all button's text, or null when every row shows anyway.
+export function shownBackups<T>(backups: readonly T[], all: boolean): { rows: readonly T[]; more: string | null } {
+  if (backups.length <= BACKUP_ROWS_SHOWN) return { rows: backups, more: null };
+  return all
+    ? { rows: backups, more: "Show fewer" }
+    : { rows: backups.slice(0, BACKUP_ROWS_SHOWN), more: `Show all (${backups.length})` };
+}
+
+// With 0 backups kept, a step that changes the settings files asks
 // ONE question that both confirms it and asks about the backup: a dialog
 // with three buttons. `yes` does the step with a backup, `no` without one,
 // `cancel` nothing.
@@ -343,11 +433,18 @@ export type BackupStep =
   | { kind: "reset"; file: string }
   | { kind: "restore"; date: string }
   // `settings`: how many, as the Import button says it ("12 settings").
-  | { kind: "import"; settings: string };
+  | { kind: "import"; settings: string }
+  | { kind: "use_pg_all" }
+  // `question`: the clean reinstall question naming the build.
+  | { kind: "reinstall"; question: string }
+  // `build`: the build named as the Update button names it.
+  | { kind: "update"; build: string }
+  | { kind: "repair" }
+  | { kind: "revert" };
 
 const ASK = "Back up your current settings first?";
 
-// The question a step asks with automatic backups off.
+// The question a step asks with 0 backups kept.
 export function backupPrompt(step: BackupStep): BackupPrompt {
   switch (step.kind) {
     case "reset":
@@ -374,10 +471,50 @@ export function backupPrompt(step: BackupStep): BackupPrompt {
         no: "Import without a backup",
         cancel: "Cancel",
       };
+    case "use_pg_all":
+      return {
+        title: "PG's settings",
+        text: `Set these settings to PG's values?\n\n${ASK}`,
+        yes: "Back up and set them",
+        no: "Set them without a backup",
+        cancel: "Cancel",
+      };
+    case "reinstall":
+      return {
+        title: "Clean reinstall",
+        text: `${step.question}\n\n${ASK}`,
+        yes: "Back up and reinstall",
+        no: "Reinstall without a backup",
+        cancel: "Cancel",
+      };
+    case "update":
+      return {
+        title: "Update UT99",
+        text: `Update to ${step.build}?\n\n${ASK}`,
+        yes: "Back up and update",
+        no: "Update without a backup",
+        cancel: "Cancel",
+      };
+    case "repair":
+      return {
+        title: "Repair",
+        text: `Repair makes the game's files again.\n\n${ASK}`,
+        yes: "Back up and repair",
+        no: "Repair without a backup",
+        cancel: "Cancel",
+      };
+    case "revert":
+      return {
+        title: "Go back to the previous build",
+        text: `Go back to the build you had before the last change?\n\n${ASK}`,
+        yes: "Back up and go back",
+        no: "Go back without a backup",
+        cancel: "Cancel",
+      };
   }
 }
 
-// What a step sends as `backup`: true with automatic backups on (no
+// What a step sends as `backup`: true when it backs up without asking (no
 // question is asked then); otherwise the button pressed in `prompt`: its
 // `yes` true, its `no` false. Anything else (Cancel, or the dialog closed,
 // which the dialog reports as no button or as Cancel) is null: no request

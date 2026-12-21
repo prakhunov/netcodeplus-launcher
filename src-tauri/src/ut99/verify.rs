@@ -479,11 +479,13 @@ fn pg_list_unchanged(found: &Found, now: Option<&Artifact>) -> Result<(), String
 
 /// The answers the player gave with a Repair request.
 #[derive(Debug, Clone, Copy, Default)]
-struct Consent<'a> {
+pub(super) struct Consent<'a> {
     /// The previous build the player agreed to replace.
-    previous: Option<&'a PreviousBuild>,
+    pub(super) previous: Option<&'a PreviousBuild>,
     /// The player agreed to install Microsoft's Visual C++ runtime first.
-    runtime: bool,
+    pub(super) runtime: bool,
+    /// Back the settings up before the game's files are made again.
+    pub(super) backup: bool,
 }
 
 /// The steps of a Repair, each the real one in [`ut99_repair`].
@@ -635,8 +637,7 @@ impl RepairSteps for Live<'_> {
             self.state_file,
             manifest,
             self.slot,
-            consent.previous,
-            consent.runtime,
+            consent,
             pg_list,
         )
         .await
@@ -689,12 +690,16 @@ impl RepairSteps for Live<'_> {
 /// runtime first. When the game's part would replace another previous
 /// build, or needs that runtime without the yes, nothing is done, the
 /// Verify still stands and the answer asks ([`Ut99Status::confirm_previous`],
-/// [`Ut99Repair::confirm_runtime`]).
+/// [`Ut99Repair::confirm_runtime`]). With `backup`, once every answer is
+/// in, the settings of the game in use are backed up before the game's
+/// files are made again (a Repair of PG's or the runtime files only takes
+/// none).
 #[tauri::command]
 pub async fn ut99_repair(
     app: AppHandle,
     consent: Option<PreviousBuild>,
     runtime_consent: Option<bool>,
+    backup: bool,
 ) -> Result<Ut99Repair, String> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
@@ -723,6 +728,7 @@ pub async fn ut99_repair(
     let consent = Consent {
         previous: consent.as_ref(),
         runtime: runtime_consent.unwrap_or(false),
+        backup,
     };
     let ended = repair_with(&mut steps, &found, consent).await?;
     // Released first: the status reports a running install as "busy".
@@ -993,6 +999,7 @@ mod tests {
             Consent {
                 previous: Some(&agreed),
                 runtime: true,
+                backup: false,
             },
         )
         .unwrap();

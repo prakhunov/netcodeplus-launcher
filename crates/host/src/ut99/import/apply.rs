@@ -305,7 +305,7 @@ pub fn choose<'a>(preview: &'a plan::Preview, picks: &[Pick]) -> Result<Choice<'
 pub struct Applied {
     /// The backup taken first; `None` when the player wanted none.
     pub backup: Option<String>,
-    /// Older backups deleted to keep five.
+    /// Older backups deleted to keep the limit.
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,

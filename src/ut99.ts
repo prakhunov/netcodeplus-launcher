@@ -49,7 +49,8 @@ import {
 } from "./ut99-result";
 import {
   archLabel,
-  FIRST_REPAIR,
+  firstRepair,
+  revertCall,
   GAME_KNOWN,
   gameHeading,
   gameLine,
@@ -58,6 +59,7 @@ import {
   noteLines,
   NO_BACKUP,
   resetSettingsCall,
+  backsUpAutomatically,
   type Ut99ResetBackup,
   stepLine,
   offerOf,
@@ -65,6 +67,7 @@ import {
   reinstallAfterQuestion,
   reinstallOffer,
   reinstallQuestion,
+  reinstallBackedUpQuestion,
   repairAgain,
   type GameLook,
   type RepairArgs,
@@ -118,8 +121,8 @@ interface Ut99Status {
   adopted: boolean;
   // Lines of the note at the top dismissed for this install.
   dismissed: string[];
-  // The automatic backups box.
-  auto_backup: boolean;
+  // How many settings backups are kept; 0: none without asking.
+  backups_kept: number;
   // Our copy of the game runs now (from this install folder); looked for on
   // every status, no network.
   game_running: boolean;
@@ -288,7 +291,7 @@ export async function initUt99(): Promise<void> {
   // A refused start re-reads the local status: a game started outside the
   // launcher then shows as Playing.
   initUt99AimTrainer({ starting: startLaunching, failed: () => { stopLaunching(); void refreshAfterGame(); } });
-  initUt99SettingsCheck();
+  initUt99SettingsCheck({ backupsKept: () => ut99.status?.backups_kept, readBackups: readUt99Backups });
   // After an Import: the tab's status, then the settings check and the
   // mouse card read the files again, without the network.
   initUt99Import({
@@ -300,14 +303,14 @@ export async function initUt99(): Promise<void> {
       drawUt99();
     },
     newestBackup: newestUt99Backup,
-    autoBackup: () => !!ut99.status?.auto_backup,
+    backupsKept: () => ut99.status?.backups_kept,
     readBackups: readUt99Backups,
   });
   // After a restore the settings files are others: read as after the game.
   initUt99Backups({
     redraw: drawUt99,
     filesChanged: () => void refreshAfterGame(),
-    autoBackup: () => !!ut99.status?.auto_backup,
+    backupsKept: () => ut99.status?.backups_kept,
     statusChanged: (status) => keepRecovered(status as Ut99Status),
   });
   initUt99Verify({ redraw: drawUt99, repair: repairUt99 });
@@ -972,11 +975,12 @@ async function pickUt99Folder(): Promise<void> {
 
 // Fresh install (asks first), update of the recorded install, or a
 // Reinstall (asked for by reinstallUt99, with the build `asked` its
-// question named).
+// question named, and `backup`, whether to back the settings up first).
 async function installUt99(
   isUpdate: boolean,
   reinstall = false,
   asked: Extract<Ut99Offer, { kind: "build" }> | null = null,
+  backup = false,
 ): Promise<void> {
   if (ut99.installing) return;
   if (!isUpdate && !reinstall) {
@@ -1004,6 +1008,14 @@ async function installUt99(
     drawUt99();
     return;
   }
+  // An update to another build swaps the game folder: the settings are
+  // backed up first, asked when 0 backups are kept.
+  let sendBackup = backup;
+  if (isUpdate && !reinstall && offer.kind === "build") {
+    const answer = await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "update", build: `${offer.tag} (${archLabel(offer.arch)})` }, null);
+    if (answer === null) return;
+    sendBackup = answer;
+  }
   let changed: Ut99ManifestStatus | null = null;
   const done = reinstall ? "Reinstalled" : !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
   const what = reinstall ? "Reinstall" : !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
@@ -1018,7 +1030,7 @@ async function installUt99(
   startUt99Action();
   drawUt99();
   try {
-    const req = installRequest(reinstall, isUpdate ? null : ut99.pickedPath, offer);
+    const req = installRequest(reinstall, isUpdate ? null : ut99.pickedPath, offer, sendBackup);
     const s = await invoke<Ut99Status>(req.command, req.args);
     keepRecovered(s);
     changed = s.offer_changed;
@@ -1070,14 +1082,16 @@ async function reinstallUt99(): Promise<void> {
   // while the question is open can't change what this click installs.
   const asked = reinstallOffer(ut99.manifest, ut99.manifestError);
   if (!asked) return;
-  const ok = await confirm(reinstallQuestion(asked), {
-    title: "Clean reinstall",
-    kind: "warning",
-    okLabel: "Clean reinstall",
-    cancelLabel: "Cancel",
-  });
-  if (!ok) return;
-  await installUt99(true, true, asked);
+  const backup = await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "reinstall", question: reinstallQuestion(asked) }, () =>
+    confirm(reinstallBackedUpQuestion(asked), {
+      title: "Clean reinstall",
+      kind: "warning",
+      okLabel: "Clean reinstall",
+      cancelLabel: "Cancel",
+    }),
+  );
+  if (backup === null) return;
+  await installUt99(true, true, asked, backup);
 }
 
 // Repairs what the last Verify found: the game's files (the same build made
@@ -1086,8 +1100,12 @@ async function reinstallUt99(): Promise<void> {
 // build, asks first; the answers go with the next request, and whatever
 // changed meanwhile is asked about again. Cancel on any question changes
 // nothing.
-async function repairUt99(): Promise<void> {
-  let args: RepairArgs = FIRST_REPAIR;
+// `rebuild`: the game's files are made again, which swaps the game folder:
+// the settings are backed up first, asked when 0 backups are kept.
+async function repairUt99(rebuild: boolean): Promise<void> {
+  const backup = rebuild ? await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "repair" }, null) : false;
+  if (backup === null) return;
+  let args: RepairArgs = firstRepair(backup);
   for (;;) {
     const ask = await runRepair(args);
     if (!ask) return;
@@ -1167,10 +1185,10 @@ async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
 }
 
 // Puts one settings file back to PG's, backing the settings files up first
-// as the automatic backups box or the player's answer says.
+// as the number of backups kept or the player's answer says.
 async function resetUt99Settings(file: string): Promise<void> {
   if (ut99.resetting || !SETTINGS_FILES.has(file)) return;
-  const backup = await askStep(!!ut99.status?.auto_backup, { kind: "reset", file }, () =>
+  const backup = await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "reset", file }, () =>
     confirm(
       `Replace ${file} with PG's settings?\n\nYour settings are saved as a backup first. Your other settings files are not changed.`,
       { title: `Restore PG's ${file}`, kind: "warning", okLabel: "Replace", cancelLabel: "Cancel" },
@@ -1350,16 +1368,19 @@ async function openUt99Folder(): Promise<void> {
 }
 
 async function revertUt99(): Promise<void> {
-  const ok = await confirm("Go back to the build you had before the last change?", {
-    title: "Go back to the previous build",
-    kind: "warning",
-    okLabel: "Go back",
-    cancelLabel: "Cancel",
-  });
-  if (!ok) return;
+  const backup = await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "revert" }, () =>
+    confirm("Go back to the build you had before the last change?\n\nYour settings are saved as a backup first.", {
+      title: "Go back to the previous build",
+      kind: "warning",
+      okLabel: "Go back",
+      cancelLabel: "Cancel",
+    }),
+  );
+  if (backup === null) return;
   startUt99Action();
   try {
-    const s = await invoke<Ut99Status>("ut99_revert");
+    const call = revertCall(backup);
+    const s = await invoke<Ut99Status>(call.command, call.args);
     keepRecovered(s);
     treeChanged();
     // From a clean reinstall, the player's files from it went into a folder
