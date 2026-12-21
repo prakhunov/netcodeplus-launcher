@@ -699,3 +699,105 @@ fn a_restore_refused_before_its_backup_is_complete_deletes_nothing() {
     assert_eq!(listed.len(), 5);
     assert!(listed.contains(&ids[0]));
 }
+
+// ---- the backups folder beside the trees ------------------------------------------
+
+/// Stage a build `tag` at `game.new` the way the launcher does, with its
+/// own settings files; `clean` as a Clean reinstall marks it.
+fn stage(root: &Path, tag: &str, clean: bool) {
+    crate::ut99::switch::begin_staging(root).unwrap();
+    let staged = crate::ut99::switch::staging_dir(root);
+    fs::create_dir_all(staged.join("System")).unwrap();
+    fs::write(staged.join("System/User.ini"), b"[fresh]\r\n").unwrap();
+    let mut r = record(tag);
+    r.clean_install = clean;
+    r.save(&staged).unwrap();
+}
+
+fn switch_in(root: &Path) {
+    guarded(root, |g| crate::ut99::switch::switch(g)).unwrap();
+}
+
+#[test]
+fn backups_outlive_a_clean_reinstall_deleting_the_previous_build_and_build_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..2).map(|m| take(&root, m).id).collect();
+    let base = backups_dir(&root);
+    let before = files_under(&base);
+
+    // Clean reinstall of the same build: listed, restorable, untouched.
+    stage(&root, "v469f-rc7", true);
+    switch_in(&root);
+    assert_eq!(list(&root).unwrap().len(), 2);
+    assert_eq!(files_under(&base), before);
+
+    // Delete previous build.
+    guarded(&root, |g| crate::ut99::switch::discard_old(g)).unwrap();
+    assert!(!crate::ut99::switch::old_dir(&root).exists());
+    assert_eq!(files_under(&base), before);
+    let listed = list(&root).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|b| b.restorable(&record("v469f-rc7"))));
+
+    // Update to another build: listed, not restorable on it.
+    stage(&root, "v469f-rc8", false);
+    switch_in(&root);
+    let installed = BuildRecord::load(&game_dir(&root)).unwrap();
+    let listed = list(&root).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|b| !b.restorable(&installed)));
+    let err = guarded(&root, |g| restore(g, &ids[0], at(900), None)).unwrap_err();
+    assert!(matches!(err, BackupError::OtherBuild { .. }), "{err:?}");
+
+    // Restore previous build: restorable again.
+    guarded(&root, |g| crate::ut99::switch::revert(g)).unwrap();
+    let installed = BuildRecord::load(&game_dir(&root)).unwrap();
+    assert_eq!(installed.tag, "v469f-rc7");
+    assert!(list(&root)
+        .unwrap()
+        .iter()
+        .all(|b| b.restorable(&installed)));
+    assert_eq!(files_under(&base), before);
+}
+
+/// The game check reads the tree only: an unreadable `backups` beside it
+/// changes nothing.
+#[cfg(unix)]
+#[test]
+fn the_game_check_never_reads_the_backups() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    take(&root, 0);
+    let game = game_dir(&root);
+    let record = BuildRecord::load(&game).unwrap();
+    let open = crate::ut99::tree::check_installed(&game, &record, None, |_, _| {}).unwrap();
+    let base = backups_dir(&root);
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o000)).unwrap();
+    let shut = crate::ut99::tree::check_installed(&game, &record, None, |_, _| {});
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+    let shut = shut.unwrap();
+    assert_eq!(shut.checked, open.checked);
+    assert_eq!(format!("{shut:?}"), format!("{open:?}"));
+}
+
+/// A `backups` that is a link to a folder holding a complete backup: it is
+/// neither listed nor restored, and nothing is written there.
+#[cfg(unix)]
+#[test]
+fn a_linked_backups_folder_with_a_backup_behind_it_is_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let first = take(&root, 0);
+    let elsewhere = dir.path().join("elsewhere");
+    fs::rename(backups_dir(&root), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, backups_dir(&root)).unwrap();
+    let outside = files_under(&elsewhere);
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    assert!(list(&root).is_err());
+    let err = guarded(&root, |g| restore(g, &first.id, at(900), None)).unwrap_err();
+    assert_eq!(err, BackupError::NotABackup);
+    assert_eq!(read(&root, "User.ini").unwrap(), b"changed");
+    assert_eq!(files_under(&elsewhere), outside);
+}
