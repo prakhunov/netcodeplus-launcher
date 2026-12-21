@@ -1205,8 +1205,9 @@ mod tests {
             serde_json::to_value(&changed).unwrap()["kind"],
             serde_json::json!("changed")
         );
-        // Stopped after a settings file may have changed: not a list to read
-        // again, Undo is offered.
+        // Stopped at the first settings file: nothing changed, so no step is
+        // noted and nothing is offered to put back.
+        let before = step(&fx);
         let err = apply_held(
             &fx.state,
             &shown_of(&fx, &preview),
@@ -1217,7 +1218,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind, Ut99ImportRefusalKind::Other);
-        assert!(err.message.ends_with(PART_WAY), "{err:?}");
+        assert!(!err.message.contains(PART_WAY), "{err:?}");
+        assert_eq!(step(&fx), before);
     }
 
     /// The latest settings step the state notes for the install of `fx`.

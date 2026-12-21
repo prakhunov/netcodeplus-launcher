@@ -325,7 +325,7 @@ pub enum BackupError {
     },
     /// A file changed while it was put back: it and the files after it are
     /// as they were.
-    #[error("{}", part_way(&.0.file, &.0.restored))]
+    #[error("{}", part_way(&.0.file, &.0.restored, .0.error.as_deref()))]
     PartWay(Box<PartWay>),
 }
 
@@ -345,6 +345,9 @@ pub struct PartWay {
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
+    /// Why it stopped when the file did not change: the failure, in the
+    /// system's words; `None` when the file changed meanwhile.
+    pub error: Option<String>,
 }
 
 impl From<io::Error> for BackupError {
@@ -364,10 +367,13 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// The sentence of [`BackupError::PartWay`].
-fn part_way(file: &str, restored: &[String]) -> String {
-    let first = format!(
-        "{file} changed while the launcher was putting your settings back, so it was left as it is."
-    );
+fn part_way(file: &str, restored: &[String], error: Option<&str>) -> String {
+    let first = match error {
+        None => format!(
+            "{file} changed while the launcher was putting your settings back, so it was left as it is."
+        ),
+        Some(error) => format!("{file} couldn't be put back ({error})."),
+    };
     match restored {
         [] => format!("{first} Click Restore again."),
         [one] => format!("{first} {one} is back as it was. Click Restore again."),
@@ -766,7 +772,7 @@ fn finish_recorded(
             ));
             return false;
         }
-        match finish_removal(root, &entry.id, step) {
+        match finish_removal(root, &entry.id, &entry.identity, step) {
             Ok(()) => false,
             Err(e) => {
                 tracing::warn!(backup = %entry.id, error = %e, "an old backup couldn't be deleted");
@@ -860,23 +866,63 @@ fn delete(
     record.retain(|e| e.id != id);
     record.push(Retiring {
         id: id.to_string(),
-        identity,
+        identity: identity.clone(),
     });
     step(&format!("record {id}"))?;
     write_retiring(&base, record)?;
     step(&format!("retire {id}"))?;
-    fs::rename(&from, &to)?;
-    finish_removal(root, id, step)?;
+    if let Err(e) = retire(&from, &to, &identity) {
+        // Nothing was moved: the entry goes, the folders stay as they are.
+        record.retain(|e| e.id != id);
+        if let Err(w) = write_retiring(&base, record) {
+            tracing::warn!(error = %w, "the record of old backups being deleted couldn't be written");
+        }
+        return Err(e);
+    }
+    finish_removal(root, id, &identity, step)?;
     record.retain(|e| e.id != id);
     step(&format!("unrecord {id}"))?;
     write_retiring(&base, record)
 }
 
+/// Move the backup folder `from` to its retirement name `to` with a move
+/// that never replaces or merges into anything there, its identity read
+/// again right before each try: a folder put in its place since the record
+/// was written is not moved.
+fn retire(from: &Path, to: &Path, identity: &str) -> io::Result<()> {
+    let moved = commit::retrying(|| {
+        if crate::ut99::switch::readable_identity(from).as_deref() != Some(identity) {
+            return Err(io::Error::other(format!(
+                "{} isn't the folder the launcher started deleting",
+                from.display()
+            )));
+        }
+        crate::ut99::no_replace::move_to_free_name(from, to)
+    })?;
+    if moved {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is in the way", to.display()),
+        ))
+    }
+}
+
 /// Delete what is left of the backup `id` ([`leftover`]): its copies, then
-/// `System`, then `backup.json`, then the folder.
-fn finish_removal(root: &Path, id: &str, step: &mut Step<'_>) -> io::Result<()> {
-    let left = leftover(root, id).ok_or_else(|| io::Error::other("it changed"))?;
+/// `System`, then `backup.json`, then the folder. Right before, the folder
+/// at its retirement name must have the recorded `identity` and still match
+/// its `backup.json`; otherwise nothing in it is deleted.
+fn finish_removal(root: &Path, id: &str, identity: &str, step: &mut Step<'_>) -> io::Result<()> {
     let dir = backups_dir(root).join(format!("{id}{REMOVING}"));
+    step(&format!("check {id}"))?;
+    if crate::ut99::switch::readable_identity(&dir).as_deref() != Some(identity) {
+        return Err(io::Error::other(format!(
+            "{} isn't the folder the launcher started deleting",
+            dir.display()
+        )));
+    }
+    let left = leftover(root, id).ok_or_else(|| io::Error::other("it changed"))?;
     for name in left {
         step(&format!("delete {id} {name}"))?;
         fs::remove_file(dir.join(COPIES).join(name))?;
@@ -1181,8 +1227,11 @@ fn put_back(
         if want.as_deref() == have.as_deref() {
             continue;
         }
+        // Changed meanwhile, or any failure once an earlier file is back:
+        // where it stopped. A failure before any write changes nothing.
         let stopped = |e: io::Error| {
-            if commit::is_changed(&e) || e.kind() == io::ErrorKind::AlreadyExists {
+            let changed = commit::is_changed(&e) || e.kind() == io::ErrorKind::AlreadyExists;
+            if changed || !back.is_empty() {
                 let mut left = vec![name.to_string()];
                 left.extend(
                     source.copies[i + 1..]
@@ -1197,6 +1246,7 @@ fn put_back(
                     left,
                     pruned: done.pruned.clone(),
                     notes: done.notes.clone(),
+                    error: (!changed).then(|| e.to_string()),
                 }))
             } else {
                 io_error(&e)
@@ -1204,23 +1254,30 @@ fn put_back(
         };
         // The place is looked at right before each change: a System swapped
         // for a link after an earlier file stops the restore there.
-        match want {
-            Some(bytes) => {
-                step(&format!("put back {name}"))?;
-                let dest = inside.file_at(&path).map_err(|e| io_error(&e))?;
-                let mut tmp = NamedTempFile::new_in(&system).map_err(|e| io_error(&e))?;
-                tmp.write_all(bytes).map_err(|e| io_error(&e))?;
-                let tmp = commit::finish(tmp).map_err(|e| io_error(&e))?;
-                commit::replace_if(inside, tmp, &dest, have.as_deref()).map_err(stopped)?;
-                done.restored.push(name.to_string());
+        let written = (|| -> io::Result<bool> {
+            match want {
+                Some(bytes) => {
+                    step(&format!("put back {name}"))?;
+                    let dest = inside.file_at(&path)?;
+                    let mut tmp = NamedTempFile::new_in(&system)?;
+                    tmp.write_all(bytes)?;
+                    let tmp = commit::finish(tmp)?;
+                    commit::replace_if(inside, tmp, &dest, have.as_deref())?;
+                    Ok(true)
+                }
+                None => {
+                    step(&format!("remove {name}"))?;
+                    let dest = inside.file_at(&path)?;
+                    commit::remove_if(inside, &dest, have.as_deref().unwrap_or_default())?;
+                    Ok(false)
+                }
             }
-            None => {
-                let Some(have) = &have else { continue };
-                step(&format!("remove {name}"))?;
-                let dest = inside.file_at(&path).map_err(|e| io_error(&e))?;
-                commit::remove_if(inside, &dest, have).map_err(stopped)?;
-                done.removed.push(name.to_string());
-            }
+        })()
+        .map_err(stopped)?;
+        if written {
+            done.restored.push(name.to_string());
+        } else {
+            done.removed.push(name.to_string());
         }
         back.push(name.to_string());
     }

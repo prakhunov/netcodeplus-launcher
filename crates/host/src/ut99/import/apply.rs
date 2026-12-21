@@ -337,9 +337,9 @@ pub struct Request<'a> {
     /// the launcher accepts for this build; asked before anything is
     /// written, before the packs and before the settings files.
     pub accepted: &'a dyn Fn() -> bool,
-    /// Told the backup taken (`None`: none) right before the first settings
+    /// Told the backup taken (`None`: none) right after the first settings
     /// file is written, so the caller knows the import changed them even
-    /// when it stops after that.
+    /// when it stops after that; never when none was written.
     pub writing: &'a dyn Fn(Option<&str>),
 }
 
@@ -618,8 +618,6 @@ pub fn apply_with(
         if !accepted() {
             return Err(ImportError::Changed);
         }
-        writing(taken.as_ref().map(|t| t.id.as_str()));
-
         let names: Vec<&str> = docs
             .iter()
             .map(|(current, _)| current.file.name())
@@ -664,6 +662,11 @@ pub fn apply_with(
                     e.to_string()
                 })
             })?;
+            // A settings file changed: the caller is told once, right after the
+            // first one.
+            if i == 0 {
+                writing(taken.as_ref().map(|t| t.id.as_str()));
+            }
         }
         let (backup, pruned, notes) = match taken {
             Some(t) => (Some(t.id), t.pruned, t.notes),

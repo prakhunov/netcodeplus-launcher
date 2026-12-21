@@ -1039,7 +1039,15 @@ fn restore_stops_when_system_turns_into_a_link_after_the_first_file() {
         Ok(())
     })
     .unwrap_err();
-    assert!(is_backup_link_refusal(&err), "{err:?}");
+    // Stopped where it was: one file back, the link named.
+    let BackupError::PartWay(stop) = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(stop.restored, ["UnrealTournament.ini"]);
+    assert!(
+        stop.error.as_deref().is_some_and(|e| e.contains("link")),
+        "{err:?}"
+    );
     // Nothing was written into the other folder once it was a link.
     assert_eq!(files_in(&other), *outside.borrow());
     let find = |name: &str| {

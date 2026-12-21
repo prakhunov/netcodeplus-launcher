@@ -480,7 +480,7 @@ fn a_stop_before_any_step_of_a_prune_leaves_whole_backups_and_the_next_one_finis
         let mut n = 0;
         let mut pruning = false;
         let _ = take_with(&root, 5, &mut |step| {
-            pruning |= ["record", "retire", "delete", "unrecord"]
+            pruning |= ["record", "retire", "check", "delete", "unrecord"]
                 .iter()
                 .any(|s| step.starts_with(s));
             if pruning {
@@ -944,4 +944,182 @@ fn a_restore_refused_at_its_first_write_after_its_backup_still_keeps_five() {
     assert_eq!(listed.len(), 5);
     assert_eq!(listed[0], ids[0]);
     assert!(!listed.contains(&ids[1]));
+}
+
+/// A copy of the folder `from` at `to`: the same files, another folder.
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let path = entry.unwrap().path();
+        let dest = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy_tree(&path, &dest);
+        } else {
+            fs::copy(&path, &dest).unwrap();
+        }
+    }
+}
+
+/// Five backups, then a sixth whose prune runs `at_step` when it reaches
+/// the step `name`; returns the root, the five ids and the sixth's notes.
+fn prune_with(
+    dir: &Path,
+    name: &dyn Fn(&str) -> String,
+    at_step: &dyn Fn(&Path, &str),
+) -> (PathBuf, Vec<String>, Vec<String>) {
+    let root = install(dir);
+    let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+    let wanted = name(&ids[0]);
+    let base = backups_dir(&root);
+    let sixth = take_with(&root, 5, &mut |step| {
+        if step == wanted {
+            at_step(&base, &ids[0]);
+        }
+        Ok(())
+    })
+    .unwrap();
+    (root, ids, sixth.notes)
+}
+
+#[test]
+fn a_backup_folder_swapped_in_after_the_record_is_not_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    let (root, ids, notes) = prune_with(dir.path(), &|id| format!("retire {id}"), &|base, id| {
+        fs::rename(base.join(id), &elsewhere).unwrap();
+        copy_tree(&elsewhere, &base.join(id));
+    });
+    let base = backups_dir(&root);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("isn't the folder the launcher started deleting"),
+        "{notes:?}"
+    );
+    // The folder put in its place is where it was, with all its files.
+    assert_eq!(
+        files_under(&base.join(&ids[0]))
+            .into_iter()
+            .map(|(p, b)| (p.strip_prefix(base.join(&ids[0])).unwrap().to_path_buf(), b))
+            .collect::<Vec<_>>(),
+        files_under(&elsewhere)
+            .into_iter()
+            .map(|(p, b)| (p.strip_prefix(&elsewhere).unwrap().to_path_buf(), b))
+            .collect::<Vec<_>>()
+    );
+    assert!(!base.join(format!("{}.removing", ids[0])).exists());
+    assert!(!base.join(RETIRING_FILE).exists());
+}
+
+#[test]
+fn a_retirement_name_taken_at_the_rename_changes_neither_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, ids, notes) = prune_with(dir.path(), &|id| format!("retire {id}"), &|base, id| {
+        fs::create_dir(base.join(format!("{id}.removing"))).unwrap()
+    });
+    let base = backups_dir(&root);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let taken = base.join(format!("{}.removing", ids[0]));
+    assert_eq!(
+        fs::read_dir(&taken).unwrap().count(),
+        0,
+        "nothing merged into it"
+    );
+    assert!(
+        ids_of(&root).contains(&ids[0]),
+        "the backup is still complete"
+    );
+    assert!(!base.join(RETIRING_FILE).exists());
+}
+
+#[test]
+fn a_retired_folder_swapped_before_its_deletion_is_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    let (root, ids, notes) = prune_with(dir.path(), &|id| format!("check {id}"), &|base, id| {
+        let retired = base.join(format!("{id}.removing"));
+        fs::rename(&retired, &elsewhere).unwrap();
+        copy_tree(&elsewhere, &retired);
+    });
+    let retired = backups_dir(&root).join(format!("{}.removing", ids[0]));
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(
+        files_under(&retired).len(),
+        files_under(&elsewhere).len(),
+        "nothing in it deleted"
+    );
+    assert_eq!(files_under(&retired).len(), 3);
+    assert_eq!(list(&root).unwrap().len(), 5);
+}
+
+/// Restore the first of two backups, both files changed since, with
+/// `injected` failing the write of `at` (a failure that is not a change).
+fn restore_failing(
+    backup: bool,
+    file: &str,
+) -> (
+    PathBuf,
+    tempfile::TempDir,
+    String,
+    Result<Restored, BackupError>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let first = take(&root, 0).id;
+    fs::write(
+        game_dir(&root).join("System/UnrealTournament.ini"),
+        b"ut now",
+    )
+    .unwrap();
+    fs::write(game_dir(&root).join("System/User.ini"), b"user now").unwrap();
+    let plan = Plan {
+        now: at(10),
+        stamp: "20261220-000010",
+        free: &room,
+    };
+    let wanted = format!("put back {file}");
+    let done = guarded(&root, |g| {
+        restore_with(g, &first, at(10), backup.then_some(&plan), &mut |step| {
+            if step == wanted {
+                return Err(io::Error::other("the drive is full"));
+            }
+            Ok(())
+        })
+    });
+    (root, dir, first, done)
+}
+
+#[test]
+fn any_failure_after_a_file_is_back_is_a_part_way_result_and_marks_the_backup() {
+    for backup in [true, false] {
+        let (root, _dir, first, done) = restore_failing(backup, "User.ini");
+        let err = done.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "User.ini couldn't be put back (the drive is full). UnrealTournament.ini is back as it was. Click Restore again."
+        );
+        let BackupError::PartWay(stop) = &err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(stop.restored, ["UnrealTournament.ini"]);
+        assert_eq!(stop.left, ["User.ini"]);
+        assert_eq!(stop.backup.is_some(), backup);
+        assert_eq!(stop.error.as_deref(), Some("the drive is full"));
+        assert_eq!(read(&root, "UnrealTournament.ini").unwrap(), UT);
+        assert_eq!(read(&root, "User.ini").unwrap(), b"user now");
+        let listed = list(&root).unwrap();
+        assert_eq!(listed[0].id, first, "{backup}");
+        assert_eq!(listed[0].meta.restored_at, Some(at(10)));
+    }
+}
+
+#[test]
+fn a_failure_at_the_first_write_changes_nothing() {
+    let (root, _dir, first, done) = restore_failing(false, "UnrealTournament.ini");
+    let err = done.unwrap_err();
+    assert!(matches!(err, BackupError::Io(_)), "{err:?}");
+    assert_eq!(read(&root, "UnrealTournament.ini").unwrap(), b"ut now");
+    assert_eq!(read(&root, "User.ini").unwrap(), b"user now");
+    let listed = list(&root).unwrap();
+    assert_eq!(listed[0].id, first);
+    assert_eq!(listed[0].meta.restored_at, None);
 }

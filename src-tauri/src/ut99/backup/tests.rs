@@ -156,6 +156,7 @@ fn a_restore_that_stops_after_a_file_is_the_step() {
             left: vec!["User.ini".into()],
             pruned: Vec::new(),
             notes: Vec::new(),
+            error: None,
         })))
     };
     // Nothing put back yet: not a step.
@@ -285,4 +286,47 @@ fn a_restore_to_what_the_files_already_hold_leaves_the_step() {
     assert!(done.already);
     assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
     assert_eq!(fx.list().backups.len(), 1);
+}
+
+#[test]
+fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_not() {
+    let fx = fixture();
+    let first = fx.take(0);
+    let taken = fx.take(1);
+    let failed = |backup: Option<String>, restored: Vec<String>| {
+        Err(BackupError::PartWay(Box::new(PartWay {
+            file: "User.ini".into(),
+            backup,
+            restored,
+            left: vec!["User.ini".into()],
+            pruned: Vec::new(),
+            notes: Vec::new(),
+            error: Some("the drive is full".into()),
+        })))
+    };
+    note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
+    // Before any write: a plain refusal, the step stays.
+    let _ = finish_restore(
+        &fx.state,
+        &fx.root,
+        &first,
+        Err(BackupError::Io("the drive is full".into())),
+    );
+    assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
+    // After a file: the backup taken first is the step.
+    let _ = finish_restore(
+        &fx.state,
+        &fx.root,
+        &first,
+        failed(Some(taken.clone()), vec!["UnrealTournament.ini".into()]),
+    );
+    assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
+    // Without a backup: no step to offer.
+    let _ = finish_restore(
+        &fx.state,
+        &fx.root,
+        &first,
+        failed(None, vec!["UnrealTournament.ini".into()]),
+    );
+    assert_eq!(fx.list().step, None);
 }
