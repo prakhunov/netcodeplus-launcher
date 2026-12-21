@@ -1094,7 +1094,7 @@ test("a Repair that asks again after it made a settings backup says so, and the 
   const second = repairBackupOf(answers[1].value, first);
   assert.deepEqual(second, { taken: "20261220-120000", pruned: ["20261201-100000", "20261202-100000"] });
   assert.deepEqual(repairStoppedLines(second), [
-    "Repair didn't start. A settings backup was already made; it is in Show backups.",
+    "Repair didn't start. A settings backup was already made; it is in Profiles & backups.",
     "To keep the number of backups you chose, the launcher deleted 2 old backups.",
   ]);
   // Asked once more by the same Repair: what was made stays said.

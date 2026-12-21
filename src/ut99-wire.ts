@@ -118,7 +118,7 @@ export function prunedText(pruned: readonly string[]): string | null {
 }
 
 export const REPAIR_NOT_STARTED = "Repair didn't start. Nothing was changed.";
-export const REPAIR_BACKED_UP = "Repair didn't start. A settings backup was already made; it is in Show backups.";
+export const REPAIR_BACKED_UP = "Repair didn't start. A settings backup was already made; it is in Profiles & backups.";
 
 // What the tab says while a Repair asks again and after its question is
 // cancelled, from the backup it already made (`made`).

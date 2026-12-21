@@ -1164,7 +1164,7 @@ async function repairUt99(rebuild: boolean): Promise<void> {
 // The question before a Repair installs Microsoft's Visual C++ runtime.
 function installRuntimeFirst(): Promise<boolean> {
   return confirm(
-    `Repair has to make the game's files again, and that needs Microsoft's Visual C++ runtime, which Windows doesn't have or has in an old version. Repair installs it first, and Windows asks for permission.\n\nTo change nothing, click Cancel.`,
+    `Repair has to make the game's files again, and that needs Microsoft's Visual C++ runtime, which Windows doesn't have or has in an old version. Repair installs it first, and Windows asks for permission.\n\nTo stop Repair, click Cancel.`,
     { title: "Install the Visual C++ runtime?", kind: "warning", okLabel: "Install and repair", cancelLabel: "Cancel" },
   );
 }
