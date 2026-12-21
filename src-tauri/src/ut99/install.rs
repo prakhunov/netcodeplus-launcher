@@ -2160,8 +2160,16 @@ fn switch_and_settle(
     let built = |staging: &Path| {
         let record = build(staging)?;
         if let Some(backup) = &carry.settings_step {
-            let begun = super::backup::begin_switch_step(carry.state_file, root, backup.as_deref())
-                .map_err(|e| not_noted(&e))?;
+            // The mark of the tree built here, which it keeps once in use,
+            // tells a later recovery whether the switch happened.
+            let tree = super::backup::tree_mark(staging);
+            let begun = super::backup::begin_switch_step(
+                carry.state_file,
+                root,
+                backup.as_deref(),
+                tree.as_deref(),
+            )
+            .map_err(|e| not_noted(&e))?;
             *under_way.borrow_mut() = Some(begun);
         }
         Ok(record)
@@ -10695,49 +10703,119 @@ mod fill_switch_tests {
         );
     }
 
-    /// The switch is made but the launcher stops before the step is settled
-    /// (here: the state write fails): Undo offers the reinstall's backup,
-    /// never the earlier step, then and after the next start.
+    /// Build A made again: a same-build reinstall, whose tag and
+    /// architecture are those of the tree in use.
+    fn build_a_again(staging: &Path) -> Result<BuildRecord, String> {
+        let a = record_of("v469f-rc7", 1);
+        tree(staging, &a);
+        Ok(a)
+    }
+
+    /// A clean reinstall over A, whose own tree carries the mark the
+    /// launcher gave it when it built it, with [`EARLIER`] the latest step;
+    /// the launcher stops right before the step is settled (the state write
+    /// that settles it fails, as a kill there would leave it). With
+    /// `started`, the game starts once the step is recorded, so the switch
+    /// never begins and no journal is ever written; otherwise the switch is
+    /// made and its journal removed. Then the next start puts the install
+    /// in order. Returns the step offered right then.
+    fn reinstall_stopped_before_settling(
+        backup: Option<&str>,
+        build: fn(&Path) -> Result<BuildRecord, String>,
+        to: Build,
+        started: bool,
+    ) -> (Option<String>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = on_a(&dir);
+        fs::write(
+            ncp_host::ut99::switch::sentinel(&game_dir(&root)),
+            "the mark of A's own build",
+        )
+        .unwrap();
+        state::update(&state_file, |s| {
+            s.set_settings_step(&root, Some(EARLIER.into()));
+        })
+        .unwrap();
+        state::refuse_writes(
+            &state_file,
+            Some(|before, after| before.pending_step.is_some() && after.pending_step.is_none()),
+        );
+        let carry = Carry {
+            state_file: &state_file,
+            fresh: true,
+            to,
+            list_for: &holds_b,
+            settings_step: Some(backup.map(str::to_string)),
+        };
+        let recorded = || state::read(&state_file).unwrap().pending_step.is_some();
+        let done = switch_and_settle(
+            &carry,
+            &root,
+            true,
+            MayReplace::Any,
+            None,
+            &crate::ut99::boundary_tests::Slot,
+            || started && recorded(),
+            build,
+            |_| {},
+        );
+        state::refuse_writes(&state_file, None);
+        assert_eq!(done.is_ok(), !started);
+        assert!(!journal_path(&root).exists());
+        assert!(recorded(), "left under way");
+        installed_root(&state_file).unwrap();
+        assert!(!recorded(), "settled by the next start");
+        let tag = owner::installed(&root).unwrap().tag;
+        (step_now(&state_file, &root), tag)
+    }
+
+    /// Stopped before the switch began: the reinstall never happened, so
+    /// after the next start the earlier step is offered again, for a
+    /// same-build and for another build's reinstall, with or without a
+    /// backup.
+    #[test]
+    fn a_clean_reinstall_stopped_before_its_switch_offers_the_earlier_step_again() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let same = Build {
+            tag: "v469f-rc7".into(),
+            arch: Arch::WindowsAmd64,
+        };
+        for backup in [Some("20261220-120000"), None] {
+            for (build, to) in [
+                (build_a_again as fn(&Path) -> _, same.clone()),
+                (build_b, to_b()),
+            ] {
+                let (step, tag) = reinstall_stopped_before_settling(backup, build, to, true);
+                assert_eq!(tag, "v469f-rc7", "A is still in use");
+                assert_eq!(step.as_deref(), Some(EARLIER), "{backup:?}");
+            }
+        }
+    }
+
+    /// Stopped after the switch was made: Undo offers the reinstall's
+    /// backup (or nothing without one), never the earlier step, then and
+    /// after the next start, for a same-build and another build's
+    /// reinstall.
     #[test]
     fn a_clean_reinstall_stopped_after_the_switch_offers_its_own_backup() {
         let _serial = crate::ut99::content::tests::GLOBALS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let same = Build {
+            tag: "v469f-rc7".into(),
+            arch: Arch::WindowsAmd64,
+        };
         for backup in [Some("20261220-120000"), None] {
-            let dir = tempfile::tempdir().unwrap();
-            let (root, state_file) = on_a(&dir);
-            state::update(&state_file, |s| {
-                s.set_settings_step(&root, Some(EARLIER.into()));
-            })
-            .unwrap();
-            state::refuse_writes(
-                &state_file,
-                Some(|before, after| before.pending_step.is_some() && after.pending_step.is_none()),
-            );
-            let carry = Carry {
-                state_file: &state_file,
-                fresh: true,
-                to: to_b(),
-                list_for: &holds_b,
-                settings_step: Some(backup.map(str::to_string)),
-            };
-            switch_and_settle(
-                &carry,
-                &root,
-                true,
-                MayReplace::Any,
-                None,
-                &crate::ut99::boundary_tests::Slot,
-                || false,
-                build_b,
-                |_| {},
-            )
-            .unwrap();
-            state::refuse_writes(&state_file, None);
-            assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc8");
-            assert_eq!(step_now(&state_file, &root).as_deref(), backup);
-            installed_root(&state_file).unwrap();
-            assert_eq!(step_now(&state_file, &root).as_deref(), backup);
+            for (build, to, tag) in [
+                (build_a_again as fn(&Path) -> _, same.clone(), "v469f-rc7"),
+                (build_b, to_b(), "v469f-rc8"),
+            ] {
+                let (step, now) = reinstall_stopped_before_settling(backup, build, to, false);
+                assert_eq!(now, tag);
+                assert_eq!(step.as_deref(), backup, "{backup:?} {tag}");
+            }
         }
     }
 

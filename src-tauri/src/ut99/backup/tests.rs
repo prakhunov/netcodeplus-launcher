@@ -660,32 +660,42 @@ fn dismiss_of_a_step_does_not_hide_the_next_one() {
 
 /// A clean reinstall's step left under way is settled by the recovery of
 /// its switch: finished, it is the latest step; rolled back, the earlier
-/// one is again; with no journal it stays as it is.
+/// one is again. With no journal, it is the latest step exactly when the
+/// game in use holds the mark of the tree the reinstall built; another
+/// mark, none, or a step that recorded none: the earlier one is again.
 #[test]
 fn a_switch_step_left_under_way_is_settled_by_the_switch_recovery() {
     let _serial = crate::ut99::content::tests::GLOBALS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     use ncp_host::ut99::switch::Operation;
-    for (recovery, step) in [
-        (Recovery::Finished(Operation::Switch), Some(1)),
-        (Recovery::RolledBack(Operation::Switch), Some(0)),
-        (Recovery::Nothing, Some(1)),
+    let built = Some("the mark of the reinstall's tree");
+    for (recovery, recorded, live, step) in [
+        (Recovery::Finished(Operation::Switch), built, None, 1),
+        (Recovery::RolledBack(Operation::Switch), built, built, 0),
+        (Recovery::Nothing, built, built, 1),
+        (
+            Recovery::Nothing,
+            built,
+            Some("the mark of the tree before"),
+            0,
+        ),
+        (Recovery::Nothing, built, None, 0),
+        (Recovery::Nothing, None, None, 0),
     ] {
         let fx = fixture();
         let ids = [fx.take(0), fx.take(1)];
         note_step(&fx.state, &fx.root, Some(ids[0].clone())).unwrap();
-        let _left = super::begin_switch_step(&fx.state, &fx.root, Some(&ids[1])).unwrap();
+        if let Some(mark) = live {
+            fs::write(ncp_host::ut99::switch::sentinel(&game_dir(&fx.root)), mark).unwrap();
+        }
+        let _left = super::begin_switch_step(&fx.state, &fx.root, Some(&ids[1]), recorded).unwrap();
         settle_left_step(&fx.state, &fx.root, recovery);
-        assert_eq!(
-            fx.list().step,
-            step.map(|i: usize| ids[i].clone()),
-            "{recovery:?}"
-        );
-        assert_eq!(
+        let context = format!("{recovery:?} {recorded:?} {live:?}");
+        assert_eq!(fx.list().step, Some(ids[step].clone()), "{context}");
+        assert!(
             state::read(&fx.state).unwrap().pending_step.is_none(),
-            recovery != Recovery::Nothing,
-            "{recovery:?}"
+            "{context}"
         );
         assert!(retired(&fx.state).is_empty(), "a fresh tree owes nothing");
     }
