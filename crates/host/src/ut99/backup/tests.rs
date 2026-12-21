@@ -1600,7 +1600,7 @@ fn a_fill_after_a_switch_writes_each_file_once_and_stops_at_a_file_saved_meanwhi
     let pg = newer_list();
     let mut steps = Vec::new();
     let added = guarded(&root, |g| {
-        fill_new_with(g, &pg, &old, &mut |step| {
+        fill_new_with(g, &pg, &old, &every_file(), &mut |step| {
             steps.push(step.to_string());
             Ok(())
         })
@@ -1609,14 +1609,14 @@ fn a_fill_after_a_switch_writes_each_file_once_and_stops_at_a_file_saved_meanwhi
     assert_eq!(steps, ["fill UnrealTournament.ini", "fill User.ini"]);
     assert_eq!(added, ["NewKey", "Paths", "crosshair"]);
     // Again: nothing to add, nothing written.
-    let again = guarded(&root, |g| fill_new(g, &pg, &old)).unwrap();
+    let again = guarded(&root, |g| fill_new(g, &pg, &old, &every_file())).unwrap();
     assert!(again.is_empty());
     // A save between the composition and the commit refuses that file.
     let dir = tempfile::tempdir().unwrap();
     let root = install(dir.path());
     let user = game_dir(&root).join("System/User.ini");
     let err = guarded(&root, |g| {
-        fill_new_with(g, &pg, &old, &mut |step| {
+        fill_new_with(g, &pg, &old, &every_file(), &mut |step| {
             if step == "fill User.ini" {
                 fs::write(&user, b"saved meanwhile")?;
             }
@@ -1624,6 +1624,32 @@ fn a_fill_after_a_switch_writes_each_file_once_and_stops_at_a_file_saved_meanwhi
         })
     })
     .unwrap_err();
-    assert!(matches!(err, BackupError::Io(_)), "{err:?}");
+    assert!(matches!(err.error, BackupError::Io(_)), "{err:?}");
     assert_eq!(fs::read(&user).unwrap(), b"saved meanwhile");
+}
+
+/// Every settings file, by name.
+fn every_file() -> std::collections::BTreeSet<String> {
+    ORDER.iter().map(|f| f.name().to_string()).collect()
+}
+
+#[test]
+fn a_fill_writes_only_the_files_still_owed_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let old = Keys::of(&older_list());
+    let pg = newer_list();
+    let ut = game_dir(&root).join("System/UnrealTournament.ini");
+    let before = fs::read(&ut).unwrap();
+    let only = std::iter::once("User.ini".to_string()).collect();
+    let mut steps = Vec::new();
+    guarded(&root, |g| {
+        fill_new_with(g, &pg, &old, &only, &mut |step| {
+            steps.push(step.to_string());
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(steps, ["fill User.ini"]);
+    assert_eq!(fs::read(&ut).unwrap(), before);
 }

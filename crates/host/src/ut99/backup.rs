@@ -1460,20 +1460,38 @@ fn with_pg(
     }
 }
 
+/// A fill that stopped part-way: the keys added before it stopped, and
+/// why it stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{error}")]
+pub struct FillStopped {
+    /// The keys added to the files written before it stopped.
+    pub added: Vec<String>,
+    /// Why it stopped.
+    pub error: BackupError,
+}
+
 /// Add PG's value for each setting new in the installed build to the
-/// settings files of the game in use: in `pg`, PG's verified list for it,
-/// and not in `old`, the setting names recorded for the build the files
-/// came from, and absent from the file ([`with_pg`]). Each file is read,
-/// composed in memory and committed once, only while it still holds the
-/// bytes read ([`commit::replace_if`]); a value it has is never changed. A
-/// second run adds nothing. Returns the keys added, one per setting.
+/// settings files of the game in use named in `only` ([`SettingsFile::name`]):
+/// in `pg`, PG's verified list for it, and not in `old`, the setting names
+/// recorded for the build the files came from, and absent from the file
+/// ([`with_pg`]). Each file is read, composed in memory and committed
+/// once, only while it still holds the bytes read ([`commit::replace_if`]);
+/// a value it has is never changed. A second run adds nothing. Returns the
+/// keys added, one per setting.
 ///
 /// # Errors
 ///
-/// [`BackupError::Io`]: a file is a link, changed meanwhile, or a read or
-/// write failed; the files before it keep what was added to them.
-pub fn fill_new(inside: &Closed<'_>, pg: &Index, old: &Keys) -> Result<Vec<String>, BackupError> {
-    fill_new_with(inside, pg, old, &mut |_| Ok(()))
+/// [`FillStopped`] with [`BackupError::Io`]: a file is a link, changed
+/// meanwhile, or a read or write failed; the files before it keep what was
+/// added to them, and its keys are in [`FillStopped::added`].
+pub fn fill_new(
+    inside: &Closed<'_>,
+    pg: &Index,
+    old: &Keys,
+    only: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>, FillStopped> {
+    fill_new_with(inside, pg, old, only, &mut |_| Ok(()))
 }
 
 /// [`fill_new`] with `step` asked right before each write.
@@ -1481,33 +1499,42 @@ pub(crate) fn fill_new_with(
     inside: &Closed<'_>,
     pg: &Index,
     old: &Keys,
+    only: &std::collections::BTreeSet<String>,
     step: &mut Step<'_>,
-) -> Result<Vec<String>, BackupError> {
-    inside
-        .recheck()
-        .map_err(|e| BackupError::Io(e.to_string()))?;
-    let system = inside
-        .folder("System")
-        .map_err(|e| io_error(&e))?
-        .into_path();
-    let held = read_now(inside)?;
+) -> Result<Vec<String>, FillStopped> {
     let mut added = Vec::new();
-    for (file, path, bytes) in &held.files {
-        let Some(bytes) = bytes else { continue };
-        let mut keys = Vec::new();
-        let filled = with_pg(*file, bytes, (pg, old), &mut keys);
-        if keys.is_empty() {
-            continue;
+    let mut fill = || -> Result<(), BackupError> {
+        inside
+            .recheck()
+            .map_err(|e| BackupError::Io(e.to_string()))?;
+        let system = inside
+            .folder("System")
+            .map_err(|e| io_error(&e))?
+            .into_path();
+        let held = read_now(inside)?;
+        for (file, path, bytes) in &held.files {
+            let Some(bytes) = bytes.as_ref().filter(|_| only.contains(file.name())) else {
+                continue;
+            };
+            let mut keys = Vec::new();
+            let filled = with_pg(*file, bytes, (pg, old), &mut keys);
+            if keys.is_empty() {
+                continue;
+            }
+            step(&format!("fill {}", file.name()))?;
+            let dest = inside.file_at(path)?;
+            let mut tmp = NamedTempFile::new_in(&system)?;
+            tmp.write_all(&filled)?;
+            let tmp = commit::finish(tmp)?;
+            commit::replace_if(inside, tmp, &dest, Some(bytes))?;
+            added.extend(keys);
         }
-        step(&format!("fill {}", file.name()))?;
-        let dest = inside.file_at(path)?;
-        let mut tmp = NamedTempFile::new_in(&system)?;
-        tmp.write_all(&filled)?;
-        let tmp = commit::finish(tmp)?;
-        commit::replace_if(inside, tmp, &dest, Some(bytes))?;
-        added.extend(keys);
+        Ok(())
+    };
+    match fill() {
+        Ok(()) => Ok(added),
+        Err(error) => Err(FillStopped { added, error }),
     }
-    Ok(added)
 }
 
 /// The writes of [`restore_onto_with`]: each file changed to what `wants`
