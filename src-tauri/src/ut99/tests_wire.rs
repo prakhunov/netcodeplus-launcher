@@ -82,7 +82,7 @@ fn the_offers_the_tab_sends_are_read_as_offers() {
 /// The arguments of `ut99_set_mouse`, as the command takes them.
 #[derive(Deserialize)]
 struct SetMouse {
-    dpi: u32,
+    dpi: Option<u32>,
     cm360: Option<f64>,
     shared: Ut99MouseShared,
     shown: Option<Ut99MouseBasis>,
@@ -94,14 +94,14 @@ struct SetMouse {
 fn the_mouse_apply_the_tab_sends_is_read_by_the_command() {
     let cases = read("mouse-apply.json");
     let cases = cases["cases"].as_array().expect("cases");
-    assert_eq!(cases.len(), 3);
+    assert_eq!(cases.len(), 4);
     for case in cases {
         let call = &case["call"];
         assert_eq!(call["command"], "ut99_set_mouse");
         let args = &call["args"];
         let set: SetMouse = serde_json::from_value(args.clone())
             .unwrap_or_else(|e| panic!("{}: {e}", case["name"]));
-        assert_eq!(Some(u64::from(set.dpi)), args["dpi"].as_u64());
+        assert_eq!(set.dpi.map(u64::from), args["dpi"].as_u64());
         assert_eq!(set.cm360, args["cm360"].as_f64());
         assert_eq!(set.shared.fov, args["shared"]["fov"].as_f64());
         assert_eq!(set.shared.turn_speed, args["shared"]["turnSpeed"].as_f64());
