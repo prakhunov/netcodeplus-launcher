@@ -238,6 +238,9 @@ export interface Ut99Restored extends Ut99Pruned {
   backup: string | null;
   restored: string[];
   removed: string[];
+  // The settings files already were as the backup holds them: nothing was
+  // taken or written.
+  already: boolean;
   list: Ut99Backups;
 }
 
@@ -346,4 +349,10 @@ export function withBackup<A extends object>(args: A, backup: boolean): A & { ba
 export function backupRowText(b: Ut99Backup, date: (at: string) => string): string {
   const made = backupReasonText(b.reason, date);
   return b.restored_at === null ? made : `${made}, restored on ${date(b.restored_at)}`;
+}
+
+// What a finished restore of the backup made at `at` says (plain text).
+export function restoredText(r: Ut99Restored, at: string, date: (at: string) => string): string {
+  if (r.already) return `Your settings already are as they were on ${date(at)}.`;
+  return `✓ Your settings are back as they were on ${date(at)}.${r.backup === null ? ` ${NO_BACKUP}` : ""}`;
 }

@@ -38,6 +38,7 @@ import {
   otherBuildText,
   restoreCall,
   restoreRefusal,
+  restoredText,
   stepBackup,
   stepLine,
   type Ut99BackedUp,
@@ -259,7 +260,7 @@ test("the backups the backend sends have exactly the fields the tab reads", () =
   for (const r of backupsWire.restore.returns) {
     assert.deepEqual(
       keys(r.value),
-      keys({ ...PRUNED_KEYS, backup: 1, restored: 1, removed: 1, list: 1 } satisfies Record<keyof Ut99Restored, 1>),
+      keys({ ...PRUNED_KEYS, backup: 1, restored: 1, removed: 1, already: 1, list: 1 } satisfies Record<keyof Ut99Restored, 1>),
     );
     checkList(r.value.list, "restore");
   }
@@ -385,4 +386,19 @@ test("Dismiss sends the backup of the line shown, and the line the answer names 
   assert.equal(undo(d.returns[1].value), true, d.returns[1].name);
   assert.notEqual(d.returns[1].value.step, d.requests[1].args.id);
   assert.equal(stepBackup(d.returns[1].value)?.id, d.returns[1].value.step);
+});
+
+test("a restore says what it did: put back, put back without a backup, or already as in the backup", () => {
+  const date = (at: string) => `<${at}>`;
+  const at = "2026-12-20T09:15:00Z";
+  const said = backupsWire.restore.returns.map((r) => restoredText(r.value, at, date));
+  assert.deepEqual(said, [
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>.",
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. No backup was made, so the launcher can't undo this.",
+    "Your settings already are as they were on <2026-12-20T09:15:00Z>.",
+  ]);
+  // Already: the backend leaves the step as it was, so the note's Undo line doesn't change.
+  const already = backupsWire.restore.returns[2].value;
+  assert.equal(already.already, true);
+  assert.equal(already.backup, null);
 });

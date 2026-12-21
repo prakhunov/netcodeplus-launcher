@@ -19,10 +19,10 @@ import {
   backupRowText,
   backupsListCall,
   dismissStepCall,
-  NO_BACKUP,
   otherBuildText,
   restoreCall,
   restoreRefusal,
+  restoredText,
   stepBackup,
   type Ut99BackedUp,
   type Ut99Backup,
@@ -191,12 +191,10 @@ async function restore(id: string, fromNote: boolean): Promise<void> {
   try {
     const r = await invoke<Ut99Restored>(call.command, call.args);
     keep(r.list);
-    showResult(
-      "backups",
-      `<span class="ok">✓ Your settings are back as they were on ${escape(when(b.at))}.${backup ? "" : ` ${NO_BACKUP}`}</span>${notesHtml(r.notes)}`,
-    );
+    showResult("backups", `<span class="ok">${escape(restoredText(r, b.at, when))}</span>${notesHtml(r.notes)}`);
     box.busy = false;
-    hooks.filesChanged();
+    // Already as in the backup: no file changed.
+    if (!r.already) hooks.filesChanged();
   } catch (err) {
     const refused = restoreRefusal(err);
     showResult("backups", `<span class="warn">${escape(refused.message)}</span>`);
