@@ -23,7 +23,7 @@
 //! writes, the folder's name for backups of earlier launchers). The player
 //! can lock a backup ([`set_locked`], `locked` in its `backup.json`, kept in
 //! its own folder so it outlives the launcher's state) and name it
-//! ([`set_name`]). The newest copy of a line by creation, when locked, is
+//! ([`set_name`]). The newest copy of a line ([`Backup::revision`]), when locked, is
 //! pinned ([`Backup::is_pinned`]): never deleted by the launcher and not
 //! counted toward [`Plan::limit`]; the pin is read again right before a
 //! deletion starts, so a lock taken meanwhile keeps the backup. Overwrite
@@ -232,6 +232,18 @@ pub struct Meta {
     /// ([`Backup::line`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
+    /// Its revision in its line: 0 for a new line, one more than the copy it
+    /// overwrote ([`overwrite`]). The newest copy of a line is the one of the
+    /// highest revision, so a clock set back never makes an overwrite older
+    /// than its source; time and folder name only break a tie (backups of
+    /// earlier launchers, which have none: 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rev: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// The settings of a PG settings list by name only, no values: per file
@@ -286,7 +298,7 @@ pub struct Backup {
     /// Each file's bytes, `None` for a file the game didn't have, in
     /// [`ORDER`].
     copies: Vec<(SettingsFile, Option<Vec<u8>>)>,
-    /// It is the newest copy of its line ([`Self::line`]) by creation, never
+    /// It is the newest copy of its line ([`Self::line`], [`Self::revision`]), never
     /// by last use. Set only by [`list`]; `false` elsewhere.
     pub is_newest: bool,
     /// It is pinned: [`Self::is_newest`] and locked. Never deleted by the
@@ -346,6 +358,13 @@ impl Backup {
     #[must_use]
     pub fn line(&self) -> &str {
         self.meta.line.as_deref().unwrap_or(&self.id)
+    }
+
+    /// Its place in its line: by revision ([`Meta::rev`]), then creation time,
+    /// then folder name. The greatest is the newest copy.
+    #[must_use]
+    pub fn revision(&self) -> (u32, DateTime<Utc>, &str) {
+        (self.meta.rev, self.meta.at, &self.id)
     }
 }
 
@@ -662,16 +681,17 @@ pub(crate) fn capture_with(
 
 /// [`capture_with`] of the files as `held` holds them, read by the caller:
 /// what the backup holds is exactly what the caller's later steps compare
-/// against. `profile`: the line and name of the pinned backup it overwrites
-/// ([`overwrite`]): the new one gets them and is locked, in its one write of
-/// `backup.json`; `None`: a fresh line, no name, not locked.
+/// against. `profile`: the line, name and next revision of the pinned backup
+/// it overwrites ([`overwrite`]): the new one gets them and is locked, in its
+/// one write of `backup.json`; `None`: a fresh line, revision 0, no name, not
+/// locked.
 fn capture_held(
     inside: &Closed<'_>,
     reason: Reason,
     plan: &Plan<'_>,
     keep: &[&str],
     held: Held,
-    profile: Option<(&str, Option<&str>)>,
+    profile: Option<(&str, Option<&str>, u32)>,
     step: &mut Step<'_>,
 ) -> Result<Taken, BackupError> {
     let record = match inside.record() {
@@ -699,8 +719,9 @@ fn capture_held(
         restored_at: None,
         pg_keys: plan.keys.cloned(),
         locked: profile.is_some(),
-        name: profile.and_then(|(_, name)| name.map(str::to_string)),
-        line: Some(profile.map_or_else(fresh_line, |(line, _)| line.to_string())),
+        name: profile.and_then(|(_, name, _)| name.map(str::to_string)),
+        line: Some(profile.map_or_else(fresh_line, |(line, _, _)| line.to_string())),
+        rev: profile.map_or(0, |(_, _, rev)| rev),
         files: held
             .files
             .iter()
@@ -929,7 +950,7 @@ fn write_retiring(base: &Path, entries: &[Retiring]) -> io::Result<()> {
 
 /// Delete the backups of `root` beyond the `limit()` most recently used,
 /// oldest first, never one of `keep` nor a pinned one; pinned ones are not
-/// counted. The newest copy of a line (by creation) is never deleted while
+/// counted. The newest copy of a line ([`Backup::revision`]) is never deleted while
 /// an older copy of it is there: its oldest copy goes in its place, however
 /// recently used, so a line loses its newest copy only as its last one.
 /// `limit()` is asked again before
@@ -1010,7 +1031,7 @@ fn prune(
 
 /// What a prune deletes for `candidate` among the backups `listed`, those
 /// in `gone` deleted already: `candidate` itself, unless it is the newest copy of its
-/// line (by creation) with an older copy still there; then the oldest such
+/// line ([`Backup::revision`]) with an older copy still there; then the oldest such
 /// copy, or nothing when every one is in `keep`.
 fn in_place_of<'a>(
     listed: &'a [Backup],
@@ -1018,15 +1039,16 @@ fn in_place_of<'a>(
     keep: &[&str],
     gone: &[String],
 ) -> Option<&'a Backup> {
-    let created = |b: &Backup| (b.meta.at, b.id.clone());
     let older: Vec<&Backup> = listed
         .iter()
         .filter(|b| {
-            b.line() == candidate.line() && !gone.contains(&b.id) && created(b) < created(candidate)
+            b.line() == candidate.line()
+                && !gone.contains(&b.id)
+                && b.revision() < candidate.revision()
         })
         .collect();
     let newer = listed.iter().any(|b| {
-        b.line() == candidate.line() && !gone.contains(&b.id) && created(b) > created(candidate)
+        b.line() == candidate.line() && !gone.contains(&b.id) && b.revision() > candidate.revision()
     });
     if newer || older.is_empty() {
         return Some(candidate);
@@ -1034,7 +1056,7 @@ fn in_place_of<'a>(
     older
         .into_iter()
         .filter(|b| !keep.contains(&b.id.as_str()))
-        .min_by_key(|b| created(b))
+        .min_by_key(|b| b.revision())
 }
 
 /// What is at `dir` right now: `Ok(None)` when it is certainly gone, the
@@ -1308,15 +1330,15 @@ pub fn list(root: &Path) -> Result<Vec<Backup>, BackupError> {
             &a.id,
         ))
     });
-    // Per line, its newest copy by creation (made last; the folder name
-    // breaks a tie), never by last use, is pinned when it is locked.
+    // Per line, its newest copy (highest revision; creation time, then the
+    // folder name break a tie), never by last use, is pinned when locked.
     let mut newest: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (at, b) in found.iter().enumerate() {
-        let key = (b.meta.at, b.id.as_str());
+        let key = b.revision();
         newest
             .entry(b.line().to_string())
             .and_modify(|best| {
-                if key > (found[*best].meta.at, found[*best].id.as_str()) {
+                if key > found[*best].revision() {
                     *best = at;
                 }
             })
@@ -1426,7 +1448,7 @@ pub fn valid_name(name: Option<&str>) -> Result<Option<String>, BackupError> {
 
 /// Lock (`locked`) or unlock the complete backup `id` of the install at
 /// `root` ([`Meta::locked`]), as [`update_meta_with`] writes it; only the
-/// newest copy of its line ([`Backup::line`], by creation): a lock on an
+/// newest copy of its line ([`Backup::line`], [`Backup::revision`]): a lock on an
 /// older copy would pin nothing. Unlock also unlocks every older copy of
 /// the line, oldest first, before the newest.
 ///
@@ -1451,10 +1473,7 @@ pub(crate) fn set_locked_with(
         .iter()
         .filter(|o| o.line() == one.line() && o.id != one.id)
         .collect();
-    if older
-        .iter()
-        .any(|o| (o.meta.at, &o.id) > (one.meta.at, &one.id))
-    {
+    if older.iter().any(|o| o.revision() > one.revision()) {
         return Err(BackupError::OlderCopy);
     }
     let set = |locked: bool| {
@@ -1468,7 +1487,7 @@ pub(crate) fn set_locked_with(
     // leaves the newest still pinned.
     if !locked {
         older.retain(|o| o.meta.locked);
-        older.sort_by(|a, b| (a.meta.at, &a.id).cmp(&(b.meta.at, &b.id)));
+        older.sort_by(|a, b| a.revision().cmp(&b.revision()));
         for o in older {
             update_meta_with(root, &o.id, &set(false), rename)?;
         }
@@ -1556,6 +1575,11 @@ pub(crate) fn overwrite_with(
     if !old.is_pinned {
         return Err(BackupError::NotPinned);
     }
+    let rev = old.meta.rev.checked_add(1).ok_or_else(|| {
+        BackupError::Io(
+            "This backup was overwritten too many times. Lock a new backup instead.".into(),
+        )
+    })?;
     let held = read_now(inside)?;
     let taken = capture_held(
         inside,
@@ -1563,7 +1587,7 @@ pub(crate) fn overwrite_with(
         plan,
         &[id],
         held,
-        Some((old.line(), old.meta.name.as_deref())),
+        Some((old.line(), old.meta.name.as_deref(), rev)),
         step,
     )?;
     // The copy replaced keeps no lock: once the new one is gone it must not
