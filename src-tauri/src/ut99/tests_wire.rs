@@ -190,7 +190,9 @@ fn the_backups_list_the_tab_reads_is_what_the_backend_sends() {
     }
     for (name, value) in cases("restore", "returns") {
         let done: super::backup::Ut99Restored = round_trips(&name, &value);
-        listed_in_order(&name, &done.list);
+        if let Some(list) = &done.list {
+            listed_in_order(&name, list);
+        }
     }
 }
 
@@ -578,4 +580,25 @@ fn a_restore_of_another_build_is_sent_as_any_restore() {
         .find(|b| b.id == id)
         .expect("the backup is listed");
     assert!(!b.same_build);
+}
+
+// ---- Repair (`repair.json`) ---------------------------------------------------------
+
+/// What a Repair that stopped to ask again had already taken is sent as
+/// the tab reads it: both fields left out when there is nothing to say.
+#[test]
+fn the_backup_a_repair_took_before_it_asked_again_is_what_the_tab_reads() {
+    let all = read("repair.json");
+    for case in all["asked_again"].as_array().expect("asked_again") {
+        let name = case["name"].as_str().expect("a name");
+        let taken: super::verify::Ut99RepairTaken = round_trips(name, &case["value"]);
+        assert!(
+            taken.pruned.is_empty() || taken.backup_taken.is_some(),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        serde_json::to_value(super::verify::Ut99RepairTaken::default()).unwrap(),
+        serde_json::json!({})
+    );
 }

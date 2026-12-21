@@ -15,7 +15,7 @@
 //! The log gets one line per backup and restore: ids and file names, never
 //! a value.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::{Local, SecondsFormat, Utc};
@@ -25,7 +25,10 @@ use ncp_host::ut99::backup::{
 use ncp_host::ut99::boundary::{Door, Ownership, Refused};
 use ncp_host::ut99::check::Index;
 use ncp_host::ut99::owner;
+use ncp_host::ut99::preset::SettingsFile;
 use ncp_host::ut99::record::BuildRecord;
+use ncp_host::ut99::state::PendingStep;
+use ncp_host::ut99::switch::{Operation, Recovery};
 use ncp_manifest::Sha256Digest;
 #[cfg(test)]
 use serde::Deserialize;
@@ -118,8 +121,9 @@ pub struct Ut99Restored {
     /// value for settings new in the installed build; `None` when that
     /// didn't happen.
     pub pg_not_added: Option<NotAdded>,
-    /// The list afterwards.
-    pub list: Ut99Backups,
+    /// The list afterwards; `None` when it couldn't be read (the tab asks
+    /// for it again).
+    pub list: Option<Ut99Backups>,
 }
 
 /// Why settings new in the installed build got no PG value.
@@ -147,6 +151,11 @@ pub struct Ut99RestoreRefusal {
     pub restored: Vec<String>,
     /// The files not put back.
     pub left: Vec<String>,
+    /// Undo was refused because the latest settings step is no longer the
+    /// one it was shown for: the list as it is now. Nothing was touched.
+    /// Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_changed: Option<Box<Ut99Backups>>,
 }
 
 impl From<String> for Ut99RestoreRefusal {
@@ -156,6 +165,7 @@ impl From<String> for Ut99RestoreRefusal {
             backup: None,
             restored: Vec::new(),
             left: Vec::new(),
+            step_changed: None,
         }
     }
 }
@@ -169,6 +179,7 @@ impl From<BackupError> for Ut99RestoreRefusal {
                 backup: stop.backup,
                 restored: stop.restored,
                 left: stop.left,
+                step_changed: None,
             },
             BackupError::Io(_)
             | BackupError::Space { .. }
@@ -216,13 +227,171 @@ fn list_at(state_file: &Path, root: &Path) -> Result<Ut99Backups, String> {
     Ok(Ut99Backups { backups, step })
 }
 
-/// Tests: for each step noted, whether the install slot was held then.
+/// Tests: for each step recorded as under way, whether the install slot
+/// was held then.
 #[cfg(test)]
 pub(super) static NOTED_WHILE_HELD: std::sync::Mutex<Vec<(std::path::PathBuf, bool)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Note in the UT99 state that a settings step ran on the install at
-/// `root`, with the backup `backup` it took (`None`: none).
+/// A settings step recorded as under way ([`begin_step`]): until it is
+/// settled, the tab offers its backup as the one to undo it with, or none
+/// when it took none, never an older one.
+#[must_use = "a step under way is settled once it is known whether it changed a file"]
+#[derive(Debug)]
+pub(super) struct StepUnderWay {
+    state_file: PathBuf,
+    pending: PendingStep,
+}
+
+/// Record that a settings step is about to change the settings files
+/// `files` (by name) of the install at `root`, with the backup `backup` it
+/// took first (`None`: none). Called with the install slot held, right
+/// before the first change, after the install was put in order
+/// ([`installed_root`]).
+///
+/// # Errors
+///
+/// The record couldn't be written: the step must stop with nothing changed.
+pub(super) fn begin_step(
+    state_file: &Path,
+    root: &Path,
+    backup: Option<&str>,
+    files: &[&str],
+) -> Result<StepUnderWay, String> {
+    begin(state_file, root, backup, files, false, None).map_err(NotBegun::text)
+}
+
+/// [`begin_step`] for a step that swaps the game folder: the recovery of an
+/// interrupted switch settles it ([`settle_left_step`]).
+pub(super) fn begin_switch_step(
+    state_file: &Path,
+    root: &Path,
+    backup: Option<&str>,
+) -> Result<StepUnderWay, String> {
+    begin(state_file, root, backup, &all_files(), true, None).map_err(NotBegun::text)
+}
+
+/// Every settings file, by name.
+fn all_files() -> Vec<&'static str> {
+    SettingsFile::ALL.iter().map(|f| f.name()).collect()
+}
+
+/// Why a settings step wasn't recorded ([`begin`]).
+#[derive(Debug)]
+enum NotBegun {
+    /// The state file couldn't be written.
+    Failed(String),
+    /// The latest step is no longer the one expected.
+    StepChanged,
+}
+
+impl NotBegun {
+    fn text(self) -> String {
+        match self {
+            Self::Failed(e) => e,
+            Self::StepChanged => UNDO_STEP_CHANGED.to_string(),
+        }
+    }
+}
+
+/// What Undo says when the latest settings change is no longer the one it
+/// was shown for.
+pub(super) const UNDO_STEP_CHANGED: &str =
+    "Your latest settings change isn't the one this Undo was for any more, so nothing was put back.";
+
+/// Record the step as [`begin_step`] says; with `expect`, only while the
+/// latest step on the install is still the one that took the backup
+/// `expect`, checked in the same write.
+fn begin(
+    state_file: &Path,
+    root: &Path,
+    backup: Option<&str>,
+    files: &[&str],
+    switch: bool,
+    expect: Option<&str>,
+) -> Result<StepUnderWay, NotBegun> {
+    #[cfg(test)]
+    NOTED_WHILE_HELD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((state_file.to_path_buf(), super::install::slot_held()));
+    let files = files.iter().map(|f| (*f).to_string()).collect();
+    let (pending, _) = state::try_update(state_file, |s| {
+        if expect.is_some_and(|id| s.settings_step(root) != Some(id)) {
+            return Ok(None);
+        }
+        Ok(Some(s.begin_step(
+            root,
+            backup.map(str::to_string),
+            files,
+            switch,
+        )))
+    })
+    .map_err(NotBegun::Failed)?;
+    let pending = pending.ok_or(NotBegun::StepChanged)?;
+    tracing::info!(backup = ?pending.backup, files = ?pending.files, "settings step under way");
+    Ok(StepUnderWay {
+        state_file: state_file.to_path_buf(),
+        pending,
+    })
+}
+
+impl StepUnderWay {
+    /// Settle the step: `changed` names the settings files it changed
+    /// (none: it changed nothing, and the step before it is the latest
+    /// again). With any changed it is the latest step.
+    ///
+    /// # Errors
+    ///
+    /// The record couldn't be written: the sentence to add to what the
+    /// step did ([`unrecorded`]). The step stays recorded as under way, so
+    /// no older step is offered.
+    pub(super) fn settle(self, changed: &[&str]) -> Result<(), String> {
+        if !changed.is_empty() && !self.pending.switch {
+            retire_owed(&self.state_file, &self.pending.root, changed);
+        }
+        self.settle_as(!changed.is_empty())
+    }
+
+    /// Settle a step that swaps the game folder: `switched` when the tree
+    /// it built is in use.
+    ///
+    /// # Errors
+    ///
+    /// As [`StepUnderWay::settle`].
+    pub(super) fn settle_switch(self, switched: bool) -> Result<(), String> {
+        self.settle_as(switched)
+    }
+
+    fn settle_as(self, changed: bool) -> Result<(), String> {
+        let backup = self.pending.backup.clone();
+        state::update(&self.state_file, |s| {
+            s.settle_step(&self.pending, changed);
+        })
+        .map(drop)
+        .map_err(|e| {
+            tracing::warn!(error = %e, backup = ?backup, changed, "the settings step couldn't be recorded");
+            unrecorded(&e, changed.then_some(backup.as_deref()).flatten())
+        })
+    }
+}
+
+/// The sentence for a settings step whose files changed (with the backup
+/// `backup` taken first) but whose record couldn't be saved (`e`).
+pub(super) fn unrecorded(e: &str, backup: Option<&str>) -> String {
+    let e = e.trim_end_matches('.');
+    match backup {
+        Some(_) => format!(
+            "The launcher couldn't note this change ({e}). The backup taken before it is still in Show backups."
+        ),
+        None => format!("The launcher couldn't note this change ({e})."),
+    }
+}
+
+/// Note in the UT99 state that a settings step that is already over ran
+/// on the install at `root`, with the backup `backup` it took (`None`:
+/// none). Only for a step not yet recorded before its first change
+/// ([`begin_step`]).
 pub(super) fn note_step(
     state_file: &Path,
     root: &Path,
@@ -234,6 +403,56 @@ pub(super) fn note_step(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((state_file.to_path_buf(), super::install::slot_held()));
     state::update(state_file, |s| s.set_settings_step(root, backup)).map(drop)
+}
+
+/// Tests: each call of [`retire_owed`], by state file, with its files.
+#[cfg(test)]
+pub(super) static RETIRED: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// PG's values still owed to the settings files `files` of the install at
+/// `root` are dropped: a step put them as it wanted them.
+fn retire_owed(state_file: &Path, root: &Path, files: &[&str]) {
+    #[cfg(test)]
+    RETIRED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((
+            state_file.to_path_buf(),
+            files.iter().map(|f| (*f).to_string()).collect(),
+        ));
+    tracing::debug!(state = %state_file.display(), root = %root.display(), files = ?files, "owed settings retired");
+}
+
+/// Settle a settings step left under way on the install at `root` by a
+/// launcher that stopped, once the install was put in order (`recovery`,
+/// with the slot held): one that swaps the game folder by which tree is in
+/// use now, when that is known; any other as having changed every file it
+/// may have changed. Never fails: what stops it is only logged, and the
+/// step then stays under way.
+pub(super) fn settle_left_step(state_file: &Path, root: &Path, recovery: Recovery) {
+    let Some(pending) = state::read(state_file)
+        .ok()
+        .and_then(|s| s.step_under_way(root).cloned())
+    else {
+        return;
+    };
+    let changed = match (pending.switch, recovery) {
+        (true, Recovery::Finished(Operation::Switch)) => true,
+        (true, Recovery::RolledBack(Operation::Switch)) => false,
+        (true, _) => return,
+        (false, _) => {
+            let files: Vec<&str> = pending.files.iter().map(String::as_str).collect();
+            retire_owed(state_file, root, &files);
+            true
+        }
+    };
+    tracing::info!(backup = ?pending.backup, changed, "a settings step left under way is settled");
+    if let Err(e) = state::update(state_file, |s| {
+        s.settle_step(&pending, changed);
+    }) {
+        tracing::warn!(error = %e, "a settings step left under way couldn't be settled");
+    }
 }
 
 /// The install root the state file names, for the commands that only read.
@@ -270,9 +489,7 @@ pub fn ut99_backup_dismiss_step(app: AppHandle, id: String) -> Result<Ut99Backup
 /// [`ut99_backup_dismiss_step`] for the install at `root`.
 fn dismiss_at(state_file: &Path, root: &Path, id: &str) -> Result<Ut99Backups, String> {
     state::update(state_file, |s| {
-        if s.settings_step(root) == Some(id) {
-            s.set_settings_step(root, None);
-        }
+        s.forget_step(root, id);
     })?;
     list_at(state_file, root)
 }
@@ -327,15 +544,20 @@ pub async fn ut99_backup_now(app: AppHandle) -> Result<Ut99BackedUp, String> {
     })
 }
 
-/// Put the backup `id` back, after a new backup when `backup`.
+/// Put the backup `id` back, after a new backup when `backup`. With `undo`
+/// (the Undo of the latest settings step), only while that step is still
+/// the one that took `id`; otherwise nothing is touched and the refusal
+/// carries the list as it is now. A Restore from the list has no such
+/// condition.
 #[tauri::command]
 pub async fn ut99_backup_restore(
     app: AppHandle,
     id: String,
     backup: bool,
+    undo: bool,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let state_file = state::path(&app)?;
-    restore_claimed(state_file, id, backup, session_index).await
+    restore_claimed(state_file, id, backup, undo, session_index).await
 }
 
 /// PG's settings list this session holds for a build tag, with its digest.
@@ -343,12 +565,13 @@ type ListFor = fn(&str) -> Option<(Sha256Digest, Arc<Index>)>;
 
 /// [`ut99_backup_restore`] with the state file `state_file` and the
 /// session's settings list for a build from `index_for` (no download). The
-/// install slot is held until the step is noted: no later settings step can
-/// run before this one is recorded.
+/// install slot is held until the step is settled: no later settings step
+/// can run before this one is recorded.
 async fn restore_claimed(
-    state_file: std::path::PathBuf,
+    state_file: PathBuf,
     id: String,
     backup: bool,
+    undo: bool,
     index_for: ListFor,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let slot = claim(|| game_running_at(&state_file), RESTORE_GAME_RUNNING)?;
@@ -362,38 +585,119 @@ async fn restore_claimed(
         let limit = || state::backups_limit(&file);
         let keys = state::recorded_keys(&file, &record.tag);
         let plan = Plan::new(Utc::now(), &stamp, &limit, keys.as_ref());
-        let done = door
+        // Undo: refused before anything is taken when its step is gone, and
+        // checked again where the step is recorded, before the first write.
+        let expect = undo.then_some(id.as_str());
+        if expect.is_some_and(|id| {
+            state::read(&file).map_or(true, |s| s.settings_step(&root) != Some(id))
+        }) {
+            return Ok((root, id, Restoring::StepChanged));
+        }
+        let restoring = door
             .enter(|inside| {
-                backup::restore_onto(
+                restore_inside(
+                    &file,
                     inside,
                     &id,
-                    plan.now,
-                    &limit,
+                    (plan.now, &limit),
                     backup.then_some(&plan),
                     pg.as_deref(),
-                    None,
-                    &mut |_| Ok(()),
+                    expect,
                 )
             })
             .map_err(|e| Ut99RestoreRefusal::from(refused(&e, RESTORE_GAME_RUNNING)))?;
-        Ok::<_, Ut99RestoreRefusal>((root, id, done))
+        Ok::<_, Ut99RestoreRefusal>((root, id, restoring))
     })
     .await
     .map_err(|e| Ut99RestoreRefusal::from(format!("the restore failed to run: {e}")))?;
-    let (root, id, done) = done?;
-    let answer = finish_restore(&state_file, &root, &id, done);
+    let (root, id, restoring) = done?;
+    let answer = finish_restore(&state_file, &root, &id, restoring);
     drop(slot);
     answer
 }
 
-/// Note the step and answer the tab: a restore that put anything back, all
-/// of it or part, is the latest step.
+/// How a restore ended ([`restore_inside`]): what the host did and the
+/// settings step it recorded right before its first write, if it got
+/// there; or an Undo whose step is gone, with nothing touched.
+#[derive(Debug)]
+pub(super) enum Restoring {
+    Done(Box<(Result<Restored, BackupError>, Option<StepUnderWay>)>),
+    StepChanged,
+}
+
+impl Restoring {
+    /// [`Restoring::Done`] with what the host did and the step recorded.
+    pub(super) fn done(done: Result<Restored, BackupError>, step: Option<StepUnderWay>) -> Self {
+        Self::Done(Box::new((done, step)))
+    }
+}
+
+/// Put the backup `id` back inside the boundary (`inside`), at `now` with
+/// `limit` old backups kept, after a backup as `plan` says: the settings
+/// step is recorded right before the first write (with `expect`, only while
+/// the latest step is still the one that took `expect`); a record that
+/// fails writes nothing.
+pub(super) fn restore_inside(
+    state_file: &Path,
+    inside: &ncp_host::ut99::boundary::Closed<'_>,
+    id: &str,
+    (now, limit): (chrono::DateTime<Utc>, &dyn Fn() -> usize),
+    plan: Option<&Plan<'_>>,
+    pg: Option<&Index>,
+    expect: Option<&str>,
+) -> Restoring {
+    let root = inside.root();
+    let mut under_way = None;
+    let mut gone = false;
+    let mut writing = |taken: Option<&str>| {
+        match begin(state_file, root, taken, &all_files(), false, expect) {
+            Ok(step) => under_way = Some(step),
+            Err(NotBegun::StepChanged) => {
+                gone = true;
+                return Err(UNDO_STEP_CHANGED.to_string());
+            }
+            Err(NotBegun::Failed(e)) => return Err(super::install::not_noted(&e)),
+        }
+        Ok(())
+    };
+    let done = backup::restore_onto(inside, id, now, limit, plan, pg, &mut writing);
+    if gone {
+        return Restoring::StepChanged;
+    }
+    Restoring::done(done, under_way)
+}
+
+/// Settle the step with what the restore changed and answer the tab: a
+/// restore that put anything back, all of it or part, is the latest step;
+/// one that changed nothing leaves the step before it. Once a file
+/// changed, the answer keeps what was done whatever the bookkeeping says.
 fn finish_restore(
     state_file: &Path,
     root: &Path,
     id: &str,
-    done: Result<Restored, BackupError>,
+    restoring: Restoring,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
+    let (done, under_way) = match restoring {
+        Restoring::Done(done) => *done,
+        Restoring::StepChanged => {
+            tracing::info!(from = %id, "undo refused: the latest settings step is another one");
+            return Err(Ut99RestoreRefusal {
+                step_changed: Some(Box::new(list_at(state_file, root)?)),
+                ..Ut99RestoreRefusal::from(UNDO_STEP_CHANGED.to_string())
+            });
+        }
+    };
+    let changed: Vec<&str> = match &done {
+        Ok(done) => done
+            .restored
+            .iter()
+            .chain(&done.removed)
+            .map(String::as_str)
+            .collect(),
+        Err(BackupError::PartWay(stop)) => stop.restored.iter().map(String::as_str).collect(),
+        Err(_) => Vec::new(),
+    };
+    let unrecorded = under_way.and_then(|step| step.settle(&changed).err());
     match done {
         Ok(done) => {
             let (pg_added, pg_not_added) = match done.new_settings {
@@ -413,30 +717,30 @@ fn finish_restore(
                 pg_not_added = ?pg_not_added,
                 "settings backup restored"
             );
-            // Already as in the backup: nothing changed, the step stays.
-            if !done.already {
-                note_step(state_file, root, done.backup.clone())?;
-            }
+            let mut notes = done.notes;
+            notes.extend(unrecorded);
+            let list = list_at(state_file, root)
+                .inspect_err(|e| tracing::warn!(error = %e, "the backups couldn't be listed after the restore"))
+                .ok();
             Ok(Ut99Restored {
                 backup: done.backup,
                 restored: done.restored,
                 removed: done.removed,
                 pruned: done.pruned,
-                notes: done.notes,
+                notes,
                 already: done.already,
                 pg_added,
                 pg_not_added,
-                list: list_at(state_file, root)?,
+                list,
             })
         }
         Err(e) => {
             tracing::warn!(from = %id, error = %e, "settings backup restore refused or stopped");
-            if let BackupError::PartWay(stop) = &e {
-                if !stop.restored.is_empty() {
-                    note_step(state_file, root, stop.backup.clone())?;
-                }
+            let mut refusal = Ut99RestoreRefusal::from(e);
+            if let Some(note) = unrecorded {
+                refusal.message = format!("{} {note}", refusal.message);
             }
-            Err(e.into())
+            Err(refusal)
         }
     }
 }

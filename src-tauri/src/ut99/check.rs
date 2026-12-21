@@ -43,7 +43,7 @@ use tauri::AppHandle;
 
 use super::fetch_verify;
 use super::install::{
-    installed_root, linked_settings, write_installed, write_installed_backed, CallerHolds,
+    installed_root, linked_settings, write_installed, write_installed_backed, AsStep, CallerHolds,
     InstallSlot, NOT_INSTALLED,
 };
 use super::process::game_running_in;
@@ -996,14 +996,17 @@ pub struct Ut99UsePgBackup {
     pub notes: Vec<String>,
 }
 
-/// What "Use PG's value for all" answers: the check after it and the
-/// backup it took.
+/// What "Use PG's value for all" answers: the check after it, the backup it
+/// took and the settings files it wrote.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Ut99UsedPgAll {
     #[serde(flatten)]
     pub check: Ut99SettingsCheck,
     #[serde(flatten)]
     pub taken: Ut99UsePgBackup,
+    /// The settings files that got PG's values, in the order written; none
+    /// when nothing was saved, some when it stopped part-way.
+    pub written: Vec<String>,
 }
 
 /// Set every setting the check lists now to PG's value (the renderer lines
@@ -1031,15 +1034,12 @@ pub fn ut99_settings_use_pg_all(
     );
     let done = answer?;
     let check = with_notice(installed_game(&state_file).as_deref(), Ok(done.check))?;
-    Ok(Ut99UsedPgAll {
-        check,
-        taken: done.taken,
-    })
+    Ok(Ut99UsedPgAll { check, ..done })
 }
 
 /// [`ut99_settings_use_pg_all`] under the install slot the caller holds,
-/// with a backup as `plan` says first. Once the write was reached, the
-/// latest settings step is the backup (cleared without one).
+/// with a backup as `plan` says first: one settings step, recorded right
+/// before the first write and settled with the files written.
 fn use_pg_all_held(
     state_file: &Path,
     asked: &str,
@@ -1049,22 +1049,20 @@ fn use_pg_all_held(
 ) -> Result<Ut99UsedPgAll, String> {
     let backed = std::cell::RefCell::new(None);
     let write = |edits: &[Edit<'_>]| {
-        let done = write_installed_backed(
-            state_file,
-            edits,
-            &game_running,
-            plan.map(|p| (p, ncp_host::ut99::backup::Reason::UsePgAll)),
-        );
+        let step = match plan {
+            Some(p) => AsStep::Backed(p, ncp_host::ut99::backup::Reason::UsePgAll),
+            None => AsStep::Unbacked,
+        };
+        let done = write_installed_backed(state_file, edits, &game_running, step);
         let result = done.result.clone();
         *backed.borrow_mut() = Some(done);
         result
     };
     let check = use_pg_files(state_file, asked, &Pick::All, index_for, write)?;
     let mut taken = Ut99UsePgBackup::default();
+    let mut written = Vec::new();
     if let Some(done) = backed.into_inner() {
-        if let (true, Some(root)) = (done.started, done.root.as_deref()) {
-            super::backup::note_step(state_file, root, done.taken.as_ref().map(|t| t.id.clone()))?;
-        }
+        written = done.written.iter().map(|f| (*f).to_string()).collect();
         if let Some(t) = done.taken {
             taken = Ut99UsePgBackup {
                 backup: Some(t.id),
@@ -1072,8 +1070,13 @@ fn use_pg_all_held(
                 notes: t.notes,
             };
         }
+        taken.notes.extend(done.unrecorded);
     }
-    Ok(Ut99UsedPgAll { check, taken })
+    Ok(Ut99UsedPgAll {
+        check,
+        taken,
+        written,
+    })
 }
 
 #[cfg(test)]
@@ -2399,5 +2402,222 @@ mod tests {
             step_of(&state_file, &root).as_deref(),
             Some("20261219-100000")
         );
+    }
+
+    /// A probe for "Use PG's value for all" that runs `meddle` at its
+    /// second look: the boundary's look again right before the first
+    /// write, after the backup and the planning.
+    fn meddling_at_the_write(meddle: impl Fn()) -> impl Fn(&Path) -> bool {
+        let looks = std::cell::Cell::new(0);
+        move |_| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 2 {
+                meddle();
+            }
+            false
+        }
+    }
+
+    /// The settings file `name` turned into a folder: it can't be replaced.
+    fn unwritable(root: &Path, name: &str) {
+        let path = game_dir(root).join("System").join(name);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+    }
+
+    const EARLIER: &str = "20261219-100000";
+
+    fn with_earlier_step(state_file: &Path, root: &Path) {
+        state::update(state_file, |s| {
+            s.set_settings_step(root, Some(EARLIER.into()));
+        })
+        .unwrap();
+    }
+
+    /// A save of a setting the list names, made while old backups are
+    /// deleted (after the backup's copy), is not in the backup: it is never
+    /// written over, and nothing was saved.
+    #[test]
+    fn a_save_made_while_old_backups_are_deleted_survives_use_pg_for_all() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        with_earlier_step(&state_file, &root);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        let saved = USER.replace("bMaxMouseSmoothing=True", "bMaxMouseSmoothing=1");
+        let user = game_dir(&root).join("System/User.ini");
+        let limit = || {
+            fs::write(&user, &saved).unwrap();
+            20
+        };
+        let room = |_: &Path| None;
+        let plan = ncp_host::ut99::backup::Plan {
+            limit: &limit,
+            ..backup_plan("20261220-120000", &room)
+        };
+        let done =
+            use_pg_all_held(&state_file, &asked, Some(&plan), session(&index), |_| false).unwrap();
+        assert_eq!(user_ini(&root), saved, "the newer save is kept");
+        assert!(done.written.is_empty());
+        let note = done.check.note.expect("why nothing was saved");
+        assert!(note.starts_with("User.ini changed"), "{note}");
+        let id = done.taken.backup.expect("the backup stays listed");
+        let copy = ncp_host::ut99::backup::backups_dir(&root)
+            .join(&id)
+            .join("System/User.ini");
+        assert_eq!(fs::read_to_string(copy).unwrap(), USER);
+        assert_eq!(step_of(&state_file, &root).as_deref(), Some(EARLIER));
+    }
+
+    /// The first file can't be written: nothing changed, so the earlier step
+    /// stays, with and without a backup.
+    #[test]
+    fn use_pg_for_all_stopped_at_the_first_file_keeps_the_earlier_step() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for backed in [true, false] {
+            let (_dir, state_file, root) = installed_game(GAME, USER, None);
+            with_earlier_step(&state_file, &root);
+            let index = vsync_too();
+            let asked = shown(&root, &index).basis.unwrap();
+            let room = |_: &Path| None;
+            let plan = backup_plan("20261220-120000", &room);
+            let probe = meddling_at_the_write(|| unwritable(&root, "User.ini"));
+            let done = use_pg_all_held(
+                &state_file,
+                &asked,
+                backed.then_some(&plan),
+                session(&index),
+                probe,
+            )
+            .unwrap();
+            assert!(done.written.is_empty(), "{backed}");
+            assert_eq!(done.taken.backup.is_some(), backed);
+            assert!(done.check.note.is_some(), "{backed}");
+            assert!(
+                !fs::read_to_string(game_dir(&root).join("System/UnrealTournament.ini"))
+                    .unwrap()
+                    .contains("UseVSync=False")
+            );
+            assert_eq!(
+                step_of(&state_file, &root).as_deref(),
+                Some(EARLIER),
+                "{backed}"
+            );
+        }
+    }
+
+    /// The second file can't be written: the first was, so the answer
+    /// names it, the step is this one (its backup, or none), and the
+    /// sentence doesn't say nothing was saved.
+    #[test]
+    fn use_pg_for_all_stopped_at_the_second_file_names_the_first_and_is_the_step() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for backed in [true, false] {
+            let (_dir, state_file, root) = installed_game(GAME, USER, None);
+            with_earlier_step(&state_file, &root);
+            let index = vsync_too();
+            let asked = shown(&root, &index).basis.unwrap();
+            let room = |_: &Path| None;
+            let plan = backup_plan("20261220-120000", &room);
+            let probe = meddling_at_the_write(|| unwritable(&root, "UnrealTournament.ini"));
+            let done = use_pg_all_held(
+                &state_file,
+                &asked,
+                backed.then_some(&plan),
+                session(&index),
+                probe,
+            )
+            .unwrap();
+            assert_eq!(done.written, ["User.ini"], "{backed}");
+            assert_ne!(user_ini(&root), USER);
+            let note = done.check.note.expect("the error");
+            assert!(note.ends_with("User.ini was saved."), "{note}");
+            assert!(!note.contains("nothing was saved"), "{note}");
+            assert_eq!(
+                step_of(&state_file, &root),
+                done.taken.backup.clone(),
+                "{backed}"
+            );
+            assert_eq!(done.taken.backup.is_some(), backed);
+        }
+    }
+
+    /// The step's record can't be written before the first file: nothing
+    /// is written and the earlier step stays.
+    #[test]
+    fn use_pg_for_all_whose_step_cant_be_recorded_writes_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        with_earlier_step(&state_file, &root);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        let room = |_: &Path| None;
+        let plan = backup_plan("20261220-120000", &room);
+        state::refuse_writes(
+            &state_file,
+            Some(|before, after| before.pending_step.is_none() && after.pending_step.is_some()),
+        );
+        let done =
+            use_pg_all_held(&state_file, &asked, Some(&plan), session(&index), |_| false).unwrap();
+        state::refuse_writes(&state_file, None);
+        assert_eq!(user_ini(&root), USER);
+        assert!(done.written.is_empty());
+        let note = done.check.note.expect("why");
+        assert!(note.ends_with("so nothing was changed."), "{note}");
+        assert_eq!(step_of(&state_file, &root).as_deref(), Some(EARLIER));
+    }
+
+    /// The files are written but the step can't be settled (a state file
+    /// that can't be written, or the launcher stopping right then): the
+    /// answer keeps the files and the backup and adds a note; Undo offers
+    /// this step's backup, never the earlier one, also after a restart.
+    #[test]
+    fn use_pg_for_all_whose_step_cant_be_settled_still_offers_its_own_backup() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        with_earlier_step(&state_file, &root);
+        let index = two_flags();
+        let asked = shown(&root, &index).basis.unwrap();
+        let room = |_: &Path| None;
+        let plan = backup_plan("20261220-120000", &room);
+        state::refuse_writes(
+            &state_file,
+            Some(|before, after| before.pending_step.is_some() && after.pending_step.is_none()),
+        );
+        let done =
+            use_pg_all_held(&state_file, &asked, Some(&plan), session(&index), |_| false).unwrap();
+        state::refuse_writes(&state_file, None);
+        assert_eq!(done.written, ["User.ini"]);
+        assert_eq!(done.check.note, None);
+        let id = done.taken.backup.clone().expect("a backup");
+        assert!(
+            done.taken
+                .notes
+                .iter()
+                .any(|n| n.starts_with("The launcher couldn't note this change")),
+            "{:?}",
+            done.taken.notes
+        );
+        assert_eq!(step_of(&state_file, &root).as_deref(), Some(id.as_str()));
+        // The next start puts the install in order: the step is settled.
+        super::super::install::installed_root(&state_file).unwrap();
+        let s = state::read(&state_file).unwrap();
+        assert!(s.pending_step.is_none());
+        assert_eq!(s.settings_step(&root), Some(id.as_str()));
+        assert!(super::super::backup::RETIRED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(f, files)| f == &state_file && files == &["User.ini".to_string()]));
     }
 }

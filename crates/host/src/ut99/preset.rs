@@ -458,6 +458,11 @@ pub fn prepare_reset(
 /// ([`BuildRecord::note_placed`]), so a copy still exactly so stays with its
 /// build; a backup and a package left as it was are never noted.
 ///
+/// `writing` is asked once, with the backup taken first (`None`: none),
+/// right before the settings file is placed or replaced; when it fails, the
+/// settings file is left as it is and its sentence is the error
+/// ([`PresetError::Backup`]).
+///
 /// # Errors
 ///
 /// [`PresetError::Io`] while writing, [`PresetError::Changed`] when the
@@ -468,10 +473,16 @@ pub fn commit_reset(
     inside: &Closed<'_>,
     prepared: &PreparedReset,
     backup: Option<&super::backup::Plan<'_>>,
+    writing: &mut dyn FnMut(Option<&str>) -> Result<(), String>,
 ) -> Result<Reset, PresetError> {
-    commit_reset_with(inside, prepared, backup, &mut || {}, &mut |from, to| {
-        fs::rename(from, to)
-    })
+    commit_reset_with(
+        inside,
+        prepared,
+        backup,
+        &mut || {},
+        writing,
+        &mut |from, to| fs::rename(from, to),
+    )
 }
 
 /// [`commit_reset`] with `between` run right after it looked at whether the
@@ -482,6 +493,7 @@ fn commit_reset_with(
     prepared: &PreparedReset,
     backup: Option<&super::backup::Plan<'_>>,
     between: &mut dyn FnMut(),
+    writing: &mut dyn FnMut(Option<&str>) -> Result<(), String>,
     rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> Result<Reset, PresetError> {
     let tree = inside.game();
@@ -551,6 +563,7 @@ fn commit_reset_with(
         let dest = inside
             .file_at(&target)
             .map_err(io_error("place file", &target))?;
+        writing(backup.as_deref()).map_err(PresetError::Backup)?;
         return match commit::place_new(inside, tmp, &dest) {
             Ok(()) => {
                 note(&target);
@@ -582,6 +595,7 @@ fn commit_reset_with(
             fs::read(&current).map_err(io_error("read", &current))?
         }
     };
+    writing(backup.as_deref()).map_err(PresetError::Backup)?;
     match commit::replace_if_with(inside, tmp, &dest, Some(expected.as_slice()), rename) {
         Ok(()) => {}
         Err(e) if commit::is_changed(&e) => return Err(changed()),
@@ -1417,7 +1431,7 @@ mod tests {
         let prepared = prepare_reset(archive, sha256, tree, file, pc)?;
         let plan = plan();
         crate::ut99::boundary::testing::guarded(tree.parent().unwrap(), |g| {
-            commit_reset(g, &prepared, backup.then_some(&plan))
+            commit_reset(g, &prepared, backup.then_some(&plan), &mut |_| Ok(()))
         })
     }
 
@@ -1521,6 +1535,56 @@ mod tests {
         assert_eq!(fs::read_link(&at).unwrap(), outside);
     }
 
+    /// The caller is asked once, with the backup taken first, right before
+    /// the settings file is replaced or placed: a refusal leaves the file
+    /// byte for byte as it was (or absent).
+    #[test]
+    fn restore_asks_right_before_the_settings_file_and_a_refusal_changes_nothing() {
+        for absent in [false, true] {
+            let (dir, _) = setup();
+            let (game, zip, sha) = installed_game(dir.path());
+            let user = game.join("System/User.ini");
+            if absent {
+                fs::remove_file(&user).unwrap();
+            }
+            let before = fs::read(&user).ok();
+            let prepared =
+                prepare_reset(&zip, &sha, &game, SettingsFile::User, &pc(2560, 1440)).unwrap();
+            let plan = plan();
+            let mut asked = Vec::new();
+            let err = crate::ut99::boundary::testing::guarded(game.parent().unwrap(), |g| {
+                commit_reset(g, &prepared, Some(&plan), &mut |backup| {
+                    asked.push((backup.map(str::to_string), fs::read(&user).ok()));
+                    Err("not noted".to_string())
+                })
+            })
+            .unwrap_err();
+            assert!(
+                matches!(&err, PresetError::Backup(m) if m == "not noted"),
+                "{err}"
+            );
+            assert_eq!(fs::read(&user).ok(), before, "{absent}");
+            assert_eq!(asked.len(), 1);
+            assert!(asked[0].0.is_some(), "the backup's id");
+            assert_eq!(asked[0].1, before, "asked before the write");
+            let mut system = files_under(&game.join("System"));
+            system.retain(|n| !n.ends_with(".ini"));
+            assert!(system.is_empty(), "no staged file left: {system:?}");
+
+            let mut asked = 0;
+            crate::ut99::boundary::testing::guarded(game.parent().unwrap(), |g| {
+                commit_reset(g, &prepared, None, &mut |backup| {
+                    asked += 1;
+                    assert_eq!(backup, None);
+                    Ok(())
+                })
+            })
+            .unwrap();
+            assert_eq!(asked, 1);
+            assert_eq!(fs::read(&user).unwrap(), standard_entries()[1].1);
+        }
+    }
+
     #[test]
     fn a_settings_file_made_while_restore_runs_is_left_as_it_is() {
         let (dir, _) = setup();
@@ -1536,6 +1600,7 @@ mod tests {
                 &prepared,
                 Some(&plan()),
                 &mut || fs::write(&user, "theirs").unwrap(),
+                &mut |_| Ok(()),
                 &mut |from, to| fs::rename(from, to),
             )
         })
@@ -1569,14 +1634,21 @@ mod tests {
         let prepared = prepare_reset(zip, sha, game, SettingsFile::User, &pc(2560, 1440)).unwrap();
         let mut tries = 0;
         crate::ut99::boundary::testing::guarded(game.parent().unwrap(), |g| {
-            commit_reset_with(g, &prepared, Some(&plan()), &mut || {}, &mut |from, to| {
-                tries += 1;
-                if tries == 1 {
-                    meanwhile(to);
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                fs::rename(from, to)
-            })
+            commit_reset_with(
+                g,
+                &prepared,
+                Some(&plan()),
+                &mut || {},
+                &mut |_| Ok(()),
+                &mut |from, to| {
+                    tries += 1;
+                    if tries == 1 {
+                        meanwhile(to);
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    fs::rename(from, to)
+                },
+            )
         })
     }
 
@@ -2017,7 +2089,7 @@ mod tests {
             keys: None,
         };
         let err = crate::ut99::boundary::testing::guarded(&root, |g| {
-            commit_reset(g, &prepared, Some(&plan))
+            commit_reset(g, &prepared, Some(&plan), &mut |_| Ok(()))
         })
         .unwrap_err();
         assert!(
