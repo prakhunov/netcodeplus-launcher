@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Duration, Utc};
 use ncp_host::ut99::backup::{self, BackupError, PartWay, Plan, Reason, Restored};
 use ncp_host::ut99::boundary::{Door, Ownership};
-use ncp_host::ut99::switch::game_dir;
+use ncp_host::ut99::switch::{game_dir, Recovery};
 
 use super::super::boundary_tests::{installed, record, Slot};
 use super::super::state;
 use super::{
-    dismiss_at, finish_restore, list_at, note_step, restore_claimed, Ut99Backups, NOTED_WHILE_HELD,
+    begin_step, dismiss_at, finish_restore, list_at, note_step, restore_claimed, settle_left_step,
+    Ut99Backups, NOTED_WHILE_HELD, RETIRED,
 };
 
 fn at(minutes: i64) -> DateTime<Utc> {
@@ -508,4 +509,117 @@ fn the_number_saved_before_a_backup_decides_how_many_it_keeps() {
         fx.take(m);
     }
     assert_eq!(fx.ids().len(), 20);
+}
+
+/// The files the owed PG values were retired for, for the state file
+/// `state`, in order.
+fn retired(state: &Path) -> Vec<Vec<String>> {
+    RETIRED
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(s, _)| s == state)
+        .map(|(_, files)| files.clone())
+        .collect()
+}
+
+/// Dismiss while a step is under way hides its line but keeps its record:
+/// the next start still settles it and retires what was owed to its files,
+/// and the line stays hidden.
+#[test]
+fn dismiss_while_a_step_is_under_way_keeps_it_for_the_recovery() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fx = fixture();
+    let earlier = fx.take(0);
+    let taken = fx.take(1);
+    note_step(&fx.state, &fx.root, Some(earlier.clone())).unwrap();
+    let _left = begin_step(&fx.state, &fx.root, Some(&taken), &["User.ini"]).unwrap();
+    assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
+    let list = dismiss_at(&fx.state, &fx.root, &taken).unwrap();
+    assert_eq!(list.step, None);
+    assert!(state::read(&fx.state).unwrap().pending_step.is_some());
+    // The launcher stopped; the next start puts the install in order.
+    settle_left_step(&fx.state, &fx.root, Recovery::Nothing);
+    assert!(state::read(&fx.state).unwrap().pending_step.is_none());
+    assert_eq!(retired(&fx.state), [vec!["User.ini".to_string()]]);
+    assert_eq!(fx.list().step, None, "still dismissed, never the earlier one");
+}
+
+/// Dismiss after a settle that couldn't be written: the same.
+#[test]
+fn dismiss_after_a_failed_settle_keeps_the_step_for_the_recovery() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fx = fixture();
+    let taken = fx.take(1);
+    let step = begin_step(&fx.state, &fx.root, Some(&taken), &["User.ini"]).unwrap();
+    state::refuse_writes(
+        &fx.state,
+        Some(|before, after| before.pending_step.is_some() && after.pending_step.is_none()),
+    );
+    let note = step.settle(&["User.ini"]).unwrap_err();
+    state::refuse_writes(&fx.state, None);
+    assert!(note.starts_with("The launcher couldn't note this change"), "{note}");
+    assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
+    assert_eq!(dismiss_at(&fx.state, &fx.root, &taken).unwrap().step, None);
+    settle_left_step(&fx.state, &fx.root, Recovery::Nothing);
+    assert!(state::read(&fx.state).unwrap().pending_step.is_none());
+    assert_eq!(
+        retired(&fx.state),
+        [vec!["User.ini".to_string()], vec!["User.ini".to_string()]]
+    );
+    assert_eq!(fx.list().step, None);
+}
+
+/// Dismiss of one step never hides a later one.
+#[test]
+fn dismiss_of_a_step_does_not_hide_the_next_one() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fx = fixture();
+    let a = fx.take(0);
+    let b = fx.take(1);
+    note_step(&fx.state, &fx.root, Some(a.clone())).unwrap();
+    assert_eq!(dismiss_at(&fx.state, &fx.root, &a).unwrap().step, None);
+    let step = begin_step(&fx.state, &fx.root, Some(&b), &["User.ini"]).unwrap();
+    assert_eq!(fx.list().step.as_deref(), Some(b.as_str()));
+    step.settle(&["User.ini"]).unwrap();
+    assert_eq!(fx.list().step.as_deref(), Some(b.as_str()));
+}
+
+/// A clean reinstall's step left under way is settled by the recovery of
+/// its switch: finished, it is the latest step; rolled back, the earlier
+/// one is again; with no journal it stays as it is.
+#[test]
+fn a_switch_step_left_under_way_is_settled_by_the_switch_recovery() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    use ncp_host::ut99::switch::Operation;
+    for (recovery, step) in [
+        (Recovery::Finished(Operation::Switch), Some(1)),
+        (Recovery::RolledBack(Operation::Switch), Some(0)),
+        (Recovery::Nothing, Some(1)),
+    ] {
+        let fx = fixture();
+        let ids = [fx.take(0), fx.take(1)];
+        note_step(&fx.state, &fx.root, Some(ids[0].clone())).unwrap();
+        let _left = super::begin_switch_step(&fx.state, &fx.root, Some(&ids[1])).unwrap();
+        settle_left_step(&fx.state, &fx.root, recovery);
+        assert_eq!(
+            fx.list().step,
+            step.map(|i: usize| ids[i].clone()),
+            "{recovery:?}"
+        );
+        assert_eq!(
+            state::read(&fx.state).unwrap().pending_step.is_none(),
+            recovery != Recovery::Nothing,
+            "{recovery:?}"
+        );
+        assert!(retired(&fx.state).is_empty(), "a fresh tree owes nothing");
+    }
 }
