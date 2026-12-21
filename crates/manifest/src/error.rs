@@ -134,4 +134,18 @@ pub enum Error {
         /// Which entry of the manifest is empty.
         what: String,
     },
+
+    /// A UT99 manifest publishes one release tag under both channels with
+    /// different downloads for it. The launcher looks a build up by its tag,
+    /// so the two entries must name the same archives, file lists and
+    /// settings preset.
+    #[cfg(feature = "ut99")]
+    #[error(
+        "PG's build list names {tag} twice with different files, so the launcher didn't use \
+         it. Click Check for updates again later."
+    )]
+    AmbiguousBuild {
+        /// The tag both channels use.
+        tag: String,
+    },
 }

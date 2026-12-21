@@ -265,6 +265,94 @@ fn build_without_any_archive_is_rejected() {
     );
 }
 
+/// A testing build with the stable build's tag: the launcher looks builds up
+/// by tag (stable first), so both entries must name the same files.
+fn same_tag_as_stable(now: DateTime<Utc>) -> Ut99Manifest {
+    let mut manifest = sample_manifest(now);
+    manifest.stable = Build {
+        tag: "v469f-rc8".to_string(),
+        windows_amd64: Some(artifact("469f-amd64.zip", 2)),
+        windows_x86: Some(artifact("469f-x86.zip", 3)),
+        preset: Some(artifact("preset.zip", 4)),
+        preset_settings: Some(artifact("settings.json", 5)),
+        windows_amd64_tree: Some(artifact("tree-amd64.json", 6)),
+        windows_x86_tree: Some(artifact("tree-x86.json", 7)),
+    };
+    manifest.testing = Some(manifest.stable.clone());
+    manifest
+}
+
+fn assert_ambiguous(manifest: &Ut99Manifest, now: DateTime<Utc>, context: &str) {
+    let err = verify(manifest, now).unwrap_err();
+    assert!(
+        matches!(&err, Error::AmbiguousBuild { tag } if tag == "v469f-rc8"),
+        "{context}: got {err:?}"
+    );
+}
+
+#[test]
+fn one_tag_under_both_channels_with_the_same_files_is_accepted() {
+    let now = Utc::now();
+    let manifest = same_tag_as_stable(now);
+    assert_eq!(verify(&manifest, now).unwrap(), manifest);
+    // The same archive from another mirror is the same archive.
+    let mut mirrored = same_tag_as_stable(now);
+    let testing = mirrored.testing.as_mut().unwrap();
+    testing.windows_amd64.as_mut().unwrap().url = "https://mirror.example.test/469f-amd64.zip".into();
+    assert_eq!(verify(&mirrored, now).unwrap(), mirrored);
+}
+
+#[test]
+fn different_tags_with_different_files_are_accepted() {
+    let now = Utc::now();
+    let mut manifest = same_tag_as_stable(now);
+    let testing = manifest.testing.as_mut().unwrap();
+    testing.tag = "v469f-rc9".to_string();
+    testing.windows_amd64 = Some(artifact("469f-rc9-amd64.zip", 20));
+    testing.windows_amd64_tree = None;
+    assert_eq!(verify(&manifest, now).unwrap(), manifest);
+}
+
+#[test]
+fn one_tag_under_both_channels_with_another_archive_is_refused() {
+    let now = Utc::now();
+    let mut manifest = same_tag_as_stable(now);
+    manifest.testing.as_mut().unwrap().windows_amd64 = Some(artifact("other-amd64.zip", 20));
+    assert_ambiguous(&manifest, now, "another 64-bit archive");
+    let mut manifest = same_tag_as_stable(now);
+    manifest.testing.as_mut().unwrap().windows_x86 = None;
+    assert_ambiguous(&manifest, now, "no 32-bit archive in testing");
+    let mut manifest = same_tag_as_stable(now);
+    manifest.testing.as_mut().unwrap().windows_x86.as_mut().unwrap().size_bytes += 1;
+    assert_ambiguous(&manifest, now, "another size");
+}
+
+#[test]
+fn one_tag_under_both_channels_with_another_file_list_is_refused() {
+    let now = Utc::now();
+    let mut manifest = same_tag_as_stable(now);
+    manifest.stable.windows_amd64_tree = None;
+    assert_ambiguous(&manifest, now, "stable without the file list");
+    let mut manifest = same_tag_as_stable(now);
+    manifest.testing.as_mut().unwrap().windows_x86_tree = Some(artifact("tree-x86.json", 21));
+    assert_ambiguous(&manifest, now, "another file list digest");
+    let mut manifest = same_tag_as_stable(now);
+    manifest.testing.as_mut().unwrap().windows_x86_tree.as_mut().unwrap().url =
+        "https://example.test/elsewhere.json".into();
+    assert_ambiguous(&manifest, now, "the file list elsewhere");
+}
+
+#[test]
+fn one_tag_under_both_channels_with_another_preset_is_refused() {
+    let now = Utc::now();
+    let mut manifest = same_tag_as_stable(now);
+    manifest.testing.as_mut().unwrap().preset = Some(artifact("preset.zip", 22));
+    assert_ambiguous(&manifest, now, "another preset");
+    let mut manifest = same_tag_as_stable(now);
+    manifest.testing.as_mut().unwrap().preset_settings = None;
+    assert_ambiguous(&manifest, now, "no settings index in testing");
+}
+
 #[test]
 fn manifest_without_testing_and_with_unknown_fields_parses() {
     // A later launcher may add blocks (mods, announcements) and architectures;
