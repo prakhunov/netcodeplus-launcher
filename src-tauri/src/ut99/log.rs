@@ -442,6 +442,7 @@ pub(crate) fn content_downloaded(d: &Downloaded) {
     tracing::info!(
         fetched = d.fetched.len(),
         placed = d.placed.len(),
+        updated = d.updated.len(),
         failed = d.failed.len(),
         place_failed = d.place_failed.len(),
         failures = %failures(&d.failed.iter().chain(&d.place_failed).cloned().collect::<Vec<_>>()),
