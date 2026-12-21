@@ -401,12 +401,14 @@ function rowHtml(r: Row, disabled: string): string {
     (no ? "" : r.left_out.map((n) => `<div class="ut99-import-skip">${escape(n)}</div>`).join("")) +
     r.lines.map((l) => `<div class="src">${escape(l)}</div>`).join("");
   const cls = `ut99-import-row${r.unit ? " ut99-import-unit" : ""}${on ? "" : " ut99-import-off"}`;
-  // A ticked row the crosshair question leaves out says so. With the
-  // question's own row unticked there is nothing to answer: it names the row
-  // to tick.
+  // A ticked row the crosshair question leaves out says so: only a row the
+  // answer for the ticks as they are does not write, in a list that asks.
+  // With the question's own row unticked there is nothing to answer: it
+  // names the row to tick.
   const asked = imp.preview ? rows(imp.preview).find((x) => x.question !== null) : undefined;
+  const settled = imp.choice !== null && !imp.choosing;
   const held =
-    on && !now && r.question === null
+    on && !now && r.question === null && settled && asked
       ? `<div class="ut99-import-skip">${
           imp.answers.size && [...imp.answers.values()].includes(false)
             ? "Not imported: you chose PG's crosshair."
