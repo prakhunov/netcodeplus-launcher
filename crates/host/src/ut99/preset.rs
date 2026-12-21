@@ -177,8 +177,6 @@ pub enum PresetError {
     Backup(String),
 }
 
-/// Why a file is not read: its name is a link or junction.
-const LINKED: &str = "it is a link or junction, which the launcher does not read through";
 
 /// Whether `path` is a link or junction, looked at without following it.
 fn is_link(path: &Path) -> Result<bool, PresetError> {

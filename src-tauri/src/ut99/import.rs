@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{Local, Utc};
-use ncp_host::ut99::backup::Plan;
+use ncp_host::ut99::backup::Plan as BackupPlan;
 use ncp_host::ut99::boundary::{Door, Ownership};
 use ncp_host::ut99::check::{Client, Index};
 use ncp_host::ut99::import::apply::{self, Applied, ChoiceView, Pick, Request};
@@ -504,7 +504,7 @@ pub async fn ut99_import_apply(
             reserved_for,
             |root, request, ctx| {
                 let door = Door::new(root, &held, &game_running_in, Ownership::Installed);
-                let plan = Plan::new(Utc::now(), &stamp);
+                let plan = BackupPlan::new(Utc::now(), &stamp);
                 apply::apply(&door, request, ctx, backup.then_some(&plan))
             },
         )
@@ -955,7 +955,7 @@ mod tests {
         move |root, request, ctx| {
             let probe = |_: &Path| game_running();
             let door = Door::new(root, &Slot, &probe, Ownership::Installed);
-            let plan = Plan::new(Utc::now(), stamp);
+            let plan = BackupPlan::new(Utc::now(), stamp);
             apply::apply(&door, request, ctx, Some(&plan))
         }
     }
@@ -984,7 +984,7 @@ mod tests {
                 Ok(())
             };
             let closed = |_: &Path| false;
-            let plan = Plan::new(Utc::now(), STAMP);
+            let plan = BackupPlan::new(Utc::now(), STAMP);
             apply::apply_with(
                 &Door::new(root, &Slot, &closed, Ownership::Installed),
                 request,
