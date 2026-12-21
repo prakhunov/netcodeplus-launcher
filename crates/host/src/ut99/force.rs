@@ -140,7 +140,7 @@ const PREDICTED: &str = "PG keeps InstaGibPlus's instant weapon switch, transloc
 const ANIMATIONS: &str = "PG keeps InstaGibPlus's client-side weapon animations on for every weapon, for low input lag (the nine UseClientSideAnimations settings).";
 
 /// The rules, in the order the tab lists them.
-pub const RULES: [Rule; 24] = [
+pub const RULES: [Rule; 25] = [
     Rule {
         file: SettingsFile::UnrealTournament,
         sections: Sections::Renderers,
@@ -180,6 +180,18 @@ pub const RULES: [Rule; 24] = [
         value: "False",
         add_to: &[],
         sentence: "PG lets ICBIND skip the wait for the screen in a window, for low input lag (DisableFreeGSync).",
+    },
+    // Without the key Vulkan uses False (OldUnreal's default), so it is
+    // added where the section lacks it. Builds before 469f RC8 don't read
+    // it and ignore the line.
+    Rule {
+        file: SettingsFile::UnrealTournament,
+        sections: Sections::Named("VulkanDrv.VulkanRenderDevice"),
+        key: "VkLowLatency",
+        kind: Kind::Exact,
+        value: "True",
+        add_to: &["VulkanDrv.VulkanRenderDevice"],
+        sentence: "PG keeps Vulkan's low latency on, for low input lag (VkLowLatency).",
     },
     igplus(
         "bUseOldMouseInput",
@@ -416,7 +428,7 @@ mod tests {
     /// Every renderer section as the preset writes it, rules kept.
     const KEPT: &str = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\r\n\
         [D3D11Drv.D3D11RenderDevice]\r\nLODBias=0.000000\r\n\r\n\
-        [VulkanDrv.VulkanRenderDevice]\r\nLODBias=0.000000\r\n\r\n\
+        [VulkanDrv.VulkanRenderDevice]\r\nLODBias=0.000000\r\nVkLowLatency=True\r\n\r\n\
         [OpenGLDrv.OpenGLRenderDevice]\r\nLODBias=0.000000\r\n\r\n\
         [D3D9Drv.D3D9RenderDevice]\r\nLODBias=0.000000\r\nMaxLogTextureSize=8\r\n\r\n\
         [XOpenGLDrv.XOpenGLRenderDevice]\r\nLODBias=0.000000\r\n";
@@ -717,7 +729,7 @@ mod tests {
             .map(|r| r.key)
             .filter(|k| *k != "bUseOldMouseInput")
             .collect();
-        assert_eq!(keys.len(), 21);
+        assert_eq!(keys.len(), 22);
         for key in keys {
             let line = |text: &str| {
                 text.split("\r\n")
@@ -763,6 +775,32 @@ mod tests {
         let dir = system(&game, None);
         assert_eq!(enforce_in(dir.path()).unwrap(), []);
         assert_eq!(read(&dir, "UnrealTournament.ini"), game);
+    }
+
+    /// `VkLowLatency` is held in Vulkan's section only, and added there when
+    /// the line is missing (older installs lack it; builds that don't read
+    /// it ignore it).
+    #[test]
+    fn vklowlatency_is_added_or_set_in_vulkan_only() {
+        const LINE: &str = "VkLowLatency=True\r\n";
+        let others = "\r\n[ICBINDx11Drv.ICBINDx11RenderDevice]\r\nVkLowLatency=False\r\n\r\n\
+            [D3DDrv.D3DRenderDevice]\r\nVkLowLatency=False\r\n";
+        for (vulkan, old) in [("", "[]"), ("VkLowLatency=False\r\n", "[\"False\"]")] {
+            let game = format!("{}{others}", KEPT.replace(LINE, vulkan));
+            let dir = system(&game, None);
+            let fixes = enforce_in(dir.path()).unwrap();
+            assert_eq!(
+                summary(&fixes),
+                [format!("[VulkanDrv.VulkanRenderDevice] VkLowLatency {old}")]
+            );
+            let after = read(&dir, "UnrealTournament.ini");
+            assert!(after.contains(
+                "[VulkanDrv.VulkanRenderDevice]\r\nLODBias=0.000000\r\nVkLowLatency=True\r\n"
+            ));
+            assert!(after.ends_with(others), "{after}");
+            assert_eq!(after.matches("VkLowLatency=True").count(), 1);
+            assert_eq!(enforce_in(dir.path()).unwrap(), []);
+        }
     }
 
     /// A file the older InstaGibPlus build wrote (its keys, its defaults)

@@ -1469,8 +1469,8 @@ fn a_long_refusal_names_the_first_three_and_counts_the_rest() {
     let source = source_install();
     let mut list = PG_CHECKED.clone();
     // Twelve flags (two keys in six renderers; the first two are on the
-    // tests' list already) and Direct3D 9's required texture size limit,
-    // which its new section lacks.
+    // tests' list already), Direct3D 9's required texture size limit and
+    // Vulkan's low latency, which their sections lack.
     for key in ["UseVSync", "SwapInterval"] {
         for r in crate::ut99::tune::RENDERERS {
             list.push(crate::ut99::check::Checked {
@@ -1492,7 +1492,7 @@ fn a_long_refusal_names_the_first_three_and_counts_the_rest() {
         },
     );
     assert!(
-        err.starts_with("Your settings don't pass PG's settings check, so they can't be exported (13 settings: Direct3D 11: UseVSync, OpenGL: SwapInterval, Vulkan: UseVSync, and 10 more)."),
+        err.starts_with("Your settings don't pass PG's settings check, so they can't be exported (14 settings: Direct3D 11: UseVSync, OpenGL: SwapInterval, Vulkan: UseVSync, and 11 more)."),
         "{err}"
     );
 }
