@@ -1297,6 +1297,9 @@ fn recover_and_sync_with(
             }
         })?;
     }
+    // A settings step a stopped launcher left under way is settled before
+    // anything reads or changes the settings files again.
+    super::backup::settle_left_step(state_file, root, recovery);
     let clean = match recovery {
         Recovery::Finished(Operation::Revert) => {
             BuildRecord::load(&staging_dir(root)).is_ok_and(|left| left.clean_install)
