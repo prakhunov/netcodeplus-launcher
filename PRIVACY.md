@@ -43,7 +43,18 @@ you can verify every claim here against the code.
   install folder (`backups/<date>`), beside the game. They stay on this
   computer and are uploaded nowhere. They hold everything those files hold,
   saved passwords included. The launcher keeps as many as you set (20 unless
-  you change it) and deletes older ones when it makes a new one.
+  you change it) and deletes older ones only when it makes a new one. Some
+  changes make no backup: changing one setting in the tab, and work that
+  touches only PG's own files or the game itself, not your three settings
+  files. When you choose an action's "without a backup" button, no backup is
+  made and none is deleted. Backups are never uploaded and never put in an
+  export.
+- **`ut99-pg-keys.json`** (only in builds with the UT99 tab) — a plain-text
+  JSON file next to `state.json`. For the last few UT99 builds the launcher
+  checked, it lists the names of the settings in PG's settings list, so it
+  can tell which settings a build added when you switch builds. It holds
+  setting names only: no values, nothing of yours. It is **local only** and
+  never uploaded.
 - **Export settings and Import from export (.zip)** (only in builds with the
   UT99 tab) — Export settings writes one .zip file to the place you choose
   in the save dialog, on this computer, and uploads nothing. It holds your
