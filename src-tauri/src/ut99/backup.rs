@@ -170,9 +170,10 @@ impl From<BackupError> for Ut99RestoreRefusal {
                 restored: stop.restored,
                 left: stop.left,
             },
-            BackupError::Io(_) | BackupError::Space { .. } | BackupError::NotABackup => {
-                Self::from(message)
-            }
+            BackupError::Io(_)
+            | BackupError::Space { .. }
+            | BackupError::NotABackup
+            | BackupError::RemovalsChanged { .. } => Self::from(message),
         }
     }
 }
@@ -370,6 +371,7 @@ async fn restore_claimed(
                     &limit,
                     backup.then_some(&plan),
                     pg.as_deref(),
+                    None,
                     &mut |_| Ok(()),
                 )
             })

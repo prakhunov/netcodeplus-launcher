@@ -425,6 +425,7 @@ fn restoring_the_backup_from_before_an_update_keeps_pg_s_values_for_new_settings
                 &limit,
                 None,
                 Some(&pg),
+                None,
                 &mut |_| Ok(()),
             )
         })
