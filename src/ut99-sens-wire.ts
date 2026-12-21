@@ -53,10 +53,13 @@ export interface MouseRequest {
   shown: Ut99MouseBasis | null;
 }
 
-// The DPI box as a whole number, or null.
+// The largest DPI the backend can hold (an unsigned 32-bit number).
+const DPI_MAX = 4294967295;
+
+// The DPI box as a whole number the backend can hold, or null.
 export function dpiOf(text: string): number | null {
   const n = Number(text.trim());
-  return text.trim() !== "" && Number.isInteger(n) && n > 0 ? n : null;
+  return text.trim() !== "" && Number.isInteger(n) && n > 0 && n <= DPI_MAX ? n : null;
 }
 
 function typedNumber(text: string): number | null {
@@ -80,7 +83,7 @@ function sharedValue(typed: boolean, text: string): number | null | "bad" {
 // box was typed in last; then it sends that sensitivity. `shown` is the
 // basis of the boxes the change rests on that the player did not type in,
 // sent with the change only; with the distance as shown it carries the DPI
-// that distance was worked out at.
+// that distance was worked out at, none with the DPI box empty.
 export function mouseRequest(way: Way, m: MouseBoxes, basis: Ut99MouseBasis | null): MouseRequest | string {
   const fov = sharedValue(m.fovTyped, m.fov);
   const turnSpeed = sharedValue(m.turnSpeedTyped, m.turnSpeed);
@@ -117,6 +120,10 @@ export function mouseRequest(way: Way, m: MouseBoxes, basis: Ut99MouseBasis | nu
   // the file gives when it reads it, exactly, outside the typed limits too.
   const typedCm = m.last === "cm";
   const cm360 = typedCm ? typedNumber(m.cm) : null;
+  // That turn needs no DPI: with the DPI box empty none is sent, and the
+  // change rests on no turn shown at a DPI.
+  if (!typedCm && m.dpi.trim() === "")
+    return { command: "cm", args: { dpi: null, cm360: null, shared }, shown: shown && { ...shown, dpi: null } };
   if (dpi === null) return "Type your mouse DPI as a whole number.";
   if (typedCm ? cm360 === null : m.cm.trim() === "") return "Type the centimetres for a full turn.";
   return { command: "cm", args: { dpi, cm360, shared }, shown };
