@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { dpiOf, mouseRequest, type MouseBoxes, type Ut99MouseBasis } from "../../src/ut99-sens-wire.js";
+import { dpiOf, mouseRequest, nowChanged, previewWanted, type MouseBoxes, type Ut99MouseBasis } from "../../src/ut99-sens-wire.js";
 
 const basis: Ut99MouseBasis = { values: "MouseSensitivity=3|DefaultFOV=100|MouseX=1|MouseY=1", dpi: null };
 
@@ -74,4 +74,21 @@ test("an untouched distance with a DPI typed that is not one is refused", () => 
     mouseRequest("cm", boxes({ dpi: tooBig, cm: "34.50", fovTyped: true, fov: "110" }), basis),
     "Type your mouse DPI as a whole number.",
   );
+});
+
+test("with no DPI, only a left/right speed typed is previewed and keeps the turn", () => {
+  const m = boxes({ gameSens: "6", fov: "106", turnSpeedTyped: true, turnSpeed: "2" });
+  assert.equal(previewWanted("cm", m), true);
+  const req = mouseRequest("cm", m, basis);
+  assert.equal(typeof req, "object", String(req));
+  if (typeof req !== "string") assert.deepEqual(req.args, { dpi: null, cm360: null, shared: { fov: null, turnSpeed: 2, lookSpeed: null } });
+  assert.equal(previewWanted("cm", boxes({})), false);
+  assert.equal(previewWanted("cm", boxes({ last: "cm" })), false);
+});
+
+test("a new reading with only the sensitivity changed redoes the After lines", () => {
+  const now = { sensitivity: 6, fov: 106, cm360: null, dpi: null, speed: 1, look_speed: 1, look: null, inexact: [] };
+  assert.equal(nowChanged(now, { ...now, sensitivity: 4 }), true);
+  assert.equal(nowChanged(now, { ...now }), false);
+  assert.equal(nowChanged(null, now), true);
 });
