@@ -128,6 +128,9 @@ fn held() -> List {
 
 #[test]
 fn an_update_adds_pg_s_value_only_for_settings_new_in_the_build_switched_to() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rc8_x86 = Build {
         tag: "v469f-rc8".into(),
         arch: Arch::WindowsX86,
@@ -167,6 +170,9 @@ fn an_update_adds_pg_s_value_only_for_settings_new_in_the_build_switched_to() {
 
 #[test]
 fn a_fill_owed_when_the_launcher_stopped_after_the_switch_is_added_once_at_the_next_status() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let _ = take_notice(Some(&game_dir(&fx.root)));
     fx.owe(FillStep::Update, &rc8());
@@ -189,6 +195,9 @@ fn a_fill_owed_when_the_launcher_stopped_after_the_switch_is_added_once_at_the_n
 
 #[test]
 fn nothing_is_added_without_a_record_of_the_build_left_or_a_list_of_the_build_in_use() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     // No names recorded for the build left.
     let fx = fixture();
     let _ = take_notice(Some(&game_dir(&fx.root)));
@@ -221,6 +230,9 @@ fn nothing_is_added_without_a_record_of_the_build_left_or_a_list_of_the_build_in
 
 #[test]
 fn a_switch_that_went_back_owes_nothing_and_writes_nothing() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let _ = take_notice(Some(&game_dir(&fx.root)));
     fx.owe(FillStep::Update, &rc8());
@@ -233,6 +245,9 @@ fn a_switch_that_went_back_owes_nothing_and_writes_nothing() {
 
 #[test]
 fn a_clean_reinstall_owes_nothing_and_a_rebuild_of_the_same_build_keeps_what_is_owed() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     fx.owe(FillStep::Update, &rc8());
     // A rebuild of the build in use (Repair) leaves it.
@@ -254,6 +269,9 @@ fn a_clean_reinstall_owes_nothing_and_a_rebuild_of_the_same_build_keeps_what_is_
 #[cfg(unix)]
 #[test]
 fn a_fill_that_can_t_be_written_stays_owed_and_the_update_stands() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let _ = take_notice(Some(&game_dir(&fx.root)));
     fx.owe(FillStep::Update, &rc8());
@@ -357,6 +375,9 @@ fn a_switch_recovered_forward_gets_the_fill_and_one_recovered_backward_owes_none
 /// values.
 #[test]
 fn restoring_the_backup_from_before_an_update_keeps_pg_s_values_for_new_settings() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fx = fixture();
     let keys = Keys::of(&older());
     let probe = |_: &Path| false;

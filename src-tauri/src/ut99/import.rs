@@ -1063,6 +1063,9 @@ mod tests {
 
     #[test]
     fn the_list_is_refused_while_the_game_runs() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fx = fixture();
         let err = scan_held(&fx.root, &fx.old, &index(), None, || true).unwrap_err();
         assert!(err.starts_with("Close Unreal Tournament"), "{err}");
@@ -1071,6 +1074,9 @@ mod tests {
 
     #[test]
     fn the_game_running_refuses_before_and_after_the_checks() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _turn = crate::ut99::install::slot_turn();
         let fx = fixture();
         // Before: while the slot is claimed.
@@ -1108,6 +1114,9 @@ mod tests {
     /// settings are written, the others keep this install's values.
     #[test]
     fn only_the_ticked_rows_of_a_group_are_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fx = fixture3();
         let preview = list(&fx);
         let group = preview.groups.iter().find(|g| g.rows.len() >= 2).unwrap();
@@ -1141,6 +1150,9 @@ mod tests {
 
     #[test]
     fn an_install_without_its_record_is_refused() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fx = fixture();
         let preview = list(&fx);
         fs::remove_file(game_dir(&fx.root).join(RECORD_FILE)).unwrap();
@@ -1152,6 +1164,9 @@ mod tests {
 
     #[test]
     fn without_the_settings_index_the_tab_says_why() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert_eq!(
             index_or_refusal(Err("connection refused".into())).unwrap_err(),
             OFFLINE
@@ -1177,6 +1192,9 @@ mod tests {
 
     #[test]
     fn each_refusal_of_import_carries_its_kind() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fx = fixture();
         let preview = list(&fx);
         let picks = picks(&preview);
@@ -1249,6 +1267,9 @@ mod tests {
 
     #[test]
     fn an_import_takes_a_backup_first_and_is_the_latest_step() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fx = fixture();
         assert_eq!(step(&fx), None);
         let applied = import(&fx, &list(&fx), &|| false).unwrap();
@@ -1268,6 +1289,9 @@ mod tests {
 
     #[test]
     fn an_import_that_stops_after_a_file_is_the_latest_step_and_says_how_to_go_back() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fx = fixture3();
         let before = settings(&fx);
         let preview = list(&fx);
@@ -1303,6 +1327,9 @@ mod tests {
     #[test]
     fn an_import_refused_before_writing_leaves_the_latest_step_and_one_without_a_backup_clears_it()
     {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fx = fixture();
         let applied = import(&fx, &list(&fx), &|| false).unwrap();
         let first = applied.backup.unwrap();
@@ -1324,6 +1351,9 @@ mod tests {
 
     #[test]
     fn export_waits_for_the_game_to_close_and_writes_outside_the_install() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fx = fixture();
         // A game set as PG checks it: one offered renderer, vertical sync off.
         let game = "[Engine.Engine]\r\nGameRenderDevice=D3D11Drv.D3D11RenderDevice\r\n\
@@ -1443,6 +1473,9 @@ mod tests {
 
     #[test]
     fn an_import_needs_the_settings_list_its_list_was_made_with() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fx = fixture();
         let preview = list(&fx);
         let picks = picks(&preview);

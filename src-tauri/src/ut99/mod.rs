@@ -918,6 +918,9 @@ mod tests {
     /// rejected instead of writing its lower floor back.
     #[test]
     fn an_older_check_finishing_last_does_not_lower_the_floor() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (path, _) = files(dir.path());
         let keys = fresh_keys();
@@ -936,6 +939,9 @@ mod tests {
     /// floor changes. The launcher's own state file is never written.
     #[test]
     fn a_change_saved_during_the_fetch_survives() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (path, launcher) = files(dir.path());
         let keys = fresh_keys();
@@ -966,6 +972,9 @@ mod tests {
     /// separate files.
     #[test]
     fn a_ut4_save_finishing_last_keeps_the_ut99_floor() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (path, launcher) = files(dir.path());
         let keys = fresh_keys();
@@ -983,6 +992,9 @@ mod tests {
     /// Re-fetching the manifest already accepted is fine and writes nothing.
     #[test]
     fn an_equal_sequence_is_accepted_without_a_write() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (path, _) = files(dir.path());
         let keys = fresh_keys();
@@ -1001,6 +1013,9 @@ mod tests {
     /// directory, with the floor set.
     #[test]
     fn a_first_run_creates_the_state_file() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (path, _) = files(&dir.path().join("app-data"));
         let keys = fresh_keys();
@@ -1018,6 +1033,9 @@ mod tests {
     /// leaves the state file exactly as it was: the floor does not move.
     #[test]
     fn a_manifest_failing_either_signature_changes_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let (path, _) = files(dir.path());
         let before = br#"{"highest_manifest_sequence":3}"#;

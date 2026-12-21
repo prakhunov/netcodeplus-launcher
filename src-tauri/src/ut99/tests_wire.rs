@@ -47,6 +47,9 @@ fn selected() -> Ut99SelectedBuild {
 /// (compared as JSON: a checkout may change the file's line ends).
 #[test]
 fn the_selected_build_the_tab_reads_is_what_the_backend_sends() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let sent = serde_json::to_value(selected()).expect("JSON");
     if std::env::var_os("NCP_WIRE_WRITE").is_some() {
         let text = serde_json::to_string_pretty(&sent).expect("JSON") + "\n";
@@ -370,6 +373,9 @@ struct KeptArgs {
 /// the status; what it refuses is refused with the tab's sentence.
 #[test]
 fn the_number_of_backups_kept_is_saved_as_the_tab_sends_it() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let all = read("backups.json");
     let kept = &all["backups_kept"];
     let dir = tempfile::tempdir().expect("temp dir");

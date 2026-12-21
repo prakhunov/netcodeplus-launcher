@@ -1202,6 +1202,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn verify_stops_at_a_system_folder_linked_out_of_the_install() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
