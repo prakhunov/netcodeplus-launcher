@@ -1905,11 +1905,12 @@ mod tests {
             .unwrap()
             .enforced
             .unwrap();
-        assert_eq!(shown.count, 4);
+        assert_eq!(shown.count, 5);
         assert_eq!(
             shown.reasons,
             [
                 "Our servers don't allow a blurred texture setting (LODBias above 0).",
+                "PG keeps Vulkan's low latency on, for low input lag (VkLowLatency).",
                 "Our servers don't allow InstaGibPlus's old rounded mouse input (bUseOldMouseInput).",
                 "PG keeps InstaGibPlus's netspeed at 100000 (DesiredNetspeed).",
             ]
