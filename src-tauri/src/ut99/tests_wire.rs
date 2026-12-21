@@ -485,3 +485,77 @@ fn clean_reinstall_says_whether_to_back_up_first() {
     let row: super::backup::Ut99Backup = round_trips("clean_reinstall backup", &section["backup"]);
     assert_eq!(row.reason, ncp_host::ut99::backup::Reason::CleanReinstall);
 }
+
+/// What Install and Update send.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallArgs {
+    #[allow(dead_code)]
+    path: Option<String>,
+    #[allow(dead_code)]
+    offer: Ut99Offer,
+    backup: bool,
+}
+
+/// What Repair sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RepairArgs {
+    #[allow(dead_code)]
+    consent: Option<ncp_host::ut99::switch::PreviousBuild>,
+    #[allow(dead_code)]
+    runtime_consent: Option<bool>,
+    backup: bool,
+}
+
+/// What Restore previous build sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevertArgs {
+    backup: bool,
+}
+
+/// Update, Repair and Restore previous build say whether to back up first;
+/// their backups are rows the list sends, with the reason kinds the tab names.
+#[test]
+fn the_steps_that_swap_the_game_folder_say_whether_to_back_up_first() {
+    let all = read("backups.json");
+    let section = &all["switch_steps"];
+    for request in section["requests"].as_array().expect("requests") {
+        let args = request["args"].clone();
+        let backup = match request["command"].as_str().expect("a command") {
+            "ut99_install" => serde_json::from_value::<InstallArgs>(args.clone()).map(|a| a.backup),
+            "ut99_repair" => serde_json::from_value::<RepairArgs>(args.clone()).map(|a| a.backup),
+            "ut99_revert" => serde_json::from_value::<RevertArgs>(args.clone()).map(|a| a.backup),
+            other => panic!("{other}"),
+        }
+        .unwrap_or_else(|e| panic!("{}: {e}", request["name"]));
+        assert_eq!(Some(backup), args["backup"].as_bool());
+        let mut lacking = args;
+        lacking.as_object_mut().expect("args").remove("backup");
+        let refused = match request["command"].as_str().expect("a command") {
+            "ut99_install" => serde_json::from_value::<InstallArgs>(lacking).is_err(),
+            "ut99_repair" => serde_json::from_value::<RepairArgs>(lacking).is_err(),
+            _ => serde_json::from_value::<RevertArgs>(lacking).is_err(),
+        };
+        assert!(refused, "{}", request["name"]);
+    }
+    use ncp_host::ut99::backup::Reason;
+    let reasons: Vec<Reason> = section["backups"]
+        .as_array()
+        .expect("backups")
+        .iter()
+        .map(|b| round_trips::<super::backup::Ut99Backup>("switch step backup", b).reason)
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            Reason::Update {
+                tag: "v469f-rc8".into(),
+                arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            },
+            Reason::RepairGame,
+            Reason::RestorePrevious,
+        ]
+    );
+}

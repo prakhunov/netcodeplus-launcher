@@ -109,6 +109,17 @@ pub enum Reason {
     UsePgAll,
     /// A clean reinstall, of the install in use before it.
     CleanReinstall,
+    /// An update or a switch to this build.
+    Update {
+        /// The build switched to.
+        tag: String,
+        /// Its architecture.
+        arch: Arch,
+    },
+    /// Repair, when it made the game's files again.
+    RepairGame,
+    /// Restore previous build.
+    RestorePrevious,
     /// The player clicked Back up now.
     Manual,
 }

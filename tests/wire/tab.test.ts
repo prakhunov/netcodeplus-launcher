@@ -11,7 +11,8 @@ import { test } from "node:test";
 import { errorText } from "../../src/ut99-format.js";
 import { applyCall, mouseRequest, type MouseBoxes, type Ut99MouseBasis } from "../../src/ut99-sens-wire.js";
 import {
-  FIRST_REPAIR,
+  firstRepair,
+  revertCall,
   GAME_KNOWN,
   gameHeading,
   gameLine,
@@ -74,11 +75,11 @@ test("Install and Update offer the selected build, or files only when it is curr
   const build = offerOf({ selected, up_to_date: false }, null, false);
   assert.deepEqual(build, offers.build);
   assert.deepEqual(offerOf({ selected, up_to_date: true }, null, true), offers.files);
-  assert.deepEqual(installRequest(null, "C:\\Games\\UT99", build!), {
+  assert.deepEqual(installRequest(false, "C:\\Games\\UT99", build!, false), {
     command: "ut99_install",
-    args: { path: "C:\\Games\\UT99", offer: offers.build },
+    args: { path: "C:\\Games\\UT99", offer: offers.build, backup: false },
   });
-  assert.deepEqual(installRequest(true, null, build!), {
+  assert.deepEqual(installRequest(true, null, build!, true), {
     command: "ut99_reinstall",
     args: { offer: offers.build, backup: true },
   });
@@ -93,12 +94,12 @@ test("no offer when the tab can't name one: the tab shows Check for updates", ()
 });
 
 test("Repair sends the previous build back exactly as received, and the runtime yes as a boolean", () => {
-  const asked = repairAgain(FIRST_REPAIR, { previous, runtime: true });
-  assert.deepEqual(asked, { consent: previous, runtimeConsent: true });
+  const asked = repairAgain(firstRepair(true), { previous, runtime: true });
+  assert.deepEqual(asked, { consent: previous, runtimeConsent: true, backup: true });
   assert.equal(JSON.stringify(asked.consent), JSON.stringify(previous));
   // A later question keeps the earlier answers.
-  assert.deepEqual(repairAgain(asked, { previous: null, runtime: false }), { consent: previous, runtimeConsent: true });
-  assert.deepEqual(FIRST_REPAIR, { consent: null, runtimeConsent: false });
+  assert.deepEqual(repairAgain(asked, { previous: null, runtime: false }), { consent: previous, runtimeConsent: true, backup: true });
+  assert.deepEqual(firstRepair(false), { consent: null, runtimeConsent: false, backup: false });
 });
 
 test("Apply sensitivity sends the distance and shared boxes only when typed, the basis unchanged", () => {
@@ -249,6 +250,9 @@ const REASON_KEYS: Record<Ut99BackupReason["kind"], string[]> = {
   restore: ["from", "kind"],
   use_pg_all: ["kind"],
   clean_reinstall: ["kind"],
+  update: ["arch", "kind", "tag"],
+  repair_game: ["kind"],
+  restore_previous: ["kind"],
   manual: ["kind"],
 };
 const keys = (o: object) => Object.keys(o).sort();
@@ -563,7 +567,7 @@ test("Clean reinstall asks once about the backup and sends the answer with the b
     cancel: "Cancel",
   });
   const sent = [backupArg(backsUpAutomatically(20), null, p), backupArg(backsUpAutomatically(0), p.no, p)].map((b) =>
-    installRequest(b, null, build),
+    installRequest(true, null, build, b as boolean),
   );
   assert.deepEqual(
     sent,
@@ -578,4 +582,70 @@ test("Clean reinstall asks once about the backup and sends the answer with the b
     text: "You made a clean reinstall on <2026-12-20T12:00:00Z>. Your settings from before are saved as a backup.",
     button: "Restore my settings",
   });
+});
+
+// ---- Steps that swap the game folder ----
+
+const switchWire = (read("backups.json") as {
+  switch_steps: {
+    requests: { name: string; command: string; args: Record<string, unknown> }[];
+    backups: Ut99Backup[];
+  };
+}).switch_steps;
+
+test("Update, Repair and Restore previous build ask once about the backup and send it", () => {
+  const prompts = [
+    backupPrompt({ kind: "update", build: "v469f-rc8 (64-bit)" }),
+    backupPrompt({ kind: "repair" }),
+    backupPrompt({ kind: "revert" }),
+  ];
+  assert.deepEqual(prompts, [
+    {
+      title: "Update UT99",
+      text: "Update to v469f-rc8 (64-bit)?\n\nBack up your current settings first?",
+      yes: "Back up and update",
+      no: "Update without a backup",
+      cancel: "Cancel",
+    },
+    {
+      title: "Repair",
+      text: "Repair makes the game's files again.\n\nBack up your current settings first?",
+      yes: "Back up and repair",
+      no: "Repair without a backup",
+      cancel: "Cancel",
+    },
+    {
+      title: "Go back to the previous build",
+      text: "Go back to the build you had before the last change?\n\nBack up your current settings first?",
+      yes: "Back up and go back",
+      no: "Go back without a backup",
+      cancel: "Cancel",
+    },
+  ]);
+  for (const p of prompts) {
+    assert.equal(backupArg(backsUpAutomatically(20), null, p), true, p.title);
+    assert.equal(backupArg(backsUpAutomatically(0), p.no, p), false, p.title);
+    assert.equal(backupArg(backsUpAutomatically(0), p.cancel, p), null, p.title);
+  }
+  const build = reinstallOffer({ selected, up_to_date: false }, null);
+  if (!build) throw new Error("no build");
+  const sent = [installRequest(false, null, build, true), { command: "ut99_repair", args: { ...firstRepair(true) } }, revertCall(false)];
+  assert.deepEqual(
+    sent,
+    switchWire.requests.map((r) => ({ command: r.command, args: r.args })),
+  );
+});
+
+test("the rows of those backups say which step made them, and the note never offers an Undo for them", () => {
+  const date = (at: string) => `<${at}>`;
+  const texts = switchWire.backups.map((b) => {
+    assert.deepEqual(keys(b.reason), REASON_KEYS[b.reason.kind], b.id);
+    assert.equal(stepLine(b, date), null, b.id);
+    return backupReasonText(b.reason, date);
+  });
+  assert.deepEqual(texts, [
+    "Before the update to v469f-rc8 (64-bit)",
+    "Before Repair rebuilt the game",
+    "Before going back to the previous build",
+  ]);
 });

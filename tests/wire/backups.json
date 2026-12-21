@@ -993,5 +993,96 @@
         "InstaGibPlus.ini"
       ]
     }
+  },
+  "switch_steps": {
+    "note": "Update to another build, Repair that makes the game files again, and Restore previous build back the settings of the game in use up first when backup is true: once every question of the step is answered, before anything is downloaded, installed or moved. A backup that fails refuses the step with its sentence and nothing done; a game without any settings file gets none. A Repair or Update that only puts PG files or runtime files back takes none. These backups never become the latest step.",
+    "requests": [
+      {
+        "name": "update",
+        "command": "ut99_install",
+        "args": {
+          "path": null,
+          "offer": {
+            "kind": "build",
+            "tag": "v469f-rc7",
+            "arch": "windows-amd64",
+            "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+          },
+          "backup": true
+        }
+      },
+      {
+        "name": "repair",
+        "command": "ut99_repair",
+        "args": {
+          "consent": null,
+          "runtimeConsent": false,
+          "backup": true
+        }
+      },
+      {
+        "name": "restore previous build",
+        "command": "ut99_revert",
+        "args": {
+          "backup": false
+        }
+      }
+    ],
+    "backups": [
+      {
+        "id": "20261220-140000",
+        "at": "2026-12-20T13:00:00Z",
+        "restored_at": null,
+        "reason": {
+          "kind": "update",
+          "tag": "v469f-rc8",
+          "arch": "windows-amd64"
+        },
+        "build": {
+          "tag": "v469f-rc7",
+          "arch": "windows-amd64"
+        },
+        "restorable": false,
+        "files": [
+          "UnrealTournament.ini",
+          "User.ini"
+        ]
+      },
+      {
+        "id": "20261220-140500",
+        "at": "2026-12-20T13:05:00Z",
+        "restored_at": null,
+        "reason": {
+          "kind": "repair_game"
+        },
+        "build": {
+          "tag": "v469f-rc8",
+          "arch": "windows-amd64"
+        },
+        "restorable": true,
+        "files": [
+          "UnrealTournament.ini",
+          "User.ini"
+        ]
+      },
+      {
+        "id": "20261220-141000",
+        "at": "2026-12-20T13:10:00Z",
+        "restored_at": null,
+        "reason": {
+          "kind": "restore_previous"
+        },
+        "build": {
+          "tag": "v469f-rc8",
+          "arch": "windows-amd64"
+        },
+        "restorable": false,
+        "files": [
+          "UnrealTournament.ini",
+          "User.ini",
+          "InstaGibPlus.ini"
+        ]
+      }
+    ]
   }
 }

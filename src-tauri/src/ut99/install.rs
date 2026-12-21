@@ -1838,13 +1838,16 @@ pub fn ut99_cancel() -> bool {
 /// when what the fresh manifest selects now differs, nothing is done and
 /// the status carries the check's answer for now
 /// ([`Ut99Status::offer_changed`]).
+/// With `backup`, an update that builds another tree backs the settings of
+/// the game in use up first, before anything is downloaded or built.
 #[tauri::command]
 pub async fn ut99_install(
     app: AppHandle,
     path: Option<String>,
     offer: OfferArg,
+    backup: bool,
 ) -> Result<Ut99Status, String> {
-    install(app, path, None, offer).await
+    install(app, path, false, backup, offer).await
 }
 
 /// Reinstall the build the manifest selects for this player: a complete new
@@ -1864,7 +1867,7 @@ pub async fn ut99_reinstall(
     offer: OfferArg,
     backup: bool,
 ) -> Result<Ut99Status, String> {
-    install(app, None, Some(backup), offer).await
+    install(app, None, true, backup, offer).await
 }
 
 /// What Install, Update and Clean reinstall take as the tab's offer: always
@@ -2451,6 +2454,27 @@ fn switch_backup(
     Ok(taken)
 }
 
+/// Why a step that swaps the game folder backs the settings up: a clean
+/// reinstall, or an update to `tag` on `arch`; `None` when `backup` is false.
+fn switch_reason(
+    backup: bool,
+    reinstall: bool,
+    tag: &str,
+    arch: Arch,
+) -> Option<ncp_host::ut99::backup::Reason> {
+    use ncp_host::ut99::backup::Reason;
+    backup.then(|| {
+        if reinstall {
+            Reason::CleanReinstall
+        } else {
+            Reason::Update {
+                tag: tag.to_string(),
+                arch,
+            }
+        }
+    })
+}
+
 /// What a step that swaps the game folder says when the game runs as it
 /// starts its backup.
 const SWITCH_GAME_RUNNING: &str = "Close Unreal Tournament first. Nothing was changed.";
@@ -2471,14 +2495,15 @@ fn publish_reinstall_step<T>(
     Ok(made)
 }
 
-/// [`ut99_install`], or with `reinstall_backup` [`ut99_reinstall`].
+/// [`ut99_install`], or with `reinstall` [`ut99_reinstall`]; `backup` as
+/// they take it.
 async fn install(
     app: AppHandle,
     path: Option<String>,
-    reinstall_backup: Option<bool>,
+    reinstall: bool,
+    backup: bool,
     offer: Ut99Offer,
 ) -> Result<Ut99Status, String> {
-    let reinstall = reinstall_backup.is_some();
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
@@ -2553,13 +2578,13 @@ async fn install(
         root = %root.display(),
         "UT99 install starts"
     );
-    // A clean reinstall backs the settings of the install in use up first,
-    // then PG's file list of the build, before anything is downloaded:
+    // A clean reinstall or an update backs the settings of the game in use
+    // up first, then PG's file list of the build, before anything is downloaded:
     // without one the tree could not be checked, so it is not built.
     let (taken, list) = backed_up_then(
         &state_file,
         &root,
-        (reinstall_backup == Some(true)).then_some(ncp_host::ut99::backup::Reason::CleanReinstall),
+        switch_reason(backup && !first_install, reinstall, &tag, arch),
         ncp_host::disk::available_space,
         game_running_in,
         || {
@@ -2611,7 +2636,14 @@ async fn install(
         },
     )
     .await;
-    let made = publish_reinstall_step(&state_file, &root, taken.as_ref(), made)?;
+    // Only a clean reinstall's backup is offered as the latest step: an
+    // update carries the settings over.
+    let made = publish_reinstall_step(
+        &state_file,
+        &root,
+        taken.as_ref().filter(|_| reinstall),
+        made,
+    )?;
     let (downloads, client) = (made.downloads, made.client);
 
     // The game is installed now. The runtime is a step of its own, checked on
@@ -3367,6 +3399,50 @@ fn repair_start(
     Ok((root, record, unagreed))
 }
 
+/// How a Repair of the game's files begins ([`repair_begin`]).
+pub(super) enum RepairBegun {
+    /// Nothing was done: the player has to answer these first.
+    Ask(RepairQuestions),
+    /// Every answer is in, the settings backed up when asked: the installed
+    /// game and its record.
+    Go {
+        root: PathBuf,
+        record: Box<BuildRecord>,
+    },
+}
+
+/// The start of a Repair of the game's files ([`repair_start`]): with a
+/// question still open nothing is done; once every answer is in, the
+/// settings of the game in use are backed up when `backup`, before anything
+/// is downloaded or installed. `system` is the runtime as Windows has it.
+fn repair_begin(
+    state_file: &Path,
+    agreed: Option<&PreviousBuild>,
+    runtime_agreed: bool,
+    system: Option<RuntimeState>,
+    backup: bool,
+    free: fn(&Path) -> Option<u64>,
+    game_running: fn(&Path) -> bool,
+) -> Result<RepairBegun, String> {
+    let (root, record, unagreed) = repair_start(state_file, agreed)?;
+    if let Some(questions) = repair_questions(record.arch, system, runtime_agreed, unagreed) {
+        return Ok(RepairBegun::Ask(questions));
+    }
+    if backup {
+        switch_backup(
+            state_file,
+            &root,
+            ncp_host::ut99::backup::Reason::RepairGame,
+            free,
+            game_running,
+        )?;
+    }
+    Ok(RepairBegun::Go {
+        root,
+        record: Box::new(record),
+    })
+}
+
 /// Rebuild the installed build exactly as it was made (same release tag,
 /// architecture and patch archive digest, from its record) and switch it in
 /// as an update is switched in ([`make_and_switch`]): the player's settings
@@ -3397,20 +3473,26 @@ pub(super) async fn repair_game(
     state_file: &Path,
     manifest: &Ut99Manifest,
     slot: &InstallSlot,
-    agreed: Option<&PreviousBuild>,
-    runtime_agreed: bool,
+    consent: super::verify::Consent<'_>,
     pg_list: Option<Sha256Digest>,
 ) -> Result<GameRepair, String> {
-    let (root, record, unagreed) = repair_start(state_file, agreed)?;
-    if let Some(questions) =
-        repair_questions(record.arch, system_runtime(), runtime_agreed, unagreed)
-    {
-        return Ok(GameRepair::Ask(questions));
-    }
-    let state = state::read(state_file)?;
+    let (agreed, runtime_agreed) = (consent.previous, consent.runtime);
     if !image_approved(&manifest.base_game.sha256) {
         return Err(UNKNOWN_IMAGE.into());
     }
+    let (root, record) = match repair_begin(
+        state_file,
+        agreed,
+        runtime_agreed,
+        system_runtime(),
+        consent.backup,
+        ncp_host::disk::available_space,
+        game_running_in,
+    )? {
+        RepairBegun::Ask(questions) => return Ok(GameRepair::Ask(questions)),
+        RepairBegun::Go { root, record } => (root, *record),
+    };
+    let state = state::read(state_file)?;
     let kept_size = std::fs::metadata(root.join(DOWNLOADS).join(patch_file_name(
         &record.tag,
         record.arch,
@@ -3825,28 +3907,20 @@ fn installed_text(installed: vcruntime::Installed) -> &'static str {
     }
 }
 
-/// Go back to the build kept from before the last update.
+/// Go back to the build kept from before the last update. With `backup`,
+/// the settings of the game in use are backed up first.
 #[tauri::command]
-pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
+pub fn ut99_revert(app: AppHandle, backup: bool) -> Result<Ut99Status, String> {
     let slot = InstallSlot::claim()?;
     let path = state::path(&app)?;
     let kept = KeptBefore::count(&path);
-    let root = state::read(&path)?.install_path.ok_or(NOT_INSTALLED)?;
-    if game_running_in(&root) {
-        return Err(REVERT_WHILE_OPEN.into());
-    }
-    recover_owned(&root, || game_running_in(&root))?;
-    let summary =
-        boundary::with_closed_owned_game(&root, &slot, &game_running_in, Ownership::Root, revert)
-            .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
-            .map_err(|e| match e {
-                SwitchError::GameRunning => REVERT_WHILE_OPEN.to_string(),
-                other => other.to_string(),
-            })?;
-    super::content::tree_changed();
-    let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
-    state::update(&path, |s| went_back_to(s, &record))?;
-    tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 went back to the previous build");
+    let (root, summary) = revert_held(
+        &path,
+        &slot,
+        backup,
+        ncp_host::disk::available_space,
+        game_running_in,
+    )?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     let mut status = current_status(&path, None)?;
@@ -3859,6 +3933,45 @@ pub fn ut99_revert(app: AppHandle) -> Result<Ut99Status, String> {
             .to_string()
     });
     Ok(status)
+}
+
+/// [`ut99_revert`] with the install slot `slot` held: once the previous
+/// build is there to go back to, the settings of the game in use are backed
+/// up when `backup` (`free` the drive's free space), then the trees swap.
+fn revert_held(
+    state_file: &Path,
+    slot: &dyn SlotHeld,
+    backup: bool,
+    free: fn(&Path) -> Option<u64>,
+    game_running: fn(&Path) -> bool,
+) -> Result<(PathBuf, ncp_host::ut99::switch::SwitchSummary), String> {
+    let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
+    if game_running(&root) {
+        return Err(REVERT_WHILE_OPEN.into());
+    }
+    recover_owned(&root, || game_running(&root))?;
+    // Without a previous build the revert refuses: no backup for it.
+    if backup && matches!(previous_build_now(&root), Ok(Some(_))) {
+        switch_backup(
+            state_file,
+            &root,
+            ncp_host::ut99::backup::Reason::RestorePrevious,
+            free,
+            game_running,
+        )?;
+    }
+    let summary =
+        boundary::with_closed_owned_game(&root, slot, &game_running, Ownership::Root, revert)
+            .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
+            .map_err(|e| match e {
+                SwitchError::GameRunning => REVERT_WHILE_OPEN.to_string(),
+                other => other.to_string(),
+            })?;
+    super::content::tree_changed();
+    let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
+    state::update(state_file, |s| went_back_to(s, &record))?;
+    tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 went back to the previous build");
+    Ok((root, summary))
 }
 
 /// Delete the build kept from before the last update, to free its disk space.
@@ -8946,5 +9059,211 @@ mod switch_backup_tests {
         assert_eq!(InstallSlot::claim().err().as_deref(), Some(SLOT_TAKEN));
         assert_eq!(claim_for_reset(|| false).err().as_deref(), Some(SLOT_TAKEN));
         drop(held);
+    }
+
+    /// An install at `root` the state file names, three backups made
+    /// already and three kept: the list is at its limit.
+    fn at_the_limit(dir: &Path) -> (PathBuf, PathBuf) {
+        let root = installed(dir);
+        let state_file = dir.join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(root.clone());
+            s.installed_build = Some(ncp_host::InstalledBuild {
+                tag: "v469f-rc7".into(),
+                arch: Arch::WindowsAmd64,
+                sha256: Sha256Digest::from_bytes([1; 32]),
+            });
+            s.backups_kept = 3;
+            s.set_settings_step(&root, Some("20261219-100000".into()));
+        })
+        .unwrap();
+        for minute in 0..3 {
+            let stamp = format!("20261219-0900{minute:02}");
+            let three = || 3;
+            let plan = backup::Plan {
+                now: chrono::Utc::now(),
+                stamp: &stamp,
+                limit: &three,
+                free: &room,
+            };
+            boundary::with_closed_owned_game(
+                &root,
+                &crate::ut99::boundary_tests::Slot,
+                &closed,
+                Ownership::Installed,
+                |inside| backup::capture(inside, Reason::Manual, &plan, &[]),
+            )
+            .unwrap()
+            .unwrap();
+        }
+        (root, state_file)
+    }
+
+    /// A previous build of the launcher's at `game.old`.
+    fn previous_build(root: &Path) -> PreviousBuild {
+        let old = old_dir(root);
+        fs::create_dir_all(old.join("System")).unwrap();
+        fs::write(old.join("System/User.ini"), b"[Old]\r\n").unwrap();
+        crate::ut99::boundary_tests::record().save(&old).unwrap();
+        previous_build_now(root).unwrap().expect("a previous build")
+    }
+
+    #[test]
+    fn a_repair_that_asks_takes_and_prunes_no_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = at_the_limit(dir.path());
+        let current = previous_build(&root);
+        let mut other = current.clone();
+        other.set_aside_at = Some(1);
+        let before = crate::ut99::boundary_tests::snapshot(&backup::backups_dir(&root));
+        // The first call, nothing agreed; a previous build that changed since
+        // it was agreed to; and a runtime Windows lacks, not agreed to.
+        for (agreed, runtime_agreed, system) in [
+            (None, true, None),
+            (Some(&other), true, None),
+            (
+                Some(&current),
+                false,
+                Some(vcruntime::RuntimeState::Missing),
+            ),
+        ] {
+            let begun = repair_begin(
+                &state_file,
+                agreed,
+                runtime_agreed,
+                system,
+                true,
+                room,
+                closed,
+            )
+            .unwrap();
+            assert!(matches!(begun, RepairBegun::Ask(_)));
+            assert_eq!(
+                crate::ut99::boundary_tests::snapshot(&backup::backups_dir(&root)),
+                before
+            );
+        }
+        assert_eq!(step(&state_file, &root).as_deref(), Some("20261219-100000"));
+    }
+
+    #[test]
+    fn a_repair_with_every_answer_backs_up_once_then_prunes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = at_the_limit(dir.path());
+        let current = previous_build(&root);
+        let oldest = backup::list(&root).unwrap().last().unwrap().id.clone();
+        let before = user_ini(&root);
+        let begun =
+            repair_begin(&state_file, Some(&current), true, None, true, room, closed).unwrap();
+        assert!(matches!(begun, RepairBegun::Go { .. }));
+        let listed = backup::list(&root).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].meta.reason, Reason::RepairGame);
+        assert!(listed.iter().all(|b| b.id != oldest), "the oldest went");
+        assert_eq!(
+            fs::read(
+                backup::backups_dir(&root)
+                    .join(&listed[0].id)
+                    .join("System/User.ini")
+            )
+            .unwrap(),
+            before
+        );
+        assert_eq!(step(&state_file, &root).as_deref(), Some("20261219-100000"));
+        // Without a backup: none.
+        repair_begin(&state_file, Some(&current), true, None, false, room, closed).unwrap();
+        assert_eq!(backup::list(&root).unwrap()[0].id, listed[0].id);
+    }
+
+    #[test]
+    fn restore_previous_build_backs_up_the_game_it_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = at_the_limit(dir.path());
+        previous_build(&root);
+        let before = user_ini(&root);
+        revert_held(
+            &state_file,
+            &crate::ut99::boundary_tests::Slot,
+            true,
+            room,
+            closed,
+        )
+        .unwrap();
+        let listed = backup::list(&root).unwrap();
+        assert_eq!(listed[0].meta.reason, Reason::RestorePrevious);
+        assert_eq!(
+            fs::read(
+                backup::backups_dir(&root)
+                    .join(&listed[0].id)
+                    .join("System/User.ini")
+            )
+            .unwrap(),
+            before
+        );
+        // The game went back; the step is as it was.
+        assert_eq!(user_ini(&root), b"[Old]\r\n");
+        assert_eq!(step(&state_file, &root).as_deref(), Some("20261219-100000"));
+    }
+
+    #[test]
+    fn restore_previous_build_refused_for_space_or_without_a_backup_changes_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = at_the_limit(dir.path());
+        previous_build(&root);
+        let trees = crate::ut99::boundary_tests::snapshot(&root);
+        let err = revert_held(
+            &state_file,
+            &crate::ut99::boundary_tests::Slot,
+            true,
+            tight,
+            closed,
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("There isn't enough free disk space"),
+            "{err}"
+        );
+        assert_eq!(crate::ut99::boundary_tests::snapshot(&root), trees);
+        let listed = backup::list(&root).unwrap();
+        revert_held(
+            &state_file,
+            &crate::ut99::boundary_tests::Slot,
+            false,
+            room,
+            closed,
+        )
+        .unwrap();
+        assert_eq!(backup::list(&root).unwrap(), listed, "no backup");
+        assert_eq!(user_ini(&root), b"[Old]\r\n");
+    }
+
+    #[test]
+    fn an_update_that_fails_after_its_backup_keeps_it_and_the_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = at_the_limit(dir.path());
+        let game = crate::ut99::boundary_tests::snapshot(&game_dir(&root));
+        let err = tauri::async_runtime::block_on(backed_up_then(
+            &state_file,
+            &root,
+            switch_reason(true, false, "v469f-rc8", Arch::WindowsAmd64),
+            room,
+            closed,
+            || async { Err::<(), _>("Couldn't get PG's file list of the game".to_string()) },
+        ))
+        .unwrap_err();
+        assert!(err.starts_with("Couldn't get"));
+        let listed = backup::list(&root).unwrap();
+        assert_eq!(
+            listed[0].meta.reason,
+            Reason::Update {
+                tag: "v469f-rc8".into(),
+                arch: Arch::WindowsAmd64
+            }
+        );
+        assert_eq!(
+            crate::ut99::boundary_tests::snapshot(&game_dir(&root)),
+            game
+        );
+        assert_eq!(step(&state_file, &root).as_deref(), Some("20261219-100000"));
     }
 }

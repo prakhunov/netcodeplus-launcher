@@ -49,7 +49,8 @@ import {
 } from "./ut99-result";
 import {
   archLabel,
-  FIRST_REPAIR,
+  firstRepair,
+  revertCall,
   GAME_KNOWN,
   gameHeading,
   gameLine,
@@ -1007,6 +1008,14 @@ async function installUt99(
     drawUt99();
     return;
   }
+  // An update to another build swaps the game folder: the settings are
+  // backed up first, asked when 0 backups are kept.
+  let sendBackup = backup;
+  if (isUpdate && !reinstall && offer.kind === "build") {
+    const answer = await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "update", build: `${offer.tag} (${archLabel(offer.arch)})` }, null);
+    if (answer === null) return;
+    sendBackup = answer;
+  }
   let changed: Ut99ManifestStatus | null = null;
   const done = reinstall ? "Reinstalled" : !isUpdate ? "Installed" : isSwitch() ? "Switched to" : "Updated to";
   const what = reinstall ? "Reinstall" : !isUpdate ? "Install" : isSwitch() ? "Switch" : "Update";
@@ -1021,7 +1030,7 @@ async function installUt99(
   startUt99Action();
   drawUt99();
   try {
-    const req = installRequest(reinstall ? backup : null, isUpdate ? null : ut99.pickedPath, offer);
+    const req = installRequest(reinstall, isUpdate ? null : ut99.pickedPath, offer, sendBackup);
     const s = await invoke<Ut99Status>(req.command, req.args);
     keepRecovered(s);
     changed = s.offer_changed;
@@ -1091,8 +1100,12 @@ async function reinstallUt99(): Promise<void> {
 // build, asks first; the answers go with the next request, and whatever
 // changed meanwhile is asked about again. Cancel on any question changes
 // nothing.
-async function repairUt99(): Promise<void> {
-  let args: RepairArgs = FIRST_REPAIR;
+// `rebuild`: the game's files are made again, which swaps the game folder:
+// the settings are backed up first, asked when 0 backups are kept.
+async function repairUt99(rebuild: boolean): Promise<void> {
+  const backup = rebuild ? await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "repair" }, null) : false;
+  if (backup === null) return;
+  let args: RepairArgs = firstRepair(backup);
   for (;;) {
     const ask = await runRepair(args);
     if (!ask) return;
@@ -1355,16 +1368,19 @@ async function openUt99Folder(): Promise<void> {
 }
 
 async function revertUt99(): Promise<void> {
-  const ok = await confirm("Go back to the build you had before the last change?", {
-    title: "Go back to the previous build",
-    kind: "warning",
-    okLabel: "Go back",
-    cancelLabel: "Cancel",
-  });
-  if (!ok) return;
+  const backup = await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "revert" }, () =>
+    confirm("Go back to the build you had before the last change?\n\nYour settings are saved as a backup first.", {
+      title: "Go back to the previous build",
+      kind: "warning",
+      okLabel: "Go back",
+      cancelLabel: "Cancel",
+    }),
+  );
+  if (backup === null) return;
   startUt99Action();
   try {
-    const s = await invoke<Ut99Status>("ut99_revert");
+    const call = revertCall(backup);
+    const s = await invoke<Ut99Status>(call.command, call.args);
     keepRecovered(s);
     treeChanged();
     // From a clean reinstall, the player's files from it went into a folder
