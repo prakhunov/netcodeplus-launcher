@@ -283,17 +283,86 @@ fn read_nonce(path: &Path) -> Option<String> {
 /// when the tree has none. A sentinel is never replaced: it may be the proof
 /// an unfinished build at `game.new` has ([`staging_mark`]), which has to
 /// hold again when the tree stays or comes back (a move that fails, an
-/// operation undone).
-fn mark_tree(tree: &Path, note: &Path) -> io::Result<()> {
-    let nonce = match read_nonce(&sentinel(tree)) {
-        Some(nonce) => nonce,
+/// operation undone). A new one is made only where no file is at that
+/// moment, so one that appears meanwhile is used, not overwritten. Returns
+/// the nonce of the sentinel it made, `None` when it made none.
+fn mark_tree(tree: &Path, note: &Path) -> io::Result<Option<String>> {
+    let path = sentinel(tree);
+    let (nonce, made) = match read_nonce(&path) {
+        Some(nonce) => (nonce, None),
         None => {
+            #[cfg(test)]
+            marking(Marking::Sentinel);
             let nonce = nonce();
-            write_nonce(&sentinel(tree), &nonce)?;
-            nonce
+            if write_new_nonce(&path, &nonce)? {
+                (nonce.clone(), Some(nonce))
+            } else if let Some(theirs) = read_nonce(&path) {
+                (theirs, None)
+            } else {
+                // An empty file: a sentinel whose write stopped part-way.
+                write_nonce(&path, &nonce)?;
+                (nonce.clone(), Some(nonce))
+            }
         }
     };
-    write_nonce(note, &nonce)
+    #[cfg(test)]
+    marking(Marking::Note);
+    write_nonce(note, &nonce)?;
+    Ok(made)
+}
+
+/// Write `nonce` into a new file at `path`, flushed with its folder: `false`,
+/// and nothing written, when something is there already.
+fn write_new_nonce(path: &Path, nonce: &str) -> io::Result<bool> {
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(annotate(e, "write mark", path)),
+    };
+    file.write_all(nonce.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| annotate(e, "write mark", path))?;
+    path.parent().map_or(Ok(()), sync_dir)?;
+    Ok(true)
+}
+
+/// Remove the sentinel at `path` only while it holds `nonce`, the one this
+/// run made: a sentinel of another tree that took its place stays.
+fn remove_made_sentinel(path: &Path, nonce: &str) {
+    if read_nonce(path).is_some_and(|there| there == nonce) {
+        remove_mark(path);
+    }
+}
+
+/// Where [`mark_tree`] is (tests).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marking {
+    /// About to make the tree's sentinel.
+    Sentinel,
+    /// About to write the note.
+    Note,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: called at each step of [`mark_tree`].
+    static MARKING: std::cell::RefCell<Option<Box<dyn FnMut(Marking)>>> =
+        std::cell::RefCell::new(None);
+}
+
+/// Run the test hook of [`MARKING`], if one is set.
+#[cfg(test)]
+fn marking(step: Marking) {
+    MARKING.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(step);
+        }
+    });
 }
 
 /// Undo [`mark_tree`] for a tree that is not going to be deleted after all
@@ -1571,7 +1640,16 @@ where
     let mut retire = |from: &Path, to: &Path| {
         commit::retrying(|| {
             approved()?;
-            mark_tree(from, &retiring_mark(root))?;
+            let made = mark_tree(from, &retiring_mark(root))?;
+            // Marking writes to disk: asked again with nothing between this
+            // and the move. Found changed, only what this try wrote goes.
+            if let Err(e) = approved() {
+                remove_mark(&retiring_mark(root));
+                if let Some(nonce) = made {
+                    remove_made_sentinel(&sentinel(from), &nonce);
+                }
+                return Err(e);
+            }
             (once.borrow_mut())(from, to)
         })
     };
@@ -4057,16 +4135,23 @@ mod tests {
         /// While the move of the previous build out of the way waits to be
         /// tried again.
         RetryWait,
+        /// While the previous build is marked to be deleted, before its
+        /// sentinel is made.
+        MarkingSentinel,
+        /// While the previous build is marked to be deleted, after its
+        /// sentinel is made and before the note is written.
+        MarkingNote,
     }
 
     /// The previous build agreed to is swapped, at `at`, for a backup of the
-    /// same build the launcher made, with a file, a demo, a screenshot and a
-    /// sentinel of its own. The switch stops before anything of that backup
-    /// moves and asks again; the backup is byte for byte as it was, nothing
-    /// of it is in the game, the game and the staged build are as they were
-    /// (but for the agreed build's demo, which it gives the game before the
+    /// same build the launcher made, with a file, a demo, a screenshot and,
+    /// when `own_sentinel`, a sentinel of its own. The switch stops before
+    /// anything of that backup moves and asks again; the backup is byte for
+    /// byte as it was (it gains no sentinel and keeps its own), nothing of it
+    /// is in the game, the game and the staged build are as they were (but
+    /// for the agreed build's demo, which it gives the game before the
     /// swap), the note is the one before and nothing is left to recover.
-    fn a_swapped_previous_build_is_left_alone(at: SwapAt) {
+    fn a_swapped_previous_build_is_left_alone(at: SwapAt, own_sentinel: bool) {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         previous_and_staged(root);
@@ -4082,7 +4167,9 @@ mod tests {
             "System/Screenshots/Shot00042.png",
             "screenshot only in the backup",
         );
-        put(&backup, SENTINEL, "the backup's own sentinel");
+        if own_sentinel {
+            put(&backup, SENTINEL, "the backup's own sentinel");
+        }
         let backup_before = snapshot(&backup);
         let game_before = snapshot(&game_dir(root));
         let staged_before = snapshot(&staging_dir(root));
@@ -4091,6 +4178,22 @@ mod tests {
             fs::rename(old_dir(root), &agreed_moved).unwrap();
             fs::rename(&backup, old_dir(root)).unwrap();
         };
+        let hook_paths = (old_dir(root), agreed_moved.clone(), backup.clone());
+        let mut hooked = false;
+        MARKING.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |step| {
+                let now = match step {
+                    Marking::Sentinel => SwapAt::MarkingSentinel,
+                    Marking::Note => SwapAt::MarkingNote,
+                };
+                if now == at && !hooked {
+                    hooked = true;
+                    let (old, moved, backup) = &hook_paths;
+                    fs::rename(old, moved).unwrap();
+                    fs::rename(backup, old).unwrap();
+                }
+            }));
+        });
         let calls = std::cell::Cell::new(0);
         let still = || {
             calls.set(calls.get() + 1);
@@ -4136,6 +4239,7 @@ mod tests {
             &still,
         )
         .unwrap_err();
+        MARKING.with(|hook| *hook.borrow_mut() = None);
 
         // Asked again about the backup there now.
         assert!(
@@ -4174,27 +4278,41 @@ mod tests {
 
     #[test]
     fn a_previous_build_swapped_before_its_demos_move_gives_none_of_them() {
-        a_swapped_previous_build_is_left_alone(SwapAt::BeforeSalvage);
+        a_swapped_previous_build_is_left_alone(SwapAt::BeforeSalvage, true);
     }
 
     #[test]
     fn a_previous_build_swapped_while_its_first_demo_waits_to_be_retried_gives_none_of_them() {
-        a_swapped_previous_build_is_left_alone(SwapAt::SalvageRetryWait);
+        a_swapped_previous_build_is_left_alone(SwapAt::SalvageRetryWait, true);
     }
 
     #[test]
     fn a_previous_build_swapped_while_the_switch_plans_is_not_replaced() {
-        a_swapped_previous_build_is_left_alone(SwapAt::Planning);
+        a_swapped_previous_build_is_left_alone(SwapAt::Planning, true);
     }
 
     #[test]
     fn a_previous_build_swapped_after_the_journal_is_saved_is_not_replaced() {
-        a_swapped_previous_build_is_left_alone(SwapAt::JournalSaved);
+        a_swapped_previous_build_is_left_alone(SwapAt::JournalSaved, true);
     }
 
     #[test]
     fn a_previous_build_swapped_while_its_move_waits_to_be_retried_is_not_replaced() {
-        a_swapped_previous_build_is_left_alone(SwapAt::RetryWait);
+        a_swapped_previous_build_is_left_alone(SwapAt::RetryWait, true);
+    }
+
+    #[test]
+    fn a_previous_build_swapped_while_its_sentinel_is_made_is_not_replaced_or_marked() {
+        for own_sentinel in [true, false] {
+            a_swapped_previous_build_is_left_alone(SwapAt::MarkingSentinel, own_sentinel);
+        }
+    }
+
+    #[test]
+    fn a_previous_build_swapped_while_its_note_is_written_is_not_replaced_or_marked() {
+        for own_sentinel in [true, false] {
+            a_swapped_previous_build_is_left_alone(SwapAt::MarkingNote, own_sentinel);
+        }
     }
 
     #[test]
