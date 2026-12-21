@@ -285,14 +285,7 @@ impl Backup {
     /// another build, none (a file it doesn't hold is left as it is).
     #[must_use]
     pub fn would_remove(&self, installed: &BuildRecord, held: &Held) -> Vec<&'static str> {
-        if !self.same_build(installed) {
-            return Vec::new();
-        }
-        self.copies
-            .iter()
-            .filter(|(file, bytes)| bytes.is_none() && held.bytes(*file).is_some())
-            .map(|(file, _)| file.name())
-            .collect()
+        removals(&wanted(self, self.same_build(installed), None).0, held)
     }
 
     /// What a restore of it onto `installed` does about the settings new in
@@ -464,6 +457,13 @@ pub enum BackupError {
     /// as they were.
     #[error("{}", part_way(&.0.file, &.0.restored, .0.error.as_deref()))]
     PartWay(Box<PartWay>),
+    /// The files the restore would remove are not the ones the player was
+    /// shown: nothing was written.
+    #[error("Your settings files changed since the launcher asked, so nothing was restored. Click Restore again to see what it would delete now.")]
+    RemovalsChanged {
+        /// The files it would remove now, in [`ORDER`].
+        now: Vec<String>,
+    },
 }
 
 /// Where a restore stopped ([`BackupError::PartWay`]).
@@ -601,11 +601,25 @@ pub(crate) fn capture_with(
     keep: &[&str],
     step: &mut Step<'_>,
 ) -> Result<Taken, BackupError> {
+    let held = read_now(inside)?;
+    capture_held(inside, reason, plan, keep, held, step)
+}
+
+/// [`capture_with`] of the files as `held` holds them, read by the caller:
+/// what the backup holds is exactly what the caller's later steps compare
+/// against.
+fn capture_held(
+    inside: &Closed<'_>,
+    reason: Reason,
+    plan: &Plan<'_>,
+    keep: &[&str],
+    held: Held,
+    step: &mut Step<'_>,
+) -> Result<Taken, BackupError> {
     let record = match inside.record() {
         Some(record) => record.clone(),
         None => BuildRecord::load(&inside.game()).map_err(|e| io_error(&e))?,
     };
-    let held = read_now(inside)?;
     let base = backups_dir(inside.root());
     let here = links::plain_folder(&base).map_err(|_| refused_base(&base))?;
     let copies: u64 = held
@@ -1268,7 +1282,17 @@ pub(crate) fn restore_with(
     plan: Option<&Plan<'_>>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
-    restore_onto_with(inside, id, now, limit, plan, None, &mut |_| Ok(()), step)
+    restore_onto_with(
+        inside,
+        id,
+        now,
+        limit,
+        plan,
+        None,
+        None,
+        &mut |_| Ok(()),
+        step,
+    )
 }
 
 /// Put the settings files of the game in use back as the backup `id` holds
@@ -1285,10 +1309,14 @@ pub(crate) fn restore_with(
 ///
 /// [`BackupError::NotABackup`] and [`BackupError::Space`] before anything
 /// is written; [`BackupError::Io`]; [`BackupError::PartWay`] when a file
-/// changed meanwhile. `writing` is asked exactly once, after the backup
+/// changed meanwhile; [`BackupError::RemovalsChanged`] before anything is
+/// taken or written when `agreed` (the files the player was shown as to be
+/// removed; `None`: none shown) is not, as a set, what it would remove from
+/// the files as read. `writing` is asked exactly once, after the backup
 /// taken first (its id; `None` without), right before the first settings
 /// file is written or removed, and never when nothing is: its `Err` stops
 /// the restore there, nothing written, as [`BackupError::Io`] with its text.
+#[allow(clippy::too_many_arguments)]
 pub fn restore_onto(
     inside: &Closed<'_>,
     id: &str,
@@ -1296,9 +1324,51 @@ pub fn restore_onto(
     limit: &dyn Fn() -> usize,
     plan: Option<&Plan<'_>>,
     pg: Option<&Index>,
+    agreed: Option<&[&str]>,
     writing: &mut Writing<'_>,
 ) -> Result<Restored, BackupError> {
-    restore_onto_with(inside, id, now, limit, plan, pg, writing, &mut |_| Ok(()))
+    restore_onto_with(
+        inside,
+        id,
+        now,
+        limit,
+        plan,
+        pg,
+        agreed,
+        writing,
+        &mut |_| Ok(()),
+    )
+}
+
+/// The files `wants` removes from the game whose files are `held`, in
+/// [`ORDER`].
+fn removals(wants: &[(SettingsFile, Want)], held: &Held) -> Vec<&'static str> {
+    wants
+        .iter()
+        .filter(|(file, want)| *want == Want::Absent && held.bytes(*file).is_some())
+        .map(|(file, _)| file.name())
+        .collect()
+}
+
+/// Whether the removals of `wants` from `held` are, as a set, the ones
+/// `agreed` (`None`: nothing was shown, so anything is).
+fn removals_agreed(
+    wants: &[(SettingsFile, Want)],
+    held: &Held,
+    agreed: Option<&[&str]>,
+) -> Result<(), BackupError> {
+    let Some(agreed) = agreed else {
+        return Ok(());
+    };
+    let now = removals(wants, held);
+    let set = std::collections::BTreeSet::<&str>::from_iter;
+    if set(now.iter().copied()) == set(agreed.iter().copied()) {
+        Ok(())
+    } else {
+        Err(BackupError::RemovalsChanged {
+            now: now.into_iter().map(str::to_string).collect(),
+        })
+    }
 }
 
 /// What [`restore_onto`] asks right before its first write.
@@ -1313,6 +1383,7 @@ pub(crate) fn restore_onto_with(
     limit: &dyn Fn() -> usize,
     plan: Option<&Plan<'_>>,
     pg: Option<&Index>,
+    agreed: Option<&[&str]>,
     writing: &mut Writing<'_>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
@@ -1325,6 +1396,8 @@ pub(crate) fn restore_onto_with(
     // Already as the backup holds them: no new backup, nothing written; the
     // backup is still marked as used.
     let now_held = read_now(inside)?;
+    // What the player was shown is checked before anything is taken.
+    removals_agreed(&wants, &now_held, agreed)?;
     if wants
         .iter()
         .all(|(file, want)| !want.differs(now_held.bytes(*file)))
@@ -1346,22 +1419,29 @@ pub(crate) fn restore_onto_with(
             },
         });
     }
+    // One read decides it all: the removals agreed, the backup's copies and
+    // the bytes every write is conditional on.
     let taken = match plan {
-        Some(plan) => Some(capture_with(
-            inside,
-            Reason::Restore {
-                from: source.meta.at,
-            },
-            &Plan { limit, ..*plan },
-            &[id],
-            step,
-        )?),
+        Some(plan) => Some({
+            step("capture")?;
+            capture_held(
+                inside,
+                Reason::Restore {
+                    from: source.meta.at,
+                },
+                &Plan { limit, ..*plan },
+                &[id],
+                now_held.clone(),
+                step,
+            )?
+        }),
         None => None,
     };
-    let mut result = put_back(inside, &wants, taken.as_ref(), writing, step).map(|done| Restored {
-        new_settings,
-        ..done
-    });
+    let mut result =
+        put_back(inside, &wants, &now_held, taken.as_ref(), writing, step).map(|done| Restored {
+            new_settings,
+            ..done
+        });
     let changed = match &result {
         Ok(done) => !done.restored.is_empty() || !done.removed.is_empty(),
         Err(BackupError::PartWay(stop)) => !stop.restored.is_empty(),
@@ -1547,32 +1627,38 @@ fn with_pg(
     }
 }
 
-/// Add PG's value for each setting new in the installed build to the
-/// settings files of the game in use: in `pg`, PG's verified list for it,
-/// and not in `old`, the setting names recorded for the build the files
-/// came from, and absent from the file ([`with_pg`]). Each file is read,
-/// composed in memory and committed once, only while it still holds the
-/// bytes read ([`commit::replace_if`]); a value it has is never changed. A
-/// second run adds nothing. Returns the keys added, one per setting.
-///
-/// # Errors
-///
-/// [`FillStopped`]: a file is a link, changed meanwhile, or a read or
-/// write failed; the files before it keep what was added to them, and
-/// [`FillStopped::added`] names those settings.
-pub fn fill_new(inside: &Closed<'_>, pg: &Index, old: &Keys) -> Result<Vec<String>, FillStopped> {
-    fill_new_with(inside, pg, old, &mut |_| Ok(()))
-}
-
-/// Where [`fill_new`] stopped: the settings it had already added to the
-/// files before it (still there), and why it stopped.
+/// A fill that stopped part-way: the keys added before it stopped, and
+/// why it stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{error}")]
 pub struct FillStopped {
-    /// The keys already added, one per setting.
+    /// The keys added to the files written before it stopped.
     pub added: Vec<String>,
     /// Why it stopped.
     pub error: BackupError,
+}
+
+/// Add PG's value for each setting new in the installed build to the
+/// settings files of the game in use named in `only` ([`SettingsFile::name`]):
+/// in `pg`, PG's verified list for it, and not in `old`, the setting names
+/// recorded for the build the files came from, and absent from the file
+/// ([`with_pg`]). Each file is read, composed in memory and committed
+/// once, only while it still holds the bytes read ([`commit::replace_if`]);
+/// a value it has is never changed. A second run adds nothing. Returns the
+/// keys added, one per setting.
+///
+/// # Errors
+///
+/// [`FillStopped`] with [`BackupError::Io`]: a file is a link, changed
+/// meanwhile, or a read or write failed; the files before it keep what was
+/// added to them, and its keys are in [`FillStopped::added`].
+pub fn fill_new(
+    inside: &Closed<'_>,
+    pg: &Index,
+    old: &Keys,
+    only: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>, FillStopped> {
+    fill_new_with(inside, pg, old, only, &mut |_| Ok(()))
 }
 
 /// [`fill_new`] with `step` asked right before each write.
@@ -1580,48 +1666,51 @@ pub(crate) fn fill_new_with(
     inside: &Closed<'_>,
     pg: &Index,
     old: &Keys,
+    only: &std::collections::BTreeSet<String>,
     step: &mut Step<'_>,
 ) -> Result<Vec<String>, FillStopped> {
-    let stop = |added: &[String], error: BackupError| FillStopped {
-        added: added.to_vec(),
-        error,
-    };
-    inside
-        .recheck()
-        .map_err(|e| stop(&[], BackupError::Io(e.to_string())))?;
-    let system = inside
-        .folder("System")
-        .map_err(|e| stop(&[], io_error(&e)))?
-        .into_path();
-    let held = read_now(inside).map_err(|e| stop(&[], e))?;
     let mut added = Vec::new();
-    for (file, path, bytes) in &held.files {
-        let Some(bytes) = bytes else { continue };
-        let mut keys = Vec::new();
-        let filled = with_pg(*file, bytes, (pg, old), &mut keys);
-        if keys.is_empty() {
-            continue;
-        }
-        (|| -> io::Result<()> {
+    let mut fill = || -> Result<(), BackupError> {
+        inside
+            .recheck()
+            .map_err(|e| BackupError::Io(e.to_string()))?;
+        let system = inside
+            .folder("System")
+            .map_err(|e| io_error(&e))?
+            .into_path();
+        let held = read_now(inside)?;
+        for (file, path, bytes) in &held.files {
+            let Some(bytes) = bytes.as_ref().filter(|_| only.contains(file.name())) else {
+                continue;
+            };
+            let mut keys = Vec::new();
+            let filled = with_pg(*file, bytes, (pg, old), &mut keys);
+            if keys.is_empty() {
+                continue;
+            }
             step(&format!("fill {}", file.name()))?;
             let dest = inside.file_at(path)?;
             let mut tmp = NamedTempFile::new_in(&system)?;
             tmp.write_all(&filled)?;
             let tmp = commit::finish(tmp)?;
-            commit::replace_if(inside, tmp, &dest, Some(bytes))
-        })()
-        .map_err(|e| stop(&added, io_error(&e)))?;
-        added.extend(keys);
+            commit::replace_if(inside, tmp, &dest, Some(bytes))?;
+            added.extend(keys);
+        }
+        Ok(())
+    };
+    match fill() {
+        Ok(()) => Ok(added),
+        Err(error) => Err(FillStopped { added, error }),
     }
-    Ok(added)
 }
 
 /// The writes of [`restore_onto_with`]: each file changed to what `wants`
-/// says, conditional on the bytes `taken` holds (without: all three read
-/// first, so a link refuses before anything is written).
+/// says, conditional on the bytes `held` holds (read once, first, so a link
+/// refuses before anything is written; `taken`, the backup of them).
 fn put_back(
     inside: &Closed<'_>,
     wants: &[(SettingsFile, Want)],
+    held: &Held,
     taken: Option<&Taken>,
     writing: &mut Writing<'_>,
     step: &mut Step<'_>,
@@ -1634,10 +1723,6 @@ fn put_back(
         .folder("System")
         .map_err(|e| io_error(&e))?
         .into_path();
-    let held = match &taken {
-        Some(t) => t.held.clone(),
-        None => read_now(inside)?,
-    };
     let mut done = Restored {
         backup: taken.as_ref().map(|t| t.id.clone()),
         restored: Vec::new(),

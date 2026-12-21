@@ -2447,6 +2447,31 @@ fn an_unreadable_tone_stays_the_same_when_only_lines_it_does_not_read_changed() 
 }
 
 #[test]
+fn a_shader_gamma_value_without_fragment_programs_does_not_revive_an_unreadable_tone() {
+    // As above with Direct3D 9's fragment programs off on both sides; this
+    // install's Direct3D 9 then gets a shader gamma value, which draws
+    // nothing without them.
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    let lowest = ["WinDrv.WindowsClient", "SDLDrv.SDLClient"]
+        .iter()
+        .fold(PG_LOOK.to_string(), |text, client| {
+            with_value(&text, client, "Brightness", "0.200000")
+        });
+    let off = with_value(&lowest, D3D9.section(), "UseFragmentProgram", "False");
+    with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
+        let zip = exported(dir.path(), "Lowest", &off);
+        assert_eq!(rows_of(&listed(&zip, &install, &off)), [], "as exported");
+        for value in ["Always", "Non-fullscreen", "Never", "Sometimes"] {
+            let here = with_value(&off, D3D9.section(), "UseShaderGamma", value);
+            let l = listed(&zip, &install, &here);
+            assert_eq!(rows_of(&l), [], "{value}");
+            assert_eq!(l.kept, Vec::<String>::new(), "{value}");
+        }
+    });
+}
+
+#[test]
 fn a_value_the_conversion_reads_is_not_named_as_skipped() {
     // The file played with Direct3D 9 and has a Brightness of its own
     // there, which PG's preset doesn't set: the tone is read from it.

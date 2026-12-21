@@ -158,6 +158,14 @@ pub struct OwedFill {
     /// The setting names recorded for `from` ([`KEY_SETS_FILE`]); `None`
     /// when none were.
     pub from_keys: Option<Keys>,
+    /// The settings files (`User.ini`, …) still owed the fill: the ones
+    /// carried into `to` and not replaced since. `None`: all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<BTreeSet<String>>,
+    /// The fill owed before the switch to `to` began: owed again when that
+    /// switch does not happen (it fails or is undone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Box<OwedFill>>,
 }
 
 /// The latest settings step ([`Ut99State::last_settings_step`]): the install

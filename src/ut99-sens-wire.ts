@@ -129,6 +129,21 @@ export function mouseRequest(way: Way, m: MouseBoxes, basis: Ut99MouseBasis | nu
   return { command: "cm", args: { dpi, cm360, shared }, shown };
 }
 
+// `way`'s preview has something to show: the box it sends holds a value,
+// or, on the distance way with neither linked box typed in, a shared box
+// was typed in (the turn the file gives is kept, with or without a DPI).
+export function previewWanted(way: Way, m: MouseBoxes): boolean {
+  const field = way === "ut4" ? m.ut4Sensitivity : m.last === "sens" ? m.gameSens : m.cm;
+  if (field.trim() !== "") return true;
+  return way === "cm" && m.last === null && (m.fovTyped || m.turnSpeedTyped || m.lookSpeedTyped);
+}
+
+// The game's values read now differ from those read before, so an After
+// line worked out against the old ones shows a stale Before.
+export function nowChanged(before: unknown, now: unknown): boolean {
+  return JSON.stringify(before ?? null) !== JSON.stringify(now ?? null);
+}
+
 // The command and arguments Apply sends for `req`: the preview's arguments
 // and the basis.
 export function applyCall(req: MouseRequest): { command: string; args: Record<string, unknown> } {

@@ -259,6 +259,9 @@ struct RestoreArgs {
     #[allow(dead_code)]
     id: String,
     backup: bool,
+    #[allow(dead_code)]
+    undo: bool,
+    removes: Vec<String>,
 }
 
 /// What Restore PG settings sends.
@@ -289,9 +292,12 @@ fn every_backup_request_says_whether_to_back_up_first() {
     let backup_of = |section: &str, args: &Value| -> bool {
         match section {
             "restore" => {
-                serde_json::from_value::<RestoreArgs>(args.clone())
-                    .expect("args")
-                    .backup
+                let a: RestoreArgs = serde_json::from_value(args.clone()).expect("args");
+                assert!(a
+                    .removes
+                    .iter()
+                    .all(|f| ncp_host::ut99::preset::SettingsFile::from_name(f).is_some()));
+                a.backup
             }
             "restore_pg" => {
                 let a: ResetArgs = serde_json::from_value(args.clone()).expect("args");
@@ -433,15 +439,25 @@ fn use_pg_for_all_says_whether_to_back_up_first() {
     let mut lacking = section["args"].clone();
     lacking.as_object_mut().expect("args").remove("backup");
     assert!(serde_json::from_value::<UsePgAllArgs>(lacking).is_err());
-    let returned: Vec<bool> = cases("use_pg_all", "returns")
-        .iter()
-        .map(|(name, v)| {
-            round_trips::<super::check::Ut99UsePgBackup>(name, v)
-                .backup
-                .is_some()
+    let returned: Vec<(bool, usize)> = cases("use_pg_all", "returns")
+        .into_iter()
+        .map(|(name, mut v)| {
+            // `written` sits beside the backup fields: settings file names.
+            let written: Vec<String> = serde_json::from_value(
+                v.as_object_mut()
+                    .expect("an answer")
+                    .remove("written")
+                    .expect("written"),
+            )
+            .expect("names");
+            assert!(written
+                .iter()
+                .all(|f| ncp_host::ut99::preset::SettingsFile::from_name(f).is_some()));
+            let backup = round_trips::<super::check::Ut99UsePgBackup>(&name, &v).backup;
+            (backup.is_some(), written.len())
         })
         .collect();
-    assert_eq!(returned, [true, false]);
+    assert_eq!(returned, [(true, 2), (false, 1), (false, 0)]);
     let row: super::backup::Ut99Backup = round_trips("use_pg_all backup", &section["backup"]);
     assert_eq!(
         row.reason,
@@ -601,4 +617,51 @@ fn the_backup_a_repair_took_before_it_asked_again_is_what_the_tab_reads() {
         serde_json::to_value(super::verify::Ut99RepairTaken::default()).unwrap(),
         serde_json::json!({})
     );
+}
+
+// ---- Undo, restore and stops (`undo.json`) -------------------------------------------
+
+/// Every answer of `undo.json` is one the backend sends, field for field,
+/// and every request one it takes.
+#[test]
+fn the_undo_answers_the_tab_reads_are_what_the_backend_sends() {
+    use super::backup::{Ut99Backups, Ut99RestoreRefusal, Ut99Restored};
+    let all = read("undo.json");
+    for list in ["list_a", "list_b"] {
+        let list: Ut99Backups = round_trips(list, &all[list]);
+        listed_in_order("undo list", &list);
+    }
+    let restore = &all["restore"];
+    for request in restore["requests"].as_array().expect("requests") {
+        let a: RestoreArgs = serde_json::from_value(request["args"].clone()).expect("restore args");
+        assert!(a
+            .removes
+            .iter()
+            .all(|f| ncp_host::ut99::preset::SettingsFile::from_name(f).is_some()));
+    }
+    let gone: Ut99RestoreRefusal = round_trips("step_changed", &restore["step_changed"]["value"]);
+    assert!(gone.step_changed.is_some() && !gone.removals_changed);
+    let changed: Ut99RestoreRefusal =
+        round_trips("removals_changed", &restore["removals_changed"]["value"]);
+    assert!(changed.removals_changed && changed.step_changed.is_none());
+    let _: Ut99Backups = round_trips(
+        "list_while_asking",
+        &restore["removals_changed"]["list_while_asking"],
+    );
+    let _: Ut99Restored = round_trips("removed", &restore["removed"]["value"]);
+    for case in all["install_failures"]
+        .as_array()
+        .expect("install_failures")
+    {
+        let name = case["name"].as_str().expect("a name");
+        let _: super::install::Ut99InstallError = round_trips(name, &case["value"]);
+    }
+    for case in all["repair_asks"].as_array().expect("repair_asks") {
+        let name = case["name"].as_str().expect("a name");
+        let mut value = case["value"].clone();
+        let asks = value.as_object_mut().expect("an answer");
+        assert!(asks.remove("confirm_runtime").is_some(), "{name}");
+        assert!(asks.remove("confirm_previous").is_some(), "{name}");
+        let _: super::verify::Ut99RepairTaken = round_trips(name, &value);
+    }
 }

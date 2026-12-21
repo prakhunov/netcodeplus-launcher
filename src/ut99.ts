@@ -21,9 +21,10 @@ import {
   showUt99SettingsCheck,
   type Ut99SettingsCheck,
 } from "./ut99-check";
-import { escape, size, when } from "./ut99-format";
+import { escape, size } from "./ut99-format";
 import { askStep } from "./ut99-ask";
 import {
+  backupDate,
   backupsHtml,
   initUt99Backups,
   newestUt99Backup,
@@ -31,6 +32,7 @@ import {
   readUt99Backups,
   resetUt99Backups,
   stepDismissHtml,
+  stepMayChange,
   stepUt99Backup,
 } from "./ut99-backups";
 import { importHtml, initUt99Import, resetUt99Import } from "./ut99-import";
@@ -54,7 +56,10 @@ import {
   GAME_KNOWN,
   gameHeading,
   gameLine,
+  installFailure,
+  installFailureLines,
   installRequest,
+  installedText,
   lookFailed,
   noteLines,
   NO_BACKUP,
@@ -69,6 +74,10 @@ import {
   reinstallQuestion,
   reinstallBackedUpQuestion,
   repairAgain,
+  repairBackupOf,
+  repairStoppedLines,
+  NO_REPAIR_BACKUP,
+  type RepairBackup,
   type GameLook,
   type RepairArgs,
   type RepairAsk,
@@ -291,11 +300,19 @@ export async function initUt99(): Promise<void> {
   // A refused start re-reads the local status: a game started outside the
   // launcher then shows as Playing.
   initUt99AimTrainer({ starting: startLaunching, failed: () => { stopLaunching(); void refreshAfterGame(); } });
-  initUt99SettingsCheck({ backupsKept: () => ut99.status?.backups_kept, readBackups: readUt99Backups });
+  // A step that may have moved the step backup ended: the note's Undo goes
+  // before the tab is drawn again, until the list is read again.
+  const readAfterStep = (): Promise<string | null | undefined> => {
+    stepMayChange();
+    drawUt99();
+    return readUt99Backups();
+  };
+  initUt99SettingsCheck({ backupsKept: () => ut99.status?.backups_kept, readBackups: readAfterStep });
   // After an Import: the tab's status, then the settings check and the
   // mouse card read the files again, without the network.
   initUt99Import({
     changed: (status) => {
+      stepMayChange();
       keepRecovered(status as Ut99Status);
       resetUt99SettingsCheck();
       void refreshUt99SettingsCheckLocal();
@@ -304,7 +321,7 @@ export async function initUt99(): Promise<void> {
     },
     newestBackup: newestUt99Backup,
     backupsKept: () => ut99.status?.backups_kept,
-    readBackups: readUt99Backups,
+    readBackups: readAfterStep,
   });
   // After a restore the settings files are others: read as after the game.
   initUt99Backups({
@@ -491,7 +508,7 @@ function noticesHtml(s: Ut99Status, locked: boolean): string {
           l.dismiss, "info");
       case "step": {
         // The backend's step goes away through its own dismiss.
-        const said = step ? stepLine(step, when) : null;
+        const said = step ? stepLine(step, backupDate()) : null;
         return step && said
           ? row(escape(said.text),
               `<button type="button" class="link-btn" data-ut99-backup="restore" data-id="${escape(step.id)}"${off}>${said.button}</button>${stepDismissHtml(step.id)}`,
@@ -1052,17 +1069,21 @@ async function installUt99(
         ? `<span class="ok">✓ Using UT99 ${escape(s.installed?.tag ?? "")} from that folder.</span>`
         : s.files_only
         ? notes ? "" : `<span class="ok">✓ Updated.</span>`
-        : `<span class="ok">✓ ${done} ${escape(s.installed?.tag ?? "UT99")}.</span>`;
+        : `<span class="ok">${escape(installedText(done, s.installed?.tag ?? "UT99", reinstall, sendBackup))}</span>`;
       showResult("tab", head + notes + keptHtml(s.kept_moved, op));
     }
   } catch (err) {
-    // Only the backend's own "cancelled" is a cancel; any other error is
-    // shown as it is, also after a Cancel click.
-    showResult("tab", String(err) !== "cancelled"
-      ? `<span class="warn">${escape(String(err))}</span>`
-      : repairing
-      ? `<span class="warn">Update cancelled. What was already downloaded stays in the install folder, so the next Update picks up from there.</span>`
-      : `<span class="warn">${what} cancelled. The game you have wasn't changed. What was already downloaded stays in the install folder, so the next try picks up from there.</span>`);
+    // Only the backend's own cancel is a cancel; any other error is shown
+    // as it is, also after a Cancel click. A game changed but not recorded
+    // is said as such, and notes about runtime files that stayed are kept.
+    const f = installFailure(err);
+    if (f.switched) treeChanged();
+    // A Clean reinstall may have stopped after its backup.
+    stepMayChange();
+    const [head, ...rest] = installFailureLines(f, repairing
+      ? "Update cancelled. What was already downloaded stays in the install folder, so the next Update picks up from there."
+      : `${what} cancelled. The game you have wasn't changed. What was already downloaded stays in the install folder, so the next try picks up from there.`);
+    showResult("tab", `<span class="warn">${escape(head)}</span>${backupNotesHtml(rest)}`);
   } finally {
     ut99.installing = false;
     ut99.reinstalling = false;
@@ -1105,21 +1126,32 @@ async function reinstallUt99(): Promise<void> {
 // Microsoft's runtime installed in Windows, or would replace the previous
 // build, asks first; the answers go with the next request, and whatever
 // changed meanwhile is asked about again. Cancel on any question changes
-// nothing.
+// nothing more; a settings backup made before the question stays.
 // `rebuild`: the game's files are made again, which swaps the game folder:
 // the settings are backed up first, asked when 0 backups are kept.
 async function repairUt99(rebuild: boolean): Promise<void> {
   const backup = rebuild ? await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "repair" }, null) : false;
   if (backup === null) return;
   let args: RepairArgs = firstRepair(backup);
+  // A settings backup this Repair already made before it asked again.
+  let made: RepairBackup = NO_REPAIR_BACKUP;
   for (;;) {
-    const ask = await runRepair(args);
-    if (!ask) return;
+    const stop = await runRepair(args, made);
+    if (!stop) return;
+    made = stop.made;
+    const said = repairStoppedLines(made);
+    // A backup was made: the list has it, and the line says so while the
+    // question is open, not that nothing was changed.
+    if (made.taken !== null) {
+      showResult("tab", `<span class="warn">${escape(said[0])}</span>${backupNotesHtml(said.slice(1))}`);
+      void readUt99Backups();
+    }
     // Nothing runs while the questions wait, so the tab is drawn again
     // first: behind them, and after Cancel, it shows Verify & Repair.
     drawUt99();
+    const ask = stop.ask;
     if ((ask.runtime && !(await installRuntimeFirst())) || (ask.previous && !(await replacePrevious(ask.previous)))) {
-      showResult("tab", `<span class="warn">Repair didn't start. Nothing was changed.</span>`);
+      showResult("tab", `<span class="warn">${escape(said[0])}</span>${backupNotesHtml(said.slice(1))}`);
       return;
     }
     args = repairAgain(args, ask);
@@ -1145,8 +1177,9 @@ function replacePrevious(p: Ut99PreviousBuild): Promise<boolean> {
 
 // One Repair request with the player's answers (`args`); shown like an
 // install, with its progress and Cancel until the new files are put in
-// place. Returns the questions when nothing was done.
-async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
+// place. Returns the questions when nothing was done, with the settings
+// backup this Repair made so far (`made`, before this request).
+async function runRepair(args: RepairArgs, made: RepairBackup): Promise<{ ask: RepairAsk; made: RepairBackup } | null> {
   if (ut99.installing) return null;
   ut99.installing = true;
   ut99.fixing = true;
@@ -1157,10 +1190,16 @@ async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
   drawUt99();
   try {
     // ut99::verify::Ut99Repair: the status, whether everything was
-    // repaired, and whether the runtime question has to be asked.
-    const s = await invoke<Ut99Status & { finished: boolean; confirm_runtime: boolean }>("ut99_repair", { ...args });
+    // repaired, whether the runtime question has to be asked, and a
+    // settings backup made before it had to ask (left out unless made).
+    const s = await invoke<Ut99Status & { finished: boolean; confirm_runtime: boolean; backup_taken?: string; pruned?: string[] }>(
+      "ut99_repair",
+      { ...args },
+    );
     keepRecovered(s);
-    if (s.confirm_previous || s.confirm_runtime) return { previous: s.confirm_previous, runtime: s.confirm_runtime };
+    if (s.confirm_previous || s.confirm_runtime) {
+      return { ask: { previous: s.confirm_previous, runtime: s.confirm_runtime }, made: repairBackupOf(s, made) };
+    }
     treeChanged();
     showResult(
       "tab",
@@ -1173,12 +1212,13 @@ async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
   } catch (err) {
     // The Verify result was used up: the tab offers Verify again, not a
     // Repair that can only say "Verify first". An error means nothing in
-    // the game folder changed.
-    resetUt99Verify();
-    const text = String(err);
-    showResult("tab", text === "cancelled"
-      ? `<span class="warn">Repair cancelled. The game you have wasn't changed.</span>`
-      : `<span class="warn">${escape(text)}${text.includes("Verify") ? "" : " Click Verify to check again."}</span>`);
+    // the game folder changed, unless it says the game was switched.
+    const f = installFailure(err);
+    if (f.switched) treeChanged();
+    else resetUt99Verify();
+    const verify = f.switched || f.cancelled || f.message.includes("Verify") ? "" : " Click Verify to check again.";
+    const [head, ...rest] = installFailureLines(f, "Repair cancelled. The game you have wasn't changed.");
+    showResult("tab", `<span class="warn">${escape(head)}${verify}</span>${backupNotesHtml(rest)}`);
   } finally {
     ut99.installing = false;
     ut99.fixing = false;
@@ -1208,6 +1248,7 @@ async function resetUt99Settings(file: string): Promise<void> {
   try {
     const call = resetSettingsCall(file, backup);
     const r = await invoke<Ut99Reset>(call.command, call.args);
+    stepMayChange();
     keepRecovered(r.status);
     const kept = r.kept.length
       ? ` Kept your own ${escape(r.kept.join(", "))}; PG's ${r.kept.length === 1 ? "copy was" : "copies were"} not placed.`
@@ -1217,6 +1258,8 @@ async function resetUt99Settings(file: string): Promise<void> {
       `<span class="ok">✓ ${escape(file)} has PG's settings again.${kept}${r.backup === null ? ` ${NO_BACKUP}` : ""}</span>${backupNotesHtml(r.notes)}`,
     );
   } catch (err) {
+    // It may have stopped after a backup or a write.
+    stepMayChange();
     showResult("restore", `<span class="warn">${escape(String(err))}</span>`);
   } finally {
     ut99.resetting = false;

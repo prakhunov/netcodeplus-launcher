@@ -39,7 +39,17 @@
 
 import { invoke } from "./ut99-log";
 import { flashResult, resultHtml, showResult, startUt99Action } from "./ut99-result";
-import { applyCall, COMMANDS, dpiOf, mouseRequest, type Command, type Ut99MouseBasis, type Way } from "./ut99-sens-wire";
+import {
+  applyCall,
+  COMMANDS,
+  dpiOf,
+  mouseRequest,
+  nowChanged,
+  previewWanted,
+  type Command,
+  type Ut99MouseBasis,
+  type Way,
+} from "./ut99-sens-wire";
 import "./ut99-sens.css";
 
 // Mirrors src-tauri ut99::mouse::Ut99MouseLook: up and down, when MouseY's
@@ -490,6 +500,7 @@ async function readNow(): Promise<void> {
 // DPI; a new value there redoes the After lines and filled-in boxes it
 // changes.
 function keep(s: Ut99MouseStatus): void {
+  const before = mouse.status?.now ?? null;
   mouse.status = s;
   if (!mouse.dpiTyped && mouse.dpi.trim() === "" && s.dpi !== null) {
     mouse.dpi = String(s.dpi);
@@ -532,7 +543,9 @@ function keep(s: Ut99MouseStatus): void {
     set(file);
     setBox(id, file);
   });
-  if (changed.length === 0 && !exactChanged) return;
+  // A new reading also redoes the After lines: their Before is the reading
+  // they were shown with, and a preview answered first must not keep it.
+  if (changed.length === 0 && !exactChanged && !nowChanged(before, now)) return;
   staleAfter("cm");
   staleAfter("ut4");
   void preview("cm");
@@ -548,10 +561,9 @@ async function preview(way: Way): Promise<void> {
   const mine = ++previewGen[way];
   const req = mouseRequest(way, mouse, mouse.status?.basis ?? null);
   const sendsSens = mouse.last === "sens";
-  const field = way === "ut4" ? mouse.ut4Sensitivity : sendsSens ? mouse.gameSens : mouse.cm;
   let line = "";
   let answer: Ut99MousePreview | null = null;
-  if (field.trim() === "") line = "";
+  if (!previewWanted(way, mouse)) line = "";
   else if (typeof req === "string") line = warn(req);
   else {
     try {

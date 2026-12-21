@@ -14,6 +14,7 @@ import {
   answer,
   answersFor,
   applyRequest,
+  carryChoices,
   chooseRequest,
   filtering,
   groupBox,
@@ -45,7 +46,9 @@ interface Preview {
     label: string;
     rows: {
       id: string;
+      group: string;
       label: string;
+      ticked: boolean;
       entries: Entry[];
       question: { text: string; key: string; no_label: string | null; no: Entry[]; no_line: string; with: string[] } | null;
     }[];
@@ -56,6 +59,8 @@ interface PickCase {
   name: string;
   ticked: string[];
   answers: Record<string, boolean>;
+  // The question rows sent unticked, each with its question's key.
+  unticked: unknown[];
   picks: unknown[];
 }
 
@@ -73,13 +78,25 @@ test("each answer goes back with the question's key, never its text", () => {
   }
 });
 
-test("Import sends the list, its digest and the rows the count was asked for", () => {
+test("Import sends the list, its digest, the rows the count was asked for and the question rows left unticked", () => {
   for (const c of cases) {
     const ticked = new Set(c.ticked);
     const apply = applyRequest(7, preview, ticked, answersOf(c));
-    assert.deepEqual(apply, { list: 7, digest: preview.digest, rows: c.picks }, c.name);
-    assert.deepEqual(chooseRequest(7, preview.groups, ticked, answersOf(c)), { list: 7, rows: apply.rows }, c.name);
+    assert.deepEqual(apply, { list: 7, digest: preview.digest, rows: c.picks, unticked: c.unticked }, c.name);
+    assert.deepEqual(
+      chooseRequest(7, preview.groups, ticked, answersOf(c)),
+      { list: 7, rows: apply.rows, unticked: apply.unticked },
+      c.name,
+    );
   }
+});
+
+test("an unticked question row goes back with its question's key and no answer", () => {
+  const question = preview.groups[0].rows[0].question;
+  const ticked = new Set(caseNamed("question unticked").ticked);
+  // Answered before it was unticked: the answer is taken back.
+  const answers = answersFor(ticked, new Map([[questionRow, false]]));
+  assert.deepEqual(applyRequest(7, preview, ticked, answers).unticked, [{ id: questionRow, question: question?.key }]);
 });
 
 // What Import writes for each case, by its name (ChoiceView).
@@ -232,4 +249,46 @@ test("the group's box covers the rows the search hides, and its header counts th
   assert.deepEqual(groupBox(rowIds, ticked), { state: "some", on: 2, total: 3 });
   assert.deepEqual([...setGroup(rowIds, ticked, true)].sort(), [...rowIds].sort());
   assert.deepEqual([...setGroup(rowIds, ticked, false)], []);
+});
+
+// The list as the backend sends it again, with the row `id` changed.
+type ListRow = Preview["groups"][number]["rows"][number];
+const listRows = (): ListRow[] => structuredClone(preview.groups[0].rows);
+const sameRow = (a: ListRow, b: ListRow) => JSON.stringify(a) === JSON.stringify(b);
+const changed = (id: string): ListRow[] =>
+  listRows().map((r) => (r.id === id ? { ...r, entries: r.entries.map((e) => ({ ...e, old: `${e.old}x` })) } : r));
+
+test("a list read again keeps the choices on rows that didn't change and names the others", () => {
+  // The player unticked HUD opacity (ticked when the list starts) and
+  // answered No; the crosshair list changed in the folder.
+  const ticked = new Set([igplusRow, listRow]);
+  const answers = new Map([[igplusRow, false]]);
+  const c = carryChoices(listRows(), changed(listRow), ticked, answers, sameRow);
+  assert.deepEqual([...c.ticked].sort(), [igplusRow, listRow].sort(), "opacity stays unticked");
+  assert.deepEqual([...c.answers], [[igplusRow, false]]);
+  assert.deepEqual(c.reset, [listRow], "a changed row starts as the list ticks it");
+  // Nothing changed: everything stays, nothing to show.
+  const same = carryChoices(listRows(), listRows(), ticked, answers, sameRow);
+  assert.deepEqual([...same.ticked].sort(), [igplusRow, listRow].sort());
+  assert.deepEqual(same.reset, []);
+  // The unticked row itself changed: it starts ticked again, and is named so
+  // the tab shows it.
+  const back = carryChoices(listRows(), changed(opacityRow), ticked, answers, sameRow);
+  assert.equal(back.ticked.has(opacityRow), true);
+  assert.deepEqual(back.reset, [opacityRow]);
+  // A changed question row loses its answer.
+  const asked = carryChoices(listRows(), changed(igplusRow), ticked, answers, sameRow);
+  assert.deepEqual([...asked.answers], []);
+  assert.deepEqual(asked.reset, [igplusRow]);
+  // A new row that starts unticked and a changed row unticked on both sides
+  // don't matter.
+  const quiet = carryChoices(
+    listRows().filter((r) => r.id !== opacityRow),
+    listRows().map((r) => ({ ...r, ticked: r.id === opacityRow ? false : r.ticked })),
+    ticked,
+    answers,
+    sameRow,
+  );
+  assert.deepEqual(quiet.reset, []);
+  assert.equal(quiet.ticked.has(opacityRow), false);
 });

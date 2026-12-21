@@ -12,9 +12,24 @@ use ncp_host::ut99::switch::{game_dir, Recovery};
 use super::super::boundary_tests::{installed, record, Slot};
 use super::super::state;
 use super::{
-    begin_step, dismiss_at, finish_restore, list_at, note_step, restore_claimed, restore_inside,
-    settle_left_step, Restoring, Ut99Backups, NOTED_WHILE_HELD, RETIRED,
+    begin_step, dismiss_at, finish_restore, list_at, restore_claimed, restore_inside,
+    settle_left_step, Asked, Restoring, Ut99Backups, NOTED_WHILE_HELD, RETIRED,
 };
+
+/// Record in the state that the latest settings step on `root` took the
+/// backup `backup`.
+fn note_step(state_file: &Path, root: &Path, backup: Option<String>) -> Result<(), String> {
+    state::update(state_file, |s| s.set_settings_step(root, backup)).map(drop)
+}
+
+/// A restore request deleting nothing.
+fn asked(backup: bool, undo: bool) -> Asked {
+    Asked {
+        backup,
+        undo,
+        removes: Vec::new(),
+    }
+}
 
 fn at(minutes: i64) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
@@ -96,7 +111,7 @@ impl Fx {
                 id,
                 (at(minutes), &limit),
                 backed_up.then_some(&plan),
-                None,
+                (None, None),
                 None,
             )
         });
@@ -104,12 +119,12 @@ impl Fx {
             panic!("not an Undo");
         };
         let answer = done.0.clone();
-        let _ = finish_restore(&self.state, &self.root, id, restoring);
+        let _ = finish_restore(&self.state, &self.root, id, restoring, |_| None);
         answer
     }
 
     fn list(&self) -> Ut99Backups {
-        list_at(&self.state, &self.root).unwrap()
+        list_at(&self.state, &self.root, Some(&Slot), |_| None).unwrap()
     }
 
     fn ids(&self) -> Vec<String> {
@@ -210,6 +225,7 @@ fn a_restore_that_stops_after_a_file_is_the_step() {
         &fx.root,
         &first,
         Restoring::done(part_way(Vec::new()), Some(step)),
+        |_| None,
     );
     assert_eq!(fx.list().step, None);
     let step = begin_step(&fx.state, &fx.root, Some(&taken), &["User.ini"]).unwrap();
@@ -218,6 +234,7 @@ fn a_restore_that_stops_after_a_file_is_the_step() {
         &fx.root,
         &first,
         Restoring::done(part_way(vec!["UnrealTournament.ini".into()]), Some(step)),
+        |_| None,
     );
     assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
 }
@@ -274,7 +291,7 @@ fn dismiss_clears_the_step_and_keeps_every_backup() {
     let fx = fixture();
     let first = fx.take(0);
     note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
-    let list = dismiss_at(&fx.state, &fx.root, &first).unwrap();
+    let list = dismiss_at(&fx.state, &fx.root, &first, Some(&Slot), |_| None).unwrap();
     assert_eq!(list.step, None);
     assert_eq!(list.backups.len(), 1);
 }
@@ -317,8 +334,7 @@ fn restore_notes_its_step_while_it_holds_the_install_slot() {
     let done = tauri::async_runtime::block_on(restore_claimed(
         fx.state.clone(),
         first,
-        true,
-        false,
+        asked(true, false),
         |_| None,
     ))
     .unwrap();
@@ -381,8 +397,7 @@ fn a_restore_of_another_build_adds_new_settings_or_says_why_it_did_not() {
         let done = tauri::async_runtime::block_on(restore_claimed(
             fx.state.clone(),
             first.clone(),
-            true,
-            false,
+            asked(true, false),
             list_for,
         ))
         .unwrap();
@@ -446,10 +461,10 @@ fn dismiss_clears_only_the_step_the_tab_showed() {
     note_step(&fx.state, &fx.root, Some(shown.clone())).unwrap();
     // A newer step since: Dismiss of the old line changes nothing.
     note_step(&fx.state, &fx.root, Some(newer.clone())).unwrap();
-    let list = dismiss_at(&fx.state, &fx.root, &shown).unwrap();
+    let list = dismiss_at(&fx.state, &fx.root, &shown, Some(&Slot), |_| None).unwrap();
     assert_eq!(list.step.as_deref(), Some(newer.as_str()));
     // Dismiss of the line shown now clears it.
-    let list = dismiss_at(&fx.state, &fx.root, &newer).unwrap();
+    let list = dismiss_at(&fx.state, &fx.root, &newer, Some(&Slot), |_| None).unwrap();
     assert_eq!(list.step, None);
     assert_eq!(list.backups.len(), 2);
 }
@@ -494,6 +509,7 @@ fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_no
         &fx.root,
         &first,
         Restoring::done(Err(BackupError::Io("the drive is full".into())), None),
+        |_| None,
     );
     assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
     // After a file: the backup taken first is the step.
@@ -506,6 +522,7 @@ fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_no
             failed(Some(taken.clone()), vec!["UnrealTournament.ini".into()]),
             Some(step),
         ),
+        |_| None,
     );
     assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
     // Without a backup: no step to offer.
@@ -518,6 +535,7 @@ fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_no
             failed(None, vec!["UnrealTournament.ini".into()]),
             Some(step),
         ),
+        |_| None,
     );
     assert_eq!(fx.list().step, None);
 }
@@ -569,7 +587,7 @@ fn dismiss_while_a_step_is_under_way_keeps_it_for_the_recovery() {
     note_step(&fx.state, &fx.root, Some(earlier.clone())).unwrap();
     let _left = begin_step(&fx.state, &fx.root, Some(&taken), &["User.ini"]).unwrap();
     assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
-    let list = dismiss_at(&fx.state, &fx.root, &taken).unwrap();
+    let list = dismiss_at(&fx.state, &fx.root, &taken, Some(&Slot), |_| None).unwrap();
     assert_eq!(list.step, None);
     assert!(state::read(&fx.state).unwrap().pending_step.is_some());
     // The launcher stopped; the next start puts the install in order.
@@ -603,7 +621,12 @@ fn dismiss_after_a_failed_settle_keeps_the_step_for_the_recovery() {
         "{note}"
     );
     assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
-    assert_eq!(dismiss_at(&fx.state, &fx.root, &taken).unwrap().step, None);
+    assert_eq!(
+        dismiss_at(&fx.state, &fx.root, &taken, Some(&Slot), |_| None)
+            .unwrap()
+            .step,
+        None
+    );
     settle_left_step(&fx.state, &fx.root, Recovery::Nothing);
     assert!(state::read(&fx.state).unwrap().pending_step.is_none());
     assert_eq!(
@@ -623,7 +646,12 @@ fn dismiss_of_a_step_does_not_hide_the_next_one() {
     let a = fx.take(0);
     let b = fx.take(1);
     note_step(&fx.state, &fx.root, Some(a.clone())).unwrap();
-    assert_eq!(dismiss_at(&fx.state, &fx.root, &a).unwrap().step, None);
+    assert_eq!(
+        dismiss_at(&fx.state, &fx.root, &a, Some(&Slot), |_| None)
+            .unwrap()
+            .step,
+        None
+    );
     let step = begin_step(&fx.state, &fx.root, Some(&b), &["User.ini"]).unwrap();
     assert_eq!(fx.list().step.as_deref(), Some(b.as_str()));
     step.settle(&["User.ini"]).unwrap();
@@ -733,11 +761,11 @@ fn a_restore_that_couldnt_settle_its_step_offers_its_own_backup() {
             &earlier,
             (at(1), &limit),
             Some(&plan),
-            None,
+            (None, None),
             None,
         )
     });
-    let done = finish_restore(&fx.state, &fx.root, &earlier, restoring).unwrap();
+    let done = finish_restore(&fx.state, &fx.root, &earlier, restoring, |_| None).unwrap();
     state::refuse_writes(&fx.state, None);
     let taken = done.backup.clone().expect("a backup");
     assert_eq!(done.restored, ["User.ini"]);
@@ -816,8 +844,7 @@ fn undo_of_a_step_that_is_no_longer_the_latest_touches_nothing() {
     let refusal = tauri::async_runtime::block_on(restore_claimed(
         fx.state.clone(),
         a.clone(),
-        true,
-        true,
+        asked(true, true),
         |_| None,
     ))
     .unwrap_err();
@@ -830,19 +857,20 @@ fn undo_of_a_step_that_is_no_longer_the_latest_touches_nothing() {
     let undone = tauri::async_runtime::block_on(restore_claimed(
         fx.state.clone(),
         b.clone(),
-        false,
-        true,
+        asked(false, true),
         |_| None,
     ))
     .unwrap();
     assert_eq!(undone.restored, ["User.ini"]);
     // A Restore of A from the list is the player's own choice: it runs.
     fx.write("User.ini", b"changed again");
-    let restored =
-        tauri::async_runtime::block_on(restore_claimed(fx.state.clone(), a, false, false, |_| {
-            None
-        }))
-        .unwrap();
+    let restored = tauri::async_runtime::block_on(restore_claimed(
+        fx.state.clone(),
+        a,
+        asked(false, false),
+        |_| None,
+    ))
+    .unwrap();
     assert_eq!(restored.restored, ["User.ini"]);
 }
 
@@ -860,10 +888,18 @@ fn undo_looks_at_the_step_again_right_before_its_first_write() {
     fx.write("User.ini", b"changed");
     let limit = || state::backups_limit(&fx.state);
     let restoring = fx.door(|inside| {
-        restore_inside(&fx.state, inside, &a, (at(2), &limit), None, None, Some(&a))
+        restore_inside(
+            &fx.state,
+            inside,
+            &a,
+            (at(2), &limit),
+            None,
+            (None, None),
+            Some(&a),
+        )
     });
     assert!(matches!(restoring, Restoring::StepChanged), "{restoring:?}");
     assert_eq!(user_ini(&fx), b"changed");
-    let refusal = finish_restore(&fx.state, &fx.root, &a, restoring).unwrap_err();
+    let refusal = finish_restore(&fx.state, &fx.root, &a, restoring, |_| None).unwrap_err();
     assert!(refusal.step_changed.is_some());
 }
