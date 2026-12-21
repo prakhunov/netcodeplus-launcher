@@ -66,6 +66,7 @@ import {
   installedText,
   SWITCHED_UNRECORDED,
   NO_BACKUP,
+  usePgAllNoBackup,
   newSettingsText,
   filledText,
   restoreRefusal,
@@ -241,11 +242,11 @@ const backupsWire = read("backups.json") as {
   back_up_now: { command: string; args: unknown; returns: { value: Ut99BackedUp }[]; refusals: { value: string }[] };
   restore: {
     command: string;
-    args: { id: string; backup: boolean };
-    requests: { name: string; args: { id: string; backup: boolean } }[];
+    args: { id: string; backup: boolean; undo: boolean; removes: string[] };
+    requests: { name: string; args: { id: string; backup: boolean; undo: boolean; removes: string[] } }[];
     returns: { name: string; value: Ut99Restored }[];
     refusals: { name: string; value: Ut99RestoreRefusal }[];
-    other_build: { name: string; args: { id: string; backup: boolean } };
+    other_build: { name: string; args: { id: string; backup: boolean; undo: boolean; removes: string[] } };
   };
   restore_pg: {
     command: string;
@@ -276,15 +277,6 @@ const BACKUP_KEYS = {
   removes: 1,
   pg_values: 1,
 } satisfies Record<keyof Ut99Backup, 1>;
-// backups.json gains these with the backend change that sends them;
-// undo.json already has them.
-const PENDING_BACKUP_KEYS = ["pg_values", "removes"];
-// A backup of backups.json with the values the backend sends for it there.
-const sentBackup = (b: Ut99Backup): Ut99Backup => ({
-  ...b,
-  removes: b.removes ?? [],
-  pg_values: b.pg_values ?? (b.same_build ? null : b.keys_recorded ? "added" : "no_record"),
-});
 const REFUSAL_KEYS = {
   message: 1,
   backup: 1,
@@ -316,10 +308,10 @@ const REASON_KEYS: Record<Ut99BackupReason["kind"], string[]> = {
 };
 const keys = (o: object) => Object.keys(o).sort();
 
-function checkList(list: Ut99Backups, name: string, pending: readonly string[] = PENDING_BACKUP_KEYS): void {
+function checkList(list: Ut99Backups, name: string): void {
   assert.deepEqual(keys(list), keys(LIST_KEYS), name);
   for (const b of list.backups) {
-    assert.deepEqual([...keys(b), ...pending].sort(), keys(BACKUP_KEYS), `${name}: ${b.id}`);
+    assert.deepEqual(keys(b), keys(BACKUP_KEYS), `${name}: ${b.id}`);
     assert.deepEqual(keys(b.reason), REASON_KEYS[b.reason.kind], `${name}: ${b.id}`);
     assert.deepEqual(keys(b.build), ["arch", "tag"], `${name}: ${b.id}`);
   }
@@ -357,7 +349,7 @@ test("the tab sends the backups commands as the backend takes them", () => {
   assert.deepEqual(dismissStepCall(backupsWire.dismiss.args.id), { command: backupsWire.dismiss.command, args: backupsWire.dismiss.args });
   const listed = backupsWire.list.returns[1].value.backups.find((b) => b.id === backupsWire.restore.args.id);
   if (!listed) throw new Error("the restored backup is not in the list");
-  assert.deepEqual(restoreCall(listed, backupsWire.restore.args.backup, false, []), { command: backupsWire.restore.command, args: { ...backupsWire.restore.args, undo: false, removes: [] } });
+  assert.deepEqual(restoreCall(listed, backupsWire.restore.args.backup, false, []), { command: backupsWire.restore.command, args: backupsWire.restore.args });
   const pg = backupsWire.restore_pg.args;
   assert.deepEqual(resetSettingsCall(pg.file, pg.backup), { command: backupsWire.restore_pg.command, args: pg });
   // Import sends the rows as before, with `backup`.
@@ -414,7 +406,7 @@ test("restore, Restore PG settings and import send `backup` as decided, true and
   for (const q of backupsWire.restore.requests) {
     const b = backups.find((x) => x.id === q.args.id);
     if (!b) throw new Error(`${q.name}: the backup is not in the list`);
-    assert.deepEqual(restoreCall(b, q.args.backup, false, []), { command: backupsWire.restore.command, args: { ...q.args, undo: false, removes: [] } }, q.name);
+    assert.deepEqual(restoreCall(b, q.args.backup, q.args.undo, q.args.removes), { command: backupsWire.restore.command, args: q.args }, q.name);
   }
   for (const q of backupsWire.restore_pg.requests) {
     assert.deepEqual(resetSettingsCall(q.args.file, q.args.backup), { command: backupsWire.restore_pg.command, args: q.args }, q.name);
@@ -462,9 +454,9 @@ test("a restore says what it did: put back, put back without a backup, or alread
     "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Restore deleted your InstaGibPlus.ini, because the backup doesn't have it.",
     "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. No backup was made, so the launcher can't undo this.",
     "Your settings already are as they were on <2026-12-20T09:15:00Z>.",
-    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Restore deleted your InstaGibPlus.ini, because the backup doesn't have it. Restore added PG's values for 3 settings that are new in this build: UseVSync, FrameRateLimit and bUseNewNetcode.",
-    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Restore deleted your InstaGibPlus.ini, because the backup doesn't have it. Settings that are new in this build didn't get PG's values, because the launcher doesn't have PG's settings list for this build right now. Click Check for updates, then Restore this backup again.",
-    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Restore deleted your InstaGibPlus.ini, because the backup doesn't have it. Settings that are new in this build didn't get PG's values, because this backup doesn't say which settings its build had. They keep the game's own defaults.",
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Restore added PG's values for 3 settings that are new in this build: UseVSync, FrameRateLimit and bUseNewNetcode.",
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Settings that are new in this build didn't get PG's values, because the launcher doesn't have PG's settings list for this build right now. Click Check for updates, then Restore this backup again.",
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. Settings that are new in this build didn't get PG's values, because this backup doesn't say which settings its build had. They keep the game's own defaults.",
   ]);
   // Already: the backend leaves the step as it was, so the note's Undo line doesn't change.
   const already = backupsWire.restore.returns[2].value;
@@ -574,7 +566,7 @@ const usePgAllWire = (read("backups.json") as {
   use_pg_all: {
     command: string;
     requests: { name: string; args: { basis: string; backup: boolean } }[];
-    returns: { name: string; value: Ut99Pruned & { backup: string | null } }[];
+    returns: { name: string; value: Ut99Pruned & { backup: string | null; written: string[] } }[];
     backup: Ut99Backup;
   };
 }).use_pg_all;
@@ -597,7 +589,13 @@ test("Use PG's value for all asks once, sends backup, and names its backup", () 
     usePgAllWire.requests.map((r) => ({ command: usePgAllWire.command, args: r.args })),
   );
   assert.equal(backupArg(backsUpAutomatically(0), p.cancel, p), null);
-  for (const r of usePgAllWire.returns) assert.deepEqual(keys(r.value), ["backup", "notes", "pruned"], r.name);
+  for (const r of usePgAllWire.returns) assert.deepEqual(keys(r.value), ["backup", "notes", "pruned", "written"], r.name);
+  // "Can't undo" only when it ran without a backup and wrote a file.
+  assert.deepEqual(
+    usePgAllWire.returns.map((r) => usePgAllNoBackup(r.value.backup !== null, null, r.value.written)),
+    [false, true, false],
+  );
+  assert.equal(usePgAllNoBackup(false, "a note", ["User.ini"]), false);
   const b = usePgAllWire.backup;
   assert.deepEqual(keys(b.reason), REASON_KEYS[b.reason.kind]);
   const date = (at: string) => `<${at}>`;
@@ -714,11 +712,11 @@ test("the rows of those backups say which step made them, and the note never off
 
 test("a backup of another build is restored like any other: the tab sends it, and the row and the question name its build", () => {
   const other = backupsWire.restore.other_build;
-  const backups = backupsWire.list.returns[1].value.backups.map(sentBackup);
+  const backups = backupsWire.list.returns[1].value.backups;
   const b = backups.find((x) => x.id === other.args.id);
   if (!b) throw new Error("the backup of another build is not in the list");
   assert.equal(b.same_build, false);
-  assert.deepEqual(restoreCall(b, other.args.backup, false, []), { command: backupsWire.restore.command, args: { ...other.args, undo: false, removes: [] } });
+  assert.deepEqual(restoreCall(b, other.args.backup, other.args.undo, other.args.removes), { command: backupsWire.restore.command, args: other.args });
   assert.equal(otherBuildText(b), "Made on v469e (32-bit)");
   const date = "10 Dec 2026 at 21:30";
   // Automatic backups on: one confirmation.
@@ -796,8 +794,8 @@ const [stepA] = undoWire.list_a.backups;
 const [stepB] = undoWire.list_b.backups;
 
 test("undo.json has exactly the fields the tab reads", () => {
-  checkList(undoWire.list_a, "list_a", []);
-  checkList(undoWire.list_b, "list_b", []);
+  checkList(undoWire.list_a, "list_a");
+  checkList(undoWire.list_b, "list_b");
   for (const { name, value } of [undoWire.restore.step_changed, undoWire.restore.removals_changed]) {
     refusalKeysOk(value, name);
     assert.deepEqual(restoreRefusal(value), { ...REFUSAL_UNSET, ...value }, name);
@@ -807,7 +805,7 @@ test("undo.json has exactly the fields the tab reads", () => {
   assert.deepEqual(keys(undoWire.restore.removals_changed.value).filter((k) => REFUSAL_OPTIONAL_KEYS.includes(k)), ["list", "removals_changed"]);
   // The tab's own sentence for an Undo that is out of date is the backend's.
   assert.equal(STEP_MOVED, undoWire.restore.step_changed.value.message);
-  checkList(undoWire.restore.removals_changed.list_while_asking, "list_while_asking", []);
+  checkList(undoWire.restore.removals_changed.list_while_asking, "list_while_asking");
   assert.deepEqual(
     keys(undoWire.restore.removed.value),
     keys({ ...PRUNED_KEYS, backup: 1, restored: 1, removed: 1, already: 1, pg_added: 1, pg_not_added: 1, list: 1 } satisfies Record<keyof Ut99Restored, 1>),

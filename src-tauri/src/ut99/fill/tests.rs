@@ -654,3 +654,77 @@ fn a_fill_retried_after_a_partial_stop_tells_every_setting_once() {
         })
     );
 }
+
+/// The fill owed after an update waits for PG's list; a restore of a
+/// backup of the new build that lacks a setting new in it then puts back
+/// `User.ini`, and the launcher stops after that file is in but before the
+/// step is settled. The next start settles the step and, with the list now
+/// at hand, never appends the setting to the restored file; no older Undo
+/// is offered.
+#[test]
+fn a_restore_stopped_before_its_step_was_settled_still_retires_the_fill_owed() {
+    use super::super::backup::{restore_inside, Restoring};
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fx = fixture();
+    let _ = take_notice(Some(&game_dir(&fx.root)));
+    state::update(&fx.state, |s| {
+        s.set_settings_step(&fx.root, Some("20261201-080000".into()));
+    })
+    .unwrap();
+    fx.owe(FillStep::Update, &rc8());
+    fx.switched(&rc8());
+    // Not settled: PG's list is not read yet this session.
+    fx.settle(|| List::Unknown, false);
+    assert!(fx.owed());
+    // A backup of the new build whose `User.ini` lacks `NewKey`.
+    let user = game_dir(&fx.root).join("System/User.ini");
+    let restored = b"[Mine]\r\nUser.ini=4\r\n";
+    fs::write(&user, restored).unwrap();
+    let probe = |_: &Path| false;
+    let door = Door::new(&fx.root, &Slot, &probe, Ownership::Installed);
+    let limit = || 5;
+    let none = |_: &Path| None;
+    let keys = Keys::of(&newer());
+    let plan = Plan {
+        now: chrono::Utc::now(),
+        stamp: "20261220-090000",
+        limit: &limit,
+        free: &none,
+        keys: Some(&keys),
+    };
+    let taken = door
+        .enter(|inside| backup::capture(inside, Reason::Manual, &plan, &[]))
+        .unwrap()
+        .unwrap();
+    fs::write(&user, b"[Mine]\r\nUser.ini=5\r\n").unwrap();
+    let restoring = door
+        .enter(|inside| {
+            restore_inside(
+                &fx.state,
+                inside,
+                &taken.id,
+                (chrono::Utc::now(), &limit),
+                None,
+                (Some(&newer()), None),
+                None,
+            )
+        })
+        .unwrap();
+    let Restoring::Done(done) = restoring else {
+        panic!("not an Undo");
+    };
+    assert_eq!(done.0.as_ref().unwrap().restored, ["User.ini"]);
+    // The launcher stops here: the step under way is never settled.
+    drop(done);
+    assert_eq!(fx.user(), restored);
+    // Restarted, online, the list at hand: recovery, then the check.
+    fx.settle(held, false);
+    assert_eq!(fx.user(), restored);
+    assert!(!fx.owed());
+    assert_eq!(take_notice(Some(&game_dir(&fx.root))), None);
+    let s = state::read(&fx.state).unwrap();
+    assert!(s.step_under_way(&fx.root).is_none());
+    assert_eq!(s.settings_step(&fx.root), None);
+}

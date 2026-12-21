@@ -32,7 +32,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261220-101500",
@@ -51,7 +53,9 @@
               "files": [
                 "UnrealTournament.ini",
                 "User.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261219-190200",
@@ -70,7 +74,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261210-213000-2",
@@ -90,7 +96,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": "added"
             }
           ],
           "step": "20261220-111500"
@@ -117,7 +125,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261220-093000",
@@ -137,7 +147,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             }
           ],
           "step": "20261220-093000"
@@ -164,7 +176,9 @@
               "files": [
                 "UnrealTournament.ini",
                 "User.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": "no_record"
             }
           ],
           "step": "20261210-213000"
@@ -192,7 +206,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             }
           ],
           "step": null
@@ -230,7 +246,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261220-101500",
@@ -249,7 +267,9 @@
               "files": [
                 "UnrealTournament.ini",
                 "User.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261219-190200",
@@ -268,7 +288,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261210-213000-2",
@@ -288,7 +310,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": "added"
             }
           ],
           "step": null
@@ -316,7 +340,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261220-101500",
@@ -335,7 +361,9 @@
               "files": [
                 "UnrealTournament.ini",
                 "User.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261219-190200",
@@ -354,7 +382,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": null
             },
             {
               "id": "20261210-213000-2",
@@ -374,7 +404,9 @@
                 "UnrealTournament.ini",
                 "User.ini",
                 "InstaGibPlus.ini"
-              ]
+              ],
+              "removes": [],
+              "pg_values": "added"
             }
           ],
           "step": "20261220-111500"
@@ -426,7 +458,9 @@
                   "UnrealTournament.ini",
                   "User.ini",
                   "InstaGibPlus.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               }
             ],
             "step": null
@@ -462,7 +496,9 @@
                   "UnrealTournament.ini",
                   "User.ini",
                   "InstaGibPlus.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               }
             ],
             "step": null
@@ -485,7 +521,9 @@
     "command": "ut99_backup_restore",
     "args": {
       "id": "20261220-101500",
-      "backup": true
+      "backup": true,
+      "undo": false,
+      "removes": []
     },
     "returns": [
       {
@@ -523,7 +561,9 @@
                 "files": [
                   "UnrealTournament.ini",
                   "User.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               },
               {
                 "id": "20261220-111500",
@@ -543,7 +583,9 @@
                   "UnrealTournament.ini",
                   "User.ini",
                   "InstaGibPlus.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               }
             ],
             "step": "20261220-111500"
@@ -582,7 +624,9 @@
                 "files": [
                   "UnrealTournament.ini",
                   "User.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               }
             ],
             "step": null
@@ -619,7 +663,9 @@
                 "files": [
                   "UnrealTournament.ini",
                   "User.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               }
             ],
             "step": null
@@ -634,9 +680,7 @@
             "UnrealTournament.ini",
             "User.ini"
           ],
-          "removed": [
-            "InstaGibPlus.ini"
-          ],
+          "removed": [],
           "pruned": [],
           "notes": [],
           "already": false,
@@ -665,7 +709,9 @@
                 "files": [
                   "UnrealTournament.ini",
                   "User.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               },
               {
                 "id": "20261220-111500",
@@ -685,7 +731,9 @@
                   "UnrealTournament.ini",
                   "User.ini",
                   "InstaGibPlus.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               }
             ],
             "step": "20261220-111500"
@@ -700,9 +748,7 @@
             "UnrealTournament.ini",
             "User.ini"
           ],
-          "removed": [
-            "InstaGibPlus.ini"
-          ],
+          "removed": [],
           "pruned": [],
           "notes": [],
           "already": false,
@@ -727,7 +773,9 @@
                 "files": [
                   "UnrealTournament.ini",
                   "User.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               },
               {
                 "id": "20261220-111500",
@@ -747,7 +795,9 @@
                   "UnrealTournament.ini",
                   "User.ini",
                   "InstaGibPlus.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               }
             ],
             "step": "20261220-111500"
@@ -762,9 +812,7 @@
             "UnrealTournament.ini",
             "User.ini"
           ],
-          "removed": [
-            "InstaGibPlus.ini"
-          ],
+          "removed": [],
           "pruned": [],
           "notes": [],
           "already": false,
@@ -789,7 +837,9 @@
                 "files": [
                   "UnrealTournament.ini",
                   "User.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               },
               {
                 "id": "20261220-111500",
@@ -809,7 +859,9 @@
                   "UnrealTournament.ini",
                   "User.ini",
                   "InstaGibPlus.ini"
-                ]
+                ],
+                "removes": [],
+                "pg_values": null
               }
             ],
             "step": "20261220-111500"
@@ -893,14 +945,18 @@
         "name": "with a backup first",
         "args": {
           "id": "20261220-101500",
-          "backup": true
+          "backup": true,
+          "undo": false,
+          "removes": []
         }
       },
       {
         "name": "without a backup (automatic backups off, the player said no)",
         "args": {
           "id": "20261220-101500",
-          "backup": false
+          "backup": false,
+          "undo": false,
+          "removes": []
         }
       }
     ],
@@ -911,7 +967,9 @@
       "name": "a backup of another build",
       "args": {
         "id": "20261210-213000-2",
-        "backup": true
+        "backup": true,
+        "undo": false,
+        "removes": []
       }
     },
     "note": "A backup made on another build (same_build false) is restored too: each settings file it holds is put back with its bytes, plus every setting new in the installed build that file lacks, with PG's value (pg_added: their keys, one per setting); a value the backup has is never changed, and a settings file the backup does not hold is left as it is. New means: in the settings list this session already verified for the installed build, and not among the setting names the backup recorded for its own build when it was made (keys_recorded). Without that list the files are put back exactly and pg_not_added is \"no_list\" (Check for updates reads it, then Restore again adds them); without a record it is \"no_record\" (nothing adds them). A backup of the installed build is put back exactly, a file it did not hold removed; pg_added is then empty and pg_not_added null."
@@ -1093,7 +1151,7 @@
       "basis": "tree-v469f-rc7-abc-0",
       "backup": true
     },
-    "note": "Use PG's value for all: the settings check answer (as before) with backup (the backup taken first; null when the request said backup: false), pruned and notes. Once the write was reached, the latest step is that backup (cleared without one). A backup that fails writes nothing and is refused with its sentence.",
+    "note": "Use PG's value for all: the settings check answer (as before) with backup (the backup taken first; null when the request said backup: false), pruned and notes. Once the write was reached, the latest step is that backup (cleared without one). A backup that fails writes nothing and is refused with its sentence. written: the settings files that got PG's values (none when nothing was saved).",
     "requests": [
       {
         "name": "with a backup",
@@ -1118,7 +1176,11 @@
           "pruned": [
             "20261101-080000"
           ],
-          "notes": []
+          "notes": [],
+          "written": [
+            "UnrealTournament.ini",
+            "User.ini"
+          ]
         }
       },
       {
@@ -1126,7 +1188,19 @@
         "value": {
           "backup": null,
           "pruned": [],
-          "notes": []
+          "notes": [],
+          "written": [
+            "User.ini"
+          ]
+        }
+      },
+      {
+        "name": "without a backup, nothing written",
+        "value": {
+          "backup": null,
+          "pruned": [],
+          "notes": [],
+          "written": []
         }
       }
     ],
@@ -1152,7 +1226,9 @@
       "files": [
         "UnrealTournament.ini",
         "User.ini"
-      ]
+      ],
+      "removes": [],
+      "pg_values": null
     }
   },
   "clean_reinstall": {
@@ -1210,7 +1286,9 @@
         "UnrealTournament.ini",
         "User.ini",
         "InstaGibPlus.ini"
-      ]
+      ],
+      "removes": [],
+      "pg_values": null
     }
   },
   "switch_steps": {
@@ -1266,7 +1344,9 @@
         "files": [
           "UnrealTournament.ini",
           "User.ini"
-        ]
+        ],
+        "removes": [],
+        "pg_values": "no_record"
       },
       {
         "id": "20261220-140500",
@@ -1284,7 +1364,9 @@
         "files": [
           "UnrealTournament.ini",
           "User.ini"
-        ]
+        ],
+        "removes": [],
+        "pg_values": null
       },
       {
         "id": "20261220-141000",
@@ -1303,7 +1385,9 @@
           "UnrealTournament.ini",
           "User.ini",
           "InstaGibPlus.ini"
-        ]
+        ],
+        "removes": [],
+        "pg_values": "no_record"
       }
     ]
   }

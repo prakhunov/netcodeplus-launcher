@@ -787,6 +787,13 @@ export function backupArg(auto: boolean, answer: string | null, prompt: BackupPr
 // Added to the result of a step that ran without a backup.
 export const NO_BACKUP = "No backup was made, so the launcher can't undo this.";
 
+// Whether Use PG's value for all, sent with `backup`, says it can't be
+// undone: it ran without a backup, wrote settings files (`written`), and
+// its answer carries no `note` of its own.
+export function usePgAllNoBackup(backup: boolean, note: string | null, written: readonly string[]): boolean {
+  return !backup && note === null && written.length > 0;
+}
+
 // A step's request arguments with the `backup` it sends ([`backupArg`]).
 export function withBackup<A extends object>(args: A, backup: boolean): A & { backup: boolean } {
   return { ...args, backup };

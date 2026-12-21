@@ -95,7 +95,7 @@ use ncp_host::ut99::state::FillStep;
 use ncp_host::ut99::switch::{
     begin_staging, check_previous_build, discard_old, discard_staged, game_dir, journal_path,
     kept_dir, old_dir, previous_build_now, recover, retired_dir, retiring_mark, revert,
-    staging_dir, staging_mark, switch_replacing, MayReplace, Operation, PreviousBuild, Recovered,
+    staging_dir, staging_mark, switch_listed, MayReplace, Operation, PreviousBuild, Recovered,
     Recovery, SwitchError,
 };
 use ncp_host::ut99::tree::{self, ListedBuild, TreeList, TreeListError};
@@ -1850,7 +1850,7 @@ pub async fn ut99_install(
     path: Option<String>,
     offer: OfferArg,
     backup: bool,
-) -> Result<Ut99Status, String> {
+) -> Result<Ut99Status, Ut99InstallError> {
     install(app, path, false, backup, offer).await
 }
 
@@ -1870,7 +1870,7 @@ pub async fn ut99_reinstall(
     app: AppHandle,
     offer: OfferArg,
     backup: bool,
-) -> Result<Ut99Status, String> {
+) -> Result<Ut99Status, Ut99InstallError> {
     install(app, None, true, backup, offer).await
 }
 
@@ -2150,11 +2150,12 @@ fn switch_and_settle(
     root: &Path,
     reinstall: bool,
     may: MayReplace<'_>,
+    pg_list: Option<Sha256Digest>,
     slot: &dyn SlotHeld,
     game_running: impl Fn() -> bool,
     build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
     switching: impl Fn(u64),
-) -> Result<BuildRecord, String> {
+) -> Result<BuildRecord, Ut99InstallError> {
     let under_way = std::cell::RefCell::new(None);
     let built = |staging: &Path| {
         let record = build(staging)?;
@@ -2165,21 +2166,30 @@ fn switch_and_settle(
         }
         Ok(record)
     };
-    let switched = build_and_switch(root, reinstall, may, slot, &game_running, built, |done| {
-        if done == 0 {
-            let from = (!carry.fresh)
-                .then(|| owner::installed(root).ok())
-                .flatten();
-            super::fill::owe(
-                carry.state_file,
-                root,
-                FillStep::Update,
-                from.as_ref(),
-                carry.to.clone(),
-            );
-        }
-        switching(done);
-    });
+    let switched = build_and_switch(
+        root,
+        reinstall,
+        may,
+        pg_list,
+        slot,
+        &game_running,
+        built,
+        |done| {
+            if done == 0 {
+                let from = (!carry.fresh)
+                    .then(|| owner::installed(root).ok())
+                    .flatten();
+                super::fill::owe(
+                    carry.state_file,
+                    root,
+                    FillStep::Update,
+                    from.as_ref(),
+                    carry.to.clone(),
+                );
+            }
+            switching(done);
+        },
+    );
     let step = under_way.into_inner();
     let record = match switched {
         Ok(record) => record,
@@ -2190,7 +2200,7 @@ fn switch_and_settle(
                     tracing::warn!(error = %note, "the reinstall that stopped couldn't be noted");
                 }
             }
-            return Err(e);
+            return Err(e.into());
         }
     };
     if let Some(step) = step {
@@ -2198,11 +2208,14 @@ fn switch_and_settle(
             tracing::warn!(error = %note, "the reinstall's settings step couldn't be noted");
         }
     }
+    // The game is switched in: a failure from here on is no proof that
+    // nothing changed.
     state::update(carry.state_file, |s| {
         s.install_path = Some(root.to_path_buf());
         s.installed_build = Some(installed_from(&record));
         take_settings_origin(s, &record);
-    })?;
+    })
+    .map_err(|e| Ut99InstallError::switched(e, Vec::new()))?;
     super::fill::settle_held(carry.state_file, carry.list_for, |_| game_running());
     Ok(record)
 }
@@ -2224,10 +2237,12 @@ fn switch_and_settle(
 /// `game.new`, and the next attempt clears it. The previous build is checked
 /// again here too, and by the switch itself: the folder can change during
 /// the download.
+#[allow(clippy::too_many_arguments)]
 fn build_and_switch(
     root: &Path,
     reinstall: bool,
     may: MayReplace<'_>,
+    pg_list: Option<Sha256Digest>,
     slot: &dyn SlotHeld,
     game_running: impl Fn() -> bool,
     build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
@@ -2254,11 +2269,14 @@ fn build_and_switch(
     commit()?;
     switching(0);
     boundary::with_closed_owned_game(root, slot, &probe, Ownership::Root, |inside| {
-        switch_replacing(inside, may)
+        switch_listed(inside, may, &|| {
+            still_listed(pg_list, super::content::authorized).is_ok()
+        })
     })
     .map_err(|e| refused_text(root, &e, STARTED_DURING_INSTALL))?
     .map_err(|e| match e {
         SwitchError::GameRunning => STARTED_DURING_INSTALL.to_string(),
+        SwitchError::ListChanged => PG_CHANGED_SINCE_VERIFY.to_string(),
         SwitchError::NotAgreed { .. } => PREVIOUS_CHANGED.to_string(),
         SwitchError::Unidentified { .. } => PREVIOUS_UNIDENTIFIED.to_string(),
         other => other.to_string(),
@@ -2577,7 +2595,7 @@ async fn install(
     reinstall: bool,
     backup: bool,
     offer: Ut99Offer,
-) -> Result<Ut99Status, String> {
+) -> Result<Ut99Status, Ut99InstallError> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
@@ -2587,7 +2605,7 @@ async fn install(
     if !offer_holds(&offer, &manifest, &state, files_only) {
         drop(installing);
         drop(slot);
-        return offer_changed(&state_file, &manifest).await;
+        return Ok(offer_changed(&state_file, &manifest).await?);
     }
     if files_only {
         let (runtime_note, files_note) = repair(&app, &state_file, &manifest, &slot).await?;
@@ -2630,7 +2648,7 @@ async fn install(
     if !offer_holds(&offer, &manifest, &state, files_only) {
         drop(installing);
         drop(slot);
-        return offer_changed(&state_file, &manifest).await;
+        return Ok(offer_changed(&state_file, &manifest).await?);
     }
     // Taken from the same read that selects the build, so the tree records
     // the boxes that actually chose it.
@@ -2834,7 +2852,7 @@ pub(super) fn files_step_text(
     match done {
         Ok(totals) => {
             let missing = super::content::after_update(&totals);
-            let short = !moved.failed.is_empty() || !moved.place_failed.is_empty();
+            let short = moved.incomplete();
             if missing.is_none() && !short {
                 return Ok(None);
             }
@@ -2901,7 +2919,7 @@ async fn repair(
     state_file: &Path,
     manifest: &Ut99Manifest,
     slot: &InstallSlot,
-) -> Result<(Option<String>, Option<String>), String> {
+) -> Result<(Option<String>, Option<String>), Ut99InstallError> {
     let (root, record) = installed_root(state_file)?;
     // Finishing an interrupted switch may have put another build in place.
     let state = state::read(state_file)?;
@@ -2912,6 +2930,16 @@ async fn repair(
         return Err(REPAIR_WHILE_OPEN.into());
     }
     tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 update: the build is current, only what is missing is put back");
+    let files = || {
+        files_step(
+            app,
+            state_file,
+            &root,
+            slot,
+            manifest.content.as_ref(),
+            "Update",
+        )
+    };
     let game = game_dir(&root);
     let runtime_note = repair_runtime(&game, record.arch, system_runtime(), || async {
         let downloads = root.join(DOWNLOADS);
@@ -2922,16 +2950,24 @@ async fn repair(
         place_runtime_files(app, manifest, &downloads, &client, &root, slot).await
     })
     .await?;
-    let files_note = files_step(
-        app,
-        state_file,
-        &root,
-        slot,
-        manifest.content.as_ref(),
-        "Update",
-    )
-    .await?;
-    Ok((runtime_note, files_note))
+    let files_note = files().await;
+    with_runtime_note(runtime_note, files_note)
+}
+
+/// The answer of an Update that only repairs once its runtime part ended
+/// with `runtime_note` and its PG files part with `files`: a stop of the
+/// files part (the player's cancel) still says what the runtime part left.
+fn with_runtime_note(
+    runtime_note: Option<String>,
+    files: Result<Option<String>, String>,
+) -> Result<(Option<String>, Option<String>), Ut99InstallError> {
+    match files {
+        Ok(files_note) => Ok((runtime_note, files_note)),
+        Err(e) => Err(Ut99InstallError::with_notes(
+            e,
+            runtime_note.into_iter().collect(),
+        )),
+    }
 }
 
 /// The runtime part of an Update that only repairs: when the game at `game`,
@@ -3059,6 +3095,23 @@ pub(super) enum Installer {
 /// changed. The game's files have not, unless a switch in `root` stopped
 /// part-way and left its journal: then the switch's own text says where
 /// everything is, and Windows' change is told after it, apart.
+/// What a stop after the game was switched in adds once the runtime
+/// installer ran at the player's request.
+const RUNTIME_INSTALLED_TOO: &str = "Microsoft's Visual C++ runtime was installed in Windows too.";
+
+/// [`after_runtime_installed`] for a stop `e` of the build and switch in
+/// `root`; a stop after the switch was made keeps saying so, with the
+/// runtime told after it.
+fn after_runtime_stop(e: Ut99InstallError, root: &Path) -> Ut99InstallError {
+    match e {
+        Ut99InstallError::Plain(e) => after_runtime_installed(&e, root).into(),
+        Ut99InstallError::Told(mut f) => {
+            f.notes.push(RUNTIME_INSTALLED_TOO.to_string());
+            Ut99InstallError::Told(f)
+        }
+    }
+}
+
 fn after_runtime_installed(error: &str, root: &Path) -> String {
     let windows = "Microsoft's Visual C++ runtime was installed in Windows";
     if std::fs::symlink_metadata(journal_path(root)).is_ok() {
@@ -3227,6 +3280,108 @@ struct Exact<'a> {
     settings_step: Option<Option<String>>,
 }
 
+/// Why Install, Update, Clean reinstall or Repair stopped: a sentence for
+/// the tab ("cancelled" for the player's cancel), sent as that string
+/// alone; or, when there is more to say, an object: `switched`, the game
+/// was changed but the launcher couldn't record it; `notes`, sentences
+/// about files that stayed or where they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(test, derive(Deserialize))]
+#[cfg_attr(test, serde(untagged))]
+pub enum Ut99InstallError {
+    /// A sentence alone.
+    Plain(String),
+    /// A sentence with what the tab adds to it.
+    Told(InstallFailure),
+}
+
+/// [`Ut99InstallError::Told`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
+pub struct InstallFailure {
+    /// The sentence, or "cancelled".
+    pub message: String,
+    /// The player cancelled.
+    pub cancelled: bool,
+    /// The game was switched, but the launcher couldn't record it.
+    pub switched: bool,
+    /// Sentences about files that stayed, or where they are.
+    pub notes: Vec<String>,
+}
+
+impl Ut99InstallError {
+    /// The sentence.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Plain(m) => m,
+            Self::Told(f) => &f.message,
+        }
+    }
+
+    /// The game was switched in, then `error` stopped the step.
+    fn switched(error: String, notes: Vec<String>) -> Self {
+        Self::Told(InstallFailure {
+            message: error,
+            cancelled: false,
+            switched: true,
+            notes,
+        })
+    }
+
+    /// `error`, with `notes` after it ("cancelled" read as the cancel).
+    fn with_notes(error: String, notes: Vec<String>) -> Self {
+        if notes.is_empty() {
+            return Self::Plain(error);
+        }
+        Self::Told(InstallFailure {
+            cancelled: error == "cancelled",
+            message: error,
+            switched: false,
+            notes,
+        })
+    }
+}
+
+impl Serialize for Ut99InstallError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Plain(m) => serializer.serialize_str(m),
+            Self::Told(f) => f.serialize(serializer),
+        }
+    }
+}
+
+impl From<String> for Ut99InstallError {
+    fn from(error: String) -> Self {
+        Self::Plain(error)
+    }
+}
+
+impl From<&str> for Ut99InstallError {
+    fn from(error: &str) -> Self {
+        Self::Plain(error.to_string())
+    }
+}
+
+impl PartialEq<&str> for Ut99InstallError {
+    fn eq(&self, other: &&str) -> bool {
+        matches!(self, Self::Plain(m) if m == other)
+    }
+}
+
+impl PartialEq<String> for Ut99InstallError {
+    fn eq(&self, other: &String) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl std::fmt::Display for Ut99InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
 /// What [`make_and_switch`] leaves for the steps after the switch.
 struct Made {
     downloads: PathBuf,
@@ -3246,7 +3401,7 @@ async fn make_and_switch(
     manifest: &Ut99Manifest,
     slot: &InstallSlot,
     exact: Exact<'_>,
-) -> Result<Made, String> {
+) -> Result<Made, Ut99InstallError> {
     let root = exact.root.to_path_buf();
     let downloads = root.join(DOWNLOADS);
     // Building a 64-bit tree runs its `UCC.exe`, which loads Microsoft's
@@ -3392,6 +3547,7 @@ async fn make_and_switch(
             &root,
             reinstall,
             agreed.may(),
+            pg_list,
             held,
             open,
             built_then_listed(
@@ -3403,11 +3559,11 @@ async fn make_and_switch(
         )
     })
     .await
-    .map_err(|e| format!("the build step failed to run: {e}"))
+    .map_err(|e| Ut99InstallError::from(format!("the build step failed to run: {e}")))
     .and_then(|built| built)
     .map_err(|e| {
         if installed_on_request {
-            after_runtime_installed(&e, &root)
+            after_runtime_stop(e, &root)
         } else {
             e
         }
@@ -3653,7 +3809,7 @@ pub(super) async fn repair_game(
     slot: &InstallSlot,
     consent: super::verify::Consent<'_>,
     pg_list: Option<Sha256Digest>,
-) -> Result<GameRepair, String> {
+) -> Result<GameRepair, Ut99InstallError> {
     let (agreed, runtime_agreed) = (consent.previous, consent.runtime);
     if !image_approved(&manifest.base_game.sha256) {
         return Err(UNKNOWN_IMAGE.into());
@@ -7274,6 +7430,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            None,
             &crate::ut99::boundary_tests::Slot,
             || true,
             |_| panic!("built under the game"),
@@ -7519,6 +7676,7 @@ mod tests {
                 &root,
                 false,
                 MayReplace::Any,
+                None,
                 &crate::ut99::boundary_tests::Slot,
                 || false,
                 |staging| {
@@ -7542,6 +7700,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            None,
             &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| {
@@ -7578,6 +7737,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            None,
             &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| Ok(staged(staging, &GAME_FILES)),
@@ -7625,6 +7785,7 @@ mod tests {
             &root,
             true,
             MayReplace::Any,
+            None,
             &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| {
@@ -7666,6 +7827,7 @@ mod tests {
                 &root,
                 false,
                 MayReplace::Only(agreed),
+                None,
                 &crate::ut99::boundary_tests::Slot,
                 || false,
                 |_| panic!("built without the player's agreement"),
@@ -7683,6 +7845,7 @@ mod tests {
             &root,
             false,
             MayReplace::Only(Some(&shown)),
+            None,
             &crate::ut99::boundary_tests::Slot,
             || false,
             |staging| Ok(staged(staging, &GAME_FILES)),
@@ -7808,6 +7971,7 @@ mod tests {
                 &root,
                 true,
                 MayReplace::Any,
+                None,
                 &crate::ut99::boundary_tests::Slot,
                 || false,
                 |staging| Ok(staged(staging, &GAME_FILES)),
@@ -7909,6 +8073,7 @@ mod tests {
                 &root,
                 false,
                 MayReplace::Any,
+                None,
                 &crate::ut99::boundary_tests::Slot,
                 || false,
                 built_then_listed(
@@ -7932,6 +8097,7 @@ mod tests {
                 &root,
                 false,
                 MayReplace::Any,
+                None,
                 &crate::ut99::boundary_tests::Slot,
                 || false,
                 built_then_listed(
@@ -8026,7 +8192,17 @@ mod tests {
             clean.save(staging).map_err(|e| e.to_string())?;
             Ok(clean)
         };
-        build_and_switch(&root, true, MayReplace::Any, &slot, || false, clean, |_| {}).unwrap();
+        build_and_switch(
+            &root,
+            true,
+            MayReplace::Any,
+            None,
+            &slot,
+            || false,
+            clean,
+            |_| {},
+        )
+        .unwrap();
         let theirs: [(&str, &[u8]); 2] = [
             ("System/User.ini", b"[binds] F5=unique-bind"),
             ("System/MyMod.u", b"unique-mod"),
@@ -8078,6 +8254,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            None,
             &slot,
             || false,
             |staging| {
@@ -8093,6 +8270,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            None,
             &slot,
             || false,
             |staging| {
@@ -8110,6 +8288,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            None,
             &slot,
             || false,
             |staging| Ok(staged(staging, &GAME_FILES)),
@@ -8349,6 +8528,7 @@ mod tests {
             &root,
             false,
             MayReplace::Any,
+            None,
             &crate::ut99::boundary_tests::Slot,
             || running.get(),
             |staging| {
@@ -8417,6 +8597,7 @@ mod tests {
                 &root,
                 reinstall,
                 MayReplace::Any,
+                None,
                 &crate::ut99::boundary_tests::Slot,
                 || false,
                 |_| panic!("built next to a foreign game.old"),
@@ -10176,7 +10357,7 @@ mod fill_switch_tests {
         state_file: &Path,
         running: impl Fn() -> bool,
         switching: impl Fn(u64),
-    ) -> Result<BuildRecord, String> {
+    ) -> Result<BuildRecord, Ut99InstallError> {
         let carry = Carry {
             state_file,
             fresh: false,
@@ -10189,6 +10370,7 @@ mod fill_switch_tests {
             root,
             false,
             MayReplace::Any,
+            None,
             &crate::ut99::boundary_tests::Slot,
             running,
             build_b,
@@ -10291,7 +10473,7 @@ mod fill_switch_tests {
         tempfile::TempDir,
         PathBuf,
         PathBuf,
-        Result<BuildRecord, String>,
+        Result<BuildRecord, Ut99InstallError>,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = on_a(&dir);
@@ -10311,6 +10493,7 @@ mod fill_switch_tests {
             &root,
             true,
             MayReplace::Any,
+            None,
             &crate::ut99::boundary_tests::Slot,
             || running(&state_file),
             build,
@@ -10414,6 +10597,7 @@ mod fill_switch_tests {
             &root,
             true,
             MayReplace::Any,
+            None,
             &crate::ut99::boundary_tests::Slot,
             || false,
             build_b,
@@ -10421,8 +10605,94 @@ mod fill_switch_tests {
         );
         state::refuse_writes(&state_file, None);
         let err = done.unwrap_err();
-        assert!(err.ends_with("so nothing was changed."), "{err}");
+        assert!(err.message().ends_with("so nothing was changed."), "{err}");
         assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc7");
+    }
+
+    /// The switch is made, then the launcher can't record the build: the
+    /// stop says the game was switched, also once the runtime installer ran
+    /// first (no journal is left, as after any switch made).
+    #[test]
+    fn a_state_write_that_fails_after_the_switch_says_the_game_changed() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = on_a(&dir);
+        state::refuse_writes(
+            &state_file,
+            Some(|before, after| before.installed_build != after.installed_build),
+        );
+        let carry = Carry {
+            state_file: &state_file,
+            fresh: false,
+            to: to_b(),
+            list_for: &holds_b,
+            settings_step: None,
+        };
+        let done = switch_and_settle(
+            &carry,
+            &root,
+            false,
+            MayReplace::Any,
+            None,
+            &crate::ut99::boundary_tests::Slot,
+            || false,
+            build_b,
+            |_| {},
+        );
+        state::refuse_writes(&state_file, None);
+        assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc8");
+        assert!(!journal_path(&root).exists());
+        let err = done.unwrap_err();
+        let Ut99InstallError::Told(told) = &err else {
+            panic!("not told as switched: {err:?}");
+        };
+        assert!(
+            told.switched && !told.cancelled && told.notes.is_empty(),
+            "{told:?}"
+        );
+        let after = after_runtime_stop(err.clone(), &root);
+        let Ut99InstallError::Told(after) = after else {
+            panic!("not told as switched: {after:?}");
+        };
+        assert!(after.switched, "{after:?}");
+        assert_eq!(after.message, told.message);
+        assert_eq!(after.notes, [RUNTIME_INSTALLED_TOO]);
+        let json = serde_json::to_value(Ut99InstallError::Told(after)).unwrap();
+        assert_eq!(json["switched"], true);
+        // A stop before the switch is still the plain sentence.
+        assert_eq!(
+            serde_json::to_value(Ut99InstallError::from("cancelled")).unwrap(),
+            serde_json::json!("cancelled")
+        );
+    }
+
+    /// An Update that only repairs, whose runtime part left a file or put
+    /// the original somewhere else, then is cancelled while PG's files go
+    /// in: the cancel still says where that runtime file is.
+    #[test]
+    fn a_cancelled_files_only_update_keeps_its_runtime_note() {
+        let note = "vcruntime140.dll stayed in System64.".to_string();
+        let err = with_runtime_note(Some(note.clone()), Err("cancelled".into())).unwrap_err();
+        assert_eq!(
+            err,
+            Ut99InstallError::Told(InstallFailure {
+                message: "cancelled".into(),
+                cancelled: true,
+                switched: false,
+                notes: vec![note.clone()],
+            })
+        );
+        // Nothing left by the runtime part: the bare cancel.
+        assert_eq!(
+            with_runtime_note(None, Err("cancelled".into())).unwrap_err(),
+            "cancelled"
+        );
+        assert_eq!(
+            with_runtime_note(Some(note.clone()), Ok(None)).unwrap(),
+            (Some(note), None)
+        );
     }
 
     /// The switch is made but the launcher stops before the step is settled
@@ -10456,6 +10726,7 @@ mod fill_switch_tests {
                 &root,
                 true,
                 MayReplace::Any,
+                None,
                 &crate::ut99::boundary_tests::Slot,
                 || false,
                 build_b,

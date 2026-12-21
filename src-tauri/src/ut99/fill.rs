@@ -182,10 +182,6 @@ fn every_file() -> BTreeSet<String> {
 /// owed is no longer owed to them; to the other files it still is. Safe to
 /// call again, and when nothing is owed. Never fails: what stops it is only
 /// logged.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the backup restore calls it once it is wired in")
-)]
 pub(super) fn retire(state_file: &Path, root: &Path, files: &[&str]) {
     let owed_here = |o: &OwedFill| o.root == root;
     let any = state::read(state_file)
@@ -225,16 +221,25 @@ pub(super) fn settle_held(
     list_for: impl Fn(&str) -> List,
     game_running: impl Fn(&Path) -> bool,
 ) {
-    let Some(noted) = state::read(state_file).ok().and_then(|s| s.owed_fill) else {
+    if state::read(state_file)
+        .ok()
+        .and_then(|s| s.owed_fill)
+        .is_none()
+    {
         return;
-    };
-    // Put in order first: a switch stopped part-way is finished or undone.
+    }
+    // Put in order first: a switch stopped part-way is finished or undone,
+    // and a settings step left under way is settled, which may retire what
+    // is owed to the files it put back. What is owed is read after that.
     let (root, record) = match installed_root_with(state_file, &game_running) {
         Ok(found) => found,
         Err(e) => {
             tracing::info!(error = %e, "settings owed after the switch: not settled now");
             return;
         }
+    };
+    let Some(noted) = state::read(state_file).ok().and_then(|s| s.owed_fill) else {
+        return;
     };
     // The switch done: its fill. Not done: the one owed before it.
     let Some(owed) = owed_for((*noted).clone(), &root, Some(&Build::of(&record))) else {

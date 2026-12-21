@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 use chrono::{Local, SecondsFormat, Utc};
 use ncp_host::ut99::backup::{
-    self, Backup, BackupError, Build, Keys, NewSettings, Plan, Reason, Restored,
+    self, Backup, BackupError, Build, Held, Keys, NewSettings, Plan, Reason, Restored,
 };
-use ncp_host::ut99::boundary::{Door, Ownership, Refused};
+use ncp_host::ut99::boundary::{Door, Ownership, Refused, SlotHeld};
 use ncp_host::ut99::check::Index;
 use ncp_host::ut99::owner;
 use ncp_host::ut99::preset::SettingsFile;
@@ -36,7 +36,7 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use super::check::session_index;
-use super::install::{game_running_at, installed_root, InstallSlot, NOT_INSTALLED};
+use super::install::{game_running_at, installed_root, CallerHolds, InstallSlot, NOT_INSTALLED};
 use super::process::game_running_in;
 use super::state;
 
@@ -69,6 +69,29 @@ pub struct Ut99Backup {
     pub keys_recorded: bool,
     /// The settings files it holds.
     pub files: Vec<String>,
+    /// The settings files its restore would delete now: those the install
+    /// has and this backup of the installed build doesn't. None for another
+    /// build, and none while the files can't be read (the game runs, or
+    /// another command holds the install).
+    pub removes: Vec<String>,
+    /// A backup of another build: whether its restore now gives the
+    /// settings new in the installed build PG's values, or why not. `None`
+    /// for a backup of the installed build.
+    pub pg_values: Option<PgValues>,
+}
+
+/// What a restore of a backup of another build does about the settings new
+/// in the installed build ([`NewSettings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "snake_case")]
+pub enum PgValues {
+    /// They get PG's values.
+    Added,
+    /// No PG settings list for the installed build at hand.
+    NoList,
+    /// The backup recorded no PG settings for its own build.
+    NoRecord,
 }
 
 /// The backups of the install, and the one the latest settings step took.
@@ -156,6 +179,14 @@ pub struct Ut99RestoreRefusal {
     /// Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_changed: Option<Box<Ut99Backups>>,
+    /// The files the restore would delete are no longer the ones the
+    /// question named: nothing was touched. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removals_changed: bool,
+    /// With [`Self::removals_changed`], the list as it is now; left out when
+    /// it couldn't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<Box<Ut99Backups>>,
 }
 
 impl From<String> for Ut99RestoreRefusal {
@@ -166,6 +197,8 @@ impl From<String> for Ut99RestoreRefusal {
             restored: Vec::new(),
             left: Vec::new(),
             step_changed: None,
+            removals_changed: false,
+            list: None,
         }
     }
 }
@@ -180,6 +213,8 @@ impl From<BackupError> for Ut99RestoreRefusal {
                 restored: stop.restored,
                 left: stop.left,
                 step_changed: None,
+                removals_changed: false,
+                list: None,
             },
             BackupError::Io(_)
             | BackupError::Space { .. }
@@ -190,8 +225,14 @@ impl From<BackupError> for Ut99RestoreRefusal {
 }
 
 /// `backup` as the tab lists it, with whether it was made on the installed
-/// build.
-fn listed(backup: &Backup, installed: &BuildRecord) -> Ut99Backup {
+/// build, the files its restore deletes from `held` (`None`: not read, so
+/// none named) and what it does about new settings with `pg`.
+fn listed(
+    backup: &Backup,
+    installed: &BuildRecord,
+    held: Option<&Held>,
+    pg: Option<&Index>,
+) -> Ut99Backup {
     Ut99Backup {
         id: backup.id.clone(),
         at: backup.meta.at.to_rfc3339_opts(SecondsFormat::Secs, true),
@@ -204,6 +245,19 @@ fn listed(backup: &Backup, installed: &BuildRecord) -> Ut99Backup {
         same_build: backup.same_build(installed),
         keys_recorded: backup.meta.pg_keys.is_some(),
         files: backup.files().into_iter().map(str::to_string).collect(),
+        removes: held.map_or_else(Vec::new, |held| {
+            backup
+                .would_remove(installed, held)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        }),
+        pg_values: match backup.new_settings(installed, pg) {
+            NewSettings::SameBuild => None,
+            NewSettings::Added(_) => Some(PgValues::Added),
+            NewSettings::NoList => Some(PgValues::NoList),
+            NewSettings::NoRecord => Some(PgValues::NoRecord),
+        },
     }
 }
 
@@ -214,13 +268,28 @@ fn step_of(noted: Option<&str>, backups: &[Ut99Backup]) -> Option<String> {
     backups.iter().find(|b| b.id == noted).map(|b| b.id.clone())
 }
 
-/// The list for the install at `root` with the state file `state_file`.
-fn list_at(state_file: &Path, root: &Path) -> Result<Ut99Backups, String> {
+/// The list for the install at `root` with the state file `state_file`;
+/// with `slot` (the install slot, held) the settings files are read for
+/// what each restore deletes, and `index_for` gives the session's settings
+/// list for the installed build.
+fn list_at(
+    state_file: &Path,
+    root: &Path,
+    slot: Option<&dyn SlotHeld>,
+    index_for: ListFor,
+) -> Result<Ut99Backups, String> {
     let installed = owner::installed(root).map_err(|e| e.to_string())?;
+    let held = slot.and_then(|slot| {
+        Door::new(root, slot, &game_running_in, Ownership::Installed)
+            .enter(backup::read_now)
+            .ok()?
+            .ok()
+    });
+    let pg = index_for(&installed.tag).map(|(_, index)| index);
     let backups: Vec<Ut99Backup> = backup::list(root)
         .map_err(|e| e.to_string())?
         .iter()
-        .map(|b| listed(b, &installed))
+        .map(|b| listed(b, &installed, held.as_ref(), pg.as_deref()))
         .collect();
     let state = state::read(state_file)?;
     let step = step_of(state.settings_step(root), &backups);
@@ -388,23 +457,6 @@ pub(super) fn unrecorded(e: &str, backup: Option<&str>) -> String {
     }
 }
 
-/// Note in the UT99 state that a settings step that is already over ran
-/// on the install at `root`, with the backup `backup` it took (`None`:
-/// none). Only for a step not yet recorded before its first change
-/// ([`begin_step`]).
-pub(super) fn note_step(
-    state_file: &Path,
-    root: &Path,
-    backup: Option<String>,
-) -> Result<(), String> {
-    #[cfg(test)]
-    NOTED_WHILE_HELD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push((state_file.to_path_buf(), super::install::slot_held()));
-    state::update(state_file, |s| s.set_settings_step(root, backup)).map(drop)
-}
-
 /// Tests: each call of [`retire_owed`], by state file, with its files.
 #[cfg(test)]
 pub(super) static RETIRED: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>> =
@@ -421,7 +473,7 @@ fn retire_owed(state_file: &Path, root: &Path, files: &[&str]) {
             state_file.to_path_buf(),
             files.iter().map(|f| (*f).to_string()).collect(),
         ));
-    tracing::debug!(state = %state_file.display(), root = %root.display(), files = ?files, "owed settings retired");
+    super::fill::retire(state_file, root, files);
 }
 
 /// Settle a settings step left under way on the install at `root` by a
@@ -472,7 +524,14 @@ pub(super) fn session_keys(state_file: &Path) -> Option<Keys> {
 #[tauri::command]
 pub fn ut99_backups_list(app: AppHandle) -> Result<Ut99Backups, String> {
     let state_file = state::path(&app)?;
-    list_at(&state_file, &recorded_root(&state_file)?)
+    let root = recorded_root(&state_file)?;
+    let slot = InstallSlot::claim().ok();
+    list_at(
+        &state_file,
+        &root,
+        slot.as_ref().map(|s| s as &dyn SlotHeld),
+        session_index,
+    )
 }
 
 /// Forget the latest settings step the tab showed, the one that took the
@@ -483,15 +542,29 @@ pub fn ut99_backups_list(app: AppHandle) -> Result<Ut99Backups, String> {
 pub fn ut99_backup_dismiss_step(app: AppHandle, id: String) -> Result<Ut99Backups, String> {
     let state_file = state::path(&app)?;
     let root = recorded_root(&state_file)?;
-    dismiss_at(&state_file, &root, &id)
+    let slot = InstallSlot::claim().ok();
+    dismiss_at(
+        &state_file,
+        &root,
+        &id,
+        slot.as_ref().map(|s| s as &dyn SlotHeld),
+        session_index,
+    )
 }
 
-/// [`ut99_backup_dismiss_step`] for the install at `root`.
-fn dismiss_at(state_file: &Path, root: &Path, id: &str) -> Result<Ut99Backups, String> {
+/// [`ut99_backup_dismiss_step`] for the install at `root`, listed as
+/// [`list_at`] says.
+fn dismiss_at(
+    state_file: &Path,
+    root: &Path,
+    id: &str,
+    slot: Option<&dyn SlotHeld>,
+    index_for: ListFor,
+) -> Result<Ut99Backups, String> {
     state::update(state_file, |s| {
         s.forget_step(root, id);
     })?;
-    list_at(state_file, root)
+    list_at(state_file, root, slot, index_for)
 }
 
 /// Claim the install slot, then make sure the game is closed.
@@ -534,13 +607,14 @@ pub async fn ut99_backup_now(app: AppHandle) -> Result<Ut99BackedUp, String> {
     })
     .await
     .map_err(|e| format!("the backup failed to run: {e}"))?;
-    drop(slot);
     let (root, taken) = taken?;
+    let list = list_at(&state_file, &root, Some(&slot), session_index)?;
+    drop(slot);
     Ok(Ut99BackedUp {
         id: taken.id,
         pruned: taken.pruned,
         notes: taken.notes,
-        list: list_at(&state_file, &root)?,
+        list,
     })
 }
 
@@ -548,16 +622,33 @@ pub async fn ut99_backup_now(app: AppHandle) -> Result<Ut99BackedUp, String> {
 /// (the Undo of the latest settings step), only while that step is still
 /// the one that took `id`; otherwise nothing is touched and the refusal
 /// carries the list as it is now. A Restore from the list has no such
-/// condition.
+/// condition. `removes`: the settings files the question named as deleted;
+/// when the restore would delete others, nothing is touched and the
+/// refusal carries the list as it is now.
 #[tauri::command]
 pub async fn ut99_backup_restore(
     app: AppHandle,
     id: String,
     backup: bool,
     undo: bool,
+    removes: Vec<String>,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let state_file = state::path(&app)?;
-    restore_claimed(state_file, id, backup, undo, session_index).await
+    let asked = Asked {
+        backup,
+        undo,
+        removes,
+    };
+    restore_claimed(state_file, id, asked, session_index).await
+}
+
+/// What a restore request asks: a backup first, whether it is an Undo, and
+/// the files its question named as deleted.
+#[derive(Debug, Clone)]
+pub(super) struct Asked {
+    pub(super) backup: bool,
+    pub(super) undo: bool,
+    pub(super) removes: Vec<String>,
 }
 
 /// PG's settings list this session holds for a build tag, with its digest.
@@ -570,8 +661,7 @@ type ListFor = fn(&str) -> Option<(Sha256Digest, Arc<Index>)>;
 async fn restore_claimed(
     state_file: PathBuf,
     id: String,
-    backup: bool,
-    undo: bool,
+    asked: Asked,
     index_for: ListFor,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let slot = claim(|| game_running_at(&state_file), RESTORE_GAME_RUNNING)?;
@@ -587,7 +677,8 @@ async fn restore_claimed(
         let plan = Plan::new(Utc::now(), &stamp, &limit, keys.as_ref());
         // Undo: refused before anything is taken when its step is gone, and
         // checked again where the step is recorded, before the first write.
-        let expect = undo.then_some(id.as_str());
+        let expect = asked.undo.then_some(id.as_str());
+        let agreed: Vec<&str> = asked.removes.iter().map(String::as_str).collect();
         if expect.is_some_and(|id| {
             state::read(&file).map_or(true, |s| s.settings_step(&root) != Some(id))
         }) {
@@ -600,8 +691,8 @@ async fn restore_claimed(
                     inside,
                     &id,
                     (plan.now, &limit),
-                    backup.then_some(&plan),
-                    pg.as_deref(),
+                    asked.backup.then_some(&plan),
+                    (pg.as_deref(), Some(agreed.as_slice())),
                     expect,
                 )
             })
@@ -611,7 +702,7 @@ async fn restore_claimed(
     .await
     .map_err(|e| Ut99RestoreRefusal::from(format!("the restore failed to run: {e}")))?;
     let (root, id, restoring) = done?;
-    let answer = finish_restore(&state_file, &root, &id, restoring);
+    let answer = finish_restore(&state_file, &root, &id, restoring, index_for);
     drop(slot);
     answer
 }
@@ -636,14 +727,15 @@ impl Restoring {
 /// `limit` old backups kept, after a backup as `plan` says: the settings
 /// step is recorded right before the first write (with `expect`, only while
 /// the latest step is still the one that took `expect`); a record that
-/// fails writes nothing.
+/// fails writes nothing. With `agreed`, the files the player was shown as
+/// to be deleted: any other set refuses before anything is taken.
 pub(super) fn restore_inside(
     state_file: &Path,
     inside: &ncp_host::ut99::boundary::Closed<'_>,
     id: &str,
     (now, limit): (chrono::DateTime<Utc>, &dyn Fn() -> usize),
     plan: Option<&Plan<'_>>,
-    pg: Option<&Index>,
+    (pg, agreed): (Option<&Index>, Option<&[&str]>),
     expect: Option<&str>,
 ) -> Restoring {
     let root = inside.root();
@@ -660,7 +752,7 @@ pub(super) fn restore_inside(
         }
         Ok(())
     };
-    let done = backup::restore_onto(inside, id, now, limit, plan, pg, &mut writing);
+    let done = backup::restore_onto(inside, id, now, limit, plan, pg, agreed, &mut writing);
     if gone {
         return Restoring::StepChanged;
     }
@@ -676,13 +768,16 @@ fn finish_restore(
     root: &Path,
     id: &str,
     restoring: Restoring,
+    index_for: ListFor,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
+    // The caller holds the install slot.
+    let list = || list_at(state_file, root, Some(&CallerHolds), index_for);
     let (done, under_way) = match restoring {
         Restoring::Done(done) => *done,
         Restoring::StepChanged => {
             tracing::info!(from = %id, "undo refused: the latest settings step is another one");
             return Err(Ut99RestoreRefusal {
-                step_changed: Some(Box::new(list_at(state_file, root)?)),
+                step_changed: Some(Box::new(list()?)),
                 ..Ut99RestoreRefusal::from(UNDO_STEP_CHANGED.to_string())
             });
         }
@@ -719,7 +814,7 @@ fn finish_restore(
             );
             let mut notes = done.notes;
             notes.extend(unrecorded);
-            let list = list_at(state_file, root)
+            let list = list()
                 .inspect_err(|e| tracing::warn!(error = %e, "the backups couldn't be listed after the restore"))
                 .ok();
             Ok(Ut99Restored {
@@ -736,6 +831,16 @@ fn finish_restore(
         }
         Err(e) => {
             tracing::warn!(from = %id, error = %e, "settings backup restore refused or stopped");
+            if matches!(e, BackupError::RemovalsChanged { .. }) {
+                return Err(Ut99RestoreRefusal {
+                    removals_changed: true,
+                    list: list()
+                        .inspect_err(|e| tracing::warn!(error = %e, "the backups couldn't be listed after a refused restore"))
+                        .ok()
+                        .map(Box::new),
+                    ..Ut99RestoreRefusal::from(e)
+                });
+            }
             let mut refusal = Ut99RestoreRefusal::from(e);
             if let Some(note) = unrecorded {
                 refusal.message = format!("{} {note}", refusal.message);
