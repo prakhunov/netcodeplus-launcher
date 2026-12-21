@@ -5,6 +5,7 @@
 //! never undo a UT99 one. Written whole and atomically, like `state.json`,
 //! and every field defaults, so a file written by an older build loads.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -86,6 +87,39 @@ pub struct Ut99State {
     /// On by default, and a state file from before the box loads as on.
     #[serde(default = "on")]
     pub high_priority: bool,
+
+    /// Lines of the tab's top note the player dismissed. A state file from
+    /// before the button loads as nothing dismissed. Boxed: the state is
+    /// moved by value and stays small while nothing is dismissed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed: Option<Box<Dismissed>>,
+
+    /// Back the settings files up before an import, a Restore PG settings
+    /// or a restore changes them, without asking. On by default, and a
+    /// state file from before the box loads as on.
+    #[serde(default = "on")]
+    pub auto_backup: bool,
+}
+
+/// The top note's line about old INI files.
+pub const LINE_OLD_INI: &str = "old-ini";
+/// The top note's line about capping the frame rate in the graphics driver.
+pub const LINE_FRAME_DRIVER: &str = "frame-driver";
+
+/// Dismissed lines of the top note, for the install root they were
+/// dismissed for: another root shows them all again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dismissed {
+    /// [`Ut99State::install_path`] when they were dismissed.
+    pub install_path: Option<PathBuf>,
+    /// The line ids: [`LINE_OLD_INI`], [`LINE_FRAME_DRIVER`].
+    pub lines: BTreeSet<String>,
+}
+
+/// `line` is an id of a line the top note can hide through
+/// [`Ut99State::dismiss`].
+pub fn dismissable(line: &str) -> bool {
+    line == LINE_OLD_INI || line == LINE_FRAME_DRIVER
 }
 
 /// Serde default of the boxes that start ticked.
@@ -104,11 +138,37 @@ impl Default for Ut99State {
             highest_manifest_sequence: 0,
             mouse_dpi: None,
             high_priority: true,
+            dismissed: None,
+            auto_backup: true,
         }
     }
 }
 
 impl Ut99State {
+    /// The lines dismissed for the install recorded now.
+    pub fn dismissed_lines(&self) -> BTreeSet<String> {
+        self.dismissed
+            .as_ref()
+            .filter(|d| d.install_path == self.install_path)
+            .map(|d| d.lines.clone())
+            .unwrap_or_default()
+    }
+
+    /// Dismiss `line` for the install recorded now. Returns `false`,
+    /// changing nothing, for an id the note has no such line for.
+    pub fn dismiss(&mut self, line: &str) -> bool {
+        if !dismissable(line) {
+            return false;
+        }
+        let mut lines = self.dismissed_lines();
+        lines.insert(line.to_string());
+        self.dismissed = Some(Box::new(Dismissed {
+            install_path: self.install_path.clone(),
+            lines,
+        }));
+        true
+    }
+
     /// Advance the UT99 manifest replay floor to `sequence` when it exceeds
     /// the highest previously accepted, returning `true` if the floor moved.
     pub fn record_manifest_sequence(&mut self, sequence: u64) -> bool {
@@ -182,6 +242,11 @@ mod tests {
             highest_manifest_sequence: 41,
             mouse_dpi: Some(1600),
             high_priority: false,
+            dismissed: Some(Box::new(Dismissed {
+                install_path: Some("D:/Games/PG-UT99".into()),
+                lines: [LINE_OLD_INI.to_string()].into(),
+            })),
+            auto_backup: false,
         }
     }
 
@@ -246,6 +311,14 @@ mod tests {
     }
 
     #[test]
+    fn automatic_backups_are_on_by_default_and_in_a_file_from_before_the_box() {
+        assert!(Ut99State::default().auto_backup);
+        let (_dir, path) = file();
+        fs::write(&path, r#"{"install_path":"D:/Games/PG-UT99"}"#).unwrap();
+        assert!(read(&path).unwrap().auto_backup);
+    }
+
+    #[test]
     fn high_priority_off_reads_back_off() {
         let (_dir, path) = file();
         let state = Ut99State {
@@ -256,6 +329,40 @@ mod tests {
         assert!(!read(&path).unwrap().high_priority);
         write(&path, &Ut99State::default()).unwrap();
         assert!(read(&path).unwrap().high_priority);
+    }
+
+    #[test]
+    fn a_file_from_before_the_dismiss_button_has_nothing_dismissed() {
+        let (_dir, path) = file();
+        fs::write(&path, r#"{"install_path":"D:/Games/PG-UT99"}"#).unwrap();
+        let state = read(&path).unwrap();
+        assert_eq!(state.dismissed, None);
+        assert!(state.dismissed_lines().is_empty());
+    }
+
+    #[test]
+    fn dismissed_lines_count_only_for_the_install_they_were_dismissed_for() {
+        let mut state = Ut99State {
+            install_path: Some("D:/Games/PG-UT99".into()),
+            ..Ut99State::default()
+        };
+        assert!(state.dismiss(LINE_OLD_INI));
+        assert!(state.dismiss(LINE_FRAME_DRIVER));
+        assert_eq!(state.dismissed_lines().len(), 2);
+        state.install_path = Some("E:/UT99".into());
+        assert!(state.dismissed_lines().is_empty());
+        // A dismiss for the new root starts afresh.
+        assert!(state.dismiss(LINE_OLD_INI));
+        assert_eq!(state.dismissed_lines(), [LINE_OLD_INI.to_string()].into());
+    }
+
+    #[test]
+    fn only_known_lines_can_be_dismissed() {
+        let mut state = Ut99State::default();
+        for bad in ["", "frame", "Old-ini", "step:20261220-191600"] {
+            assert!(!state.dismiss(bad), "{bad}");
+        }
+        assert_eq!(state, Ut99State::default());
     }
 
     #[test]

@@ -220,6 +220,10 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::install::ut99_set_high_priority,
             #[cfg(feature = "ut99")]
+            ut99::install::ut99_dismiss,
+            #[cfg(feature = "ut99")]
+            ut99::install::ut99_set_auto_backup,
+            #[cfg(feature = "ut99")]
             ut99::install::ut99_install,
             #[cfg(feature = "ut99")]
             ut99::install::ut99_reinstall,
