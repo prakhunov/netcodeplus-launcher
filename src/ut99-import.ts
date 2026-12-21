@@ -518,7 +518,10 @@ function previewHtml(p: Preview): string {
   const n = imp.choice?.settings ?? 0;
   const footer = p.groups.length
     ? `<div class="ut99-import-footrow">
-        <div><strong class="ut99-import-total">${n} of ${settings(total)} selected</strong>
+        <div><strong class="ut99-import-total">${
+          // The count is of the choice before, while the one for the ticks and answers as they are is asked for.
+          imp.choosing ? "Updating the list…" : `${n} of ${settings(total)} selected`
+        }</strong>
           <div class="src">We'll back up your settings so you can undo the import.</div></div>
         <div class="ut99-row ut99-import-footbtns">
           <button type="button" class="link-btn" data-ut99-import="cancel"${imp.busy ? " disabled" : ""}>Cancel</button>
