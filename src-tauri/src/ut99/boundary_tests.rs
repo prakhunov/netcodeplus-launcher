@@ -73,7 +73,7 @@ pub(super) fn digest_of(path: &Path) -> Sha256Digest {
     }
 }
 
-fn preset_zip(dir: &Path) -> (PathBuf, Sha256Digest) {
+pub(super) fn preset_zip(dir: &Path) -> (PathBuf, Sha256Digest) {
     let path = dir.join("preset.zip");
     let mut w = zip::ZipWriter::new(fs::File::create(&path).unwrap());
     let opts = zip::write::SimpleFileOptions::default();
@@ -126,6 +126,7 @@ fn restore_pg_settings_looks_for_the_game_after_unpacking() {
         SettingsFile::User,
         &PcSettings::default(),
         Some(&plan),
+        &mut |_| Ok(()),
     )
     .unwrap_err();
     assert!(err.starts_with("Close Unreal Tournament first"), "{err}");
@@ -142,6 +143,7 @@ fn restore_pg_settings_looks_for_the_game_after_unpacking() {
         SettingsFile::User,
         &PcSettings::default(),
         Some(&plan),
+        &mut |_| Ok(()),
     )
     .unwrap();
     let system = game_dir(&root).join("System");

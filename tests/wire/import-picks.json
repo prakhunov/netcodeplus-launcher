@@ -3,6 +3,7 @@
     "name": "yes",
     "ticked": ["unit:igplus_crosshair", "unit:crosshairs", "Botpack.ChallengeHUD/Opacity"],
     "answers": { "unit:igplus_crosshair": true },
+    "unticked": [],
     "picks": [
       {
         "id": "unit:igplus_crosshair",
@@ -27,6 +28,7 @@
     "name": "no",
     "ticked": ["unit:igplus_crosshair", "unit:crosshairs", "Botpack.ChallengeHUD/Opacity"],
     "answers": { "unit:igplus_crosshair": false },
+    "unticked": [],
     "picks": [
       {
         "id": "unit:igplus_crosshair",
@@ -55,6 +57,7 @@
     "name": "unanswered",
     "ticked": ["unit:igplus_crosshair", "unit:crosshairs", "Botpack.ChallengeHUD/Opacity"],
     "answers": {},
+    "unticked": [],
     "picks": [
       {
         "id": "unit:igplus_crosshair",
@@ -79,6 +82,7 @@
     "name": "question unticked",
     "ticked": ["unit:crosshairs", "Botpack.ChallengeHUD/Opacity"],
     "answers": {},
+    "unticked": [{ "id": "unit:igplus_crosshair", "question": "crosshair-question-key-1" }],
     "picks": [
       {
         "id": "unit:crosshairs",
@@ -98,12 +102,14 @@
     "name": "group unticked",
     "ticked": [],
     "answers": {},
+    "unticked": [{ "id": "unit:igplus_crosshair", "question": "crosshair-question-key-1" }],
     "picks": []
   },
   {
     "name": "no question",
     "ticked": ["Botpack.ChallengeHUD/Opacity"],
     "answers": {},
+    "unticked": [{ "id": "unit:igplus_crosshair", "question": "crosshair-question-key-1" }],
     "picks": [
       {
         "id": "Botpack.ChallengeHUD/Opacity",

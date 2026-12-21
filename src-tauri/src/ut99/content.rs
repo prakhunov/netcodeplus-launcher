@@ -1036,8 +1036,12 @@ fn repair_outcome(
         Some(why) => parts.push(why.to_string()),
         None => {}
     }
-    if !finished || !d.failed.is_empty() || !d.place_failed.is_empty() {
-        parts.extend(committed_text("Repair", stop.is_some(), d));
+    if !finished || d.incomplete() {
+        parts.extend(committed_text(
+            "Repair",
+            stop.is_some(),
+            &with_release(r, d),
+        ));
     }
     for (path, at) in &r.kept {
         parts.push(format!(
@@ -1117,15 +1121,36 @@ fn repair_outcome(
         finished,
         changed: !r.replaced.is_empty()
             || !r.stranded.is_empty()
+            || !r.placed.is_empty()
+            || !r.updated.is_empty()
             || !d.placed.is_empty()
             || !d.updated.is_empty(),
+    }
+}
+
+/// `d` with the rest of each mod release `r` repaired (its files other
+/// than the player's), each path once.
+fn with_release(r: &content::Replaced, d: &content::Downloaded) -> content::Downloaded {
+    let join = |first: &[String], then: &[String]| -> Vec<String> {
+        first.iter().chain(then).fold(Vec::new(), |mut all, p| {
+            if !all.contains(p) {
+                all.push(p.clone());
+            }
+            all
+        })
+    };
+    content::Downloaded {
+        placed: join(&r.placed, &d.placed),
+        updated: join(&r.updated, &d.updated),
+        ..d.clone()
     }
 }
 
 /// The sentences naming what a step (`step`: "Repair", "Update") moved into
 /// the game, `d`: PG's files put where none was, and PG's older copies
 /// replaced with the new ones; `stopped` when the step stopped part-way.
-/// None when it moved nothing.
+/// Then the files of a mod's release it kept out because another file of
+/// the release changed while it ran. None when it did neither.
 pub(super) fn committed_text(step: &str, stopped: bool, d: &content::Downloaded) -> Vec<String> {
     let lead = if stopped {
         format!("Before it stopped, {step}")
@@ -1143,6 +1168,13 @@ pub(super) fn committed_text(step: &str, stopped: bool, d: &content::Downloaded)
         parts.push(format!(
             "{lead} replaced PG's older copy of {} with the new one.",
             listed(&d.updated)
+        ));
+    }
+    if !d.held_back.is_empty() {
+        parts.push(format!(
+            "{lead} didn't put PG's copy of {} into the game, because another file of the \
+             same mod changed while it downloaded. That file was left as it is.",
+            listed(&d.held_back)
         ));
     }
     parts
@@ -2489,6 +2521,73 @@ pub(super) mod tests {
             out.note.as_deref(),
             Some("Repair was cancelled. Before it stopped, Repair put PG's copy of Maps\\DM-AimRange.unr into the game. Before it stopped, Repair replaced PG's older copy of System\\AimTrainer.u with the new one. Click Verify to check again.")
         );
+    }
+
+    /// A Repair of the player's trainer file put the trainer's missing map
+    /// in with the release, then an unrelated download was cancelled: the
+    /// map that went in is named once, beside the player's kept file.
+    #[test]
+    fn a_repaired_release_s_other_files_are_named_once_after_a_cancel() {
+        let asked = [
+            "System/AimTrainerMoves.ini".to_string(),
+            "Maps/DM-AimRange.unr".to_string(),
+            "Maps/CTF-B.unr".to_string(),
+        ];
+        let r = content::Replaced {
+            replaced: vec!["System/AimTrainerMoves.ini".into()],
+            kept: vec![(
+                "System/AimTrainerMoves.ini".into(),
+                PathBuf::from("/kept/System/AimTrainerMoves.ini"),
+            )],
+            placed: vec!["Maps/DM-AimRange.unr".into()],
+            ..content::Replaced::default()
+        };
+        let left = Totals {
+            files_missing: 1,
+            maps_missing: 1,
+            absent: vec!["Maps/CTF-B.unr".into()],
+            ..Totals::default()
+        };
+        // The round itself names the map again: still once.
+        let out = repair_outcome(
+            &r,
+            Some("cancelled"),
+            Some(&left),
+            &moved(&["Maps/DM-AimRange.unr"], &[], &[]),
+            &asked,
+        );
+        assert!(out.changed && !out.finished);
+        assert_eq!(
+            out.note.as_deref(),
+            Some("Repair was cancelled. Before it stopped, Repair put PG's copy of Maps\\DM-AimRange.unr into the game. PG's copy of System\\AimTrainerMoves.ini is in the game now; your file is in /kept/System/AimTrainerMoves.ini. 1 PG map couldn't be downloaded. Click Check for updates to try again. Click Verify to check again.")
+        );
+        let out = repair_outcome(&r, Some("cancelled"), Some(&left), &nothing(), &asked);
+        assert_eq!(out.note.unwrap().matches("DM-AimRange").count(), 1);
+    }
+
+    /// A mod's release kept out this round because another of its files
+    /// changed while it downloaded is said, never a quiet success.
+    #[test]
+    fn a_release_held_back_this_round_is_said() {
+        let d = content::Downloaded {
+            held_back: vec!["Maps/DM-AimRange.unr".into()],
+            ..content::Downloaded::default()
+        };
+        assert_eq!(
+            committed_text("Update", false, &d),
+            ["Update didn't put PG's copy of Maps\\DM-AimRange.unr into the game, because another file of the same mod changed while it downloaded. That file was left as it is."]
+        );
+        let out = repair_outcome(
+            &content::Replaced::default(),
+            None,
+            Some(&Totals::default()),
+            &d,
+            &[],
+        );
+        assert!(out
+            .note
+            .unwrap()
+            .contains("didn't put PG's copy of Maps\\DM-AimRange.unr"));
     }
 
     /// What an Update moved in is named apart from why it stopped.

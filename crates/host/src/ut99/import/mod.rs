@@ -30,6 +30,7 @@ use thiserror::Error;
 
 use crate::fs_util::annotate;
 use crate::ut99::boundary::Closed;
+use crate::ut99::no_replace::move_to_free_name;
 
 pub mod apply;
 mod dest;
@@ -96,19 +97,96 @@ impl ImportError {
 
 /// Write `bytes` to `target` through a temporary file in `dir`, flushed
 /// and moved into place only where nothing is (an error of kind
-/// [`io::ErrorKind::AlreadyExists`] when something is).
+/// [`io::ErrorKind::AlreadyExists`] when something is), and only while
+/// `accepted` says PG's settings list is still the accepted one: asked as
+/// the last thing before every try of the move ([`place_accepted`]).
 pub(crate) fn write_file(
     inside: &Closed<'_>,
     dir: &Path,
     target: &Path,
     bytes: &[u8],
+    accepted: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    write_file_with(inside, dir, target, bytes, accepted, &mut |_| Ok(()))
+}
+
+/// [`write_file`] with `before_move` run right before each try of the
+/// move, after the check; its error fails that try. Tests hold the name
+/// there.
+pub(crate) fn write_file_with(
+    inside: &Closed<'_>,
+    dir: &Path,
+    target: &Path,
+    bytes: &[u8],
+    accepted: &dyn Fn() -> bool,
+    before_move: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let dest = inside
         .file_at(target)
         .map_err(|e| annotate(e, "place file", target))?;
     let tmp = staged_in(dir, bytes)?;
-    crate::ut99::commit::place_new(inside, tmp, &dest)
-        .map_err(|e| annotate(e, "place file", target))
+    place_accepted(tmp, dest.path(), accepted, before_move).map_err(|e| {
+        if is_not_accepted(&e) {
+            e
+        } else {
+            annotate(e, "place file", target)
+        }
+    })
+}
+
+/// The error a write stops with when PG's settings list the list was made
+/// with is no longer the accepted one: nothing was moved.
+#[derive(Debug)]
+struct NotAccepted;
+
+impl std::fmt::Display for NotAccepted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PG's settings list for this build changed while the import ran")
+    }
+}
+
+impl std::error::Error for NotAccepted {}
+
+/// `Ok` while `accepted` says yes; the [`NotAccepted`] error otherwise.
+pub(crate) fn still_accepted(accepted: &dyn Fn() -> bool) -> io::Result<()> {
+    if accepted() {
+        Ok(())
+    } else {
+        Err(io::Error::other(NotAccepted))
+    }
+}
+
+/// Whether `e` is the error of a list no longer accepted.
+pub(crate) fn is_not_accepted(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<NotAccepted>())
+}
+
+/// Move the staged `tmp` to `target` with a move that never replaces
+/// anything, tried again while Windows holds a name
+/// ([`crate::ut99::commit::retrying`]); right before every try,
+/// `accepted` must still say yes and then `before_move` runs. Something at
+/// `target` is an error of kind [`io::ErrorKind::AlreadyExists`]. `tmp` is
+/// deleted when nothing was moved.
+pub(crate) fn place_accepted(
+    tmp: TempPath,
+    target: &Path,
+    accepted: &dyn Fn() -> bool,
+    before_move: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let placed = crate::ut99::commit::retrying(|| {
+        still_accepted(accepted)?;
+        before_move(target)?;
+        move_to_free_name(&tmp, target)
+    })?;
+    if !placed {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("there is already a file at {}", target.display()),
+        ));
+    }
+    // Moved: the temporary file is gone from its name.
+    let _ = tmp.keep();
+    Ok(())
 }
 
 /// `bytes` in a temporary file in `dir`, flushed to disk and closed, ready

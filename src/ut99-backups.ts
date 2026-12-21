@@ -13,11 +13,13 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
 
 import { askStep } from "./ut99-ask";
-import { errorText, escape, when } from "./ut99-format";
+import { datesFor, errorText, escape } from "./ut99-format";
 import { invoke } from "./ut99-log";
 import { clearResult, flashResult, resultHtml, showResult, startUt99Action } from "./ut99-result";
 import {
   BACKUPS_KEPT_REFUSAL,
+  BACKUP_GONE,
+  STEP_MOVED,
   archLabel,
   backsUpAutomatically,
   backupNowCall,
@@ -26,15 +28,18 @@ import {
   backupsKeptOf,
   backupsListCall,
   dismissStepCall,
+  newestMade,
   otherBuildText,
-  restoreCall,
   restoreQuestion,
+  refusalShown,
   restoreRefusal,
+  restoreRequest,
   restoreStep,
   restoredText,
+  rowRemovesText,
   setBackupsKeptCall,
   shownBackups,
-  stepBackup,
+  shownStep,
   type Ut99BackedUp,
   type Ut99Backup,
   type Ut99Backups,
@@ -57,6 +62,9 @@ const box = {
   list: null as Ut99Backups | null,
   // Why the list couldn't be read; null when the last read worked.
   readError: null as string | null,
+  // The step may have changed since the list was read: the note offers no
+  // Undo until a list read after that answers.
+  stepStale: false,
   // Back up now, a Restore or a Dismiss of the step is running.
   busy: false,
   // The list of backups is open (closed when the tab opens).
@@ -79,14 +87,24 @@ let hooks: BackupsHooks = {
   statusChanged: () => {},
 };
 let wired = false;
-// Bumped by every read and every answer that carries the list: a read that
-// answers after either is dropped.
+// Bumped by every read, every answer that carries the list and every
+// change that may move the step: a read that answers after any of them is
+// dropped.
 let readSeq = 0;
 
 function keep(list: Ut99Backups): void {
   readSeq++;
   box.list = list;
   box.readError = null;
+  box.stepStale = false;
+}
+
+// A change that may have moved the step finished (or stopped part-way):
+// the Undo shown goes before the tab is drawn again, and a read already
+// under way can't bring it back; the next read that answers does.
+export function stepMayChange(): void {
+  readSeq++;
+  box.stepStale = true;
 }
 
 // Draws the tab again and puts the focus back on the box's control `sel`
@@ -97,7 +115,8 @@ function redrawFocus(sel: string): void {
 }
 
 // Reads the list again and draws the tab. The newest backup's folder name;
-// undefined when the list can't be read.
+// undefined when the list can't be read. A read that fails leaves no Undo:
+// the step may have changed without the tab knowing.
 export async function readUt99Backups(): Promise<string | null | undefined> {
   const mine = ++readSeq;
   try {
@@ -105,9 +124,11 @@ export async function readUt99Backups(): Promise<string | null | undefined> {
     if (mine !== readSeq) return newestUt99Backup();
     box.list = list;
     box.readError = null;
+    box.stepStale = false;
   } catch (err) {
     if (mine !== readSeq) return undefined;
     box.readError = errorText(err);
+    box.stepStale = true;
     hooks.redraw();
     return undefined;
   }
@@ -117,12 +138,23 @@ export async function readUt99Backups(): Promise<string | null | undefined> {
 
 // The newest backup's folder name as last read; null for none.
 export function newestUt99Backup(): string | null {
-  return box.list?.backups[0]?.id ?? null;
+  return newestMade(box.list?.backups ?? [])?.id ?? null;
 }
 
-// The backup the note's Undo puts back: the backend's step, as last read.
+// The backup the note's Undo puts back: the backend's step, as last read;
+// none while the step may have changed since.
 export function stepUt99Backup(): Ut99Backup | null {
-  return stepBackup(box.list);
+  return shownStep(box.list, box.stepStale);
+}
+
+// How the tab says the times of the list: no two of them read the same.
+export function backupDate(): (at: string) => string {
+  const ats = (box.list?.backups ?? []).flatMap((b) => [
+    b.at,
+    ...(b.restored_at === null ? [] : [b.restored_at]),
+    ...(b.reason.kind === "restore" ? [b.reason.from] : []),
+  ]);
+  return datesFor(ats);
 }
 
 // The note's Dismiss of the step line shown, `id` being its backup.
@@ -135,6 +167,7 @@ export function resetUt99Backups(): void {
   readSeq++;
   box.list = null;
   box.readError = null;
+  box.stepStale = false;
 }
 
 // Sentences about old backups that couldn't be deleted, as plain notes.
@@ -142,16 +175,19 @@ export function notesHtml(notes: readonly string[]): string {
   return notes.map((n) => `<div class="src">${escape(n)}</div>`).join("");
 }
 
-function rowHtml(b: Ut99Backup, off: string): string {
-  const at = escape(when(b.at));
+function rowHtml(b: Ut99Backup, off: string, date: (at: string) => string): string {
+  const at = escape(date(b.at));
   const other = b.same_build
     ? ""
     : ` <span class="ut99-backups-other" title="${escape(otherBuildText(b))}">Other build</span>`;
   const build = `${escape(b.build.tag)} · ${escape(archLabel(b.build.arch))}${other}`;
   const action = `<button type="button" class="ut99-secondary" data-ut99-backup="restore" data-id="${escape(b.id)}" aria-label="Restore the backup from ${at}"${off}>Restore</button>`;
+  const removes = rowRemovesText(b);
   return `<tr${b.same_build ? "" : ` class="ut99-backups-cross"`}>
     <td class="ut99-backups-when">${at}</td>
-    <td class="ut99-backups-reason">${escape(backupRowText(b, when))}</td>
+    <td class="ut99-backups-reason">${escape(backupRowText(b, date))}${
+      removes === null ? "" : `<div class="ut99-backups-removes">${escape(removes)}</div>`
+    }</td>
     <td class="ut99-backups-build">${build}</td>
     <td class="ut99-backups-act">${action}</td></tr>`;
 }
@@ -159,6 +195,7 @@ function rowHtml(b: Ut99Backup, off: string): string {
 // The open list: what a backup holds, the rows, and Show all.
 function historyHtml(list: Ut99Backups, off: string): string {
   const shown = shownBackups(list.backups, box.all);
+  const date = backupDate();
   const more =
     shown.more === null
       ? ""
@@ -171,7 +208,7 @@ function historyHtml(list: Ut99Backups, off: string): string {
     ${cross}
     <table class="ut99-backups-table">
       <thead><tr><th scope="col">When</th><th scope="col">Reason</th><th scope="col">Game build</th><th scope="col"><span class="ut99-backups-sr">Restore</span></th></tr></thead>
-      <tbody>${shown.rows.map((b) => rowHtml(b, off)).join("")}</tbody>
+      <tbody>${shown.rows.map((b) => rowHtml(b, off, date)).join("")}</tbody>
     </table>${more}</div>`;
 }
 
@@ -204,14 +241,15 @@ export function backupsHtml(locked: boolean): string {
   const badge = auto
     ? `<span class="ut99-backups-badge ut99-backups-auto" title="Back up before imports, resets and build changes.">Automatic</span>`
     : `<span class="ut99-backups-badge" title="Choose whether to back up before imports, resets and build changes.">Ask every time</span>`;
-  const newest = list?.backups[0];
+  const newest = newestMade(list?.backups ?? []);
+  const date = backupDate();
   let summary = "";
   if (box.readError !== null) {
     summary = `<div class="ut99-danger">${escape(box.readError)}</div>`;
   } else if (list && !newest) {
     summary = `<div class="src">No backups yet. Use Back up now to save your current settings.</div>`;
   } else if (newest) {
-    summary = `<div class="src ut99-backups-last">Last backup: <strong>${escape(when(newest.at))}</strong> · ${escape(backupReasonText(newest.reason, when))}</div>`;
+    summary = `<div class="src ut99-backups-last">Last backup: <strong>${escape(date(newest.at))}</strong> · ${escape(backupReasonText(newest.reason, date))}</div>`;
   }
   const count = list?.backups.length ?? 0;
   const toggle =
@@ -290,38 +328,67 @@ async function backUpNow(): Promise<void> {
   hooks.redraw();
 }
 
-// `fromNote`: asked from the note at the top; the box, with the result, is
-// brought into view.
-async function restore(id: string, fromNote: boolean): Promise<void> {
+// Nothing was sent for a Restore click: why, at the place the click was.
+function notSent(undo: boolean): void {
+  showResult(undo ? "tab" : "backups", `<span class="warn">${escape(undo ? STEP_MOVED : BACKUP_GONE)}</span>`);
+  hooks.redraw();
+}
+
+// `undo`: the Undo of the note at the top, for the step it showed (`id`);
+// the box, with the result, is brought into view. An Undo is sent only
+// while the step still names `id`, checked at the click and again once the
+// question is answered, and the backend checks it once more. The files the
+// question names as deleted are the ones sent: the backend restores
+// nothing when they are no longer the ones it would delete.
+async function restore(id: string, undo: boolean): Promise<void> {
+  if (box.busy) return;
+  if (restoreRequest(id, undo, true, box.list, box.stepStale, []) === null) return notSent(undo);
   const b = box.list?.backups.find((x) => x.id === id);
-  if (!b || box.busy) return;
-  const backup = await askStep(backsUpAutomatically(hooks.backupsKept()), restoreStep(b, when(b.at)), () =>
-    confirm(restoreQuestion(b, when(b.at)), { title: "Restore settings", kind: "warning", okLabel: "Restore", cancelLabel: "Cancel" }),
+  if (!b) return notSent(undo);
+  const step = restoreStep(b, backupDate()(b.at));
+  const backup = await askStep(backsUpAutomatically(hooks.backupsKept()), step, () =>
+    confirm(restoreQuestion(step), { title: "Restore settings", kind: "warning", okLabel: "Restore", cancelLabel: "Cancel" }),
   );
-  if (backup === null) return;
+  if (backup === null || box.busy) return;
+  // A list or a change that answered while the question was open counts.
+  const call = restoreRequest(id, undo, backup, box.list, box.stepStale, step.removes);
+  if (call === null) return notSent(undo);
   box.busy = true;
   startUt99Action();
   hooks.redraw();
-  const call = restoreCall(b, backup);
+  let reread = false;
+  // The result shows in the box, not at the top.
+  let inBox = true;
   try {
     const r = await invoke<Ut99Restored>(call.command, call.args);
-    keep(r.list);
-    showResult("backups", `<span class="ok">${escape(restoredText(r, b.at, when))}</span>${notesHtml(r.notes)}`);
+    if (r.list === null) {
+      stepMayChange();
+      reread = true;
+    } else {
+      keep(r.list);
+    }
+    showResult("backups", `<span class="ok">${escape(restoredText(r, b.at, backupDate()))}</span>${notesHtml(r.notes)}`);
     box.busy = false;
     // Already as in the backup: no file changed.
     if (!r.already) hooks.filesChanged();
   } catch (err) {
-    const refused = restoreRefusal(err);
-    showResult("backups", `<span class="ut99-danger">${escape(refused.message)}</span>`);
+    const shown = refusalShown(restoreRefusal(err));
+    showResult(shown.top ? "tab" : "backups", `<span class="${shown.top ? "warn" : "ut99-danger"}">${escape(shown.message)}</span>`);
+    inBox = !shown.top;
+    // A refusal that touched nothing comes with the list as it is now.
+    if (shown.list !== null) keep(shown.list);
     box.busy = false;
-    // Part-way: files may have been put back.
-    if (refused.restored.length > 0) hooks.filesChanged();
-    await readUt99Backups();
+    if (shown.filesChanged) hooks.filesChanged();
+    if (shown.reread) {
+      stepMayChange();
+      reread = true;
+    }
   } finally {
     box.busy = false;
   }
   hooks.redraw();
-  if (fromNote) document.getElementById("ut99-backups")?.scrollIntoView({ block: "nearest" });
+  if (reread) await readUt99Backups();
+  if (undo && inBox) document.getElementById("ut99-backups")?.scrollIntoView({ block: "nearest" });
 }
 
 // The note's Dismiss of the step line shown (`id`, its backup): the list

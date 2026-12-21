@@ -41,8 +41,8 @@ use tauri::AppHandle;
 use super::content::{self, FilesRepaired, TreeKey, REPAIR_WHILE_OPEN};
 use super::install::{
     cancel_requested, current_status, emit, fetch_tree_list, installed_root, place_runtime_files,
-    repair_game, repair_runtime, runtime_remedy, system_runtime, GameRepair, InstallSlot,
-    Installing, KeptBefore, RepairQuestions, Ut99Status,
+    repair_game, repair_runtime, repair_taken, runtime_remedy, system_runtime, GameRepair,
+    InstallSlot, Installing, KeptBefore, RepairQuestions, Ut99InstallError, Ut99Status,
 };
 use super::process::game_running_in;
 use super::state;
@@ -447,6 +447,27 @@ pub struct Ut99Repair {
     /// Nothing was done: Repair has to install Microsoft's Visual C++
     /// runtime in Windows first, and asks the player before it does.
     pub confirm_runtime: bool,
+    /// What the Repair that stopped to ask again had already done to the
+    /// settings backups.
+    #[serde(flatten)]
+    pub taken: Ut99RepairTaken,
+}
+
+/// The settings backup a Repair took before it stopped to ask again, and the
+/// older backups deleted after it; both left out when there are none.
+#[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(
+    test,
+    derive(serde::Deserialize, PartialEq, Eq),
+    serde(deny_unknown_fields)
+)]
+pub struct Ut99RepairTaken {
+    /// The backup's folder name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_taken: Option<String>,
+    /// Older backups deleted after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned: Vec<String>,
 }
 
 /// What Repair says when it stopped after something in the game folder
@@ -504,7 +525,7 @@ trait RepairSteps {
         manifest: &Ut99Manifest,
         consent: Consent<'_>,
         pg_list: Option<Sha256Digest>,
-    ) -> Result<GameRepair, String>;
+    ) -> Result<GameRepair, Ut99InstallError>;
     /// PG's files ([`content::repair_files`]).
     async fn files(
         &mut self,
@@ -539,7 +560,7 @@ async fn repair_with(
     steps: &mut impl RepairSteps,
     found: &Found,
     consent: Consent<'_>,
-) -> Result<Ended, String> {
+) -> Result<Ended, Ut99InstallError> {
     let manifest = steps.manifest().await?;
     if steps.cancelled() {
         return Err("cancelled".into());
@@ -581,7 +602,7 @@ async fn repair_with(
                 finished = false;
                 files_note = Some(stopped_after_changes(&e));
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     }
     let runtime_note = if !found.runtime {
@@ -592,7 +613,7 @@ async fn repair_with(
         match steps.runtime(&manifest).await {
             Ok(note) => note,
             Err(e) if changed => Some(stopped_after_changes(&e)),
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         }
     };
     finished &= runtime_note.is_none();
@@ -631,7 +652,7 @@ impl RepairSteps for Live<'_> {
         manifest: &Ut99Manifest,
         consent: Consent<'_>,
         pg_list: Option<Sha256Digest>,
-    ) -> Result<GameRepair, String> {
+    ) -> Result<GameRepair, Ut99InstallError> {
         repair_game(
             self.app,
             self.state_file,
@@ -700,7 +721,7 @@ pub async fn ut99_repair(
     consent: Option<PreviousBuild>,
     runtime_consent: Option<bool>,
     backup: bool,
-) -> Result<Ut99Repair, String> {
+) -> Result<Ut99Repair, Ut99InstallError> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
@@ -739,10 +760,16 @@ pub async fn ut99_repair(
         Ended::Ask(questions) => {
             *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
             status.confirm_previous = questions.previous.map(|p| *p);
+            let taken =
+                repair_taken(&root).map_or_else(Ut99RepairTaken::default, |t| Ut99RepairTaken {
+                    backup_taken: Some(t.backup),
+                    pruned: t.pruned,
+                });
             Ok(Ut99Repair {
                 status,
                 finished: false,
                 confirm_runtime: questions.runtime,
+                taken,
             })
         }
         Ended::Done {
@@ -759,6 +786,7 @@ pub async fn ut99_repair(
                 status,
                 finished,
                 confirm_runtime: false,
+                taken: Ut99RepairTaken::default(),
             })
         }
     }
@@ -835,7 +863,7 @@ mod tests {
             _manifest: &Ut99Manifest,
             consent: Consent<'_>,
             pg_list: Option<Sha256Digest>,
-        ) -> Result<GameRepair, String> {
+        ) -> Result<GameRepair, Ut99InstallError> {
             self.ran.push("game");
             self.consent = Some((consent.previous.is_some(), consent.runtime));
             self.pg_list = Some(pg_list);
@@ -862,7 +890,11 @@ mod tests {
         }
     }
 
-    fn run(fake: &mut Fake, found: &Found, consent: Consent<'_>) -> Result<Ended, String> {
+    fn run(
+        fake: &mut Fake,
+        found: &Found,
+        consent: Consent<'_>,
+    ) -> Result<Ended, Ut99InstallError> {
         tauri::async_runtime::block_on(repair_with(fake, found, consent))
     }
 

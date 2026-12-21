@@ -505,20 +505,21 @@ impl Plan {
             ..now
         };
         let new = match target {
-            Target::Cm360 { dpi, cm360 } => {
-                // Keeping the file's turn gives the same sensitivity at any
-                // DPI; without one it is worked out at the lowest the row
-                // takes. A typed distance has its DPI (checked).
-                let dpi = f64::from(dpi.unwrap_or(*DPI.start()));
-                let cm360 = match cm360 {
-                    Some(typed) => typed,
-                    None => now
-                        .cm360(dpi)
-                        .ok()
-                        .flatten()
-                        .ok_or("Type the centimetres for a full turn.")?,
-                };
-                at.sensitivity_for(cm360, dpi)
+            // A typed distance has its DPI (checked before).
+            Target::Cm360 {
+                dpi,
+                cm360: Some(typed),
+            } => {
+                let dpi = dpi.ok_or("Type your mouse DPI.")?;
+                at.sensitivity_for(typed, f64::from(dpi))
+            }
+            // Keeping the file's turn is the same at any DPI: carried over
+            // directly, so it is not held to a typed distance's limits.
+            Target::Cm360 { cm360: None, .. } => {
+                let s = now
+                    .sensitivity
+                    .ok_or("Type the centimetres for a full turn.")?;
+                sens::ut99_same_turn(s, now.fov, now.turn_speed, at.fov, at.turn_speed)
             }
             Target::Ut4 {
                 sensitivity, fov, ..
@@ -1125,6 +1126,49 @@ mod tests {
                 .replace("MouseSensitivity=6.000000", "MouseSensitivity=3.000000")
                 .replace("aMouseY Speed=1.0", "aMouseY Speed=-1")
         );
+    }
+
+    /// A tiny sensitivity, with no DPI, only up and down typed (-1): its turn
+    /// is longer than a typed distance may be at the lowest DPI, and is kept
+    /// anyway; a typed distance that long is still refused.
+    #[test]
+    fn with_no_dpi_a_turn_beyond_the_typed_limits_is_kept() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let user_ini = USER_INI
+            .replace("110.000000", "106.000000")
+            .replace("MouseSensitivity=6.000000", "MouseSensitivity=0.050000");
+        let (_dir, state_file, ini) = installed_with(&user_ini);
+        let shown = mouse_status(&state_file, None).unwrap();
+        let p = preview(&state_file, KEPT_TURN, speeds(None, Some(-1.0))).unwrap();
+        assert_eq!(p.refused, None);
+        set_mouse(
+            &state_file,
+            KEPT_TURN,
+            speeds(None, Some(-1.0)),
+            shown.basis.as_ref(),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&ini).unwrap(),
+            user_ini.replace("aMouseY Speed=1.0", "aMouseY Speed=-1")
+        );
+        assert!(set_mouse(&state_file, cm(100, 18_000.0), KEEP, None, |_| false).is_err());
+    }
+
+    /// With no DPI, a left/right speed of 2 halves 6 to 3.
+    #[test]
+    fn with_no_dpi_doubling_the_speed_halves_the_sensitivity() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_dir, state_file, _ini) =
+            installed_with(&USER_INI.replace("110.000000", "106.000000"));
+        let p = preview(&state_file, KEPT_TURN, speeds(Some(2.0), None)).unwrap();
+        assert_eq!(p.refused, None);
+        assert_eq!(p.after.unwrap().sensitivity, "3.000000");
     }
 
     /// With no DPI, a typed field of view or left/right speed keeps the

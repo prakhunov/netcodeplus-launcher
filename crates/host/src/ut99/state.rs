@@ -90,11 +90,21 @@ pub struct Ut99State {
     pub high_priority: bool,
 
     /// The latest step that changed the settings files (an import, Restore
-    /// PG settings, a restore) with the backup it took first. `None` when
-    /// that step took none, after Dismiss, and before any; a state file
-    /// from before backups loads as `None`.
+    /// PG settings, a restore, a clean reinstall) with the backup it took
+    /// first. `None` when that step took none, after Dismiss, and before
+    /// any; a state file from before backups loads as `None`. While
+    /// [`Ut99State::pending_step`] names the same install, that one is the
+    /// latest step instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_settings_step: Option<SettingsStep>,
+
+    /// A settings step under way: recorded before its first change to a
+    /// settings file, settled into [`Ut99State::last_settings_step`] once it
+    /// is known whether it changed any. One still here after a restart
+    /// stopped before that was known. Boxed: the state stays small while
+    /// none is under way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_step: Option<Box<PendingStep>>,
 
     /// Lines of the tab's top note the player dismissed. A state file from
     /// before the button loads as nothing dismissed. Boxed: the state is
@@ -148,6 +158,14 @@ pub struct OwedFill {
     /// The setting names recorded for `from` ([`KEY_SETS_FILE`]); `None`
     /// when none were.
     pub from_keys: Option<Keys>,
+    /// The settings files (`User.ini`, …) still owed the fill: the ones
+    /// carried into `to` and not replaced since. `None`: all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<BTreeSet<String>>,
+    /// The fill owed before the switch to `to` began: owed again when that
+    /// switch does not happen (it fails or is undone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Box<OwedFill>>,
 }
 
 /// The latest settings step ([`Ut99State::last_settings_step`]): the install
@@ -158,6 +176,50 @@ pub struct SettingsStep {
     pub root: PathBuf,
     /// The backup's folder name.
     pub backup: String,
+}
+
+/// A settings step under way ([`Ut99State::pending_step`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingStep {
+    /// The install root the step runs on.
+    pub root: PathBuf,
+    /// The backup taken before its first change; `None`: it took none.
+    pub backup: Option<String>,
+    /// The latest step before it, in effect again when it changes nothing.
+    pub before: Option<SettingsStep>,
+    /// The settings files it may change, by name: once it stopped without
+    /// saying which it changed, each of them may have.
+    #[serde(default)]
+    pub files: BTreeSet<String>,
+    /// It swaps the game folder (a clean reinstall): the recovery of an
+    /// interrupted switch settles it by which tree ends up in use.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub switch: bool,
+    /// Dismiss hid it: nothing is offered to undo it, and once settled it
+    /// stays hidden. The record itself stays for its settling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dismissed: bool,
+}
+
+impl PendingStep {
+    /// `other` records the same step, whether or not either was dismissed.
+    fn same(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.backup == other.backup
+            && self.before == other.before
+            && self.files == other.files
+            && self.switch == other.switch
+    }
+
+    /// The step as the latest one, unless it took no backup or was
+    /// dismissed.
+    fn shown(&self) -> Option<SettingsStep> {
+        let backup = self.backup.clone().filter(|_| !self.dismissed)?;
+        Some(SettingsStep {
+            root: self.root.clone(),
+            backup,
+        })
+    }
 }
 
 /// The top note's line about old INI files.
@@ -215,6 +277,7 @@ impl Default for Ut99State {
             mouse_dpi: None,
             high_priority: true,
             last_settings_step: None,
+            pending_step: None,
             dismissed: None,
             backups_kept: DEFAULT_BACKUPS_KEPT,
             owed_fill: None,
@@ -243,19 +306,98 @@ impl Ut99State {
         kept as usize
     }
 
-    /// The backup the latest settings step took on the install at `root`;
-    /// `None` when it took none, or the step was on another install.
+    /// The backup of the latest settings step on the install at `root`, the
+    /// one Undo puts back: a step under way there counts as done (none when
+    /// it took no backup or was dismissed), so no older step is ever
+    /// offered while it is not known whether its files changed. `None` when
+    /// the latest step took none, or ran on another install.
     #[must_use]
     pub fn settings_step(&self, root: &Path) -> Option<&str> {
-        self.last_settings_step
-            .as_ref()
-            .filter(|s| s.root == root)
-            .map(|s| s.backup.as_str())
+        match self.pending_step.as_deref().filter(|p| p.root == root) {
+            Some(pending) => pending.backup.as_deref().filter(|_| !pending.dismissed),
+            None => self
+                .last_settings_step
+                .as_ref()
+                .filter(|s| s.root == root)
+                .map(|s| s.backup.as_str()),
+        }
     }
 
-    /// Note that a settings step ran on the install at `root`, with the
-    /// backup `backup` it took first, or none.
+    /// The latest step as it stands, a step under way counting as done.
+    fn step_in_effect(&self) -> Option<SettingsStep> {
+        match self.pending_step.as_deref() {
+            Some(pending) => pending.shown(),
+            None => self.last_settings_step.clone(),
+        }
+    }
+
+    /// Record a settings step about to change the settings files `files`
+    /// of the install at `root`, with the backup `backup` it took first
+    /// (`None`: none), before it changes any. A step still recorded as
+    /// under way counts as done. Returns the record, for
+    /// [`Ut99State::settle_step`].
+    pub fn begin_step(
+        &mut self,
+        root: &Path,
+        backup: Option<String>,
+        files: BTreeSet<String>,
+        switch: bool,
+    ) -> PendingStep {
+        let pending = PendingStep {
+            root: root.to_path_buf(),
+            backup,
+            before: self.step_in_effect(),
+            files,
+            switch,
+            dismissed: false,
+        };
+        self.pending_step = Some(Box::new(pending.clone()));
+        pending
+    }
+
+    /// Settle the step `pending` began: with `changed` (it changed a
+    /// settings file, or may have) it is the latest step, its backup the
+    /// one Undo offers unless it was dismissed meanwhile; otherwise the
+    /// step before it is in effect again. Returns `false`, changing
+    /// nothing, when the record names another step by now (a newer one
+    /// began).
+    pub fn settle_step(&mut self, pending: &PendingStep, changed: bool) -> bool {
+        let Some(now) = self.pending_step.take_if(|now| now.same(pending)) else {
+            return false;
+        };
+        self.last_settings_step = if changed {
+            now.shown()
+        } else {
+            now.before.clone()
+        };
+        true
+    }
+
+    /// The step under way on the install at `root`, if any.
+    #[must_use]
+    pub fn step_under_way(&self, root: &Path) -> Option<&PendingStep> {
+        self.pending_step.as_deref().filter(|p| p.root == root)
+    }
+
+    /// Hide the latest settings step on the install at `root` when it is
+    /// the one that took the backup `id`: nothing is offered to undo until
+    /// the next one. A step under way stays recorded, marked as dismissed,
+    /// so it is still settled. Returns whether it was the latest.
+    pub fn forget_step(&mut self, root: &Path, id: &str) -> bool {
+        if self.settings_step(root) != Some(id) {
+            return false;
+        }
+        match self.pending_step.as_deref_mut().filter(|p| p.root == root) {
+            Some(pending) => pending.dismissed = true,
+            None => self.last_settings_step = None,
+        }
+        true
+    }
+
+    /// Note that a settings step that is already over ran on the install at
+    /// `root`, with the backup `backup` it took first, or none.
     pub fn set_settings_step(&mut self, root: &Path, backup: Option<String>) {
+        self.pending_step = None;
         self.last_settings_step = backup.map(|backup| SettingsStep {
             root: root.to_path_buf(),
             backup,
@@ -429,6 +571,7 @@ mod tests {
             mouse_dpi: Some(1600),
             high_priority: false,
             last_settings_step: None,
+            pending_step: None,
             dismissed: Some(Box::new(Dismissed {
                 install_path: Some("D:/Games/PG-UT99".into()),
                 lines: [LINE_OLD_INI.to_string()].into(),
@@ -445,6 +588,108 @@ mod tests {
         assert!(!state.record_manifest_sequence(2));
         assert!(!state.record_manifest_sequence(1));
         assert_eq!(state.highest_manifest_sequence, 2);
+    }
+
+    fn files(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    /// While a step is under way, Undo offers its backup or none, never the
+    /// step before; it settles into the latest step, or back to the one
+    /// before when it changed nothing.
+    #[test]
+    fn a_step_under_way_hides_the_older_one_until_it_settles() {
+        let root = Path::new("D:/Games/PG-UT99");
+        let mut s = Ut99State::default();
+        s.set_settings_step(root, Some("A".into()));
+
+        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false);
+        assert_eq!(s.settings_step(root), Some("B"));
+        let unchanged = s.clone();
+        assert!(s.settle_step(&b, false));
+        assert_eq!(s.settings_step(root), Some("A"), "nothing changed: A again");
+        assert!(s.pending_step.is_none());
+        assert!(!s.settle_step(&b, true), "settled once");
+
+        let mut s = unchanged;
+        assert!(s.settle_step(&b, true));
+        assert_eq!(s.settings_step(root), Some("B"));
+
+        // Without a backup: nothing is offered while under way, nor after.
+        let none = s.begin_step(root, None, files(&["User.ini"]), false);
+        assert_eq!(s.settings_step(root), None);
+        let mut kept = s.clone();
+        assert!(kept.settle_step(&none, false));
+        assert_eq!(kept.settings_step(root), Some("B"));
+        assert!(s.settle_step(&none, true));
+        assert_eq!(s.settings_step(root), None);
+    }
+
+    /// A step left under way counts as done for the next one: its "before"
+    /// is that step, never the older one.
+    #[test]
+    fn a_step_left_under_way_counts_as_done_for_the_next() {
+        let root = Path::new("D:/Games/PG-UT99");
+        let mut s = Ut99State::default();
+        s.set_settings_step(root, Some("A".into()));
+        let _left = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false);
+        let c = s.begin_step(root, Some("C".into()), files(&["User.ini"]), false);
+        assert!(s.settle_step(&c, false));
+        assert_eq!(s.settings_step(root), Some("B"));
+
+        let mut s = Ut99State::default();
+        s.set_settings_step(root, Some("A".into()));
+        let _left = s.begin_step(root, None, BTreeSet::new(), true);
+        let c = s.begin_step(root, Some("C".into()), files(&["User.ini"]), false);
+        assert!(s.settle_step(&c, false));
+        assert_eq!(s.settings_step(root), None, "never A");
+    }
+
+    /// Dismiss only hides a step under way: the record stays, is still
+    /// settled, and stays hidden once settled; the dismissal of one step
+    /// never hides a later one.
+    #[test]
+    fn dismiss_hides_a_step_under_way_without_dropping_it() {
+        let root = Path::new("D:/Games/PG-UT99");
+        let mut s = Ut99State::default();
+        s.set_settings_step(root, Some("A".into()));
+        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false);
+        assert!(!s.forget_step(root, "A"), "not the latest");
+        assert!(s.forget_step(root, "B"));
+        assert_eq!(s.settings_step(root), None);
+        assert!(s.step_under_way(root).is_some_and(|p| p.dismissed));
+        let mut unchanged = s.clone();
+        assert!(s.settle_step(&b, true));
+        assert_eq!(s.settings_step(root), None, "still hidden once settled");
+        assert!(s.pending_step.is_none());
+        // It changed nothing: the step before it is back.
+        assert!(unchanged.settle_step(&b, false));
+        assert_eq!(unchanged.settings_step(root), Some("A"));
+
+        // A dismissed, then B: B's line shows.
+        let mut s = Ut99State::default();
+        s.set_settings_step(root, Some("A".into()));
+        assert!(s.forget_step(root, "A"));
+        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false);
+        assert_eq!(s.settings_step(root), Some("B"));
+        assert!(s.settle_step(&b, true));
+        assert_eq!(s.settings_step(root), Some("B"));
+        // Another install sees none of it.
+        assert_eq!(s.settings_step(Path::new("E:/other")), None);
+    }
+
+    #[test]
+    fn a_step_under_way_reads_back() {
+        let (_dir, path) = file();
+        let mut s = sample();
+        s.begin_step(
+            Path::new("D:/Games/PG-UT99"),
+            Some("B".into()),
+            files(&["User.ini"]),
+            true,
+        );
+        write(&path, &s).unwrap();
+        assert_eq!(read(&path).unwrap(), s);
     }
 
     #[test]

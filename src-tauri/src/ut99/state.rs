@@ -63,9 +63,43 @@ pub(crate) fn try_update<T>(
     let before = state.clone();
     let out = change(&mut state)?;
     if state != before {
+        #[cfg(test)]
+        refuse_in_test(path, &before, &state)?;
         ncp_host::ut99::state::write(path, &state).map_err(|e| e.to_string())?;
     }
     Ok((out, state))
+}
+
+/// Tests: a write of the state file at a path is refused while its rule
+/// says so for the state before and after it.
+#[cfg(test)]
+type RefuseRule = fn(&Ut99State, &Ut99State) -> bool;
+
+/// Tests: the rules of [`refuse_writes`], by state file.
+#[cfg(test)]
+static REFUSED: Mutex<Vec<(PathBuf, RefuseRule)>> = Mutex::new(Vec::new());
+
+/// Tests: refuse every write of the state file `path` for which `rule`
+/// holds, as a full disk would; `None` lifts it.
+#[cfg(test)]
+pub(crate) fn refuse_writes(path: &Path, rule: Option<RefuseRule>) {
+    let mut refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    refused.retain(|(p, _)| p != path);
+    if let Some(rule) = rule {
+        refused.push((path.to_path_buf(), rule));
+    }
+}
+
+#[cfg(test)]
+fn refuse_in_test(path: &Path, before: &Ut99State, after: &Ut99State) -> Result<(), String> {
+    let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner);
+    if refused
+        .iter()
+        .any(|(p, rule)| p == path && rule(before, after))
+    {
+        return Err("the state file couldn't be written (test)".into());
+    }
+    Ok(())
 }
 
 /// [`try_update`] with a change that can't fail.

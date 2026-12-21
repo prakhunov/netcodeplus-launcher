@@ -24,7 +24,7 @@ import { invoke } from "./ut99-log";
 import { resultHtml, showResult, startUt99Action } from "./ut99-result";
 import { CheckOrder, type Ticket } from "./ut99-check-wire";
 import { refreshUt99Mouse } from "./ut99-sens";
-import { NO_BACKUP, backsUpAutomatically, filledText, usePgAllCall, type Ut99Filled, type Ut99Pruned } from "./ut99-wire";
+import { NO_BACKUP, backsUpAutomatically, filledText, usePgAllCall, usePgAllNoBackup, type Ut99Filled, type Ut99Pruned } from "./ut99-wire";
 
 // What the tab gives this part: how many backups are kept as its status
 // says, and a read of the backups list after a step that may have taken one.
@@ -260,15 +260,15 @@ export function resetUt99SettingsCheck(): void {
 // files couldn't be checked after it). It is shown unless a check read
 // later is on screen. The mouse summary is read again whatever the answer:
 // a mouse smoothing setting changes its turn.
-async function usePg(command: string, args?: Record<string, unknown>): Promise<(Ut99SettingsCheck & Partial<Ut99Pruned>) | null> {
+async function usePg(command: string, args?: Record<string, unknown>): Promise<(Ut99SettingsCheck & Partial<Ut99Pruned> & { written?: string[] }) | null> {
   if (check.writing) return null;
   check.writing = true;
   startUt99Action();
   redraw();
   const t = order.begin();
-  let answer: (Ut99SettingsCheck & Partial<Ut99Pruned>) | null = null;
+  let answer: (Ut99SettingsCheck & Partial<Ut99Pruned> & { written?: string[] }) | null = null;
   try {
-    answer = await invoke<Ut99SettingsCheck & Partial<Ut99Pruned>>(command, args);
+    answer = await invoke<Ut99SettingsCheck & Partial<Ut99Pruned> & { written?: string[] }>(command, args);
     take(t, answer);
   } catch (err) {
     showResult("check", `<div class="warn">${escape(String(err))}</div>`);
@@ -304,7 +304,7 @@ async function useAll(): Promise<void> {
   // The latest step and the list changed.
   await hooks.readBackups();
   if (!done) return;
-  const extra = `${!backup && done.note === null ? `<div class="src">${escape(NO_BACKUP)}</div>` : ""}${notesHtml(done.notes ?? [])}`;
+  const extra = `${usePgAllNoBackup(backup, done.note, done.written ?? []) ? `<div class="src">${escape(NO_BACKUP)}</div>` : ""}${notesHtml(done.notes ?? [])}`;
   if (extra !== "") showResult("check", extra);
 }
 
