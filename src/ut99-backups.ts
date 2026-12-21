@@ -3,7 +3,8 @@
 // A full-width strip: whether the launcher backs up by itself or asks, the
 // newest backup, Back up now, how many backups are kept (Change opens the
 // number), and Show backups, which opens the list (newest first, the newest
-// few until Show all). Back up now takes one, Restore puts one back. Read
+// few until Show all). Back up now takes one, Restore puts one back, Lock
+// keeps one from ever being deleted (it works while the game runs). Read
 // errors and results stay outside the list, so they show while it is closed.
 // The note at the top of the tab offers Restore of the backend's step
 // backup as its Undo (data-ut99-backup="restore" there too) and its Dismiss
@@ -28,6 +29,9 @@ import {
   backupsKeptOf,
   backupsListCall,
   dismissStepCall,
+  isLocked,
+  LOCKED_NOT_COUNTED,
+  lockRefusal,
   newestMade,
   otherBuildText,
   restoreQuestion,
@@ -38,6 +42,7 @@ import {
   restoredText,
   rowRemovesText,
   setBackupsKeptCall,
+  setLockedCall,
   shownBackups,
   shownStep,
   type Ut99BackedUp,
@@ -175,25 +180,30 @@ export function notesHtml(notes: readonly string[]): string {
   return notes.map((n) => `<div class="src">${escape(n)}</div>`).join("");
 }
 
-function rowHtml(b: Ut99Backup, off: string, date: (at: string) => string): string {
+// `off`: Restore is off (the game runs or another change runs); `lockOff`:
+// Lock is off (another change of the box runs), never for the game.
+function rowHtml(b: Ut99Backup, off: string, lockOff: string, date: (at: string) => string): string {
   const at = escape(date(b.at));
   const other = b.same_build
     ? ""
     : ` <span class="ut99-backups-other" title="${escape(otherBuildText(b))}">Other build</span>`;
   const build = `${escape(b.build.tag)} · ${escape(archLabel(b.build.arch))}${other}`;
+  const locked = isLocked(b);
+  const mark = locked ? ` <span class="ut99-backups-locked">Locked</span>` : "";
   const action = `<button type="button" class="ut99-secondary" data-ut99-backup="restore" data-id="${escape(b.id)}" aria-label="Restore the backup from ${at}"${off}>Restore</button>`;
+  const lock = `<button type="button" class="ut99-secondary" data-ut99-backup="lock" data-id="${escape(b.id)}" data-lock="${!locked}" aria-label="${locked ? "Unlock" : "Lock"} the backup from ${at}"${lockOff}>${locked ? "Unlock" : "Lock"}</button>`;
   const removes = rowRemovesText(b);
   return `<tr${b.same_build ? "" : ` class="ut99-backups-cross"`}>
-    <td class="ut99-backups-when">${at}</td>
+    <td class="ut99-backups-when">${at}${mark}</td>
     <td class="ut99-backups-reason">${escape(backupRowText(b, date))}${
       removes === null ? "" : `<div class="ut99-backups-removes">${escape(removes)}</div>`
     }</td>
     <td class="ut99-backups-build">${build}</td>
-    <td class="ut99-backups-act">${action}</td></tr>`;
+    <td class="ut99-backups-act">${action}${lock}</td></tr>`;
 }
 
 // The open list: what a backup holds, the rows, and Show all.
-function historyHtml(list: Ut99Backups, off: string): string {
+function historyHtml(list: Ut99Backups, off: string, lockOff: string): string {
   const shown = shownBackups(list.backups, box.all);
   const date = backupDate();
   const more =
@@ -207,8 +217,8 @@ function historyHtml(list: Ut99Backups, off: string): string {
     <div class="src">Restore puts your settings files back as they were at that time. These are your settings files only: to go back to the game build you had before an update, use Restore previous build under Advanced options.</div>
     ${cross}
     <table class="ut99-backups-table">
-      <thead><tr><th scope="col">When</th><th scope="col">Reason</th><th scope="col">Game build</th><th scope="col"><span class="ut99-backups-sr">Restore</span></th></tr></thead>
-      <tbody>${shown.rows.map((b) => rowHtml(b, off, date)).join("")}</tbody>
+      <thead><tr><th scope="col">When</th><th scope="col">Reason</th><th scope="col">Game build</th><th scope="col"><span class="ut99-backups-sr">Restore or lock</span></th></tr></thead>
+      <tbody>${shown.rows.map((b) => rowHtml(b, off, lockOff, date)).join("")}</tbody>
     </table>${more}</div>`;
 }
 
@@ -232,9 +242,12 @@ function keptHtml(kept: number | undefined): string {
 
 // The box. `locked` while the game runs or may run, or another change runs:
 // Back up now and Restore are off then. The number of backups kept only
-// changes the launcher's state, so it is never off.
+// changes the launcher's state, so it is never off; Lock changes only the
+// backups, outside the game folder, so it is off only while the box runs
+// a change.
 export function backupsHtml(locked: boolean): string {
   const off = locked || box.busy ? " disabled" : "";
+  const lockOff = box.busy ? " disabled" : "";
   const list = box.list;
   const kept = hooks.backupsKept();
   const auto = backsUpAutomatically(kept);
@@ -258,13 +271,14 @@ export function backupsHtml(locked: boolean): string {
       : `<button type="button" class="link-btn ut99-backups-toggle" data-ut99-backup="history" aria-expanded="${box.open}" aria-controls="ut99-backups-history">${
           box.open ? "Hide backups" : "Show backups"
         } (${count})</button>`;
-  const history = box.open && list && count > 0 && box.readError === null ? historyHtml(list, off) : "";
+  const history = box.open && list && count > 0 && box.readError === null ? historyHtml(list, off, lockOff) : "";
   return `<div id="ut99-backups" class="ut99-card ut99-backups">
     <div class="ut99-row ut99-backups-head">
       <h3>Settings backups</h3>${badge}
       <button type="button" class="ut99-secondary" data-ut99-backup="now"${off}>Back up now</button></div>
     ${summary}
     <div class="ut99-row ut99-backups-bar">${toggle}${keptHtml(kept)}</div>
+    <div class="src ut99-backups-locked-note">${escape(LOCKED_NOT_COUNTED)}</div>
     ${resultHtml("backups")}${history}</div>`;
 }
 
@@ -412,6 +426,28 @@ async function dismissStep(id: string): Promise<void> {
   hooks.redraw();
 }
 
+// Lock (`locked`) or Unlock of the backup `id`: the list the backend
+// answers is kept; a refusal shows its sentence in the box and the list it
+// carries (a backup gone meanwhile drops out of it), or keeps the list as
+// it is when none came.
+async function setLocked(id: string, locked: boolean): Promise<void> {
+  if (box.busy || id === "") return;
+  box.busy = true;
+  startUt99Action();
+  hooks.redraw();
+  try {
+    const call = setLockedCall(id, locked);
+    keep(await invoke<Ut99Backups>(call.command, call.args));
+  } catch (err) {
+    const r = lockRefusal(err);
+    showResult("backups", `<span class="ut99-danger">${escape(r.message)}</span>`);
+    if (r.list !== null) keep(r.list);
+  } finally {
+    box.busy = false;
+  }
+  redrawFocus(`[data-ut99-backup="lock"][data-id="${CSS.escape(id)}"]`);
+}
+
 export function initUt99Backups(given: BackupsHooks): void {
   hooks = given;
   if (wired) return;
@@ -424,6 +460,7 @@ export function initUt99Backups(given: BackupsHooks): void {
     if (action === "now") void backUpNow();
     else if (action === "restore") void restore(btn.dataset.id ?? "", !btn.closest("#ut99-backups"));
     else if (action === "dismiss-step") void dismissStep(btn.dataset.id ?? "");
+    else if (action === "lock") void setLocked(btn.dataset.id ?? "", btn.dataset.lock === "true");
     else if (action === "kept") void saveBackupsKept();
     else if (action === "edit-kept") editKept(true);
     else if (action === "cancel-kept") editKept(false);

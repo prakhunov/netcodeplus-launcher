@@ -1390,5 +1390,303 @@
         "pg_values": "no_record"
       }
     ]
+  },
+  "lock": {
+    "command": "ut99_backup_set_locked",
+    "args": {
+      "id": "20261219-190200",
+      "locked": true
+    },
+    "note": "Lock (locked: true) or Unlock (locked: false) of the backup id. A locked backup is never deleted by the launcher and doesn't count toward the number kept; locked is left out of a row unless true. Holds the install slot like Back up now, but works while the game runs (the backups are outside the game folder). Answers the list afterwards. A lock of a locked backup and an unlock of an unlocked one change nothing and answer the list. Refusals: message is the sentence for the backups box; list, when there, is the list as it is now (a backup gone or being deleted is no longer in it), left out when another command holds the install or the list can't be read.",
+    "requests": [
+      {
+        "name": "Lock",
+        "args": {
+          "id": "20261219-190200",
+          "locked": true
+        }
+      },
+      {
+        "name": "Unlock",
+        "args": {
+          "id": "20261219-190200",
+          "locked": false
+        }
+      }
+    ],
+    "returns": [
+      {
+        "name": "after Lock",
+        "value": {
+          "backups": [
+            {
+              "id": "20261220-111500",
+              "at": "2026-12-20T10:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "restore",
+                "from": "2026-12-19T18:02:00Z"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "same_build": true,
+              "keys_recorded": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ],
+              "removes": [],
+              "pg_values": null
+            },
+            {
+              "id": "20261220-101500",
+              "at": "2026-12-20T09:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "C:\\UnrealTournament"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "same_build": true,
+              "keys_recorded": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini"
+              ],
+              "removes": [],
+              "pg_values": null
+            },
+            {
+              "id": "20261219-190200",
+              "at": "2026-12-19T18:02:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "manual"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "same_build": true,
+              "keys_recorded": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ],
+              "removes": [],
+              "pg_values": null,
+              "locked": true
+            },
+            {
+              "id": "20261210-213000-2",
+              "at": "2026-12-10T20:30:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "D:\\Games\\UT99 export.zip"
+              },
+              "build": {
+                "tag": "v469e",
+                "arch": "windows-x86"
+              },
+              "same_build": false,
+              "keys_recorded": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ],
+              "removes": [],
+              "pg_values": "added"
+            }
+          ],
+          "step": "20261220-111500"
+        }
+      },
+      {
+        "name": "after Unlock",
+        "value": {
+          "backups": [
+            {
+              "id": "20261220-111500",
+              "at": "2026-12-20T10:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "restore",
+                "from": "2026-12-19T18:02:00Z"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "same_build": true,
+              "keys_recorded": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ],
+              "removes": [],
+              "pg_values": null
+            },
+            {
+              "id": "20261220-101500",
+              "at": "2026-12-20T09:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "C:\\UnrealTournament"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "same_build": true,
+              "keys_recorded": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini"
+              ],
+              "removes": [],
+              "pg_values": null
+            },
+            {
+              "id": "20261219-190200",
+              "at": "2026-12-19T18:02:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "manual"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "same_build": true,
+              "keys_recorded": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ],
+              "removes": [],
+              "pg_values": null
+            },
+            {
+              "id": "20261210-213000-2",
+              "at": "2026-12-10T20:30:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "D:\\Games\\UT99 export.zip"
+              },
+              "build": {
+                "tag": "v469e",
+                "arch": "windows-x86"
+              },
+              "same_build": false,
+              "keys_recorded": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ],
+              "removes": [],
+              "pg_values": "added"
+            }
+          ],
+          "step": "20261220-111500"
+        }
+      }
+    ],
+    "refusals": [
+      {
+        "name": "the backup is gone",
+        "value": {
+          "message": "That backup isn't there any more.",
+          "list": {
+            "backups": [
+              {
+                "id": "20261220-111500",
+                "at": "2026-12-20T10:15:00Z",
+                "restored_at": null,
+                "reason": {
+                  "kind": "restore",
+                  "from": "2026-12-19T18:02:00Z"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "same_build": true,
+                "keys_recorded": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini",
+                  "InstaGibPlus.ini"
+                ],
+                "removes": [],
+                "pg_values": null
+              },
+              {
+                "id": "20261220-101500",
+                "at": "2026-12-20T09:15:00Z",
+                "restored_at": null,
+                "reason": {
+                  "kind": "import",
+                  "source": "C:\\UnrealTournament"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "same_build": true,
+                "keys_recorded": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini"
+                ],
+                "removes": [],
+                "pg_values": null
+              },
+              {
+                "id": "20261219-190200",
+                "at": "2026-12-19T18:02:00Z",
+                "restored_at": null,
+                "reason": {
+                  "kind": "manual"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "same_build": true,
+                "keys_recorded": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini",
+                  "InstaGibPlus.ini"
+                ],
+                "removes": [],
+                "pg_values": null
+              }
+            ],
+            "step": "20261220-111500"
+          }
+        }
+      },
+      {
+        "name": "another command holds the install",
+        "value": {
+          "message": "The launcher is busy with UT99 right now (an update, placing maps, or a setting). Try again in a moment."
+        }
+      }
+    ]
   }
 }

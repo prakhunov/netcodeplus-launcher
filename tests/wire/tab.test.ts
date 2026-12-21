@@ -73,10 +73,15 @@ import {
   restoredText,
   stepBackup,
   stepLine,
+  isLocked,
+  lockRefusal,
+  setLockedCall,
+  LOCKED_NOT_COUNTED,
   type Ut99BackedUp,
   type Ut99Backup,
   type Ut99BackupReason,
   type Ut99Backups,
+  type Ut99LockRefusal,
   type Ut99Restored,
   type Ut99RestoreRefusal,
   type OfferSource,
@@ -233,6 +238,13 @@ test("the note at the top shows each line until it is followed or dismissed", ()
 
 const backupsWire = read("backups.json") as {
   list: { command: string; args: unknown; returns: { name: string; value: Ut99Backups }[] };
+  lock: {
+    command: string;
+    args: { id: string; locked: boolean };
+    requests: { name: string; args: { id: string; locked: boolean } }[];
+    returns: { name: string; value: Ut99Backups }[];
+    refusals: { name: string; value: Ut99LockRefusal }[];
+  };
   dismiss: {
     command: string;
     args: { id: string };
@@ -276,6 +288,7 @@ const BACKUP_KEYS = {
   files: 1,
   removes: 1,
   pg_values: 1,
+  locked: 1,
 } satisfies Record<keyof Ut99Backup, 1>;
 const REFUSAL_KEYS = {
   message: 1,
@@ -311,11 +324,44 @@ const keys = (o: object) => Object.keys(o).sort();
 function checkList(list: Ut99Backups, name: string): void {
   assert.deepEqual(keys(list), keys(LIST_KEYS), name);
   for (const b of list.backups) {
-    assert.deepEqual(keys(b), keys(BACKUP_KEYS), `${name}: ${b.id}`);
+    // `locked` comes only when true.
+    const sent = keys(b).filter((k) => k !== "locked");
+    assert.deepEqual(sent, keys(BACKUP_KEYS).filter((k) => k !== "locked"), `${name}: ${b.id}`);
+    if ("locked" in b) assert.equal(b.locked, true, `${name}: ${b.id}`);
     assert.deepEqual(keys(b.reason), REASON_KEYS[b.reason.kind], `${name}: ${b.id}`);
     assert.deepEqual(keys(b.build), ["arch", "tag"], `${name}: ${b.id}`);
   }
 }
+
+test("a backup row is locked only when the backend says so", () => {
+  const unlocked = backupsWire.list.returns[1].value.backups;
+  assert.equal(unlocked.some((b) => "locked" in b), false);
+  assert.deepEqual(unlocked.map(isLocked), unlocked.map(() => false));
+  const after = backupsWire.lock.returns[0].value;
+  checkList(after, "after Lock");
+  assert.deepEqual(after.backups.filter(isLocked).map((b) => b.id), [backupsWire.lock.args.id]);
+  checkList(backupsWire.lock.returns[1].value, "after Unlock");
+  assert.deepEqual(backupsWire.lock.returns[1].value.backups.filter(isLocked), []);
+});
+
+test("Lock and Unlock are sent as the backend takes them, and a refusal keeps its list", () => {
+  assert.deepEqual(setLockedCall(backupsWire.lock.args.id, backupsWire.lock.args.locked), {
+    command: backupsWire.lock.command,
+    args: backupsWire.lock.args,
+  });
+  for (const r of backupsWire.lock.requests) {
+    assert.deepEqual(setLockedCall(r.args.id, r.args.locked).args, r.args, r.name);
+  }
+  const [gone, busy] = backupsWire.lock.refusals;
+  assert.deepEqual(keys(gone.value), ["list", "message"]);
+  const shown = lockRefusal(gone.value);
+  assert.equal(shown.message, gone.value.message);
+  assert.notEqual(shown.list, null);
+  if (shown.list) checkList(shown.list, gone.name);
+  assert.deepEqual(lockRefusal(busy.value), { message: busy.value.message, list: null });
+  assert.deepEqual(lockRefusal("no"), { message: "no", list: null });
+  assert.equal(LOCKED_NOT_COUNTED, "Locked backups are never deleted and don't count toward this number.");
+});
 
 test("the backups the backend sends have exactly the fields the tab reads", () => {
   for (const r of backupsWire.list.returns) checkList(r.value, r.name);

@@ -11,6 +11,9 @@
 //!   and its files lack, from the list this session already verified.
 //! - [`ut99_backup_dismiss_step`]: forget the latest step the tab showed, so
 //!   it offers no Undo until the next one; a newer step stays.
+//! - [`ut99_backup_set_locked`]: lock or unlock one, with the install slot
+//!   held; works while the game runs (the backups are outside the game
+//!   folder). A locked backup is never deleted by the launcher.
 //!
 //! The log gets one line per backup and restore: ids and file names, never
 //! a value.
@@ -22,7 +25,7 @@ use chrono::{Local, SecondsFormat, Utc};
 use ncp_host::ut99::backup::{
     self, Backup, BackupError, Build, Held, Keys, NewSettings, Plan, Reason, Restored,
 };
-use ncp_host::ut99::boundary::{Door, Ownership, Refused, SlotHeld};
+use ncp_host::ut99::boundary::{Door, GameProbe, Ownership, Refused, SlotHeld};
 use ncp_host::ut99::check::Index;
 use ncp_host::ut99::owner;
 use ncp_host::ut99::preset::SettingsFile;
@@ -78,6 +81,10 @@ pub struct Ut99Backup {
     /// settings new in the installed build PG's values, or why not. `None`
     /// for a backup of the installed build.
     pub pg_values: Option<PgValues>,
+    /// The player locked it: never deleted by the launcher, not counted
+    /// toward the number kept. Left out unless locked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 /// What a restore of a backup of another build does about the settings new
@@ -189,6 +196,27 @@ pub struct Ut99RestoreRefusal {
     pub list: Option<Box<Ut99Backups>>,
 }
 
+/// Why Lock or Unlock changed nothing, with the list as it is now (left
+/// out when it couldn't be read, or when another command held the install).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
+pub struct Ut99LockRefusal {
+    /// The sentence for the tab.
+    pub message: String,
+    /// The list as it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<Ut99Backups>,
+}
+
+impl From<String> for Ut99LockRefusal {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            list: None,
+        }
+    }
+}
+
 impl From<String> for Ut99RestoreRefusal {
     fn from(message: String) -> Self {
         Self {
@@ -259,6 +287,7 @@ fn listed(
             NewSettings::NoList => Some(PgValues::NoList),
             NewSettings::NoRecord => Some(PgValues::NoRecord),
         },
+        locked: backup.meta.locked,
     }
 }
 
@@ -279,9 +308,21 @@ fn list_at(
     slot: Option<&dyn SlotHeld>,
     index_for: ListFor,
 ) -> Result<Ut99Backups, String> {
+    list_with(state_file, root, slot, index_for, &game_running_in)
+}
+
+/// [`list_at`] with `running` asked whether the game runs before the
+/// settings files are read (they are not read while it does).
+fn list_with(
+    state_file: &Path,
+    root: &Path,
+    slot: Option<&dyn SlotHeld>,
+    index_for: ListFor,
+    running: &dyn GameProbe,
+) -> Result<Ut99Backups, String> {
     let installed = owner::installed(root).map_err(|e| e.to_string())?;
     let held = slot.and_then(|slot| {
-        Door::new(root, slot, &game_running_in, Ownership::Installed)
+        Door::new(root, slot, running, Ownership::Installed)
             .enter(backup::read_now)
             .ok()?
             .ok()
@@ -566,6 +607,59 @@ fn dismiss_at(
         s.forget_step(root, id);
     })?;
     list_at(state_file, root, slot, index_for)
+}
+
+/// Lock (`locked`) or unlock the backup `id`: the launcher never deletes a
+/// locked backup and doesn't count it toward the number kept. Works while
+/// the game runs. Answers the list afterwards; a refusal carries it too
+/// (a backup gone meanwhile is then no longer listed).
+#[tauri::command]
+pub async fn ut99_backup_set_locked(
+    app: AppHandle,
+    id: String,
+    locked: bool,
+) -> Result<Ut99Backups, Ut99LockRefusal> {
+    let state_file = state::path(&app)?;
+    lock_claimed(state_file, id, locked, session_index, &game_running_in).await
+}
+
+/// [`ut99_backup_set_locked`] with the state file `state_file`, the
+/// session's settings lists from `index_for` and `running` asked whether
+/// the game runs (only for reading the settings files into the list). The
+/// install slot is held until the list is read; the game is never asked
+/// to be closed.
+pub(super) async fn lock_claimed(
+    state_file: PathBuf,
+    id: String,
+    locked: bool,
+    index_for: ListFor,
+    running: &(dyn GameProbe + Sync),
+) -> Result<Ut99Backups, Ut99LockRefusal> {
+    let slot = InstallSlot::claim()?;
+    let file = state_file.clone();
+    let done = tauri::async_runtime::spawn_blocking(move || {
+        let root = recorded_root(&file)?;
+        let result = backup::set_locked(&root, &id, locked);
+        match &result {
+            Ok(()) => tracing::info!(backup = %id, locked, "settings backup lock set"),
+            Err(e) => {
+                tracing::info!(backup = %id, locked, error = %e, "settings backup lock refused");
+            }
+        }
+        Ok::<_, String>((root, result))
+    })
+    .await
+    .map_err(|e| format!("the lock failed to run: {e}"))?;
+    let (root, result) = done?;
+    let list = list_with(&state_file, &root, Some(&slot), index_for, running);
+    drop(slot);
+    match result {
+        Ok(()) => Ok(list?),
+        Err(e) => Err(Ut99LockRefusal {
+            message: e.to_string(),
+            list: list.ok(),
+        }),
+    }
 }
 
 /// Claim the install slot, then make sure the game is closed.

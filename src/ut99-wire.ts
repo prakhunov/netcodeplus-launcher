@@ -287,6 +287,9 @@ export interface Ut99Backup {
   // settings list for the installed build at hand, or no record of its own
   // build's settings. null for a backup of the installed build.
   pg_values: Ut99PgValues | null;
+  // The player locked it: the launcher never deletes it and doesn't count it
+  // toward the number kept. Left out unless locked.
+  locked?: boolean;
 }
 
 export type Ut99PgValues = "added" | "no_list" | "no_record";
@@ -362,6 +365,36 @@ export const backupNowCall = { command: "ut99_backup_now", args: {} } as const;
 export function dismissStepCall(id: string): { command: "ut99_backup_dismiss_step"; args: { id: string } } {
   return { command: "ut99_backup_dismiss_step", args: { id } };
 }
+
+// Whether the row `b` is locked: only when the backend says so.
+export function isLocked(b: Ut99Backup): boolean {
+  return b.locked === true;
+}
+
+// What Lock (`locked`) or Unlock of the backup `id` sends. Works while the
+// game runs; the backend answers the list afterwards.
+export function setLockedCall(id: string, locked: boolean): { command: "ut99_backup_set_locked"; args: { id: string; locked: boolean } } {
+  return { command: "ut99_backup_set_locked", args: { id, locked } };
+}
+
+// A refused Lock or Unlock: the sentence, and the list as it is now (null
+// when none came).
+export interface Ut99LockRefusal {
+  message: string;
+  list: Ut99Backups | null;
+}
+
+// A Lock's error as the tab reads it: a refusal object, or a sentence.
+export function lockRefusal(err: unknown): Ut99LockRefusal {
+  if (typeof err === "object" && err !== null && "message" in err) {
+    const r = err as Partial<Ut99LockRefusal>;
+    return { message: String(r.message), list: r.list ?? null };
+  }
+  return { message: String(err), list: null };
+}
+
+// Under the number of backups kept.
+export const LOCKED_NOT_COUNTED = "Locked backups are never deleted and don't count toward this number.";
 
 // What Restore of `b` sends; `backup` from [`backupArg`]. `undo`: clicked
 // in the note's line about the step, so the backend restores it only while

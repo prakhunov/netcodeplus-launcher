@@ -305,6 +305,16 @@
   font-size: 11px;
   font-weight: 600;
 }
+.ut99-backups-locked {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--txt);
+  font-size: 11px;
+  font-weight: 600;
+}
+#ut99-backups .ut99-backups-act button + button { margin-left: 6px; }
 .ut99-backups-cross .ut99-backups-build { box-shadow: inset 3px 0 0 var(--orange); padding-left: 8px; }
 .ut99-backups-removes { margin-top: 2px; color: var(--txt); font-size: 12px; font-weight: 600; }
 #ut99-backups .ut99-backups-act button { min-height: 30px; padding-block: 2px; white-space: nowrap; }

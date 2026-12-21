@@ -12,7 +12,7 @@ use ncp_host::ut99::switch::{game_dir, Recovery};
 use super::super::boundary_tests::{installed, record, Slot};
 use super::super::state;
 use super::{
-    begin_step, dismiss_at, finish_restore, list_at, restore_claimed, restore_inside,
+    begin_step, dismiss_at, finish_restore, list_at, lock_claimed, restore_claimed, restore_inside,
     settle_left_step, Asked, Restoring, Ut99Backups, NOTED_WHILE_HELD, RETIRED,
 };
 
@@ -902,4 +902,81 @@ fn undo_looks_at_the_step_again_right_before_its_first_write() {
     assert_eq!(user_ini(&fx), b"changed");
     let refusal = finish_restore(&fx.state, &fx.root, &a, restoring, |_| None).unwrap_err();
     assert!(refusal.step_changed.is_some());
+}
+
+/// Lock waits for no game: it is refused only while another command holds
+/// the install slot, with nothing changed, and runs while the game runs.
+#[test]
+fn lock_is_refused_while_the_install_is_busy_and_works_while_the_game_runs() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = super::super::install::slot_turn();
+    let fx = fixture();
+    recorded(&fx);
+    let a = fx.take(0);
+    let held = super::super::install::InstallSlot::claim().unwrap();
+    let Err(busy) = super::super::install::InstallSlot::claim() else {
+        panic!("the install slot is held");
+    };
+    let refusal = tauri::async_runtime::block_on(lock_claimed(
+        fx.state.clone(),
+        a.clone(),
+        true,
+        |_| None,
+        &|_: &Path| false,
+    ))
+    .unwrap_err();
+    assert_eq!(refusal.message, busy);
+    assert_eq!(refusal.list, None);
+    drop(held);
+    assert!(!fx.list().backups[0].locked);
+    let game_runs = |_: &Path| true;
+    let list = tauri::async_runtime::block_on(lock_claimed(
+        fx.state.clone(),
+        a.clone(),
+        true,
+        |_| None,
+        &game_runs,
+    ))
+    .unwrap();
+    assert_eq!(list.backups.len(), 1);
+    assert!(list.backups[0].locked);
+    assert!(fx.list().backups[0].locked);
+    let list = tauri::async_runtime::block_on(lock_claimed(
+        fx.state.clone(),
+        a,
+        false,
+        |_| None,
+        &game_runs,
+    ))
+    .unwrap();
+    assert!(!list.backups[0].locked);
+}
+
+/// A Lock of a backup gone meanwhile is refused with the host's sentence
+/// and the list as it is now, without it.
+#[test]
+fn a_lock_of_a_gone_backup_carries_the_list_without_it() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = super::super::install::slot_turn();
+    let fx = fixture();
+    recorded(&fx);
+    let a = fx.take(0);
+    let b = fx.take(1);
+    fs::remove_dir_all(backup::backups_dir(&fx.root).join(&b)).unwrap();
+    let refusal = tauri::async_runtime::block_on(lock_claimed(
+        fx.state.clone(),
+        b,
+        true,
+        |_| None,
+        &|_: &Path| false,
+    ))
+    .unwrap_err();
+    assert_eq!(refusal.message, BackupError::Gone.to_string());
+    let list = refusal.list.expect("the list as it is now");
+    let ids: Vec<String> = list.backups.into_iter().map(|b| b.id).collect();
+    assert_eq!(ids, [a]);
 }

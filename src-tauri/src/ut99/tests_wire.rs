@@ -165,7 +165,8 @@ fn listed_in_order(name: &str, list: &super::backup::Ut99Backups) {
         assert!(used(&pair[0]) >= used(&pair[1]), "{name}: {pair:?}");
     }
     assert!(
-        list.backups.len() <= ncp_host::ut99::state::MOST_BACKUPS_KEPT as usize,
+        list.backups.iter().filter(|b| !b.locked).count()
+            <= ncp_host::ut99::state::MOST_BACKUPS_KEPT as usize,
         "{name}"
     );
     if let Some(step) = &list.step {
@@ -178,7 +179,7 @@ fn listed_in_order(name: &str, list: &super::backup::Ut99Backups) {
 
 #[test]
 fn the_backups_list_the_tab_reads_is_what_the_backend_sends() {
-    for section in ["list", "dismiss"] {
+    for section in ["list", "dismiss", "lock"] {
         for (name, value) in cases(section, "returns") {
             let list: super::backup::Ut99Backups = round_trips(&name, &value);
             listed_in_order(&name, &list);
@@ -664,4 +665,74 @@ fn the_undo_answers_the_tab_reads_are_what_the_backend_sends() {
         assert!(asks.remove("confirm_previous").is_some(), "{name}");
         let _: super::verify::Ut99RepairTaken = round_trips(name, &value);
     }
+}
+
+/// What Lock and Unlock send.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LockArgs {
+    id: String,
+    locked: bool,
+}
+
+/// Lock and Unlock name the row's backup and say which; a request without
+/// either is refused.
+#[test]
+fn lock_and_unlock_send_the_row_and_which() {
+    let all = read("backups.json");
+    let shown: LockArgs = serde_json::from_value(all["lock"]["args"].clone()).expect("args");
+    assert!(shown.locked);
+    let asked: Vec<(String, bool)> = cases("lock", "requests")
+        .into_iter()
+        .map(|(name, a)| {
+            let a: LockArgs = serde_json::from_value(a).unwrap_or_else(|e| panic!("{name}: {e}"));
+            (a.id, a.locked)
+        })
+        .collect();
+    assert_eq!(asked, [(shown.id.clone(), true), (shown.id.clone(), false)]);
+    for lacking in ["id", "locked"] {
+        let mut args = all["lock"]["args"].clone();
+        args.as_object_mut().expect("args").remove(lacking);
+        assert!(
+            serde_json::from_value::<LockArgs>(args).is_err(),
+            "{lacking}"
+        );
+    }
+}
+
+/// A row without `locked` reads as unlocked and is sent so; a locked row
+/// carries `locked: true`.
+#[test]
+fn a_row_is_locked_only_when_it_says_so() {
+    let (_, list) = &cases("list", "returns")[1];
+    let row: super::backup::Ut99Backup =
+        round_trips("an unlocked row", &list["backups"][0].clone());
+    assert!(!row.locked);
+    assert!(list["backups"][0].get("locked").is_none());
+    let (_, after) = &cases("lock", "returns")[0];
+    let after: super::backup::Ut99Backups = round_trips("after Lock", after);
+    let locked: Vec<&str> = after
+        .backups
+        .iter()
+        .filter(|b| b.locked)
+        .map(|b| b.id.as_str())
+        .collect();
+    let all = read("backups.json");
+    assert_eq!(locked, [all["lock"]["args"]["id"].as_str().expect("id")]);
+}
+
+/// A refused Lock carries the host's sentence, and the list as it is now
+/// when it could be read.
+#[test]
+fn a_refused_lock_carries_the_sentence_and_the_list() {
+    let refusals = cases("lock", "refusals");
+    let gone: super::backup::Ut99LockRefusal = round_trips(&refusals[0].0, &refusals[0].1);
+    assert_eq!(
+        gone.message,
+        ncp_host::ut99::backup::BackupError::Gone.to_string()
+    );
+    let list = gone.list.expect("the list as it is now");
+    listed_in_order("gone", &list);
+    let busy: super::backup::Ut99LockRefusal = round_trips(&refusals[1].0, &refusals[1].1);
+    assert_eq!(busy.list, None);
 }

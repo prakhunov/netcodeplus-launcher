@@ -282,6 +282,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::backup::ut99_backup_dismiss_step,
             #[cfg(feature = "ut99")]
+            ut99::backup::ut99_backup_set_locked,
+            #[cfg(feature = "ut99")]
             ut99::import::ut99_import_open_source,
             #[cfg(feature = "ut99")]
             ut99::import::ut99_import_unpack,
