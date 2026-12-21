@@ -124,7 +124,7 @@
     "step_changed": {
       "name": "Undo of A after B became the step: nothing touched, the list as it is now",
       "value": {
-        "message": "Nothing was restored, because that is no longer your last change.",
+        "message": "Your latest settings change isn't the one this Undo was for any more, so nothing was put back.",
         "backup": null,
         "restored": [],
         "left": [],
@@ -197,9 +197,7 @@
             }
           ],
           "step": "20261220-101540"
-        },
-        "removals_changed": false,
-        "list": null
+        }
       }
     },
     "removed": {
@@ -299,7 +297,6 @@
         "backup": null,
         "restored": [],
         "left": [],
-        "step_changed": null,
         "removals_changed": true,
         "list": {
           "backups": [

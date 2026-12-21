@@ -51,6 +51,7 @@ import {
   restoreRequest,
   refusalShown,
   REMOVALS_CHANGED,
+  STEP_MOVED,
   restoreStep,
   rowRemovesText,
   shownStep,
@@ -288,9 +289,14 @@ const REFUSAL_KEYS = {
   removals_changed: 1,
   list: 1,
 } satisfies Record<keyof Ut99RestoreRefusal, 1>;
-// backups.json's refusals gain these with the backend change that sends
-// them; undo.json already has them.
-const PENDING_REFUSAL_KEYS = ["list", "removals_changed", "step_changed"];
+// The backend sends these only when set; read absent as not set.
+const REFUSAL_OPTIONAL_KEYS = ["list", "removals_changed", "step_changed"];
+const REFUSAL_UNSET = { step_changed: null, removals_changed: false, list: null };
+const refusalKeysOk = (value: object, name: string) => {
+  const sent = keys(value);
+  assert.deepEqual(sent.filter((k) => !REFUSAL_OPTIONAL_KEYS.includes(k)), ["backup", "left", "message", "restored"], name);
+  for (const k of sent) assert.equal(k in REFUSAL_KEYS, true, `${name}: ${k}`);
+};
 const LIST_KEYS = { backups: 1, step: 1 } satisfies Record<keyof Ut99Backups, 1>;
 const REASON_KEYS: Record<Ut99BackupReason["kind"], string[]> = {
   import: ["kind", "source"],
@@ -329,8 +335,8 @@ test("the backups the backend sends have exactly the fields the tab reads", () =
   }
   for (const r of backupsWire.dismiss.returns) checkList(r.value, "dismiss");
   for (const r of backupsWire.restore.refusals) {
-    assert.deepEqual([...keys(r.value), ...PENDING_REFUSAL_KEYS].sort(), keys(REFUSAL_KEYS));
-    assert.deepEqual(restoreRefusal(r.value), { ...r.value, step_changed: null, removals_changed: false, list: null }, r.name);
+    refusalKeysOk(r.value, r.name);
+    assert.deepEqual(restoreRefusal(r.value), { ...REFUSAL_UNSET, ...r.value }, r.name);
   }
   for (const r of backupsWire.restore_pg.returns) {
     assert.deepEqual(keys(r.value), keys({ ...PRUNED_KEYS, backup: 1, kept: 1 } satisfies Record<keyof Ut99ResetBackup, 1>));
@@ -787,10 +793,15 @@ const [stepB] = undoWire.list_b.backups;
 test("undo.json has exactly the fields the tab reads", () => {
   checkList(undoWire.list_a, "list_a", []);
   checkList(undoWire.list_b, "list_b", []);
-  for (const refused of [undoWire.restore.step_changed.value, undoWire.restore.removals_changed.value]) {
-    assert.deepEqual(keys(refused), keys(REFUSAL_KEYS));
-    assert.deepEqual(restoreRefusal(refused), refused);
+  for (const { name, value } of [undoWire.restore.step_changed, undoWire.restore.removals_changed]) {
+    refusalKeysOk(value, name);
+    assert.deepEqual(restoreRefusal(value), { ...REFUSAL_UNSET, ...value }, name);
   }
+  // Each sends only its own field.
+  assert.deepEqual(keys(undoWire.restore.step_changed.value).filter((k) => REFUSAL_OPTIONAL_KEYS.includes(k)), ["step_changed"]);
+  assert.deepEqual(keys(undoWire.restore.removals_changed.value).filter((k) => REFUSAL_OPTIONAL_KEYS.includes(k)), ["list", "removals_changed"]);
+  // The tab's own sentence for an Undo that is out of date is the backend's.
+  assert.equal(STEP_MOVED, undoWire.restore.step_changed.value.message);
   checkList(undoWire.restore.removals_changed.list_while_asking, "list_while_asking", []);
   assert.deepEqual(
     keys(undoWire.restore.removed.value),

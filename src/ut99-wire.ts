@@ -363,8 +363,7 @@ export const REMOVALS_CHANGED =
   "Your settings files changed since the launcher asked, so nothing was restored. Click Restore again to see what it would delete now.";
 
 // What the tab says when an Undo is no longer for the last change.
-export const STEP_MOVED =
-  "Nothing was restored, because that is no longer your last change. The line at the top of the tab shows your last change, if it can be undone.";
+export const STEP_MOVED = "Your latest settings change isn't the one this Undo was for any more, so nothing was put back.";
 
 // What the tab says when the backup clicked in the list is gone from it.
 export const BACKUP_GONE = "Nothing was restored, because that backup is no longer in the list.";
