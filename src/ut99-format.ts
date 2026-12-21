@@ -16,14 +16,29 @@ export function size(bytes: number): string {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
 }
 
-// An RFC 3339 time as the tab says it: "20 Dec 2026 at 19:16", local time;
-// the text as sent when it isn't a time.
-export function when(at: string): string {
+// An RFC 3339 time as the tab says it: "20 Dec 2026 at 19:16", local time,
+// with seconds ("19:16:05") when `seconds`; the text as sent when it isn't
+// a time.
+export function when(at: string, seconds = false): string {
   const d = new Date(at);
   if (Number.isNaN(d.getTime())) return at;
   const date = d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
-  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}) });
   return `${date} at ${time}`;
+}
+
+// How times are said next to the times `ats`: as [`when`] says them, with
+// seconds for a time that another one shares its minute with, so no two of
+// them read the same.
+export function datesFor(ats: readonly string[]): (at: string) => string {
+  const instants = new Map<string, Set<number>>();
+  for (const at of ats) {
+    const t = new Date(at).getTime();
+    if (Number.isNaN(t)) continue;
+    const minute = when(at);
+    instants.set(minute, (instants.get(minute) ?? new Set()).add(t));
+  }
+  return (at) => when(at, (instants.get(when(at))?.size ?? 0) > 1);
 }
 
 // A command's error as a sentence: the backend's text, or the `message` of

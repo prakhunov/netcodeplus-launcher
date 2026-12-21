@@ -306,6 +306,7 @@
   font-weight: 600;
 }
 .ut99-backups-cross .ut99-backups-build { box-shadow: inset 3px 0 0 var(--orange); padding-left: 8px; }
+.ut99-backups-removes { margin-top: 2px; color: var(--txt); font-size: 12px; font-weight: 600; }
 #ut99-backups .ut99-backups-act button { min-height: 30px; padding-block: 2px; white-space: nowrap; }
 #ut99-backups .ut99-backups-more { margin-top: 8px; }
 .ut99-backups-sr {
