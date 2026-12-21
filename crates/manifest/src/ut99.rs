@@ -381,10 +381,13 @@ impl Build {
     /// and settings index whole, each present in both or in neither.
     fn same_files(&self, other: &Self) -> bool {
         let archive = |a: Option<&Artifact>| a.map(|a| (a.sha256, a.size_bytes));
-        [Arch::WindowsAmd64, Arch::WindowsX86].into_iter().all(|arch| {
-            archive(self.artifact(arch)) == archive(other.artifact(arch))
-                && self.tree(arch) == other.tree(arch)
-        }) && self.preset == other.preset
+        [Arch::WindowsAmd64, Arch::WindowsX86]
+            .into_iter()
+            .all(|arch| {
+                archive(self.artifact(arch)) == archive(other.artifact(arch))
+                    && self.tree(arch) == other.tree(arch)
+            })
+            && self.preset == other.preset
             && self.preset_settings == other.preset_settings
     }
 }

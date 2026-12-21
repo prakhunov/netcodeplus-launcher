@@ -348,11 +348,14 @@ enum Marking {
     Note,
 }
 
+/// A test's hook into the steps of [`mark_tree`].
+#[cfg(test)]
+type MarkingHook = Box<dyn FnMut(Marking)>;
+
 #[cfg(test)]
 thread_local! {
     /// Tests: called at each step of [`mark_tree`].
-    static MARKING: std::cell::RefCell<Option<Box<dyn FnMut(Marking)>>> =
-        std::cell::RefCell::new(None);
+    static MARKING: std::cell::RefCell<Option<MarkingHook>> = std::cell::RefCell::new(None);
 }
 
 /// Run the test hook of [`MARKING`], if one is set.
@@ -4961,7 +4964,9 @@ mod tests {
             .unwrap_or_else(|| panic!("{context}: the journal has no note"));
         assert_eq!(planned.before.as_deref(), Some(BEFORE_NOTE), "{context}");
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root, recover)
+                .unwrap()
+                .recovery,
             expected,
             "{context}"
         );
@@ -5116,7 +5121,9 @@ mod tests {
         assert!(matches!(err, SwitchError::NotRestored { .. }), "{err}");
         assert!(journal_path(root.path()).is_file());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root.path(), recover)
+                .unwrap()
+                .recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert_eq!(snapshot(root.path()), finished);
@@ -5136,7 +5143,9 @@ mod tests {
         assert!(matches!(err, SwitchError::NotRecovered { .. }), "{err}");
         assert!(journal_path(root.path()).is_file());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root.path(), recover)
+                .unwrap()
+                .recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert_eq!(snapshot(root.path()), finished);
@@ -5148,7 +5157,9 @@ mod tests {
         switched(root.path());
         let before = snapshot(root.path());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root.path(), recover)
+                .unwrap()
+                .recovery,
             Recovery::Nothing
         );
         assert_eq!(snapshot(root.path()), before);
@@ -5160,12 +5171,16 @@ mod tests {
         installed(root.path());
         crash(root.path(), Operation::Switch, 4);
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root.path(), recover)
+                .unwrap()
+                .recovery,
             Recovery::Finished(Operation::Switch)
         );
         let after = snapshot(root.path());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root.path(), recover)
+                .unwrap()
+                .recovery,
             Recovery::Nothing
         );
         assert_eq!(snapshot(root.path()), after);
@@ -5204,7 +5219,9 @@ mod tests {
         }
         fs::write(&path, &original).unwrap();
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root.path(), recover)
+                .unwrap()
+                .recovery,
             Recovery::Finished(Operation::Switch)
         );
     }
@@ -5321,7 +5338,9 @@ mod tests {
 
         // Recovery leaves the staged build alone, and it can go in next.
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root.path(), recover)
+                .unwrap()
+                .recovery,
             Recovery::Finished(Operation::Switch)
         );
         let files = installed_players_files();
@@ -5578,7 +5597,9 @@ mod tests {
         }
         fs::write(&path, &original).unwrap();
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root.path(), recover)
+                .unwrap()
+                .recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert_kept_once(root.path(), &colliding_players_files(), true, "recovered");
@@ -6000,7 +6021,9 @@ mod tests {
                 (Recovery::Finished(operation), &finished)
             };
             assert_eq!(
-                crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+                crate::ut99::boundary::testing::guarded(root.path(), recover)
+                    .unwrap()
+                    .recovery,
                 expected,
                 "{context}"
             );
@@ -6011,7 +6034,9 @@ mod tests {
         setup(root.path());
         crash_before_removing_the_journal(root.path(), operation);
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root.path(), recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root.path(), recover)
+                .unwrap()
+                .recovery,
             Recovery::Finished(operation)
         );
         assert_eq!(snapshot(root.path()), finished);
@@ -6404,7 +6429,9 @@ mod tests {
                 _ => Recovery::Finished(Operation::Switch),
             };
             assert_eq!(
-                crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
+                crate::ut99::boundary::testing::guarded(root, recover)
+                    .unwrap()
+                    .recovery,
                 expected,
                 "{context}"
             );
@@ -6435,7 +6462,9 @@ mod tests {
         .unwrap();
         assert!(retired_dir(root).is_dir());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root, recover)
+                .unwrap()
+                .recovery,
             Recovery::Finished(Operation::Switch)
         );
         assert!(!retired_dir(root).exists());
@@ -6509,7 +6538,9 @@ mod tests {
         assert!(retired_dir(root).is_dir());
         assert!(!old_dir(root).exists());
         assert_eq!(
-            crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
+            crate::ut99::boundary::testing::guarded(root, recover)
+                .unwrap()
+                .recovery,
             Recovery::RolledBack(Operation::Switch)
         );
         assert_eq!(snapshot(root), before);
@@ -6849,7 +6880,9 @@ mod tests {
                 _ => Recovery::Finished(Operation::Switch),
             };
             assert_eq!(
-                crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
+                crate::ut99::boundary::testing::guarded(root, recover)
+                    .unwrap()
+                    .recovery,
                 expected,
                 "{context}"
             );
@@ -7135,7 +7168,9 @@ mod tests {
                 Recovery::Finished(Operation::Revert)
             };
             assert_eq!(
-                crate::ut99::boundary::testing::guarded(root, recover).unwrap().recovery,
+                crate::ut99::boundary::testing::guarded(root, recover)
+                    .unwrap()
+                    .recovery,
                 expected,
                 "{context}"
             );
