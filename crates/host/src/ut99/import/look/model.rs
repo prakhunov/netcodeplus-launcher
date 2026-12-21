@@ -267,4 +267,24 @@ pub struct Look {
     /// whether the file has them or not: what the conversion rests on, so
     /// never passed over.
     pub used: Vec<String>,
+    /// What each unit's reading looked at.
+    pub inputs: Inputs,
+}
+
+/// The settings each unit of a [`Look`] was read from: (section, key),
+/// lower case, in the order read, the client section's included. Two
+/// readings with the same formulas and the same values at these read the
+/// same way, whatever any other line holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Inputs {
+    /// Brightness and colours.
+    pub tone: Vec<(String, String)>,
+    /// Lighting style.
+    pub light: Vec<(String, String)>,
+    /// Anti-aliasing.
+    pub aa: Vec<(String, String)>,
+    /// Texture filtering.
+    pub filter: Vec<(String, String)>,
+    /// Bloom.
+    pub bloom: Vec<(String, String)>,
 }
