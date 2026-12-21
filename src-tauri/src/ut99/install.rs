@@ -1844,7 +1844,7 @@ pub async fn ut99_install(
     path: Option<String>,
     offer: OfferArg,
 ) -> Result<Ut99Status, String> {
-    install(app, path, false, offer).await
+    install(app, path, None, offer).await
 }
 
 /// Reinstall the build the manifest selects for this player: a complete new
@@ -1854,10 +1854,17 @@ pub async fn ut99_install(
 /// tree is kept as the previous build, as after an update, so
 /// [`ut99_revert`] goes back to it as it was and [`ut99_discard_previous`]
 /// deletes it. Emits `ut99-progress` events. `offer` as for
-/// [`ut99_install`].
+/// [`ut99_install`]. With `backup`, the settings of the install in use are
+/// backed up first, before anything is downloaded or built: a backup that
+/// fails refuses the reinstall with nothing done. Once the new build is
+/// switched in, that backup is the latest settings step.
 #[tauri::command]
-pub async fn ut99_reinstall(app: AppHandle, offer: OfferArg) -> Result<Ut99Status, String> {
-    install(app, None, true, offer).await
+pub async fn ut99_reinstall(
+    app: AppHandle,
+    offer: OfferArg,
+    backup: bool,
+) -> Result<Ut99Status, String> {
+    install(app, None, Some(backup), offer).await
 }
 
 /// What Install, Update and Clean reinstall take as the tab's offer: always
@@ -2382,13 +2389,96 @@ pub(super) fn build_tree(
     Ok(record)
 }
 
-/// [`ut99_install`], or with `reinstall` [`ut99_reinstall`].
+/// Back the settings of the game in use at `root` up for a step that swaps
+/// the game folder, for `backup` (`None`: no backup; the game closed and the
+/// install the launcher's, `free` the drive's free space), then run `then`,
+/// the step's first download or move. A backup that fails is the answer and
+/// `then` never runs. A game without any settings file yet gets none. The
+/// caller holds the install slot.
+pub(super) async fn backed_up_then<T, Fut>(
+    state_file: &Path,
+    root: &Path,
+    backup: Option<ncp_host::ut99::backup::Reason>,
+    free: fn(&Path) -> Option<u64>,
+    game_running: fn(&Path) -> bool,
+    then: impl FnOnce() -> Fut,
+) -> Result<(Option<ncp_host::ut99::backup::Taken>, T), String>
+where
+    Fut: Future<Output = Result<T, String>>,
+{
+    let taken = match backup {
+        Some(reason) => switch_backup(state_file, root, reason, free, game_running)?,
+        None => None,
+    };
+    Ok((taken, then().await?))
+}
+
+/// The settings backup of a step that swaps the game folder
+/// ([`backed_up_then`]); `None` when the game has no settings file yet.
+fn switch_backup(
+    state_file: &Path,
+    root: &Path,
+    reason: ncp_host::ut99::backup::Reason,
+    free: fn(&Path) -> Option<u64>,
+    game_running: fn(&Path) -> bool,
+) -> Result<Option<ncp_host::ut99::backup::Taken>, String> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let limit = || state::backups_limit(state_file);
+    let plan = ncp_host::ut99::backup::Plan {
+        now: chrono::Utc::now(),
+        stamp: &stamp,
+        limit: &limit,
+        free: &free,
+    };
+    let taken = boundary::with_closed_owned_game(
+        root,
+        &CallerHolds,
+        &game_running,
+        Ownership::Installed,
+        |inside| {
+            let held = ncp_host::ut99::backup::read_now(inside)?;
+            if held.files.iter().all(|(_, _, bytes)| bytes.is_none()) {
+                return Ok(None);
+            }
+            ncp_host::ut99::backup::capture(inside, reason, &plan, &[]).map(Some)
+        },
+    )
+    .map_err(|e| refused_text(root, &e, SWITCH_GAME_RUNNING))?
+    .map_err(|e| e.to_string())?;
+    if let Some(t) = &taken {
+        tracing::info!(backup = %t.id, pruned = ?t.pruned, "settings backed up before the game folder is swapped");
+    }
+    Ok(taken)
+}
+
+/// What a step that swaps the game folder says when the game runs as it
+/// starts its backup.
+const SWITCH_GAME_RUNNING: &str = "Close Unreal Tournament first. Nothing was changed.";
+
+/// Once the reinstall `made` the new build and switched it in, its backup
+/// `taken` is the latest settings step; a reinstall that failed or was
+/// cancelled leaves the step as it was (the backup stays in the list).
+fn publish_reinstall_step<T>(
+    state_file: &Path,
+    root: &Path,
+    taken: Option<&ncp_host::ut99::backup::Taken>,
+    made: Result<T, String>,
+) -> Result<T, String> {
+    let made = made?;
+    if let Some(taken) = taken {
+        super::backup::note_step(state_file, root, Some(taken.id.clone()))?;
+    }
+    Ok(made)
+}
+
+/// [`ut99_install`], or with `reinstall_backup` [`ut99_reinstall`].
 async fn install(
     app: AppHandle,
     path: Option<String>,
-    reinstall: bool,
+    reinstall_backup: Option<bool>,
     offer: Ut99Offer,
 ) -> Result<Ut99Status, String> {
+    let reinstall = reinstall_backup.is_some();
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
     let state_file = state::path(&app)?;
@@ -2463,15 +2553,25 @@ async fn install(
         root = %root.display(),
         "UT99 install starts"
     );
-    // PG's file list of the build, before anything is downloaded: without one
-    // the tree could not be checked, so it is not built.
-    let list = tree_list_for(
-        &manifest,
-        &tag,
-        arch,
-        selected.artifact.sha256,
-        reference_build(),
-        fetch_tree_list,
+    // A clean reinstall backs the settings of the install in use up first,
+    // then PG's file list of the build, before anything is downloaded:
+    // without one the tree could not be checked, so it is not built.
+    let (taken, list) = backed_up_then(
+        &state_file,
+        &root,
+        (reinstall_backup == Some(true)).then_some(ncp_host::ut99::backup::Reason::CleanReinstall),
+        ncp_host::disk::available_space,
+        game_running_in,
+        || {
+            tree_list_for(
+                &manifest,
+                &tag,
+                arch,
+                selected.artifact.sha256,
+                reference_build(),
+                fetch_tree_list,
+            )
+        },
     )
     .await?;
     let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
@@ -2510,7 +2610,8 @@ async fn install(
             first_install,
         },
     )
-    .await?;
+    .await;
+    let made = publish_reinstall_step(&state_file, &root, taken.as_ref(), made)?;
     let (downloads, client) = (made.downloads, made.client);
 
     // The game is installed now. The runtime is a step of its own, checked on
@@ -8681,5 +8782,169 @@ mod tests {
         prune_downloads(&root, &downloads, current);
         assert!(!downloads.join(&old).exists());
         assert!(download.plain().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod switch_backup_tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use ncp_host::ut99::backup::{self, Reason};
+    use ncp_host::ut99::switch::game_dir;
+
+    use super::*;
+    use crate::ut99::boundary_tests::installed;
+
+    fn room(_: &Path) -> Option<u64> {
+        None
+    }
+
+    fn tight(_: &Path) -> Option<u64> {
+        Some(512 * 1024)
+    }
+
+    fn closed(_: &Path) -> bool {
+        false
+    }
+
+    fn step(state_file: &Path, root: &Path) -> Option<String> {
+        state::read(state_file)
+            .unwrap()
+            .settings_step(root)
+            .map(str::to_string)
+    }
+
+    fn user_ini(root: &Path) -> Vec<u8> {
+        fs::read(game_dir(root).join("System/User.ini")).unwrap()
+    }
+
+    #[test]
+    fn the_backup_is_complete_before_the_first_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = installed(dir.path());
+        let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+        fs::remove_file(game_dir(&root).join("System/InstaGibPlus.ini")).unwrap();
+        let before = user_ini(&root);
+        let (taken, seen) = tauri::async_runtime::block_on(backed_up_then(
+            &state_file,
+            &root,
+            Some(Reason::CleanReinstall),
+            room,
+            closed,
+            || async {
+                // The download: the backup is already listed, complete.
+                let listed = backup::list(&root).unwrap();
+                Ok::<_, String>(listed.len())
+            },
+        ))
+        .unwrap();
+        assert_eq!(seen, 1);
+        let taken = taken.expect("a backup");
+        let listed = backup::list(&root).unwrap();
+        assert_eq!(listed[0].id, taken.id);
+        assert_eq!(listed[0].meta.reason, Reason::CleanReinstall);
+        assert_eq!(listed[0].files(), ["UnrealTournament.ini", "User.ini"]);
+        assert!(!listed[0].meta.files[2].present, "InstaGibPlus.ini absent");
+        assert_eq!(
+            fs::read(
+                backup::backups_dir(&root)
+                    .join(&taken.id)
+                    .join("System/User.ini")
+            )
+            .unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn a_backup_that_fails_refuses_before_any_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = installed(dir.path());
+        let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+        let downloaded = AtomicBool::new(false);
+        let err = tauri::async_runtime::block_on(backed_up_then(
+            &state_file,
+            &root,
+            Some(Reason::CleanReinstall),
+            tight,
+            closed,
+            || async {
+                downloaded.store(true, Ordering::Relaxed);
+                Ok::<_, String>(())
+            },
+        ))
+        .unwrap_err();
+        assert!(
+            err.starts_with("There isn't enough free disk space"),
+            "{err}"
+        );
+        assert!(!downloaded.load(Ordering::Relaxed));
+        assert!(backup::list(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn without_a_backup_or_any_settings_file_the_step_runs_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = installed(dir.path());
+        let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+        let run = |reason: Option<Reason>| {
+            tauri::async_runtime::block_on(backed_up_then(
+                &state_file,
+                &root,
+                reason,
+                room,
+                closed,
+                || async { Ok::<_, String>(()) },
+            ))
+            .unwrap()
+            .0
+        };
+        assert!(run(None).is_none());
+        for name in ["User.ini", "UnrealTournament.ini", "InstaGibPlus.ini"] {
+            fs::remove_file(game_dir(&root).join("System").join(name)).unwrap();
+        }
+        assert!(run(Some(Reason::CleanReinstall)).is_none());
+        assert!(backup::list(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_reinstall_step_is_published_only_once_the_switch_succeeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = installed(dir.path());
+        let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| {
+            s.set_settings_step(&root, Some("20261219-100000".into()));
+        })
+        .unwrap();
+        let (taken, ()) = tauri::async_runtime::block_on(backed_up_then(
+            &state_file,
+            &root,
+            Some(Reason::CleanReinstall),
+            room,
+            closed,
+            || async { Ok::<_, String>(()) },
+        ))
+        .unwrap();
+        let taken = taken.unwrap();
+        for failed in ["cancelled", "the download failed"] {
+            let err =
+                publish_reinstall_step::<()>(&state_file, &root, Some(&taken), Err(failed.into()))
+                    .unwrap_err();
+            assert_eq!(err, failed);
+            assert_eq!(step(&state_file, &root).as_deref(), Some("20261219-100000"));
+        }
+        assert_eq!(backup::list(&root).unwrap().len(), 1, "the backup stays");
+        publish_reinstall_step(&state_file, &root, Some(&taken), Ok(())).unwrap();
+        assert_eq!(step(&state_file, &root), Some(taken.id));
+    }
+
+    #[test]
+    fn a_settings_command_during_a_reinstall_is_refused_as_busy() {
+        let _turn = slot_turn();
+        let held = InstallSlot::claim().unwrap();
+        assert_eq!(InstallSlot::claim().err().as_deref(), Some(SLOT_TAKEN));
+        assert_eq!(claim_for_reset(|| false).err().as_deref(), Some(SLOT_TAKEN));
+        drop(held);
     }
 }

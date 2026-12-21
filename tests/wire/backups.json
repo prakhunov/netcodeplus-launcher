@@ -936,5 +936,62 @@
         "User.ini"
       ]
     }
+  },
+  "clean_reinstall": {
+    "command": "ut99_reinstall",
+    "args": {
+      "offer": {
+        "kind": "build",
+        "tag": "v469f-rc7",
+        "arch": "windows-amd64",
+        "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+      },
+      "backup": true
+    },
+    "note": "Clean reinstall with backup: the settings of the install in use are backed up first, before anything is downloaded or built; a backup that fails refuses the reinstall with its sentence and nothing done. Once the new build is switched in, that backup is the latest step (the list offers it only while it can be put back on the build installed). A reinstall that fails or is cancelled leaves the step as it was; the backup stays listed.",
+    "requests": [
+      {
+        "name": "with a backup",
+        "args": {
+          "offer": {
+            "kind": "build",
+            "tag": "v469f-rc7",
+            "arch": "windows-amd64",
+            "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+          },
+          "backup": true
+        }
+      },
+      {
+        "name": "without a backup",
+        "args": {
+          "offer": {
+            "kind": "build",
+            "tag": "v469f-rc7",
+            "arch": "windows-amd64",
+            "sha256": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+          },
+          "backup": false
+        }
+      }
+    ],
+    "backup": {
+      "id": "20261220-130000",
+      "at": "2026-12-20T12:00:00Z",
+      "restored_at": null,
+      "reason": {
+        "kind": "clean_reinstall"
+      },
+      "build": {
+        "tag": "v469f-rc7",
+        "arch": "windows-amd64"
+      },
+      "restorable": true,
+      "files": [
+        "UnrealTournament.ini",
+        "User.ini",
+        "InstaGibPlus.ini"
+      ]
+    }
   }
 }

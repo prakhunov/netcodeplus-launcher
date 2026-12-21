@@ -107,6 +107,8 @@ pub enum Reason {
     },
     /// Use PG's value for all, in the settings check.
     UsePgAll,
+    /// A clean reinstall, of the install in use before it.
+    CleanReinstall,
     /// The player clicked Back up now.
     Manual,
 }

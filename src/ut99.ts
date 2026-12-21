@@ -66,6 +66,7 @@ import {
   reinstallAfterQuestion,
   reinstallOffer,
   reinstallQuestion,
+  reinstallBackedUpQuestion,
   repairAgain,
   type GameLook,
   type RepairArgs,
@@ -973,11 +974,12 @@ async function pickUt99Folder(): Promise<void> {
 
 // Fresh install (asks first), update of the recorded install, or a
 // Reinstall (asked for by reinstallUt99, with the build `asked` its
-// question named).
+// question named, and `backup`, whether to back the settings up first).
 async function installUt99(
   isUpdate: boolean,
   reinstall = false,
   asked: Extract<Ut99Offer, { kind: "build" }> | null = null,
+  backup = false,
 ): Promise<void> {
   if (ut99.installing) return;
   if (!isUpdate && !reinstall) {
@@ -1019,7 +1021,7 @@ async function installUt99(
   startUt99Action();
   drawUt99();
   try {
-    const req = installRequest(reinstall, isUpdate ? null : ut99.pickedPath, offer);
+    const req = installRequest(reinstall ? backup : null, isUpdate ? null : ut99.pickedPath, offer);
     const s = await invoke<Ut99Status>(req.command, req.args);
     keepRecovered(s);
     changed = s.offer_changed;
@@ -1071,14 +1073,16 @@ async function reinstallUt99(): Promise<void> {
   // while the question is open can't change what this click installs.
   const asked = reinstallOffer(ut99.manifest, ut99.manifestError);
   if (!asked) return;
-  const ok = await confirm(reinstallQuestion(asked), {
-    title: "Clean reinstall",
-    kind: "warning",
-    okLabel: "Clean reinstall",
-    cancelLabel: "Cancel",
-  });
-  if (!ok) return;
-  await installUt99(true, true, asked);
+  const backup = await askStep(backsUpAutomatically(ut99.status?.backups_kept), { kind: "reinstall", question: reinstallQuestion(asked) }, () =>
+    confirm(reinstallBackedUpQuestion(asked), {
+      title: "Clean reinstall",
+      kind: "warning",
+      okLabel: "Clean reinstall",
+      cancelLabel: "Cancel",
+    }),
+  );
+  if (backup === null) return;
+  await installUt99(true, true, asked, backup);
 }
 
 // Repairs what the last Verify found: the game's files (the same build made

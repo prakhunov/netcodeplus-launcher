@@ -454,3 +454,34 @@ fn use_pg_for_all_says_whether_to_back_up_first() {
         assert_eq!(v.as_str(), Some(space.as_str()), "{name}");
     }
 }
+
+/// What Clean reinstall sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReinstallArgs {
+    #[allow(dead_code)]
+    offer: Ut99Offer,
+    backup: bool,
+}
+
+/// Clean reinstall says whether to back up first, and its backup row is
+/// one the list sends.
+#[test]
+fn clean_reinstall_says_whether_to_back_up_first() {
+    let all = read("backups.json");
+    let section = &all["clean_reinstall"];
+    let asked: Vec<bool> = cases("clean_reinstall", "requests")
+        .into_iter()
+        .map(|(name, a)| {
+            serde_json::from_value::<ReinstallArgs>(a)
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .backup
+        })
+        .collect();
+    assert_eq!(asked, [true, false]);
+    let mut lacking = section["args"].clone();
+    lacking.as_object_mut().expect("args").remove("backup");
+    assert!(serde_json::from_value::<ReinstallArgs>(lacking).is_err());
+    let row: super::backup::Ut99Backup = round_trips("clean_reinstall backup", &section["backup"]);
+    assert_eq!(row.reason, ncp_host::ut99::backup::Reason::CleanReinstall);
+}

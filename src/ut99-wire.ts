@@ -41,14 +41,19 @@ export function offerOf(m: OfferSource | null, error: string | null, filesOnly: 
 }
 
 // The command and arguments of an Install or Update (`path`: the folder
-// picked for a fresh install, null for the recorded one) or a Clean
+// picked for a fresh install, null for the recorded one) or, with
+// `reinstallBackup` (whether to back the settings up first), a Clean
 // reinstall, with `offer`.
 export function installRequest(
-  reinstall: boolean,
+  reinstallBackup: boolean | null,
   path: string | null,
   offer: Ut99Offer,
-): { command: "ut99_reinstall"; args: { offer: Ut99Offer } } | { command: "ut99_install"; args: { path: string | null; offer: Ut99Offer } } {
-  return reinstall ? { command: "ut99_reinstall", args: { offer } } : { command: "ut99_install", args: { path, offer } };
+):
+  | { command: "ut99_reinstall"; args: { offer: Ut99Offer; backup: boolean } }
+  | { command: "ut99_install"; args: { path: string | null; offer: Ut99Offer } } {
+  return reinstallBackup !== null
+    ? { command: "ut99_reinstall", args: { offer, backup: reinstallBackup } }
+    : { command: "ut99_install", args: { path, offer } };
 }
 
 // What a Repair sends: the previous build the player agreed to replace, as
@@ -94,6 +99,11 @@ export function reinstallOffer(
 // The question Clean reinstall asks, naming the build `offer` it installs.
 export function reinstallQuestion(offer: Extract<Ut99Offer, { kind: "build" }>): string {
   return `Make a clean install of ${offer.tag} (${archLabel(offer.arch)}) with PG's settings?\n\nYour settings and downloaded maps are not carried over to the new install. Your demos and screenshots are.\n\nYour current install is kept as the previous build, so you can go back to it, until you delete it or the next change replaces it.`;
+}
+
+// The Clean reinstall question when the launcher backs up without asking.
+export function reinstallBackedUpQuestion(offer: Extract<Ut99Offer, { kind: "build" }>): string {
+  return `${reinstallQuestion(offer)}\n\nYour settings are saved as a backup first.`;
 }
 
 // What Clean reinstall sends once the player said yes: the offer named in
@@ -199,6 +209,7 @@ export type Ut99BackupReason =
   | { kind: "restore_pg"; file: string }
   | { kind: "restore"; from: string }
   | { kind: "use_pg_all" }
+  | { kind: "clean_reinstall" }
   | { kind: "manual" };
 
 export interface Ut99Backup {
@@ -308,6 +319,8 @@ export function backupReasonText(r: Ut99BackupReason, date: (at: string) => stri
       return `Before restoring the backup from ${date(r.from)}`;
     case "use_pg_all":
       return "Before Use PG's value for all";
+    case "clean_reinstall":
+      return "Before the clean reinstall";
     case "manual":
       return "You made this backup";
   }
@@ -330,6 +343,11 @@ export function stepLine(b: Ut99Backup, date: (at: string) => string): { text: s
       return { text: `You put back your settings from ${date(b.reason.from)} on ${date(b.at)}.`, button: "Undo" };
     case "use_pg_all":
       return { text: `You set your settings to PG's values on ${date(b.at)}.`, button: "Undo" };
+    case "clean_reinstall":
+      return {
+        text: `You made a clean reinstall on ${date(b.at)}. Your settings from before are saved as a backup.`,
+        button: "Restore my settings",
+      };
     case "manual":
       return null;
   }
@@ -393,7 +411,9 @@ export type BackupStep =
   | { kind: "restore"; date: string }
   // `settings`: how many, as the Import button says it ("12 settings").
   | { kind: "import"; settings: string }
-  | { kind: "use_pg_all" };
+  | { kind: "use_pg_all" }
+  // `question`: the clean reinstall question naming the build.
+  | { kind: "reinstall"; question: string };
 
 const ASK = "Back up your current settings first?";
 
@@ -430,6 +450,14 @@ export function backupPrompt(step: BackupStep): BackupPrompt {
         text: `Set these settings to PG's values?\n\n${ASK}`,
         yes: "Back up and set them",
         no: "Set them without a backup",
+        cancel: "Cancel",
+      };
+    case "reinstall":
+      return {
+        title: "Clean reinstall",
+        text: `${step.question}\n\n${ASK}`,
+        yes: "Back up and reinstall",
+        no: "Reinstall without a backup",
         cancel: "Cancel",
       };
   }

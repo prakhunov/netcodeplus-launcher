@@ -22,6 +22,7 @@ import {
   reinstallAfterQuestion,
   reinstallOffer,
   reinstallQuestion,
+  reinstallBackedUpQuestion,
   repairAgain,
   type GameLook,
   type NoteFacts,
@@ -73,13 +74,13 @@ test("Install and Update offer the selected build, or files only when it is curr
   const build = offerOf({ selected, up_to_date: false }, null, false);
   assert.deepEqual(build, offers.build);
   assert.deepEqual(offerOf({ selected, up_to_date: true }, null, true), offers.files);
-  assert.deepEqual(installRequest(false, "C:\\Games\\UT99", build!), {
+  assert.deepEqual(installRequest(null, "C:\\Games\\UT99", build!), {
     command: "ut99_install",
     args: { path: "C:\\Games\\UT99", offer: offers.build },
   });
   assert.deepEqual(installRequest(true, null, build!), {
     command: "ut99_reinstall",
-    args: { offer: offers.build },
+    args: { offer: offers.build, backup: true },
   });
 });
 
@@ -247,6 +248,7 @@ const REASON_KEYS: Record<Ut99BackupReason["kind"], string[]> = {
   restore_pg: ["file", "kind"],
   restore: ["from", "kind"],
   use_pg_all: ["kind"],
+  clean_reinstall: ["kind"],
   manual: ["kind"],
 };
 const keys = (o: object) => Object.keys(o).sort();
@@ -535,4 +537,45 @@ test("Use PG's value for all asks once, sends backup, and names its backup", () 
   const date = (at: string) => `<${at}>`;
   assert.equal(backupReasonText(b.reason, date), "Before Use PG's value for all");
   assert.deepEqual(stepLine(b, date), { text: "You set your settings to PG's values on <2026-12-20T11:00:00Z>.", button: "Undo" });
+});
+
+// ---- Clean reinstall ----
+
+const reinstallWire = (read("backups.json") as {
+  clean_reinstall: {
+    command: string;
+    requests: { name: string; args: { offer: unknown; backup: boolean } }[];
+    backup: Ut99Backup;
+  };
+}).clean_reinstall;
+
+test("Clean reinstall asks once about the backup and sends the answer with the build", () => {
+  const build = reinstallOffer({ selected, up_to_date: false }, null);
+  if (!build) throw new Error("no build to reinstall");
+  const question = reinstallQuestion(build);
+  assert.equal(reinstallBackedUpQuestion(build), `${question}\n\nYour settings are saved as a backup first.`);
+  const p = backupPrompt({ kind: "reinstall", question });
+  assert.deepEqual(p, {
+    title: "Clean reinstall",
+    text: `${question}\n\nBack up your current settings first?`,
+    yes: "Back up and reinstall",
+    no: "Reinstall without a backup",
+    cancel: "Cancel",
+  });
+  const sent = [backupArg(backsUpAutomatically(20), null, p), backupArg(backsUpAutomatically(0), p.no, p)].map((b) =>
+    installRequest(b, null, build),
+  );
+  assert.deepEqual(
+    sent,
+    reinstallWire.requests.map((r) => ({ command: reinstallWire.command, args: r.args })),
+  );
+  assert.equal(backupArg(backsUpAutomatically(0), p.cancel, p), null);
+  const b = reinstallWire.backup;
+  assert.deepEqual(keys(b.reason), REASON_KEYS[b.reason.kind]);
+  const date = (at: string) => `<${at}>`;
+  assert.equal(backupReasonText(b.reason, date), "Before the clean reinstall");
+  assert.deepEqual(stepLine(b, date), {
+    text: "You made a clean reinstall on <2026-12-20T12:00:00Z>. Your settings from before are saved as a backup.",
+    button: "Restore my settings",
+  });
 });
