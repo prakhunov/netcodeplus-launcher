@@ -2013,7 +2013,7 @@
     "args": {
       "id": "20261219-190200"
     },
-    "note": "Overwrite of the pinned backup id with the settings files as they are now: a new backup of the same line with its name, locked, so it is the pinned one; the copy it replaces is listed with older: true and counts as an ordinary backup from the next backup on. Needs the game closed and the install slot, as Back up now does. Answers as Back up now does. Refused, with the list as it is now, when id is no longer pinned.",
+    "note": "Overwrite of the pinned backup id with the settings files as they are now: a new backup of the same line with its name, locked, so it is the pinned one; the copy it replaces is listed with older: true and counts as an ordinary backup from the next backup on. Needs the game closed and the install slot, as Back up now does. Answers as Back up now does. Refused, with the list as it is now, when id is no longer pinned (no longer a profile).",
     "requests": [
       {
         "name": "Overwrite",
@@ -2151,9 +2151,9 @@
     ],
     "refusals": [
       {
-        "name": "no longer locked",
+        "name": "no longer a profile",
         "value": {
-          "message": "That backup isn't locked any more, so nothing was overwritten.",
+          "message": "That backup isn't a profile any more, so nothing was overwritten.",
           "list": {
             "backups": [
               {

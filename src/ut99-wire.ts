@@ -405,7 +405,7 @@ export function lockRefusal(err: unknown): Ut99LockRefusal {
 }
 
 // Under the number of backups kept.
-export const LOCKED_NOT_COUNTED = "Locked backups are never deleted and don't count toward this number.";
+export const LOCKED_NOT_COUNTED = "Profiles are never deleted and don't count toward this number.";
 
 // The most characters a name has; the backend refuses more.
 export const NAME_MAX = 40;
@@ -429,21 +429,30 @@ export function overwriteCall(id: string): { command: "ut99_backup_overwrite"; a
 }
 
 // Pinned: the newest copy of its line and locked. Never deleted, not
-// counted; it shows under Locked and offers Overwrite.
+// counted; it is a profile: it shows under Profiles and offers Overwrite.
 export function isPinned(b: Ut99Backup): boolean {
   return b.pinned === true;
 }
 
-// The rows always shown (pinned, every one) and the other backups, both in
-// the backend's order.
+// The rows always shown (profiles: pinned, every one) and the automatic
+// backups, both in the backend's order.
 export function splitBackups(backups: readonly Ut99Backup[]): { pinned: Ut99Backup[]; other: Ut99Backup[] } {
   return { pinned: backups.filter(isPinned), other: backups.filter((b) => !isPinned(b)) };
 }
 
-// The toggle of the other backups: its text, null when there are none.
+// The toggle of the automatic backups: its text, null when there are none.
 export function otherToggle(other: readonly Ut99Backup[], open: boolean): string | null {
   if (other.length === 0) return null;
-  return open ? "Hide other backups" : `Show other backups (${other.length})`;
+  return open ? "Hide backups" : `Show backups (${other.length})`;
+}
+
+// After Back up now made `id` (the list `list` as answered): the automatic
+// backups open when the new one is listed there (so its Lock is at hand),
+// and the button to focus; nothing for a backup the launcher made itself.
+export function afterBackUpNow(list: Ut99Backups, id: string): { open: boolean; focus: string | null } {
+  const b = list.backups.find((x) => x.id === id);
+  if (!b || isPinned(b)) return { open: false, focus: null };
+  return { open: true, focus: lockButton(b) === null ? null : `[data-ut99-backup="lock"][data-id="${id}"]` };
 }
 
 // The Lock button of a row: "Lock", "Unlock", or null on an older copy of an
@@ -482,11 +491,12 @@ export function backupAria(verb: string, b: Ut99Backup, date: (at: string) => st
 
 // What Overwrite asks (plain text: a dialog).
 export function overwriteQuestion(b: Ut99Backup, date: (at: string) => string): string {
-  return `Overwrite ${backupCalled(b, date)} with your current settings? The copy it replaces moves to the other backups.`;
+  return `Overwrite ${backupCalled(b, date)} with your current settings? The copy it replaces moves to Automatic backups.`;
 }
 
-// Under Locked when nothing is pinned.
-export const NO_PINNED = "Lock a backup to keep it here. The launcher never deletes a locked backup.";
+// Under Profiles: what a profile is, or, when there is none, how to make one.
+export const PROFILES_NOTE = "A profile is a backup you locked. The launcher never deletes it.";
+export const NO_PINNED = "Lock a backup to make it a profile.";
 
 // What Restore of `b` sends; `backup` from [`backupArg`]. `undo`: clicked
 // in the note's line about the step, so the backend restores it only while

@@ -1,10 +1,11 @@
 // ---- UT99 tab: the "Settings backups" box ------------------------------------
 //
 // A full-width strip, "Settings profiles": whether the launcher backs up by
-// itself or asks, Back up now, every pinned backup (locked, the newest copy
-// of its line) under Locked, the newest other backup, how many backups are
-// kept (Change opens the number), and Show other backups, which opens the
-// rest (newest first, the newest few until Show all). Restore puts one back,
+// itself or asks, Back up now, every profile (a pinned backup: locked, the
+// newest copy of its line) under Profiles, then Automatic backups: the
+// newest one, how many are kept (Change opens the number), and Show
+// backups, which opens them (newest first, the newest few until Show all).
+// A successful Back up now opens them and focuses the new one's Lock. Restore puts one back,
 // Lock and Unlock pin and unpin, Rename names, Overwrite saves the current
 // settings over a pinned one; Lock, Unlock and Rename work while the game
 // runs. Read errors and results stay outside the list, so they show while
@@ -35,13 +36,14 @@ import {
   backupsKeptOf,
   backupsListCall,
   dismissStepCall,
-  isLocked,
+  afterBackUpNow,
   isPinned,
   LOCKED_NOT_COUNTED,
   lockButton,
   lockRefusal,
   NAME_MAX,
   NO_PINNED,
+  PROFILES_NOTE,
   newestMade,
   otherToggle,
   overwriteCall,
@@ -210,7 +212,6 @@ function rowHtml(b: Ut99Backup, off: string, lockOff: string, date: (at: string)
     ? ""
     : ` <span class="ut99-backups-other" title="${escape(otherBuildText(b))}">Other build</span>`;
   const build = `${escape(b.build.tag)} · ${escape(archLabel(b.build.arch))}${other}`;
-  const mark = isLocked(b) ? ` <span class="ut99-backups-locked">Locked</span>` : "";
   const cells = backupCellsHtml(b, date);
   const lockText = lockButton(b);
   const buttons = [
@@ -228,7 +229,7 @@ function rowHtml(b: Ut99Backup, off: string, lockOff: string, date: (at: string)
       ? `<div class="ut99-row ut99-backups-rename"><input id="ut99-backups-name" type="text" maxlength="${NAME_MAX}" aria-label="${backupAria("Name for", b, date)}" value="${escape(box.nameText)}"${lockOff} />
       <button type="button" class="ut99-secondary" data-ut99-backup="save-name" data-id="${id}"${lockOff}>Save</button>
       <button type="button" class="link-btn" data-ut99-backup="cancel-name"${lockOff}>Cancel</button></div>`
-      : `${cells.title}${mark}`;
+      : cells.title;
   const removes = rowRemovesText(b);
   return `<tr${b.same_build ? "" : ` class="ut99-backups-cross"`}>
     <td class="ut99-backups-when">${title}<div class="ut99-backups-sub">${cells.sub}</div>${
@@ -246,7 +247,7 @@ function tableHtml(rows: readonly Ut99Backup[], off: string, lockOff: string, da
     </table>`;
 }
 
-// The other backups, opened: what a backup holds, the rows, and Show all.
+// The automatic backups, opened: what a backup holds, the rows, and Show all.
 function historyHtml(list: Ut99Backups, other: readonly Ut99Backup[], off: string, lockOff: string): string {
   const shown = shownBackups(other, box.all);
   const date = backupDate();
@@ -310,8 +311,10 @@ export function backupsHtml(locked: boolean): string {
   const pinned =
     list === null || box.readError !== null
       ? ""
-      : `<h4 class="ut99-backups-part">Locked</h4>${
-          split.pinned.length === 0 ? `<div class="src">${escape(NO_PINNED)}</div>` : tableHtml(split.pinned, off, lockOff, date)
+      : `<h4 class="ut99-backups-part">Profiles</h4>${
+          split.pinned.length === 0
+            ? `<div class="src">${escape(NO_PINNED)}</div>`
+            : `<div class="src">${escape(PROFILES_NOTE)}</div>${tableHtml(split.pinned, off, lockOff, date)}`
         }`;
   const toggleText = box.readError === null ? otherToggle(split.other, box.open) : null;
   const toggle =
@@ -324,6 +327,7 @@ export function backupsHtml(locked: boolean): string {
       <h3>Settings profiles</h3>${badge}
       <button type="button" class="ut99-secondary" data-ut99-backup="now"${off}>Back up now</button></div>
     ${pinned}
+    <h4 class="ut99-backups-part">Automatic backups</h4>
     ${summary}
     <div class="ut99-row ut99-backups-bar">${toggle}${keptHtml(kept)}</div>
     <div class="src ut99-backups-locked-note">${escape(LOCKED_NOT_COUNTED)}</div>
@@ -375,6 +379,7 @@ function editKept(on: boolean): void {
 
 async function backUpNow(): Promise<void> {
   if (box.busy) return;
+  let focus: string | null = null;
   box.busy = true;
   startUt99Action();
   hooks.redraw();
@@ -382,12 +387,17 @@ async function backUpNow(): Promise<void> {
     const r = await invoke<Ut99BackedUp>(backupNowCall.command, backupNowCall.args);
     keep(r.list);
     showResult("backups", `<span class="ok">✓ Backed up your settings.</span>${notesHtml(r.notes)}`);
+    // The new backup, with its Lock, in view.
+    const after = afterBackUpNow(r.list, r.id);
+    if (after.open) box.open = true;
+    focus = after.focus;
   } catch (err) {
     showResult("backups", `<span class="ut99-danger">${escape(errorText(err))}</span>`);
   } finally {
     box.busy = false;
   }
-  hooks.redraw();
+  if (focus === null) hooks.redraw();
+  else redrawFocus(focus);
 }
 
 // Nothing was sent for a Restore click: why, at the place the click was.

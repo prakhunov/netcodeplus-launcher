@@ -533,7 +533,7 @@ pub enum BackupError {
     BadName,
     /// Overwrite of a backup that is not locked (or has a newer copy) any
     /// more: nothing was changed.
-    #[error("That backup isn't locked any more, so nothing was overwritten.")]
+    #[error("That backup isn't a profile any more, so nothing was overwritten.")]
     NotPinned,
     /// Lock or Unlock of a backup that has a newer copy: nothing was changed.
     #[error("That backup has a newer copy, so it can't be locked or unlocked.")]
