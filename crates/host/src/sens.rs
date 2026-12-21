@@ -241,6 +241,27 @@ pub fn ut99_to_ut4(
     Quantity::Ut4Sensitivity.check(UT4_DEGREES_PER_TURN / (UT4_DEGREES_PER_COUNT * f * n))
 }
 
+/// The UT99 `MouseSensitivity` that keeps the turn of `sensitivity` at
+/// field of view `fov` and `MouseX` axis speed `speed` when the field of
+/// view becomes `new_fov` and the speed `new_speed`. Needs no DPI and no
+/// cm/360, so a turn longer than [`Quantity::Cm360`] takes is kept too.
+///
+/// # Errors
+///
+/// [`SensError`] for an input or the result out of range.
+pub fn ut99_same_turn(
+    sensitivity: f64,
+    fov: f64,
+    speed: f64,
+    new_fov: f64,
+    new_speed: f64,
+) -> Result<f64, SensError> {
+    let n = ut99_counts_per_turn(sensitivity, fov, speed)?;
+    let f = Quantity::Fov.check(new_fov)?;
+    let v = Quantity::AxisSpeed.check(new_speed)?;
+    Quantity::Ut99Sensitivity.check(UT99_UNITS_PER_TURN / (UT99_UNITS_PER_COUNT * f * v * n))
+}
+
 /// A UT99 sensitivity as the game writes floats into its ini files: six
 /// decimals (`MouseSensitivity=1.360128`).
 #[must_use]
@@ -251,6 +272,18 @@ pub fn ut99_sensitivity_text(sensitivity: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_turn_needs_no_distance_in_range() {
+        // 0.05 at field of view 106 turns once per about 18400 cm at 100
+        // DPI, beyond what a typed distance takes.
+        assert!(ut99_cm360(0.05, 100.0, 106.0, 1.0).is_err());
+        let same = ut99_same_turn(0.05, 106.0, 1.0, 106.0, 1.0).unwrap();
+        assert!(close(same, 0.05, 1e-12));
+        let doubled = ut99_same_turn(6.0, 106.0, 1.0, 106.0, 2.0).unwrap();
+        assert!(close(doubled, 3.0, 1e-12));
+        assert!(ut99_same_turn(0.05, 106.0, 1.0, 106.0, 0.0).is_err());
+    }
 
     /// `a` and `b` agree to within `rel` of `b`.
     fn close(a: f64, b: f64, rel: f64) -> bool {
