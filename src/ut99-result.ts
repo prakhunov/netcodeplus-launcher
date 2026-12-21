@@ -144,3 +144,13 @@ export function initUt99Results(view: HTMLElement): void {
     true,
   );
 }
+
+// ---- UT99 tab: Repair requests ---------------------------------------------
+
+// One Repair request: the player's answers (`args`) and, when it continues
+// a question asked after this Repair made a settings backup (`made.taken`),
+// that backup's id. The backend uses that backup, and tells it, only for
+// the request that carries it; a Repair of its own sends null.
+export function repairRequest<A extends object>(args: A, made: { taken: string | null }): A & { taken: string | null } {
+  return { ...args, taken: made.taken };
+}

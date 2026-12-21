@@ -507,6 +507,10 @@ pub(super) struct Consent<'a> {
     pub(super) runtime: bool,
     /// Back the settings up before the game's files are made again.
     pub(super) backup: bool,
+    /// The settings backup the question this request answers said was
+    /// already made: the request continues that Repair. `None` for a
+    /// Repair of its own.
+    pub(super) shown: Option<&'a str>,
 }
 
 /// The steps of a Repair, each the real one in [`ut99_repair`].
@@ -586,6 +590,8 @@ async fn repair_with(
     let mut changed = found.game;
     let mut finished = true;
     let mut files_note = None;
+    // What PG's part put in, when its note doesn't say so already.
+    let mut placed = None;
     if found.pg() {
         let done = if steps.game_running() {
             Err(REPAIR_WHILE_OPEN.to_string())
@@ -597,6 +603,7 @@ async fn repair_with(
                 changed |= done.changed;
                 finished = done.finished;
                 files_note = done.note;
+                placed = done.placed;
             }
             Err(e) if changed => {
                 finished = false;
@@ -616,6 +623,15 @@ async fn repair_with(
             Err(e) => return Err(e.into()),
         }
     };
+    // The Repair didn't finish: what PG's part put in is named.
+    if runtime_note.is_some() {
+        if let Some(placed) = placed {
+            files_note = Some(match files_note {
+                Some(note) => format!("{note} {placed}"),
+                None => placed,
+            });
+        }
+    }
     finished &= runtime_note.is_none();
     Ok(Ended::Done {
         build_note,
@@ -714,13 +730,16 @@ impl RepairSteps for Live<'_> {
 /// [`Ut99Repair::confirm_runtime`]). With `backup`, once every answer is
 /// in, the settings of the game in use are backed up before the game's
 /// files are made again (a Repair of PG's or the runtime files only takes
-/// none).
+/// none). `taken` is the settings backup the question this request answers
+/// said was already made: only that continuation uses and tells it; any
+/// other Repair drops it.
 #[tauri::command]
 pub async fn ut99_repair(
     app: AppHandle,
     consent: Option<PreviousBuild>,
     runtime_consent: Option<bool>,
     backup: bool,
+    taken: Option<String>,
 ) -> Result<Ut99Repair, Ut99InstallError> {
     let slot = InstallSlot::claim()?;
     let installing = Installing::start();
@@ -750,6 +769,7 @@ pub async fn ut99_repair(
         previous: consent.as_ref(),
         runtime: runtime_consent.unwrap_or(false),
         backup,
+        shown: taken.as_deref(),
     };
     let ended = repair_with(&mut steps, &found, consent).await?;
     // Released first: the status reports a running install as "busy".
@@ -881,6 +901,7 @@ mod tests {
                 note: None,
                 finished: true,
                 changed: true,
+                placed: None,
             }))
         }
 
@@ -983,6 +1004,7 @@ mod tests {
                 note: Some("PG's copy couldn't be put in.".into()),
                 finished: false,
                 changed: false,
+                placed: None,
             })),
             runtime: Some(Err("cancelled".into())),
             ..Fake::default()
@@ -1032,6 +1054,7 @@ mod tests {
                 previous: Some(&agreed),
                 runtime: true,
                 backup: false,
+                shown: None,
             },
         )
         .unwrap();
@@ -1346,5 +1369,59 @@ mod tests {
             |_, _| async { Ok(other.clone()) },
         ));
         assert_eq!(got, Ok(None));
+    }
+
+    /// PG's files went in, then the runtime step was cancelled or couldn't
+    /// put its files back: the Repair didn't finish, and it still names
+    /// what it put in.
+    #[test]
+    fn pg_files_placed_before_a_runtime_stop_are_still_named() {
+        let placed =
+            "Before it stopped, Repair put PG's copy of Maps\\missing-0.unr into the game.";
+        for runtime in [
+            Err("cancelled".to_string()),
+            Ok(Some("The runtime files couldn't be put back.".to_string())),
+        ] {
+            let mut fake = Fake {
+                content: Some(list(7)),
+                files: Some(Ok(FilesRepaired {
+                    note: None,
+                    finished: true,
+                    changed: true,
+                    placed: Some(placed.into()),
+                })),
+                runtime: Some(runtime),
+                ..Fake::default()
+            };
+            let Ended::Done {
+                files_note,
+                runtime_note,
+                finished,
+                ..
+            } = run(&mut fake, &found(false, 0, 1, true), Consent::default()).unwrap()
+            else {
+                panic!("not done");
+            };
+            assert!(!finished);
+            assert!(runtime_note.is_some());
+            assert_eq!(files_note.as_deref(), Some(placed));
+        }
+        // Finished: nothing more to say.
+        let mut fake = Fake {
+            content: Some(list(7)),
+            files: Some(Ok(FilesRepaired {
+                note: None,
+                finished: true,
+                changed: true,
+                placed: Some(placed.into()),
+            })),
+            ..Fake::default()
+        };
+        let Ended::Done { files_note, .. } =
+            run(&mut fake, &found(false, 0, 1, true), Consent::default()).unwrap()
+        else {
+            panic!("not done");
+        };
+        assert_eq!(files_note, None);
     }
 }

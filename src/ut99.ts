@@ -44,6 +44,7 @@ import {
   clearResult,
   flashResult,
   initUt99Results,
+  repairRequest,
   resultHtml,
   showResult,
   startUt99Action,
@@ -1196,7 +1197,7 @@ async function runRepair(args: RepairArgs, made: RepairBackup): Promise<{ ask: R
     // settings backup made before it had to ask (left out unless made).
     const s = await invoke<Ut99Status & { finished: boolean; confirm_runtime: boolean; backup_taken?: string; pruned?: string[] }>(
       "ut99_repair",
-      { ...args },
+      { ...repairRequest(args, made) },
     );
     keepRecovered(s);
     if (s.confirm_previous || s.confirm_runtime) {
@@ -1218,6 +1219,8 @@ async function runRepair(args: RepairArgs, made: RepairBackup): Promise<{ ask: R
     const f = installFailure(err);
     if (f.switched) treeChanged();
     else resetUt99Verify();
+    // A backup made before it stopped is in the list.
+    if (args.backup) void readUt99Backups();
     const verify = f.switched || f.cancelled || f.message.includes("Verify") ? "" : " Click Verify to check again.";
     const [head, ...rest] = installFailureLines(f, "Repair cancelled. The game you have wasn't changed.");
     showResult("tab", `<span class="warn">${escape(head)}${verify}</span>${backupNotesHtml(rest)}`);

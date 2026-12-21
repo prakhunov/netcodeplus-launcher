@@ -3674,19 +3674,24 @@ pub(super) struct RepairTaken {
 }
 
 /// The backup of a Repair that stopped to ask again: the renewed Repair of
-/// the same install uses it instead of taking another, while the settings
-/// files still hold what it holds.
+/// the same install, sent with that backup's name as the question showed it,
+/// uses it instead of taking another, while the settings files still hold
+/// what it holds. Any other Repair of the install drops it when it starts.
 static REPAIR_TAKEN: std::sync::Mutex<Option<RepairTaken>> = std::sync::Mutex::new(None);
 
 /// What the Repair of `root` that stopped to ask again already did: the
 /// backup it took and the older backups deleted after it; `None` when it
-/// took none.
+/// took none, or that backup is no longer there.
 pub(super) fn repair_taken(root: &Path) -> Option<RepairTaken> {
     REPAIR_TAKEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .filter(|t| t.root == root)
+        .filter(|t| {
+            ncp_host::ut99::backup::list(root)
+                .is_ok_and(|list| list.iter().any(|b| b.id == t.backup))
+        })
 }
 
 /// Note what the Repair that stops to ask again took (`None`: nothing).
@@ -3694,6 +3699,17 @@ fn note_repair_taken(taken: Option<RepairTaken>) {
     *REPAIR_TAKEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = taken;
+}
+
+/// The record of the Repair that stopped to ask again, taken out: returned
+/// only when this request, for `root`, continues that question, `shown`
+/// being the backup the question named. Anything else is dropped.
+fn continued_repair(root: &Path, shown: Option<&str>) -> Option<RepairTaken> {
+    REPAIR_TAKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .filter(|t| t.root == root && shown == Some(t.backup.as_str()))
 }
 
 /// The settings files of the game at `root` hold exactly what the backup
@@ -3735,27 +3751,28 @@ fn backup_holds_now(root: &Path, id: &str, game_running: fn(&Path) -> bool) -> b
 /// The start of a Repair of the game's files ([`repair_start`]): with a
 /// question still open nothing is done; once every answer is in, the
 /// settings of the game in use are backed up when `backup`, before anything
-/// is downloaded or installed. A Repair renewed after it stopped to ask
-/// again uses the backup it took then while the settings files still hold
-/// what it holds. `system` is the runtime as Windows has it.
+/// is downloaded or installed. A Repair that continues a question asked
+/// after it had taken a backup (`shown`, the backup the question named)
+/// uses that backup while the settings files still hold what it holds; any
+/// other Repair drops it. `system` is the runtime as Windows has it.
+#[allow(clippy::too_many_arguments)]
 fn repair_begin(
     state_file: &Path,
     agreed: Option<&PreviousBuild>,
     runtime_agreed: bool,
     system: Option<RuntimeState>,
     backup: bool,
+    shown: Option<&str>,
     free: fn(&Path) -> Option<u64>,
     game_running: fn(&Path) -> bool,
 ) -> Result<RepairBegun, String> {
     let (root, record, unagreed) = repair_start(state_file, agreed)?;
+    let earlier = continued_repair(&root, shown);
     if let Some(questions) = repair_questions(record.arch, system, runtime_agreed, unagreed) {
+        // Still the same question's continuation: what it took stays told.
+        note_repair_taken(earlier);
         return Ok(RepairBegun::Ask(questions));
     }
-    let earlier = REPAIR_TAKEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-        .filter(|t| t.root == root);
     let taken = if backup {
         match earlier.filter(|t| backup_holds_now(&root, &t.backup, game_running)) {
             Some(earlier) => {
@@ -3828,6 +3845,7 @@ pub(super) async fn repair_game(
         runtime_agreed,
         system_runtime(),
         consent.backup,
+        consent.shown,
         ncp_host::disk::available_space,
         game_running_in,
     )? {
@@ -3857,6 +3875,7 @@ pub(super) async fn repair_game(
     .await?;
     let build_note = list.is_none().then(|| REFERENCE_NOTE.to_string());
     tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 repair: the installed build is made again");
+    let recordings = recordings_in(&game_dir(&root));
     let made = make_and_switch(
         app,
         state_file,
@@ -3907,8 +3926,99 @@ pub(super) async fn repair_game(
                 None => Err(e),
             }
         }
-        Err(e) => Err(e),
+        // The swap stopped, but a backup or a move of the previous build's
+        // demos and screenshots may have come first: those are told.
+        Err(e) => Err(repair_stopped(
+            e,
+            taken.as_ref(),
+            recordings_in(&game_dir(&root)) > recordings,
+        )),
     }
+}
+
+/// What a Repair says when its game step stopped with `e`. When PG's list
+/// changed before the game build was switched in, the build wasn't
+/// switched, and what it did before that is told: the settings backup it
+/// took and the old backups deleted after it (`taken`), and whether the
+/// previous build's demos and screenshots moved into the game (`moved`).
+pub(super) fn repair_stopped(
+    e: Ut99InstallError,
+    taken: Option<&RepairTaken>,
+    moved: bool,
+) -> Ut99InstallError {
+    if e != PG_CHANGED_SINCE_VERIFY {
+        return e;
+    }
+    let mut notes = Vec::new();
+    if let Some(t) = taken {
+        notes.push(REPAIR_BACKUP_MADE.to_string());
+        match t.pruned.len() {
+            0 => {}
+            1 => notes.push(
+                "To keep the number of backups you chose, the launcher deleted 1 old backup."
+                    .to_string(),
+            ),
+            n => notes.push(format!(
+                "To keep the number of backups you chose, the launcher deleted {n} old backups."
+            )),
+        }
+    }
+    if moved {
+        notes.push(RECORDINGS_MOVED.to_string());
+    }
+    Ut99InstallError::Told(InstallFailure {
+        message: PG_CHANGED_BUILD_NOT_SWITCHED.to_string(),
+        cancelled: false,
+        switched: false,
+        notes,
+    })
+}
+
+/// What a Repair says when PG's list changed before the game build it made
+/// was switched in.
+const PG_CHANGED_BUILD_NOT_SWITCHED: &str =
+    "PG's list of maps and files changed since Verify, so the game build wasn't switched. Click Verify again.";
+
+/// What a Repair that stopped says about the settings backup it took.
+const REPAIR_BACKUP_MADE: &str = "A settings backup was made first; it is in Profiles & backups.";
+
+/// What a Repair that stopped says when the previous build's demos and
+/// screenshots moved into the game.
+const RECORDINGS_MOVED: &str =
+    "The previous build's demos and screenshots are in the game now. Click Open folder to find them.";
+
+/// How many files the game at `game` has in its demos and screenshots
+/// folders (names compared without regard to ASCII case); what can't be
+/// read counts as none.
+fn recordings_in(game: &Path) -> usize {
+    fn named(dir: &Path, name: &str) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect()
+    }
+    fn files(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| match e.file_type() {
+                Ok(t) if t.is_dir() => files(&e.path()),
+                Ok(t) if t.is_file() => 1,
+                _ => 0,
+            })
+            .sum()
+    }
+    let demos = named(game, "Demos");
+    let shots = named(game, "System")
+        .iter()
+        .flat_map(|s| named(s, "Screenshots"))
+        .collect::<Vec<_>>();
+    demos.iter().chain(&shots).map(|d| files(d)).sum()
 }
 
 /// Clear the way for a new build at `game.new` in `root` and note that the
@@ -9867,6 +9977,7 @@ mod switch_backup_tests {
                 runtime_agreed,
                 system,
                 true,
+                None,
                 room,
                 closed,
             )
@@ -9890,8 +10001,17 @@ mod switch_backup_tests {
         let current = previous_build(&root);
         let oldest = backup::list(&root).unwrap().last().unwrap().id.clone();
         let before = user_ini(&root);
-        let begun =
-            repair_begin(&state_file, Some(&current), true, None, true, room, closed).unwrap();
+        let begun = repair_begin(
+            &state_file,
+            Some(&current),
+            true,
+            None,
+            true,
+            None,
+            room,
+            closed,
+        )
+        .unwrap();
         assert!(matches!(begun, RepairBegun::Go { .. }));
         let listed = backup::list(&root).unwrap();
         assert_eq!(listed.len(), 3);
@@ -9908,7 +10028,17 @@ mod switch_backup_tests {
         );
         assert_eq!(step(&state_file, &root).as_deref(), Some("20261219-100000"));
         // Without a backup: none.
-        repair_begin(&state_file, Some(&current), true, None, false, room, closed).unwrap();
+        repair_begin(
+            &state_file,
+            Some(&current),
+            true,
+            None,
+            false,
+            None,
+            room,
+            closed,
+        )
+        .unwrap();
         assert_eq!(backup::list(&root).unwrap()[0].id, listed[0].id);
     }
 
@@ -9934,9 +10064,17 @@ mod switch_backup_tests {
         let (root, state_file) = at_the_limit(dir.path());
         let current = previous_build(&root);
         let originals = ids(&root);
-        let RepairBegun::Go { taken, .. } =
-            repair_begin(&state_file, Some(&current), true, None, true, room, closed).unwrap()
-        else {
+        let RepairBegun::Go { taken, .. } = repair_begin(
+            &state_file,
+            Some(&current),
+            true,
+            None,
+            true,
+            None,
+            room,
+            closed,
+        )
+        .unwrap() else {
             panic!("every answer is in");
         };
         let taken = taken.expect("a backup");
@@ -9948,9 +10086,17 @@ mod switch_backup_tests {
         assert_eq!(repair_taken(&root), Some(taken.clone()));
         assert_eq!(repair_taken(Path::new("/elsewhere")), None);
 
-        let RepairBegun::Go { taken: again, .. } =
-            repair_begin(&state_file, Some(&current), true, None, true, room, closed).unwrap()
-        else {
+        let RepairBegun::Go { taken: again, .. } = repair_begin(
+            &state_file,
+            Some(&current),
+            true,
+            None,
+            true,
+            Some(&taken.backup),
+            room,
+            closed,
+        )
+        .unwrap() else {
             panic!("every answer is in");
         };
         assert_eq!(again.as_ref(), Some(&taken), "the same backup");
@@ -9967,15 +10113,138 @@ mod switch_backup_tests {
         // The settings changed meanwhile: a new backup.
         note_repair_taken(again);
         fs::write(game_dir(&root).join("System/User.ini"), b"[Edited]\r\n").unwrap();
-        let RepairBegun::Go { taken: third, .. } =
-            repair_begin(&state_file, Some(&current), true, None, true, room, closed).unwrap()
-        else {
+        let RepairBegun::Go { taken: third, .. } = repair_begin(
+            &state_file,
+            Some(&current),
+            true,
+            None,
+            true,
+            Some(&taken.backup),
+            room,
+            closed,
+        )
+        .unwrap() else {
             panic!("every answer is in");
         };
         let third = third.expect("a backup");
         assert_ne!(third.backup, taken.backup);
         assert_eq!(ids(&root)[0], third.backup);
         assert_eq!(repair_taken(&root), None, "used up");
+    }
+
+    /// The backup a Repair took before it asked again belongs to that
+    /// question: a Repair that doesn't continue it (the question was
+    /// cancelled, a fresh Verify and Repair followed) neither tells nor uses
+    /// it, whether or not the backup is still there.
+    #[test]
+    fn a_fresh_repair_after_a_cancelled_question_has_nothing_of_the_earlier_one() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = at_the_limit(dir.path());
+        let current = previous_build(&root);
+        let begin = |agreed: Option<&PreviousBuild>, shown: Option<&str>| {
+            repair_begin(&state_file, agreed, true, None, true, shown, room, closed).unwrap()
+        };
+        let RepairBegun::Go {
+            taken: Some(earlier),
+            ..
+        } = begin(Some(&current), None)
+        else {
+            panic!("a backup");
+        };
+        // It stopped to ask again; the player cancelled that question.
+        note_repair_taken(Some(earlier.clone()));
+        // A fresh Repair that asks first: nothing of the earlier one.
+        assert!(matches!(begin(None, None), RepairBegun::Ask(_)));
+        assert_eq!(repair_taken(&root), None);
+        // Nor once it goes: it takes its own backup.
+        note_repair_taken(Some(earlier.clone()));
+        let RepairBegun::Go {
+            taken: Some(fresh), ..
+        } = begin(Some(&current), None)
+        else {
+            panic!("a backup");
+        };
+        assert_ne!(fresh.backup, earlier.backup, "not the earlier backup");
+        assert_eq!(repair_taken(&root), None);
+
+        // Cancelled again, then Keep 1 and Back up now delete that backup.
+        note_repair_taken(Some(fresh.clone()));
+        state::update(&state_file, |s| s.backups_kept = 1).unwrap();
+        switch_backup(&state_file, &root, Reason::RepairGame, room, closed)
+            .unwrap()
+            .expect("a backup");
+        assert!(!ids(&root).contains(&fresh.backup), "deleted");
+        assert!(matches!(begin(None, None), RepairBegun::Ask(_)));
+        assert_eq!(repair_taken(&root), None, "not told");
+        // Even the question's own continuation can't tell a backup that is
+        // gone.
+        note_repair_taken(Some(fresh.clone()));
+        assert!(matches!(
+            begin(None, Some(&fresh.backup)),
+            RepairBegun::Ask(_)
+        ));
+        assert_eq!(repair_taken(&root), None, "gone, not told");
+        note_repair_taken(Some(fresh.clone()));
+        let RepairBegun::Go {
+            taken: Some(last), ..
+        } = begin(Some(&current), None)
+        else {
+            panic!("a backup");
+        };
+        assert_ne!(last.backup, fresh.backup, "not used");
+    }
+
+    /// PG's list changed before the switch: the build wasn't switched, and
+    /// the backup taken, the old backups deleted and the previous build's
+    /// demos moved into the game are still told.
+    #[test]
+    fn a_list_change_during_repair_tells_what_came_before() {
+        let taken = RepairTaken {
+            root: PathBuf::from("/r"),
+            backup: "20261221-100000".into(),
+            pruned: vec!["a".into(), "b".into()],
+        };
+        let Ut99InstallError::Told(f) =
+            repair_stopped(PG_CHANGED_SINCE_VERIFY.into(), Some(&taken), false)
+        else {
+            panic!("told");
+        };
+        assert_eq!(f.message, PG_CHANGED_BUILD_NOT_SWITCHED);
+        assert!(!f.message.contains("Nothing was changed"));
+        assert!(!f.switched && !f.cancelled);
+        assert_eq!(
+            f.notes,
+            [
+                REPAIR_BACKUP_MADE,
+                "To keep the number of backups you chose, the launcher deleted 2 old backups."
+            ]
+        );
+        let Ut99InstallError::Told(f) = repair_stopped(PG_CHANGED_SINCE_VERIFY.into(), None, true)
+        else {
+            panic!("told");
+        };
+        assert_eq!(f.notes, [RECORDINGS_MOVED]);
+        // Any other stop is left as it is.
+        assert_eq!(
+            repair_stopped("cancelled".into(), Some(&taken), true),
+            "cancelled"
+        );
+
+        // A demo from the previous build that arrives in the game counts.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("game");
+        fs::create_dir_all(game.join("demos/Cup")).unwrap();
+        fs::create_dir_all(game.join("System/Screenshots")).unwrap();
+        fs::write(game.join("demos/Cup/final.dem"), b"d").unwrap();
+        fs::write(game.join("System/Screenshots/a.bmp"), b"s").unwrap();
+        fs::write(game.join("System/User.ini"), b"u").unwrap();
+        let before = recordings_in(&game);
+        assert_eq!(before, 2);
+        fs::write(game.join("demos/kept-back.dem"), b"d").unwrap();
+        assert!(recordings_in(&game) > before);
     }
 
     #[test]
