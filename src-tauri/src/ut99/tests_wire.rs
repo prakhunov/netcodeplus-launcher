@@ -592,7 +592,10 @@ fn the_backup_a_repair_took_before_it_asked_again_is_what_the_tab_reads() {
     for case in all["asked_again"].as_array().expect("asked_again") {
         let name = case["name"].as_str().expect("a name");
         let taken: super::verify::Ut99RepairTaken = round_trips(name, &case["value"]);
-        assert_eq!(taken.pruned.is_empty() || taken.backup_taken.is_some(), true, "{name}");
+        assert!(
+            taken.pruned.is_empty() || taken.backup_taken.is_some(),
+            "{name}"
+        );
     }
     assert_eq!(
         serde_json::to_value(super::verify::Ut99RepairTaken::default()).unwrap(),

@@ -291,9 +291,7 @@ pub(crate) fn apply_with(
     if changed.is_empty() {
         return Ok(written);
     }
-    inside
-        .recheck()
-        .map_err(|e| none(TuneError::Refused(e)))?;
+    inside.recheck().map_err(|e| none(TuneError::Refused(e)))?;
     writing().map_err(|e| none(TuneError::NotRecorded(e)))?;
     for (file, path, doc, read) in changed {
         let write = |source| TuneError::Io {
@@ -753,14 +751,20 @@ VkExclusiveFullscreen=True\r\n";
     fn apply_locked_once(system: &Path, meanwhile: &dyn Fn(&Path)) -> Result<(), TuneError> {
         let mut tries = 0;
         crate::ut99::boundary::testing::guarded_system(system, |inside| {
-            apply_with(inside, &pc_edits(&pc(2560, 1440, 165)), None, &mut || Ok(()), &mut |from, to| {
-                tries += 1;
-                if tries == 1 {
-                    meanwhile(to);
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                fs::rename(from, to)
-            })
+            apply_with(
+                inside,
+                &pc_edits(&pc(2560, 1440, 165)),
+                None,
+                &mut || Ok(()),
+                &mut |from, to| {
+                    tries += 1;
+                    if tries == 1 {
+                        meanwhile(to);
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    fs::rename(from, to)
+                },
+            )
             .map(drop)
             .map_err(|s| s.error)
         })

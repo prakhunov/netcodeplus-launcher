@@ -100,10 +100,10 @@ impl Fx {
                 None,
             )
         });
-        let Restoring::Done(done, _) = &restoring else {
+        let Restoring::Done(done) = &restoring else {
             panic!("not an Undo");
         };
-        let answer = done.clone();
+        let answer = done.0.clone();
         let _ = finish_restore(&self.state, &self.root, id, restoring);
         answer
     }
@@ -209,7 +209,7 @@ fn a_restore_that_stops_after_a_file_is_the_step() {
         &fx.state,
         &fx.root,
         &first,
-        Restoring::Done(part_way(Vec::new()), Some(step)),
+        Restoring::done(part_way(Vec::new()), Some(step)),
     );
     assert_eq!(fx.list().step, None);
     let step = begin_step(&fx.state, &fx.root, Some(&taken), &["User.ini"]).unwrap();
@@ -217,10 +217,7 @@ fn a_restore_that_stops_after_a_file_is_the_step() {
         &fx.state,
         &fx.root,
         &first,
-        Restoring::Done(
-            part_way(vec!["UnrealTournament.ini".into()]),
-            Some(step),
-        ),
+        Restoring::done(part_way(vec!["UnrealTournament.ini".into()]), Some(step)),
     );
     assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
 }
@@ -317,9 +314,14 @@ fn restore_notes_its_step_while_it_holds_the_install_slot() {
     .unwrap();
     let first = fx.take(0);
     fx.write("User.ini", b"changed");
-    let done =
-        tauri::async_runtime::block_on(restore_claimed(fx.state.clone(), first, true, false, |_| None))
-            .unwrap();
+    let done = tauri::async_runtime::block_on(restore_claimed(
+        fx.state.clone(),
+        first,
+        true,
+        false,
+        |_| None,
+    ))
+    .unwrap();
     let noted: Vec<bool> = NOTED_WHILE_HELD
         .lock()
         .unwrap()
@@ -491,7 +493,7 @@ fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_no
         &fx.state,
         &fx.root,
         &first,
-        Restoring::Done(Err(BackupError::Io("the drive is full".into())), None),
+        Restoring::done(Err(BackupError::Io("the drive is full".into())), None),
     );
     assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
     // After a file: the backup taken first is the step.
@@ -500,7 +502,7 @@ fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_no
         &fx.state,
         &fx.root,
         &first,
-        Restoring::Done(
+        Restoring::done(
             failed(Some(taken.clone()), vec!["UnrealTournament.ini".into()]),
             Some(step),
         ),
@@ -512,7 +514,7 @@ fn a_restore_that_failed_after_a_file_is_the_step_and_one_before_any_write_is_no
         &fx.state,
         &fx.root,
         &first,
-        Restoring::Done(
+        Restoring::done(
             failed(None, vec!["UnrealTournament.ini".into()]),
             Some(step),
         ),
@@ -574,7 +576,11 @@ fn dismiss_while_a_step_is_under_way_keeps_it_for_the_recovery() {
     settle_left_step(&fx.state, &fx.root, Recovery::Nothing);
     assert!(state::read(&fx.state).unwrap().pending_step.is_none());
     assert_eq!(retired(&fx.state), [vec!["User.ini".to_string()]]);
-    assert_eq!(fx.list().step, None, "still dismissed, never the earlier one");
+    assert_eq!(
+        fx.list().step,
+        None,
+        "still dismissed, never the earlier one"
+    );
 }
 
 /// Dismiss after a settle that couldn't be written: the same.
@@ -592,7 +598,10 @@ fn dismiss_after_a_failed_settle_keeps_the_step_for_the_recovery() {
     );
     let note = step.settle(&["User.ini"]).unwrap_err();
     state::refuse_writes(&fx.state, None);
-    assert!(note.starts_with("The launcher couldn't note this change"), "{note}");
+    assert!(
+        note.starts_with("The launcher couldn't note this change"),
+        "{note}"
+    );
     assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
     assert_eq!(dismiss_at(&fx.state, &fx.root, &taken).unwrap().step, None);
     settle_left_step(&fx.state, &fx.root, Recovery::Nothing);
@@ -688,7 +697,10 @@ fn a_restore_whose_step_cant_be_recorded_writes_nothing() {
     );
     let err = fx.restore(&earlier, 1, true).unwrap_err();
     state::refuse_writes(&fx.state, None);
-    assert!(err.to_string().ends_with("so nothing was changed."), "{err}");
+    assert!(
+        err.to_string().ends_with("so nothing was changed."),
+        "{err}"
+    );
     assert_eq!(user_ini(&fx), b"changed");
     assert_eq!(fx.list().step.as_deref(), Some(earlier.as_str()));
 }
@@ -736,7 +748,10 @@ fn a_restore_that_couldnt_settle_its_step_offers_its_own_backup() {
         "{:?}",
         done.notes
     );
-    assert_eq!(done.list.and_then(|l| l.step).as_deref(), Some(taken.as_str()));
+    assert_eq!(
+        done.list.and_then(|l| l.step).as_deref(),
+        Some(taken.as_str())
+    );
     // Clicked again: already back, nothing changes, still this restore's.
     let again = fx.restore(&earlier, 2, true).unwrap();
     assert!(again.already);
@@ -824,8 +839,10 @@ fn undo_of_a_step_that_is_no_longer_the_latest_touches_nothing() {
     // A Restore of A from the list is the player's own choice: it runs.
     fx.write("User.ini", b"changed again");
     let restored =
-        tauri::async_runtime::block_on(restore_claimed(fx.state.clone(), a, false, false, |_| None))
-            .unwrap();
+        tauri::async_runtime::block_on(restore_claimed(fx.state.clone(), a, false, false, |_| {
+            None
+        }))
+        .unwrap();
     assert_eq!(restored.restored, ["User.ini"]);
 }
 
@@ -843,15 +860,7 @@ fn undo_looks_at_the_step_again_right_before_its_first_write() {
     fx.write("User.ini", b"changed");
     let limit = || state::backups_limit(&fx.state);
     let restoring = fx.door(|inside| {
-        restore_inside(
-            &fx.state,
-            inside,
-            &a,
-            (at(2), &limit),
-            None,
-            None,
-            Some(&a),
-        )
+        restore_inside(&fx.state, inside, &a, (at(2), &limit), None, None, Some(&a))
     });
     assert!(matches!(restoring, Restoring::StepChanged), "{restoring:?}");
     assert_eq!(user_ini(&fx), b"changed");

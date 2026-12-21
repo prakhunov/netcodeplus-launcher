@@ -43,8 +43,8 @@ use tauri::AppHandle;
 
 use super::fetch_verify;
 use super::install::{
-    installed_root, linked_settings, write_installed, write_installed_backed, AsStep,
-    CallerHolds, InstallSlot, NOT_INSTALLED,
+    installed_root, linked_settings, write_installed, write_installed_backed, AsStep, CallerHolds,
+    InstallSlot, NOT_INSTALLED,
 };
 use super::process::game_running_in;
 use super::state;
@@ -2496,9 +2496,11 @@ mod tests {
             assert!(done.written.is_empty(), "{backed}");
             assert_eq!(done.taken.backup.is_some(), backed);
             assert!(done.check.note.is_some(), "{backed}");
-            assert!(!fs::read_to_string(game_dir(&root).join("System/UnrealTournament.ini"))
-                .unwrap()
-                .contains("UseVSync=False"));
+            assert!(
+                !fs::read_to_string(game_dir(&root).join("System/UnrealTournament.ini"))
+                    .unwrap()
+                    .contains("UseVSync=False")
+            );
             assert_eq!(
                 step_of(&state_file, &root).as_deref(),
                 Some(EARLIER),

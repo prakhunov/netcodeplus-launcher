@@ -3542,13 +3542,15 @@ fn backup_holds_now(root: &Path, id: &str, game_running: fn(&Path) -> bool) -> b
     else {
         return false;
     };
-    let copies = ncp_host::ut99::backup::backups_dir(root).join(id).join("System");
+    let copies = ncp_host::ut99::backup::backups_dir(root)
+        .join(id)
+        .join("System");
     let now = boundary::with_closed_owned_game(
         root,
         &CallerHolds,
         &game_running,
         Ownership::Installed,
-        |inside| ncp_host::ut99::backup::read_now(inside),
+        ncp_host::ut99::backup::read_now,
     );
     let Ok(Ok(held)) = now else {
         return false;
@@ -9765,7 +9767,10 @@ mod switch_backup_tests {
         assert_eq!(again.as_ref(), Some(&taken), "the same backup");
         assert_eq!(ids(&root), after_first, "nothing taken or deleted");
         assert_eq!(
-            originals.iter().filter(|id| after_first.contains(id)).count(),
+            originals
+                .iter()
+                .filter(|id| after_first.contains(id))
+                .count(),
             2,
             "two originals left"
         );
@@ -9974,8 +9979,10 @@ mod switch_backup_tests {
             let dir = tempfile::tempdir().unwrap();
             let root = installed(dir.path());
             let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
-            state::update(&state_file, |s| s.set_settings_step(&root, Some(EARLIER.into())))
-                .unwrap();
+            state::update(&state_file, |s| {
+                s.set_settings_step(&root, Some(EARLIER.into()))
+            })
+            .unwrap();
             let (reset, note) = reset_user(dir.path(), &root, &state_file, backed).unwrap();
             assert_eq!(note, None);
             assert_eq!(user_ini(&root), b"[Engine.Input]\r\nW=MoveForward\r\n");
@@ -9994,7 +10001,10 @@ mod switch_backup_tests {
         let dir = tempfile::tempdir().unwrap();
         let root = installed(dir.path());
         let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
-        state::update(&state_file, |s| s.set_settings_step(&root, Some(EARLIER.into()))).unwrap();
+        state::update(&state_file, |s| {
+            s.set_settings_step(&root, Some(EARLIER.into()))
+        })
+        .unwrap();
         let before = user_ini(&root);
         state::refuse_writes(
             &state_file,
@@ -10018,7 +10028,10 @@ mod switch_backup_tests {
         let dir = tempfile::tempdir().unwrap();
         let root = installed(dir.path());
         let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
-        state::update(&state_file, |s| s.set_settings_step(&root, Some(EARLIER.into()))).unwrap();
+        state::update(&state_file, |s| {
+            s.set_settings_step(&root, Some(EARLIER.into()))
+        })
+        .unwrap();
         state::refuse_writes(
             &state_file,
             Some(|before, after| before.pending_step.is_some() && after.pending_step.is_none()),
@@ -10274,7 +10287,12 @@ mod fill_switch_tests {
         backup: Option<&str>,
         running: impl Fn(&Path) -> bool,
         build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
-    ) -> (tempfile::TempDir, PathBuf, PathBuf, Result<BuildRecord, String>) {
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        Result<BuildRecord, String>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let (root, state_file) = on_a(&dir);
         state::update(&state_file, |s| {
@@ -10309,9 +10327,13 @@ mod fill_switch_tests {
         let _serial = crate::ut99::content::tests::GLOBALS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (_dir, root, state_file, done) = reinstall_b(Some("20261220-120000"), |_| false, build_b);
+        let (_dir, root, state_file, done) =
+            reinstall_b(Some("20261220-120000"), |_| false, build_b);
         done.unwrap();
-        assert_eq!(step_now(&state_file, &root).as_deref(), Some("20261220-120000"));
+        assert_eq!(
+            step_now(&state_file, &root).as_deref(),
+            Some("20261220-120000")
+        );
         let (_dir, root, state_file, done) = reinstall_b(None, |_| false, build_b);
         done.unwrap();
         assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc8");
@@ -10334,18 +10356,23 @@ mod fill_switch_tests {
             assert_eq!(done.unwrap_err(), "the download failed");
             assert_eq!(step_now(&state_file, &root).as_deref(), Some(EARLIER));
 
-            let (_dir, root, state_file, done) = reinstall_b(backup, |_| false, |staging| {
-                let built = build_b(staging);
-                CANCEL.store(true, Ordering::Relaxed);
-                built
-            });
+            let (_dir, root, state_file, done) = reinstall_b(
+                backup,
+                |_| false,
+                |staging| {
+                    let built = build_b(staging);
+                    CANCEL.store(true, Ordering::Relaxed);
+                    built
+                },
+            );
             CANCEL.store(false, Ordering::Relaxed);
             assert_eq!(done.unwrap_err(), "cancelled");
             assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc7");
             assert_eq!(step_now(&state_file, &root).as_deref(), Some(EARLIER));
 
             // The game starts once the step is recorded: nothing switches.
-            let started = |state_file: &Path| state::read(state_file).unwrap().pending_step.is_some();
+            let started =
+                |state_file: &Path| state::read(state_file).unwrap().pending_step.is_some();
             let (_dir, root, state_file, done) = reinstall_b(backup, started, build_b);
             assert_eq!(done.unwrap_err(), STARTED_DURING_INSTALL);
             assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc7");

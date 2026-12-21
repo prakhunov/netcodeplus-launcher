@@ -760,12 +760,11 @@ pub async fn ut99_repair(
         Ended::Ask(questions) => {
             *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
             status.confirm_previous = questions.previous.map(|p| *p);
-            let taken = repair_taken(&root).map_or_else(Ut99RepairTaken::default, |t| {
-                Ut99RepairTaken {
+            let taken =
+                repair_taken(&root).map_or_else(Ut99RepairTaken::default, |t| Ut99RepairTaken {
                     backup_taken: Some(t.backup),
                     pruned: t.pruned,
-                }
-            });
+                });
             Ok(Ut99Repair {
                 status,
                 finished: false,

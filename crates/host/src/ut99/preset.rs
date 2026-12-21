@@ -1559,7 +1559,10 @@ mod tests {
                 })
             })
             .unwrap_err();
-            assert!(matches!(&err, PresetError::Backup(m) if m == "not noted"), "{err}");
+            assert!(
+                matches!(&err, PresetError::Backup(m) if m == "not noted"),
+                "{err}"
+            );
             assert_eq!(fs::read(&user).ok(), before, "{absent}");
             assert_eq!(asked.len(), 1);
             assert!(asked[0].0.is_some(), "the backup's id");
@@ -1631,14 +1634,21 @@ mod tests {
         let prepared = prepare_reset(zip, sha, game, SettingsFile::User, &pc(2560, 1440)).unwrap();
         let mut tries = 0;
         crate::ut99::boundary::testing::guarded(game.parent().unwrap(), |g| {
-            commit_reset_with(g, &prepared, Some(&plan()), &mut || {}, &mut |_| Ok(()), &mut |from, to| {
-                tries += 1;
-                if tries == 1 {
-                    meanwhile(to);
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                fs::rename(from, to)
-            })
+            commit_reset_with(
+                g,
+                &prepared,
+                Some(&plan()),
+                &mut || {},
+                &mut |_| Ok(()),
+                &mut |from, to| {
+                    tries += 1;
+                    if tries == 1 {
+                        meanwhile(to);
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    fs::rename(from, to)
+                },
+            )
         })
     }
 

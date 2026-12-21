@@ -155,7 +155,7 @@ pub struct Ut99RestoreRefusal {
     /// one it was shown for: the list as it is now. Nothing was touched.
     /// Left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step_changed: Option<Ut99Backups>,
+    pub step_changed: Option<Box<Ut99Backups>>,
 }
 
 impl From<String> for Ut99RestoreRefusal {
@@ -620,8 +620,15 @@ async fn restore_claimed(
 /// there; or an Undo whose step is gone, with nothing touched.
 #[derive(Debug)]
 pub(super) enum Restoring {
-    Done(Result<Restored, BackupError>, Option<StepUnderWay>),
+    Done(Box<(Result<Restored, BackupError>, Option<StepUnderWay>)>),
     StepChanged,
+}
+
+impl Restoring {
+    /// [`Restoring::Done`] with what the host did and the step recorded.
+    pub(super) fn done(done: Result<Restored, BackupError>, step: Option<StepUnderWay>) -> Self {
+        Self::Done(Box::new((done, step)))
+    }
 }
 
 /// Put the backup `id` back inside the boundary (`inside`), at `now` with
@@ -656,7 +663,7 @@ pub(super) fn restore_inside(
     if gone {
         return Restoring::StepChanged;
     }
-    Restoring::Done(done, under_way)
+    Restoring::done(done, under_way)
 }
 
 /// Settle the step with what the restore changed and answer the tab: a
@@ -670,11 +677,11 @@ fn finish_restore(
     restoring: Restoring,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let (done, under_way) = match restoring {
-        Restoring::Done(done, under_way) => (done, under_way),
+        Restoring::Done(done) => *done,
         Restoring::StepChanged => {
             tracing::info!(from = %id, "undo refused: the latest settings step is another one");
             return Err(Ut99RestoreRefusal {
-                step_changed: Some(list_at(state_file, root)?),
+                step_changed: Some(Box::new(list_at(state_file, root)?)),
                 ..Ut99RestoreRefusal::from(UNDO_STEP_CHANGED.to_string())
             });
         }
