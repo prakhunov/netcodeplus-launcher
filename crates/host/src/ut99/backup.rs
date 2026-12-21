@@ -601,11 +601,25 @@ pub(crate) fn capture_with(
     keep: &[&str],
     step: &mut Step<'_>,
 ) -> Result<Taken, BackupError> {
+    let held = read_now(inside)?;
+    capture_held(inside, reason, plan, keep, held, step)
+}
+
+/// [`capture_with`] of the files as `held` holds them, read by the caller:
+/// what the backup holds is exactly what the caller's later steps compare
+/// against.
+fn capture_held(
+    inside: &Closed<'_>,
+    reason: Reason,
+    plan: &Plan<'_>,
+    keep: &[&str],
+    held: Held,
+    step: &mut Step<'_>,
+) -> Result<Taken, BackupError> {
     let record = match inside.record() {
         Some(record) => record.clone(),
         None => BuildRecord::load(&inside.game()).map_err(|e| io_error(&e))?,
     };
-    let held = read_now(inside)?;
     let base = backups_dir(inside.root());
     let here = links::plain_folder(&base).map_err(|_| refused_base(&base))?;
     let copies: u64 = held
@@ -1405,20 +1419,26 @@ pub(crate) fn restore_onto_with(
             },
         });
     }
+    // One read decides it all: the removals agreed, the backup's copies and
+    // the bytes every write is conditional on.
     let taken = match plan {
-        Some(plan) => Some(capture_with(
-            inside,
-            Reason::Restore {
-                from: source.meta.at,
-            },
-            &Plan { limit, ..*plan },
-            &[id],
-            step,
-        )?),
+        Some(plan) => Some({
+            step("capture")?;
+            capture_held(
+                inside,
+                Reason::Restore {
+                    from: source.meta.at,
+                },
+                &Plan { limit, ..*plan },
+                &[id],
+                now_held.clone(),
+                step,
+            )?
+        }),
         None => None,
     };
     let mut result =
-        put_back(inside, &wants, taken.as_ref(), agreed, writing, step).map(|done| Restored {
+        put_back(inside, &wants, &now_held, taken.as_ref(), writing, step).map(|done| Restored {
             new_settings,
             ..done
         });
@@ -1677,13 +1697,13 @@ pub(crate) fn fill_new_with(
 }
 
 /// The writes of [`restore_onto_with`]: each file changed to what `wants`
-/// says, conditional on the bytes `taken` holds (without: all three read
-/// first, so a link refuses before anything is written).
+/// says, conditional on the bytes `held` holds (read once, first, so a link
+/// refuses before anything is written; `taken`, the backup of them).
 fn put_back(
     inside: &Closed<'_>,
     wants: &[(SettingsFile, Want)],
+    held: &Held,
     taken: Option<&Taken>,
-    agreed: Option<&[&str]>,
     writing: &mut Writing<'_>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
@@ -1695,12 +1715,6 @@ fn put_back(
         .folder("System")
         .map_err(|e| io_error(&e))?
         .into_path();
-    let held = match &taken {
-        Some(t) => t.held.clone(),
-        None => read_now(inside)?,
-    };
-    // Checked again against the files the writes are conditional on.
-    removals_agreed(wants, &held, agreed)?;
     let mut done = Restored {
         backup: taken.as_ref().map(|t| t.id.clone()),
         restored: Vec::new(),

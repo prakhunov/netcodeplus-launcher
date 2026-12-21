@@ -2211,3 +2211,73 @@ fn a_restore_onto_another_build_shown_no_removals_goes_ahead_and_removes_nothing
         assert_eq!(read(&root, "InstaGibPlus.ini").unwrap(), b"igp");
     }
 }
+
+#[test]
+fn removals_are_agreed_backed_up_and_written_against_one_read() {
+    // At the limit, a file made before the read: refused, no backup taken
+    // or deleted.
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..KEPT as i64).map(|m| take(&root, m).id).collect();
+    let system = game_dir(&root).join("System");
+    fs::write(system.join("UnrealTournament.ini"), b"ut now").unwrap();
+    fs::write(system.join("InstaGibPlus.ini"), b"made").unwrap();
+    let before = files_under(&system);
+    let err = restore_agreed(&root, &ids[0], &[]).unwrap_err();
+    assert!(
+        matches!(err, BackupError::RemovalsChanged { .. }),
+        "{err:?}"
+    );
+    assert_eq!(ids_of(&root), ids.iter().rev().cloned().collect::<Vec<_>>());
+    assert_eq!(files_under(&system), before);
+
+    // At the limit, a file made right after the read: the backup holds the
+    // files as read, and the restore stops at the new file, leaving it.
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..KEPT as i64).map(|m| take(&root, m).id).collect();
+    let system = game_dir(&root).join("System");
+    fs::write(system.join("UnrealTournament.ini"), b"ut now").unwrap();
+    let plan = Plan {
+        now: at(10),
+        stamp: "20261220-000010",
+        limit: &kept,
+        free: &room,
+        keys: None,
+    };
+    let igp = system.join("InstaGibPlus.ini");
+    let mut made = false;
+    let err = guarded(&root, |g| {
+        restore_onto_with(
+            g,
+            &ids[0],
+            at(10),
+            &kept,
+            Some(&plan),
+            None,
+            Some(&[]),
+            &mut |_| Ok(()),
+            &mut |step| {
+                if !made && step == "capture" {
+                    made = true;
+                    fs::write(&igp, b"made")?;
+                }
+                Ok(())
+            },
+        )
+    })
+    .unwrap_err();
+    let BackupError::PartWay(stop) = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(stop.file, "InstaGibPlus.ini");
+    assert_eq!(stop.restored, ["UnrealTournament.ini"]);
+    assert_eq!(stop.error, None);
+    assert_eq!(fs::read(&igp).unwrap(), b"made");
+    assert_eq!(read(&root, "UnrealTournament.ini").unwrap(), UT);
+    assert_eq!(read(&root, "User.ini").unwrap(), USER);
+    // The safety backup is of the files as read: no InstaGibPlus.ini.
+    let safety = load(&root, stop.backup.as_deref().unwrap()).unwrap();
+    assert_eq!(safety.files(), ["UnrealTournament.ini", "User.ini"]);
+    assert_eq!(read(&root, "UnrealTournament.ini").unwrap(), UT);
+}
