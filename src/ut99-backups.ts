@@ -16,7 +16,7 @@ import { invoke } from "./ut99-log";
 import { resultHtml, showResult, startUt99Action } from "./ut99-result";
 import {
   backupNowCall,
-  backupReasonText,
+  backupRowText,
   backupsListCall,
   dismissStepCall,
   NO_BACKUP,
@@ -113,7 +113,7 @@ export function notesHtml(notes: readonly string[]): string {
 }
 
 function rowHtml(b: Ut99Backup, off: string): string {
-  const what = escape(backupReasonText(b.reason, when));
+  const what = escape(backupRowText(b, when));
   const action = b.restorable
     ? `<button type="button" class="ut99-secondary" data-ut99-backup="restore" data-id="${escape(b.id)}"${off}>Restore</button>`
     : `<span class="src">${escape(otherBuildText(b))}</span>`;

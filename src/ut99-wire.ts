@@ -204,6 +204,8 @@ export interface Ut99Backup {
   // The backup's folder name; sent back with Restore.
   id: string;
   at: string;
+  // When it was last put back; null when never.
+  restored_at: string | null;
   reason: Ut99BackupReason;
   build: { tag: string; arch: Ut99Arch };
   // Made on the installed build: only then can it be put back.
@@ -333,4 +335,11 @@ export const NO_BACKUP = "No backup was made, so the launcher can't undo this.";
 // A step's request arguments with the `backup` it sends ([`backupArg`]).
 export function withBackup<A extends object>(args: A, backup: boolean): A & { backup: boolean } {
   return { ...args, backup };
+}
+
+// What a row says after its date: what made the backup, and when it was
+// last put back.
+export function backupRowText(b: Ut99Backup, date: (at: string) => string): string {
+  const made = backupReasonText(b.reason, date);
+  return b.restored_at === null ? made : `${made}, restored on ${date(b.restored_at)}`;
 }

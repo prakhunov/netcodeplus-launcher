@@ -33,6 +33,7 @@ import {
   type Ut99Pruned,
   type Ut99ResetBackup,
   backupReasonText,
+  backupRowText,
   backupsListCall,
   otherBuildText,
   restoreCall,
@@ -204,17 +205,28 @@ const backupsWire = read("backups.json") as {
   restore: {
     command: string;
     args: { id: string; backup: boolean };
+    requests: { name: string; args: { id: string; backup: boolean } }[];
     returns: { name: string; value: Ut99Restored }[];
     refusals: { name: string; value: Ut99RestoreRefusal }[];
   };
-  restore_pg: { command: string; args: { file: string; backup: boolean }; returns: { value: Ut99ResetBackup }[] };
-  import_done: { command: string; args: Record<string, unknown>; returns: { value: Record<string, unknown> }[] };
+  restore_pg: {
+    command: string;
+    args: { file: string; backup: boolean };
+    requests: { name: string; args: { file: string; backup: boolean } }[];
+    returns: { value: Ut99ResetBackup }[];
+  };
+  import_done: {
+    command: string;
+    args: Record<string, unknown>;
+    requests: { name: string; args: Record<string, unknown> }[];
+    returns: { value: Record<string, unknown> }[];
+  };
 };
 const PRUNED_KEYS = { pruned: 1, notes: 1 } satisfies Record<keyof Ut99Pruned, 1>;
 
 // Every field the tab reads, tied to its types: a field the backend doesn't
 // send (or names otherwise) fails here.
-const BACKUP_KEYS = { id: 1, at: 1, reason: 1, build: 1, restorable: 1, files: 1 } satisfies Record<keyof Ut99Backup, 1>;
+const BACKUP_KEYS = { id: 1, at: 1, restored_at: 1, reason: 1, build: 1, restorable: 1, files: 1 } satisfies Record<keyof Ut99Backup, 1>;
 const LIST_KEYS = { backups: 1, step: 1 } satisfies Record<keyof Ut99Backups, 1>;
 const REASON_KEYS: Record<Ut99BackupReason["kind"], string[]> = {
   import: ["kind", "source"],
@@ -322,4 +334,35 @@ test("a step backs up without asking when automatic backups are on, else as the 
   assert.equal(backupArg(false, false), false);
   // Cancel or no answer: nothing is sent.
   assert.equal(backupArg(false, null), null);
+});
+
+test("restore, Restore PG settings and import send `backup` as decided, true and false alike", () => {
+  const backups = backupsWire.list.returns[1].value.backups;
+  for (const q of backupsWire.restore.requests) {
+    const b = backups.find((x) => x.id === q.args.id);
+    if (!b) throw new Error(`${q.name}: the backup is not in the list`);
+    assert.deepEqual(restoreCall(b, q.args.backup), { command: backupsWire.restore.command, args: q.args }, q.name);
+  }
+  for (const q of backupsWire.restore_pg.requests) {
+    assert.deepEqual(resetSettingsCall(q.args.file, q.args.backup), { command: backupsWire.restore_pg.command, args: q.args }, q.name);
+  }
+  for (const q of backupsWire.import_done.requests) {
+    const { backup, ...rows } = q.args;
+    assert.deepEqual(withBackup(rows, backup === true), q.args, q.name);
+  }
+  // Both answers are in the fixture, so neither value can be hard-coded.
+  for (const cases of [backupsWire.restore.requests, backupsWire.restore_pg.requests, backupsWire.import_done.requests]) {
+    assert.deepEqual(cases.map((q) => q.args.backup).sort(), [false, true]);
+  }
+});
+
+test("a row says when its backup was last put back", () => {
+  const date = (at: string) => `<${at}>`;
+  const listed = backupsWire.restore.returns[0].value.list.backups;
+  const restored = listed.find((b) => b.restored_at !== null);
+  if (!restored) throw new Error("the fixture has no restored backup");
+  assert.equal(backupRowText(restored, date), "Before the import from C:\\UnrealTournament, restored on <2026-12-20T10:15:00Z>");
+  const never = listed.find((b) => b.restored_at === null);
+  if (!never) throw new Error("the fixture has no backup that was never restored");
+  assert.equal(backupRowText(never, date), backupReasonText(never.reason, date));
 });
