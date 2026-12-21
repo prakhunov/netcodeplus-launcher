@@ -370,6 +370,7 @@ async fn restore_claimed(
                     &limit,
                     backup.then_some(&plan),
                     pg.as_deref(),
+                    &mut |_| Ok(()),
                 )
             })
             .map_err(|e| Ut99RestoreRefusal::from(refused(&e, RESTORE_GAME_RUNNING)))?;
