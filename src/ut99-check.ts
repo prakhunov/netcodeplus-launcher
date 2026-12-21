@@ -20,6 +20,7 @@ import { openUt99Help } from "./ut99-help";
 import { escape } from "./ut99-format";
 import { invoke } from "./ut99-log";
 import { resultHtml, showResult, startUt99Action } from "./ut99-result";
+import { CheckOrder, type Ticket } from "./ut99-check-wire";
 import { refreshUt99Mouse } from "./ut99-sens";
 
 // Mirrors src-tauri ncp_host::ut99::check::Flag.
@@ -72,10 +73,8 @@ const check = {
   // settings list yet.
   unchecked: false,
 };
-// The revision of the answer on screen: an answer whose read began earlier
-// never replaces it.
-let shownRevision = 0;
-let asked = 0;
+// Which answer is shown: the one read last, about the installed tree.
+const order = new CheckOrder();
 let wired = false;
 // Our game runs: "Use PG's value" needs it closed, so it is shown off.
 let locked = false;
@@ -175,12 +174,11 @@ function messages(r: Ut99SettingsCheck): void {
   notice(r.enforced);
 }
 
-// Keep `r` unless the answer on screen was read later; false when it is
-// older.
-function take(r: Ut99SettingsCheck): boolean {
+// Keep `r`, the answer of `t`, unless the answer on screen was read later
+// or is about another tree; false when it is not kept.
+function take(t: Ticket, r: Ut99SettingsCheck): boolean {
   messages(r);
-  if (r.revision < shownRevision) return false;
-  shownRevision = r.revision;
+  if (!order.take(t, r.revision)) return false;
   check.result = r;
   check.error = null;
   check.unchecked = false;
@@ -194,7 +192,7 @@ function take(r: Ut99SettingsCheck): boolean {
 // while the check for updates ran) is checked again from disk.
 export async function showUt99SettingsCheck(r: Ut99SettingsCheck | null, why: string | null): Promise<void> {
   if (r === null) return checkLocal(why);
-  if (!take(r)) return checkLocal(null);
+  if (!take(order.begin(), r)) return checkLocal(null);
   redraw();
 }
 
@@ -207,20 +205,22 @@ export async function refreshUt99SettingsCheckLocal(): Promise<void> {
 // The local check; `why` is shown when the session holds no list, else the
 // last answer stays (or, with none, that nothing was checked).
 async function checkLocal(why: string | null): Promise<void> {
-  const mine = ++asked;
+  const t = order.begin();
   try {
     const a = await invoke<Ut99LocalCheck>("ut99_settings_check_local");
     notice(a.enforced);
-    if (mine !== asked) return redraw();
-    if (a.check !== null) take(a.check);
-    else if (why !== null) {
-      check.result = null;
-      check.error = why;
-    } else if (check.result === null && check.error === null) check.unchecked = true;
+    if (a.check !== null) take(t, a.check);
+    else if (order.fails(t)) {
+      if (why !== null) {
+        check.result = null;
+        check.error = why;
+      } else if (check.result === null && check.error === null) check.unchecked = true;
+    }
   } catch (err) {
-    if (mine !== asked) return;
-    check.result = null;
-    check.error = String(err);
+    if (order.fails(t)) {
+      check.result = null;
+      check.error = String(err);
+    }
   }
   redraw();
 }
@@ -232,7 +232,7 @@ export function setUt99SettingsCheckLocked(on: boolean): void {
 
 // The installed tree changed: the old answer was about other files.
 export function resetUt99SettingsCheck(): void {
-  asked++;
+  order.reset();
   check.result = null;
   check.error = null;
   check.unchecked = false;
@@ -240,23 +240,23 @@ export function resetUt99SettingsCheck(): void {
 }
 
 // Writes PG's value for one flag, or for all of them; the answer is the
-// check after the write (with the error when only some went in). The mouse
-// summary is read again: a mouse smoothing setting changes its turn.
+// check after the write (with the error when only some went in, or why the
+// files couldn't be checked after it). It is shown unless a check read
+// later is on screen. The mouse summary is read again whatever the answer:
+// a mouse smoothing setting changes its turn.
 async function usePg(command: string, args?: Record<string, string>): Promise<void> {
   if (check.writing) return;
   check.writing = true;
   startUt99Action();
   redraw();
-  const mine = ++asked;
+  const t = order.begin();
   try {
-    const r = await invoke<Ut99SettingsCheck>(command, args);
-    if (mine === asked) take(r);
-    else messages(r);
-    void refreshUt99Mouse();
+    take(t, await invoke<Ut99SettingsCheck>(command, args));
   } catch (err) {
     showResult("check", `<div class="warn">${escape(String(err))}</div>`);
   } finally {
     check.writing = false;
+    void refreshUt99Mouse();
   }
   redraw();
 }

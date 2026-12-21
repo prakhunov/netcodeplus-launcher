@@ -778,8 +778,11 @@ enum Pick<'a> {
 /// is added to its section, a section it lacks too) and each write logged;
 /// the answer is the check after it. A write that is refused or stops part
 /// way (a file another program holds) answers with the check of what the
-/// files hold then, the error as its note. Every answer carries a revision
-/// taken before anything is read ([`Ut99SettingsCheck::revision`]).
+/// files hold then, the error as its note; when those files can't be read
+/// again, with [`NOT_READ_AFTER`] and the error. Every answer carries a
+/// revision taken right before the read it shows, so a check that read
+/// the files before the write ended is older than the write's answer
+/// ([`Ut99SettingsCheck::revision`]).
 fn use_pg_held(
     state_file: &Path,
     asked: &str,
@@ -787,12 +790,16 @@ fn use_pg_held(
     index_for: impl FnOnce(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     game_running: impl Fn(&Path) -> bool,
 ) -> Result<Ut99SettingsCheck, String> {
-    let revision = next_revision();
     let write = |edits: &[Edit<'_>]| write_installed(state_file, edits, &game_running);
-    use_pg_files(state_file, asked, pick, index_for, write).map(|c| c.at(revision))
+    use_pg_files(state_file, asked, pick, index_for, write)
 }
 
-/// [`use_pg_held`] without the revision, the settings written by `write`.
+/// Why "Use PG's value" shows no list after writing: the files couldn't be
+/// read again.
+const NOT_READ_AFTER: &str =
+    "Your settings weren't checked after the change because a settings file couldn't be read. Click Check for updates to check them again.";
+
+/// [`use_pg_held`] with the settings written by `write`.
 fn use_pg_files(
     state_file: &Path,
     asked: &str,
@@ -807,7 +814,13 @@ fn use_pg_files(
         .tag;
     let (digest, index) = index_for(&tag).ok_or("Check your settings again first.")?;
     let about = basis(&root, &tag, &digest);
-    let check = check_now(&root, &index, about.clone())?;
+    // Each answer is stamped with a revision taken right before its read.
+    let read = |about: String| {
+        let revision = next_revision();
+        (revision, check_now(&root, &index, about))
+    };
+    let (revision, check) = read(about.clone());
+    let check = check?.at(revision);
     // A damaged file: nothing is written, the check says why.
     if check.unavailable.is_some() {
         return Ok(check);
@@ -860,16 +873,26 @@ fn use_pg_files(
         .collect();
     // A write that failed may have changed some files before it stopped (a
     // file another program holds): the answer is the check of what the
-    // files hold now, with the error.
-    if let Err(e) = write(&edits) {
+    // files hold now, with the error. When they can't be read, the answer
+    // says so and keeps the error: the list shown before is not what the
+    // files hold any more.
+    let written = write(&edits);
+    let (revision, now) = read(about);
+    if let Err(e) = written {
         tracing::warn!(error = %e, "settings check: PG's values not all set");
-        return match check_now(&root, &index, about) {
-            Ok(now) => Ok(Ut99SettingsCheck {
+        return Ok(match now {
+            Ok(now) => Ut99SettingsCheck {
                 note: Some(e),
-                ..now
-            }),
-            Err(_) => Err(e),
-        };
+                ..now.at(revision)
+            },
+            Err(why) => {
+                tracing::warn!(error = %why, "settings check: not read after the write");
+                Ut99SettingsCheck {
+                    note: Some(e),
+                    ..Ut99SettingsCheck::unavailable(NOT_READ_AFTER).at(revision)
+                }
+            }
+        });
     }
     for s in &settings {
         let old = before
@@ -885,7 +908,13 @@ fn use_pg_files(
             "settings check: PG's value set"
         );
     }
-    check_now(&root, &index, about)
+    match now {
+        Ok(now) => Ok(now.at(revision)),
+        Err(why) => {
+            tracing::warn!(error = %why, "settings check: not read after the write");
+            Ok(Ut99SettingsCheck::unavailable(NOT_READ_AFTER).at(revision))
+        }
+    }
 }
 
 /// The index this session read for the build `tag`, with its digest: none
@@ -2036,5 +2065,77 @@ mod tests {
         assert_eq!(left, ["UseVSync"]);
         // The fresh list can be used as it is.
         assert_eq!(after.basis, shown(&root, &index).basis);
+    }
+
+    /// A check that reads the files while "Use PG's value for all" writes
+    /// (a refresh does not wait for the write) reads the old values: the
+    /// write's answer, whole or partial, is read after the write and is
+    /// newer, so the tab keeps it whichever answer comes first.
+    #[test]
+    fn a_check_read_during_the_write_is_older_than_the_write_s_answer() {
+        for partial in [false, true] {
+            let (_dir, state_file, root) = installed_game(GAME, USER, None);
+            let index = vsync_too();
+            let asked = shown(&root, &index).basis.unwrap();
+            let during = std::cell::RefCell::new(None);
+            let write = |edits: &[Edit<'_>]| {
+                let revision = next_revision();
+                *during.borrow_mut() = Some(shown(&root, &index).at(revision));
+                let some: Vec<Edit<'_>> = edits
+                    .iter()
+                    .filter(|e| !partial || e.file == SettingsFile::User)
+                    .cloned()
+                    .collect();
+                write_installed(&state_file, &some, |_| false)?;
+                if partial {
+                    Err("UnrealTournament.ini is in use by another program.".to_string())
+                } else {
+                    Ok(())
+                }
+            };
+            let after =
+                use_pg_files(&state_file, &asked, &Pick::All, session(&index), write).unwrap();
+            let during = during.into_inner().unwrap();
+            let left = usize::from(partial);
+            assert_eq!(
+                (during.flags.len(), after.flags.len()),
+                (3, left),
+                "{partial}"
+            );
+            assert!(after.revision > during.revision, "{partial}");
+        }
+    }
+
+    /// "Use PG's value for all" writes `User.ini`, stops at the second file
+    /// and then can't read it again: the answer says the settings weren't
+    /// checked, keeps the error, offers nothing to click and is newer than
+    /// any check before it.
+    #[test]
+    fn a_partial_use_pg_whose_files_cant_be_read_again_says_so_and_keeps_the_error() {
+        let (_dir, state_file, root) = installed_game(GAME, USER, None);
+        let index = vsync_too();
+        let asked = shown(&root, &index).basis.unwrap();
+        let locked = "UnrealTournament.ini is in use by another program.";
+        let game_ini = game_dir(&root).join("System/UnrealTournament.ini");
+        let earlier = next_revision();
+        let write = |edits: &[Edit<'_>]| {
+            let first: Vec<Edit<'_>> = edits
+                .iter()
+                .filter(|e| e.file == SettingsFile::User)
+                .cloned()
+                .collect();
+            write_installed(&state_file, &first, |_| false)?;
+            // The file now fails to read.
+            fs::remove_file(&game_ini).unwrap();
+            fs::create_dir(&game_ini).unwrap();
+            Err(locked.to_string())
+        };
+        let after = use_pg_files(&state_file, &asked, &Pick::All, session(&index), write).unwrap();
+        assert_eq!(after.unavailable.as_deref(), Some(NOT_READ_AFTER));
+        assert_eq!(after.note.as_deref(), Some(locked));
+        assert!(after.flags.is_empty());
+        assert_eq!(after.basis, None);
+        assert!(after.revision > earlier);
+        assert_ne!(user_ini(&root), USER);
     }
 }
