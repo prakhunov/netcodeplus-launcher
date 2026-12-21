@@ -387,6 +387,11 @@ pub struct Ut99Status {
     /// ([`game_running_in`]), started by the launcher or by hand. Looked for
     /// on every status; no network.
     pub game_running: bool,
+    /// The top note's lines the player dismissed for this install
+    /// ([`ut99_dismiss`]).
+    pub dismissed: Vec<String>,
+    /// The automatic backups box ([`ut99_set_auto_backup`]).
+    pub auto_backup: bool,
     /// Nothing was done: the Repair would replace this previous build, and
     /// the player has not agreed to replace it. The tab asks, naming it,
     /// and sends it back with the next Repair.
@@ -1086,6 +1091,8 @@ fn build_status(
         refused: None,
         adopted: false,
         game_running: false,
+        dismissed: state.dismissed_lines().into_iter().collect(),
+        auto_backup: state.auto_backup,
         confirm_previous: None,
         offer_changed: None,
         files_only: false,
@@ -4471,6 +4478,50 @@ fn set_high_priority_with(
     Ok(())
 }
 
+/// Save the automatic backups box. Only the launcher's state changes, so it
+/// is taken at any time, also while the game runs or an install works.
+#[tauri::command]
+pub fn ut99_set_auto_backup(app: AppHandle, on: bool) -> Result<Ut99Status, String> {
+    let path = state::path(&app)?;
+    set_auto_backup_with(&path, on)?;
+    current_status(&path, None)
+}
+
+/// [`ut99_set_auto_backup`] with the state file at `state_file`.
+fn set_auto_backup_with(state_file: &Path, on: bool) -> Result<(), String> {
+    state::update(state_file, |s| s.auto_backup = on)?;
+    tracing::info!(auto_backup = on, "UT99 automatic backups box saved");
+    Ok(())
+}
+
+/// What a dismiss of a line the top note doesn't have says.
+const NOT_A_LINE: &str = "That note can't be dismissed.";
+
+/// Hide a line of the tab's top note for this install, remembered in the
+/// UT99 state. Writes nothing in the game folder, so it is taken while the
+/// game runs.
+#[tauri::command]
+pub fn ut99_dismiss(app: AppHandle, line: String) -> Result<Ut99Status, String> {
+    let path = state::path(&app)?;
+    dismiss_with(&path, &line)?;
+    current_status(&path, None)
+}
+
+/// [`ut99_dismiss`] with the state file at `state_file`.
+fn dismiss_with(state_file: &Path, line: &str) -> Result<(), String> {
+    // The slot keeps the change out of an install moving the root.
+    let _slot = InstallSlot::claim()?;
+    state::try_update(state_file, |s| {
+        if s.dismiss(line) {
+            Ok(())
+        } else {
+            Err(NOT_A_LINE.to_string())
+        }
+    })?;
+    tracing::info!(line, "UT99 note line dismissed");
+    Ok(())
+}
+
 /// Open the UT99 install folder in the OS file manager.
 #[tauri::command]
 pub fn ut99_open_folder(app: AppHandle) -> Result<(), String> {
@@ -4574,6 +4625,68 @@ mod tests {
         assert!(!state::read(&state_file).unwrap().high_priority);
         set_priority(&state_file, true, false).unwrap();
         assert!(state::read(&state_file).unwrap().high_priority);
+    }
+
+    #[test]
+    fn a_dismissed_line_is_saved_for_this_install_and_refused_when_unknown() {
+        let _turn = slot_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        state::update(&state_file, |s| {
+            s.install_path = Some(dir.path().join("UT99"))
+        })
+        .unwrap();
+        assert_eq!(
+            dismiss_with(&state_file, "not-a-line"),
+            Err(NOT_A_LINE.to_string())
+        );
+        assert!(state::read(&state_file).unwrap().dismissed.is_none());
+        dismiss_with(&state_file, "old-ini").unwrap();
+        dismiss_with(&state_file, "frame-driver").unwrap();
+        let read = state::read(&state_file).unwrap();
+        assert_eq!(
+            build_status(&read, dir.path(), false, false, None, Remedy::Nothing).dismissed,
+            vec!["frame-driver".to_string(), "old-ini".to_string()]
+        );
+        // Another install root shows every line again.
+        let moved = state::update(&state_file, |s| {
+            s.install_path = Some(dir.path().join("Other"))
+        })
+        .unwrap();
+        assert!(
+            build_status(&moved, dir.path(), false, false, None, Remedy::Nothing)
+                .dismissed
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_automatic_backups_box_is_saved_even_while_the_slot_is_held() {
+        let _turn = slot_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        let held = InstallSlot::claim().unwrap();
+        set_auto_backup_with(&state_file, false).unwrap();
+        let read = state::read(&state_file).unwrap();
+        assert!(!read.auto_backup);
+        assert!(!build_status(&read, dir.path(), false, false, None, Remedy::Nothing).auto_backup);
+        set_auto_backup_with(&state_file, true).unwrap();
+        drop(held);
+        assert!(state::read(&state_file).unwrap().auto_backup);
+    }
+
+    #[test]
+    fn a_dismiss_waits_for_an_install_in_progress() {
+        let _turn = slot_turn();
+        let dir = tempfile::tempdir().unwrap();
+        let state_file = dir.path().join(STATE_FILE);
+        let held = InstallSlot::claim().unwrap();
+        assert_eq!(
+            dismiss_with(&state_file, "old-ini"),
+            Err(SLOT_TAKEN.to_string())
+        );
+        drop(held);
+        assert!(state::read(&state_file).unwrap().dismissed.is_none());
     }
 
     #[test]

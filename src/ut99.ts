@@ -21,8 +21,19 @@ import {
   showUt99SettingsCheck,
   type Ut99SettingsCheck,
 } from "./ut99-check";
-import { escape, size } from "./ut99-format";
-import { importHtml, initUt99Import, resetUt99Import, type Ut99LastImport } from "./ut99-import";
+import { escape, size, when } from "./ut99-format";
+import { backupQuestionHtml, decideBackup, initUt99Ask } from "./ut99-ask";
+import {
+  backupsHtml,
+  initUt99Backups,
+  newestUt99Backup,
+  notesHtml as backupNotesHtml,
+  readUt99Backups,
+  resetUt99Backups,
+  stepDismissHtml,
+  stepUt99Backup,
+} from "./ut99-backups";
+import { importHtml, initUt99Import, resetUt99Import } from "./ut99-import";
 import { initUt99Mouse, mouseHtml, refreshUt99Mouse, resetUt99Mouse } from "./ut99-sens";
 import { initUt99Scale } from "./ut99-scale";
 import { initUt99Verify, resetUt99Verify, verifyHtml } from "./ut99-verify";
@@ -44,6 +55,11 @@ import {
   gameLine,
   installRequest,
   lookFailed,
+  noteLines,
+  NO_BACKUP,
+  resetSettingsCall,
+  type Ut99ResetBackup,
+  stepLine,
   offerOf,
   REINSTALL_OFFER_CHANGED,
   reinstallAfterQuestion,
@@ -100,8 +116,10 @@ interface Ut99Status {
   refused: string | null;
   // The install call took over a folder an earlier install made.
   adopted: boolean;
-  // The import Undo can take back now; null when there is none.
-  last_import: Ut99LastImport | null;
+  // Lines of the note at the top dismissed for this install.
+  dismissed: string[];
+  // The automatic backups box.
+  auto_backup: boolean;
   // Our copy of the game runs now (from this install folder); looked for on
   // every status, no network.
   game_running: boolean;
@@ -140,10 +158,8 @@ interface Ut99Display {
 }
 
 // Mirrors the `ut99_reset_settings` command's Ut99Reset.
-interface Ut99Reset {
+interface Ut99Reset extends Ut99ResetBackup {
   status: Ut99Status;
-  backup: string | null;
-  kept: string[];
 }
 
 // The settings files "Restore PG's settings" offers, one action each. There
@@ -229,6 +245,8 @@ const ut99 = {
   // What the tab knows from its looks at the game; while it can't tell,
   // the game counts as running until a look succeeds.
   look: GAME_KNOWN as GameLook,
+  // A Dismiss in the note at the top is being saved.
+  dismissing: false,
   // The list of files that differ from PG's is shown.
   differOpen: false,
 };
@@ -271,15 +289,28 @@ export async function initUt99(): Promise<void> {
   // launcher then shows as Playing.
   initUt99AimTrainer({ starting: startLaunching, failed: () => { stopLaunching(); void refreshAfterGame(); } });
   initUt99SettingsCheck();
-  // After an Import or Undo: the tab's status, then the settings check and
-  // the mouse card read the files again, without the network.
-  initUt99Import((status) => {
-    keepRecovered(status as Ut99Status);
-    resetUt99SettingsCheck();
-    void refreshUt99SettingsCheckLocal();
-    void refreshUt99Mouse();
-    drawUt99();
+  // After an Import: the tab's status, then the settings check and the
+  // mouse card read the files again, without the network.
+  initUt99Import({
+    changed: (status) => {
+      keepRecovered(status as Ut99Status);
+      resetUt99SettingsCheck();
+      void refreshUt99SettingsCheckLocal();
+      void refreshUt99Mouse();
+      drawUt99();
+    },
+    newestBackup: newestUt99Backup,
+    autoBackup: () => !!ut99.status?.auto_backup,
+    readBackups: readUt99Backups,
   });
+  // After a restore the settings files are others: read as after the game.
+  initUt99Backups({
+    redraw: drawUt99,
+    filesChanged: () => void refreshAfterGame(),
+    autoBackup: () => !!ut99.status?.auto_backup,
+    statusChanged: (status) => keepRecovered(status as Ut99Status),
+  });
+  initUt99Ask();
   initUt99Verify({ redraw: drawUt99, repair: repairUt99 });
   initUt99Log();
   const nav = document.getElementById("nav-ut99");
@@ -303,6 +334,10 @@ export async function initUt99(): Promise<void> {
     if (group.open) ut99.expanded.add(group.dataset.option);
     else ut99.expanded.delete(group.dataset.option);
   }, true);
+  document.getElementById("view-ut99")?.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ut99-dismiss]");
+    if (btn && !btn.disabled) void dismissUt99Line(btn.dataset.ut99Dismiss ?? "");
+  });
   document.getElementById("view-ut99")?.addEventListener("click", (ev) => {
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-ut99]");
     if (!btn || btn.disabled) return;
@@ -415,6 +450,7 @@ function treeChanged(): void {
   resetUt99AimTrainer();
   resetUt99SettingsCheck();
   resetUt99Import();
+  resetUt99Backups();
   resetUt99Mouse();
   ut99.fpsLimitText = null;
   resetUt99Verify();
@@ -422,25 +458,65 @@ function treeChanged(): void {
 
 function noticesHtml(s: Ut99Status, locked: boolean): string {
   const cap = s.installed ? s.frame_cap_note : ut99.manifest?.selected?.weak_frame_limiter ? "driver" : null;
-  const frame = cap === "driver"
-    ? `<div>Cap your frame rate in your graphics driver on this build.
-        <button type="button" class="link-btn" data-ut99-open-help="cap-your-frame-rate">How to set it</button></div>`
-    : cap === "set_here"
-    ? `<div>Turn off your graphics driver's cap and set a frame rate limit here.
-        <button type="button" class="link-btn" data-ut99="fps-focus"${locked ? " disabled" : ""}>Set the limit</button></div>`
-    : "";
-  const bring = s.installed
-    ? `<button type="button" class="link-btn" data-ut99-import="pick"${locked ? " disabled" : ""}>Import settings</button>`
-    : "You can import your settings after installation.";
-  const interrupted = s.last_import?.unfinished;
+  const step = s.installed ? stepUt99Backup() : null;
+  const lines = noteLines({
+    launcherLimit: cap === "driver" ? false : cap === "set_here" ? true : null,
+    limitSet: s.settings?.frame_rate_limit != null,
+    step: step?.id ?? null,
+    dismissed: s.dismissed,
+  });
+  if (lines.length === 0) return "";
+  const off = locked ? " disabled" : "";
+  const row = (text: string, buttons: string, dismiss: string | null, cls = "") =>
+    `<div${cls}><span>${text}</span><span class="ut99-note-btns">${buttons}${
+      dismiss
+        ? `<button type="button" class="link-btn" data-ut99-dismiss="${escape(dismiss)}"${ut99.dismissing ? " disabled" : ""}>Dismiss</button>`
+        : ""
+    }</span></div>`;
+  const html = lines.map((l) => {
+    switch (l.kind) {
+      case "frame-here":
+        return row("Turn off your graphics driver's cap and set a frame rate limit here.",
+          `<button type="button" class="link-btn" data-ut99="fps-focus"${off}>Set the limit</button>`, l.dismiss);
+      case "frame-driver":
+        return row("Cap your frame rate in your graphics driver on this build.",
+          `<button type="button" class="link-btn" data-ut99-open-help="cap-your-frame-rate">How to set it</button>`, l.dismiss);
+      case "old-ini":
+        return row(`Don't copy old INI files. <button type="button" class="link-btn" data-ut99-open-help>Read why</button>`,
+          s.installed
+            ? `<button type="button" class="link-btn" data-ut99-import="pick"${off}>Import settings</button>`
+            : "You can import your settings after installation.",
+          l.dismiss);
+      case "step": {
+        // The backend's step goes away through its own dismiss.
+        const said = step ? stepLine(step, when) : null;
+        return step && said
+          ? row(escape(said.text),
+              `<button type="button" class="link-btn" data-ut99-backup="restore" data-id="${escape(step.id)}"${off}>${said.button}</button>${stepDismissHtml()}`,
+              null)
+          : "";
+      }
+    }
+  });
   return `<aside class="ut99-old-ini" role="note">
     ${s.installed ? "" : "<strong>Before you play</strong>"}
-    ${frame}
-    <div><span>Don't copy old INI files. <button type="button" class="link-btn" data-ut99-open-help>Read why</button></span>
-      ${interrupted ? "" : bring}</div>
-    ${interrupted ? `<div class="warn">Your last settings import didn't finish.
-      <button type="button" class="link-btn" data-ut99-import="undo"${locked ? " disabled" : ""}>Undo the import</button></div>` : ""}
+    ${html.join("")}
   </aside>`;
+}
+
+// Hides a line of the note for this install. Writes only the launcher's
+// state, so it is taken while the game runs.
+async function dismissUt99Line(line: string): Promise<void> {
+  ut99.dismissing = true;
+  startUt99Action();
+  drawUt99();
+  try {
+    keepRecovered(await invoke<Ut99Status>("ut99_dismiss", { line }));
+  } catch (err) {
+    showResult("tab", `<span class="warn">${escape(String(err))}</span>`);
+  }
+  ut99.dismissing = false;
+  drawUt99();
 }
 
 // Counts refreshes, so one that was overtaken by a newer one drops its
@@ -464,6 +540,7 @@ async function refreshUt99(): Promise<void> {
     if (mine !== ut99Refresh) return;
     keepRecovered(s);
     void refreshUt99Mouse();
+    void readUt99Backups();
     void refreshUt99AimTrainer();
     if (s.game_running) followGame();
     ut99.statusError = null;
@@ -638,7 +715,7 @@ function optionsHtml(s: Ut99Status, busy: boolean): string {
       ${s.installed ? group("performance", "Performance", s.high_priority ? "High priority" : "Normal priority", priorityHtml(s, locked), "performance") : ""}
       ${group("build", "Game build", build ? `Selected: ${escape(build.tag)} · ${archLabel(build.arch)}` : "Testing and compatibility", choices, "build")}
       ${s.installed ? group("verify", "Verify &amp; Repair", "Check for missing or damaged files", verifyHtml(!locked)) : ""}
-      ${s.installed ? group("restore", "Restore PG settings", "Reset a file to PG's defaults", restore, "restore") : ""}
+      ${s.installed ? group("restore", "Restore PG settings", "Reset a file to PG's defaults", restore + backupQuestionHtml("restore"), "restore") : ""}
       ${group("support", "Troubleshooting", s.installed ? "Folder, log and clean reinstall" : "Launcher log", installation + logHtml())}
     </div></div>`;
 }
@@ -784,7 +861,8 @@ function drawUt99(): void {
     <div class="ut99-grid">
       ${settingsHtml(s)}
       ${mouseHtml(busy || open)}
-      ${importHtml(s.last_import, busy || open, s.settings?.renderers ?? [])}
+      ${importHtml(busy || open, s.settings?.renderers ?? [])}
+      ${backupsHtml(busy || open)}
     </div>
     ${optionsHtml(s, busy)}`;
 }
@@ -1089,29 +1167,34 @@ async function runRepair(args: RepairArgs): Promise<RepairAsk | null> {
   return null;
 }
 
-// Puts one settings file back to PG's, keeping a dated copy of the old one.
+// Puts one settings file back to PG's, backing the settings files up first
+// as the automatic backups box or the player's answer says.
 async function resetUt99Settings(file: string): Promise<void> {
   if (ut99.resetting || !SETTINGS_FILES.has(file)) return;
-  const stem = file.replace(/\.ini$/, "");
+  const auto = !!ut99.status?.auto_backup;
   const ok = await confirm(
-    `Replace ${file} with PG's settings?\n\nYour current ${file} is kept next to it in the game's System folder as a dated copy (${stem}.backup-<date>-<time>.ini). Your other settings files are not changed.`,
+    `Replace ${file} with PG's settings?\n\n${auto ? "Your settings are saved as a backup first. " : ""}Your other settings files are not changed.`,
     { title: `Restore PG's ${file}`, kind: "warning", okLabel: "Replace", cancelLabel: "Cancel" },
   );
   if (!ok) return;
+  ut99.expanded.add("restore");
+  const backup = await decideBackup(auto, "restore", drawUt99);
+  if (backup === null) return;
   ut99.resetting = true;
   startUt99Action();
   showResult("restore", `<span class="ut99-checking">Restoring PG's ${escape(file)}…</span>`);
   drawUt99();
   try {
-    const r = await invoke<Ut99Reset>("ut99_reset_settings", { file });
+    const call = resetSettingsCall(file, backup);
+    const r = await invoke<Ut99Reset>(call.command, call.args);
     keepRecovered(r.status);
     const kept = r.kept.length
       ? ` Kept your own ${escape(r.kept.join(", "))}; PG's ${r.kept.length === 1 ? "copy was" : "copies were"} not placed.`
       : "";
-    const html = r.backup
-      ? `<span class="ok">✓ ${escape(file)} has PG's settings again; your old one is ${escape(r.backup)}.${kept}</span>`
-      : `<span class="ok">✓ ${escape(file)} written with PG's settings.${kept}</span>`;
-    showResult("restore", html);
+    showResult(
+      "restore",
+      `<span class="ok">✓ ${escape(file)} has PG's settings again.${kept}${r.backup === null ? ` ${NO_BACKUP}` : ""}</span>${backupNotesHtml(r.notes)}`,
+    );
   } catch (err) {
     showResult("restore", `<span class="warn">${escape(String(err))}</span>`);
   } finally {

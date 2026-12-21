@@ -17,12 +17,35 @@ import {
   gameLine,
   installRequest,
   lookFailed,
+  noteLines,
   offerOf,
   reinstallAfterQuestion,
   reinstallOffer,
   reinstallQuestion,
   repairAgain,
   type GameLook,
+  type NoteFacts,
+  backupArg,
+  backupNowCall,
+  dismissStepCall,
+  resetSettingsCall,
+  withBackup,
+  type Ut99Pruned,
+  type Ut99ResetBackup,
+  backupReasonText,
+  backupRowText,
+  backupsListCall,
+  otherBuildText,
+  restoreCall,
+  restoreRefusal,
+  stepBackup,
+  stepLine,
+  type Ut99BackedUp,
+  type Ut99Backup,
+  type Ut99BackupReason,
+  type Ut99Backups,
+  type Ut99Restored,
+  type Ut99RestoreRefusal,
   type OfferSource,
   type Ut99PreviousBuild,
 } from "../../src/ut99-wire.js";
@@ -148,4 +171,198 @@ test("a launch whose wait is over without an answer can't tell at once; Launchin
   assert.equal(lookFailed(GAME_KNOWN, true).unknown, true);
   assert.equal(gameHeading(GAME_KNOWN, true, false), "Launching…");
   assert.equal(gameLine(GAME_KNOWN, true, false), "Close UT99 to change settings, import files or install updates.");
+});
+
+test("the note at the top shows each line until it is followed or dismissed", () => {
+  const facts: NoteFacts = { launcherLimit: true, limitSet: false, step: null, dismissed: [] };
+  const kinds = (f: NoteFacts) => noteLines(f).map((l) => `${l.kind}${l.dismiss ? "+dismiss" : ""}`);
+  // A build whose own limit works: the line has no Dismiss and goes once a limit is set.
+  assert.deepEqual(kinds(facts), ["frame-here", "old-ini+dismiss"]);
+  assert.deepEqual(kinds({ ...facts, dismissed: ["frame-driver", "frame-here"] }), ["frame-here", "old-ini+dismiss"]);
+  assert.deepEqual(kinds({ ...facts, limitSet: true }), ["old-ini+dismiss"]);
+  // An older build: the driver line has Dismiss.
+  const older = { ...facts, launcherLimit: false };
+  assert.deepEqual(kinds(older), ["frame-driver+dismiss", "old-ini+dismiss"]);
+  assert.deepEqual(kinds({ ...older, dismissed: ["frame-driver"] }), ["old-ini+dismiss"]);
+  // No build to tell: no frame line.
+  assert.deepEqual(kinds({ ...facts, launcherLimit: null }), ["old-ini+dismiss"]);
+  // Undo line: exactly while the backend names a step.
+  const stepped = { ...facts, limitSet: true, step: "20261220-191600" };
+  assert.deepEqual(noteLines(stepped)[1], { kind: "step", dismiss: "step" });
+  // The launcher's own dismissed set never hides it; the step going does.
+  assert.deepEqual(kinds({ ...stepped, dismissed: ["step", "step:20261220-191600"] }), ["old-ini+dismiss", "step+dismiss"]);
+  assert.deepEqual(kinds({ ...stepped, step: null }), ["old-ini+dismiss"]);
+  // Nothing left: no note.
+  assert.deepEqual(noteLines({ ...stepped, step: null, dismissed: ["old-ini"] }), []);
+});
+
+// ---- Settings backups, against the backend's fixture ----
+
+const backupsWire = read("backups.json") as {
+  list: { command: string; args: unknown; returns: { name: string; value: Ut99Backups }[] };
+  dismiss: { command: string; args: unknown; returns: { value: Ut99Backups }[] };
+  back_up_now: { command: string; args: unknown; returns: { value: Ut99BackedUp }[]; refusals: { value: string }[] };
+  restore: {
+    command: string;
+    args: { id: string; backup: boolean };
+    requests: { name: string; args: { id: string; backup: boolean } }[];
+    returns: { name: string; value: Ut99Restored }[];
+    refusals: { name: string; value: Ut99RestoreRefusal }[];
+  };
+  restore_pg: {
+    command: string;
+    args: { file: string; backup: boolean };
+    requests: { name: string; args: { file: string; backup: boolean } }[];
+    returns: { value: Ut99ResetBackup }[];
+  };
+  import_done: {
+    command: string;
+    args: Record<string, unknown>;
+    requests: { name: string; args: Record<string, unknown> }[];
+    returns: { value: Record<string, unknown> }[];
+  };
+};
+const PRUNED_KEYS = { pruned: 1, notes: 1 } satisfies Record<keyof Ut99Pruned, 1>;
+
+// Every field the tab reads, tied to its types: a field the backend doesn't
+// send (or names otherwise) fails here.
+const BACKUP_KEYS = { id: 1, at: 1, restored_at: 1, reason: 1, build: 1, restorable: 1, files: 1 } satisfies Record<keyof Ut99Backup, 1>;
+const LIST_KEYS = { backups: 1, step: 1 } satisfies Record<keyof Ut99Backups, 1>;
+const REASON_KEYS: Record<Ut99BackupReason["kind"], string[]> = {
+  import: ["kind", "source"],
+  restore_pg: ["file", "kind"],
+  restore: ["from", "kind"],
+  manual: ["kind"],
+};
+const keys = (o: object) => Object.keys(o).sort();
+
+function checkList(list: Ut99Backups, name: string): void {
+  assert.deepEqual(keys(list), keys(LIST_KEYS), name);
+  for (const b of list.backups) {
+    assert.deepEqual(keys(b), keys(BACKUP_KEYS), `${name}: ${b.id}`);
+    assert.deepEqual(keys(b.reason), REASON_KEYS[b.reason.kind], `${name}: ${b.id}`);
+    assert.deepEqual(keys(b.build), ["arch", "tag"], `${name}: ${b.id}`);
+  }
+}
+
+test("the backups the backend sends have exactly the fields the tab reads", () => {
+  for (const r of backupsWire.list.returns) checkList(r.value, r.name);
+  for (const r of backupsWire.back_up_now.returns) {
+    assert.deepEqual(keys(r.value), keys({ ...PRUNED_KEYS, id: 1, list: 1 } satisfies Record<keyof Ut99BackedUp, 1>));
+    checkList(r.value.list, "back up now");
+  }
+  for (const r of backupsWire.restore.returns) {
+    assert.deepEqual(
+      keys(r.value),
+      keys({ ...PRUNED_KEYS, backup: 1, restored: 1, removed: 1, list: 1 } satisfies Record<keyof Ut99Restored, 1>),
+    );
+    checkList(r.value.list, "restore");
+  }
+  for (const r of backupsWire.dismiss.returns) checkList(r.value, "dismiss");
+  for (const r of backupsWire.restore.refusals) {
+    assert.deepEqual(keys(r.value), keys({ message: 1, backup: 1, restored: 1, left: 1 } satisfies Record<keyof Ut99RestoreRefusal, 1>));
+    assert.deepEqual(restoreRefusal(r.value), r.value, r.name);
+  }
+  for (const r of backupsWire.restore_pg.returns) {
+    assert.deepEqual(keys(r.value), keys({ ...PRUNED_KEYS, backup: 1, kept: 1 } satisfies Record<keyof Ut99ResetBackup, 1>));
+  }
+  for (const r of backupsWire.import_done.returns) {
+    for (const k of ["backup", "pruned", "notes"]) assert.equal(k in r.value, true, k);
+  }
+});
+
+test("the tab sends the backups commands as the backend takes them", () => {
+  assert.deepEqual(backupsListCall, { command: backupsWire.list.command, args: backupsWire.list.args });
+  assert.deepEqual(backupNowCall, { command: backupsWire.back_up_now.command, args: backupsWire.back_up_now.args });
+  assert.deepEqual(dismissStepCall, { command: backupsWire.dismiss.command, args: backupsWire.dismiss.args });
+  const listed = backupsWire.list.returns[1].value.backups.find((b) => b.id === backupsWire.restore.args.id);
+  if (!listed) throw new Error("the restored backup is not in the list");
+  assert.deepEqual(restoreCall(listed, backupsWire.restore.args.backup), { command: backupsWire.restore.command, args: backupsWire.restore.args });
+  const pg = backupsWire.restore_pg.args;
+  assert.deepEqual(resetSettingsCall(pg.file, pg.backup), { command: backupsWire.restore_pg.command, args: pg });
+  // Import sends the rows as before, with `backup`.
+  const imp = backupsWire.import_done.args;
+  const sent = withBackup({ list: imp.list, digest: imp.digest, rows: imp.rows }, imp.backup === true);
+  assert.deepEqual(sent, imp);
+  // A plain sentence is a refusal with nothing put back.
+  assert.deepEqual(restoreRefusal("no"), { message: "no", backup: null, restored: [], left: [] });
+});
+
+test("Dismiss of the Undo line takes it away, through the backend's answer", () => {
+  const before = backupsWire.list.returns[1].value;
+  const after = backupsWire.dismiss.returns[0].value;
+  const undo = (step: string | null) =>
+    noteLines({ launcherLimit: null, limitSet: false, step, dismissed: [] }).some((l) => l.kind === "step");
+  assert.equal(undo(before.step), true);
+  assert.equal(undo(after.step), false);
+  assert.deepEqual(after.backups, before.backups);
+});
+
+test("Undo in the note puts back the step backup, and says what made it", () => {
+  const date = (at: string) => `<${at}>`;
+  for (const r of backupsWire.list.returns) {
+    const b = stepBackup(r.value);
+    assert.equal(b?.id ?? null, r.value.step, r.name);
+    // No step, no Undo line, whatever backups a step made are listed.
+    const undo = noteLines({ launcherLimit: null, limitSet: false, step: r.value.step, dismissed: [] }).some((l) => l.kind === "step");
+    assert.equal(undo, r.value.step !== null, r.name);
+  }
+  assert.equal(stepBackup(null), null);
+  const [restore, imported, manual, other] = backupsWire.list.returns[1].value.backups;
+  assert.deepEqual(stepLine(restore, date), {
+    text: "You put back your settings from <2026-12-19T18:02:00Z> on <2026-12-20T10:15:00Z>.",
+    button: "Undo",
+  });
+  assert.deepEqual(stepLine(imported, date), {
+    text: "You imported settings from C:\\UnrealTournament on <2026-12-20T09:15:00Z>.",
+    button: "Undo the import",
+  });
+  assert.equal(stepLine(manual, date), null);
+  const pg = backupsWire.list.returns[2].value.backups[1];
+  assert.deepEqual(stepLine(pg, date), { text: "You restored PG's User.ini on <2026-12-20T08:30:00Z>.", button: "Undo" });
+  assert.equal(backupReasonText(restore.reason, date), "Before restoring the backup from <2026-12-19T18:02:00Z>");
+  assert.equal(backupReasonText(imported.reason, date), "Before the import from C:\\UnrealTournament");
+  assert.equal(backupReasonText(manual.reason, date), "You made this backup");
+  assert.equal(backupReasonText(pg.reason, date), "Before Restore PG settings (User.ini)");
+  assert.equal(otherBuildText(other), "Made on v469e (32-bit). It can't be put back on this build.");
+});
+
+test("a step backs up without asking when automatic backups are on, else as the player answers", () => {
+  assert.equal(backupArg(true, null), true);
+  assert.equal(backupArg(true, false), true);
+  assert.equal(backupArg(false, true), true);
+  assert.equal(backupArg(false, false), false);
+  // Cancel or no answer: nothing is sent.
+  assert.equal(backupArg(false, null), null);
+});
+
+test("restore, Restore PG settings and import send `backup` as decided, true and false alike", () => {
+  const backups = backupsWire.list.returns[1].value.backups;
+  for (const q of backupsWire.restore.requests) {
+    const b = backups.find((x) => x.id === q.args.id);
+    if (!b) throw new Error(`${q.name}: the backup is not in the list`);
+    assert.deepEqual(restoreCall(b, q.args.backup), { command: backupsWire.restore.command, args: q.args }, q.name);
+  }
+  for (const q of backupsWire.restore_pg.requests) {
+    assert.deepEqual(resetSettingsCall(q.args.file, q.args.backup), { command: backupsWire.restore_pg.command, args: q.args }, q.name);
+  }
+  for (const q of backupsWire.import_done.requests) {
+    const { backup, ...rows } = q.args;
+    assert.deepEqual(withBackup(rows, backup === true), q.args, q.name);
+  }
+  // Both answers are in the fixture, so neither value can be hard-coded.
+  for (const cases of [backupsWire.restore.requests, backupsWire.restore_pg.requests, backupsWire.import_done.requests]) {
+    assert.deepEqual(cases.map((q) => q.args.backup).sort(), [false, true]);
+  }
+});
+
+test("a row says when its backup was last put back", () => {
+  const date = (at: string) => `<${at}>`;
+  const listed = backupsWire.restore.returns[0].value.list.backups;
+  const restored = listed.find((b) => b.restored_at !== null);
+  if (!restored) throw new Error("the fixture has no restored backup");
+  assert.equal(backupRowText(restored, date), "Before the import from C:\\UnrealTournament, restored on <2026-12-20T10:15:00Z>");
+  const never = listed.find((b) => b.restored_at === null);
+  if (!never) throw new Error("the fixture has no backup that was never restored");
+  assert.equal(backupRowText(never, date), backupReasonText(never.reason, date));
 });

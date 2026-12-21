@@ -55,7 +55,7 @@
   padding-block: 3px;
 }
 .ut99-old-ini > div + div { border-top: 1px solid var(--row-sep); }
-.ut99-old-ini > div > button { flex-shrink: 0; }
+.ut99-old-ini > div > .ut99-note-btns { flex-shrink: 0; }
 .ut99-old-ini span .link-btn { padding-inline: 6px; }
 .ut99-card {
   min-width: 0;
@@ -240,3 +240,22 @@
   #ut99-aimtrainer button { min-width: 132px; }
   #ut99-options summary span { display: block; margin-left: 16px; }
 }
+.ut99-backup-question {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--orange);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--orange) 8%, transparent);
+}
+.ut99-backup-question .ut99-row { margin-top: 6px; gap: 8px; flex-wrap: wrap; }
+.ut99-backups-head { justify-content: space-between; }
+.ut99-backups-list { list-style: none; margin: 8px 0 0; padding: 0; }
+.ut99-backups-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 16px;
+  padding-block: 6px;
+}
+.ut99-backups-list li + li { border-top: 1px solid var(--row-sep); }
+.ut99-backups-list li > button { flex-shrink: 0; }
