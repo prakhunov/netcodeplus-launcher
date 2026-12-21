@@ -85,6 +85,18 @@ pub struct Ut99Backup {
     /// toward the number kept. Left out unless locked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// The name the player gave it, shown as text only. Left out unless
+    /// named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Pinned: the newest copy of its line and locked; never deleted, not
+    /// counted, offered for Overwrite. Left out unless pinned.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
+    /// An older copy of a backup that was overwritten: Lock and Unlock are
+    /// not offered on it. Left out unless so.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub older: bool,
 }
 
 /// What a restore of a backup of another build does about the settings new
@@ -196,7 +208,7 @@ pub struct Ut99RestoreRefusal {
     pub list: Option<Box<Ut99Backups>>,
 }
 
-/// Why Lock or Unlock changed nothing, with the list as it is now (left
+/// Why Lock, Unlock or Rename changed nothing, with the list as it is now (left
 /// out when it couldn't be read, or when another command held the install).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
@@ -248,6 +260,9 @@ impl From<BackupError> for Ut99RestoreRefusal {
             | BackupError::Space { .. }
             | BackupError::NotABackup
             | BackupError::Gone
+            | BackupError::BadName
+            | BackupError::NotPinned
+            | BackupError::OlderCopy
             | BackupError::RemovalsChanged { .. } => Self::from(message),
         }
     }
@@ -288,6 +303,9 @@ fn listed(
             NewSettings::NoRecord => Some(PgValues::NoRecord),
         },
         locked: backup.meta.locked,
+        name: backup.meta.name.clone(),
+        pinned: backup.is_pinned,
+        older: !backup.is_newest,
     }
 }
 
@@ -662,18 +680,55 @@ pub async fn ut99_backup_set_locked(
     locked: bool,
 ) -> Result<Ut99Backups, Ut99LockRefusal> {
     let state_file = state::path(&app)?;
-    lock_claimed(state_file, id, locked, session_index, &game_running_in).await
+    change_claimed(
+        state_file,
+        id,
+        Change::Lock(locked),
+        session_index,
+        &game_running_in,
+    )
+    .await
 }
 
-/// [`ut99_backup_set_locked`] with the state file `state_file`, the
-/// session's settings lists from `index_for` and `running` asked whether
-/// the game runs (only for reading the settings files into the list). The
-/// install slot is held until the list is read; the game is never asked
-/// to be closed.
-pub(super) async fn lock_claimed(
+/// Name the backup `id` `name` (empty: take the name away); a name doesn't
+/// lock. Works while the game runs. Answers as [`ut99_backup_set_locked`]
+/// does.
+#[tauri::command]
+pub async fn ut99_backup_rename(
+    app: AppHandle,
+    id: String,
+    name: String,
+) -> Result<Ut99Backups, Ut99LockRefusal> {
+    let state_file = state::path(&app)?;
+    change_claimed(
+        state_file,
+        id,
+        Change::Name(name),
+        session_index,
+        &game_running_in,
+    )
+    .await
+}
+
+/// What Lock, Unlock or Rename changes in a backup's description.
+#[derive(Debug, Clone)]
+pub(super) enum Change {
+    /// Lock (`true`) or Unlock.
+    Lock(bool),
+    /// Rename to this name; empty takes the name away.
+    Name(String),
+}
+
+/// [`ut99_backup_set_locked`] and [`ut99_backup_rename`] with the state
+/// file `state_file`, the session's settings lists from `index_for` and
+/// `running` asked whether the game runs (only for reading the settings
+/// files into the list). The install slot is held until the list is read;
+/// the game is never asked to be closed. The log names the backup, never
+/// the name.
+pub(super) async fn change_claimed(
     state_file: PathBuf,
     id: String,
-    locked: bool,
+    change: Change,
     index_for: ListFor,
     running: &(dyn GameProbe + Sync),
 ) -> Result<Ut99Backups, Ut99LockRefusal> {
@@ -681,22 +736,94 @@ pub(super) async fn lock_claimed(
     let file = state_file.clone();
     let done = tauri::async_runtime::spawn_blocking(move || {
         let root = recorded_root(&file)?;
-        let result = backup::set_locked(&root, &id, locked);
-        match &result {
-            Ok(()) => tracing::info!(backup = %id, locked, "settings backup lock set"),
-            Err(e) => {
+        let result = match &change {
+            Change::Lock(locked) => backup::set_locked(&root, &id, *locked),
+            Change::Name(name) => backup::set_name(&root, &id, Some(name)),
+        };
+        match (&change, &result) {
+            (Change::Lock(locked), Ok(())) => {
+                tracing::info!(backup = %id, locked, "settings backup lock set");
+            }
+            (Change::Lock(locked), Err(e)) => {
                 tracing::info!(backup = %id, locked, error = %e, "settings backup lock refused");
+            }
+            (Change::Name(_), Ok(())) => tracing::info!(backup = %id, "settings backup renamed"),
+            (Change::Name(_), Err(e)) => {
+                tracing::info!(backup = %id, error = %e, "settings backup rename refused");
             }
         }
         Ok::<_, String>((root, result))
     })
     .await
-    .map_err(|e| format!("the lock failed to run: {e}"))?;
+    .map_err(|e| format!("the change failed to run: {e}"))?;
     let (root, result) = done?;
     let list = list_with(&state_file, &root, Some(&slot), index_for, running);
     drop(slot);
     match result {
         Ok(()) => Ok(list?),
+        Err(e) => Err(Ut99LockRefusal {
+            message: e.to_string(),
+            list: list.ok(),
+        }),
+    }
+}
+
+/// Overwrite the pinned backup `id` with the settings files as they are now
+/// ([`backup::overwrite`]): the new copy is pinned with its name, the copy
+/// replaced moves to the other backups. Needs the game closed, like Back up
+/// now. A backup that is no longer pinned is refused with the list as it is.
+#[tauri::command]
+pub async fn ut99_backup_overwrite(
+    app: AppHandle,
+    id: String,
+) -> Result<Ut99BackedUp, Ut99LockRefusal> {
+    let state_file = state::path(&app)?;
+    overwrite_claimed(state_file, id, session_index, game_running_in).await
+}
+
+/// [`ut99_backup_overwrite`] with the state file `state_file`, the
+/// session's settings lists from `index_for` and `running` asked whether the
+/// game runs in the install.
+pub(super) async fn overwrite_claimed(
+    state_file: PathBuf,
+    id: String,
+    index_for: ListFor,
+    running: fn(&Path) -> bool,
+) -> Result<Ut99BackedUp, Ut99LockRefusal> {
+    let slot = claim(
+        || recorded_root(&state_file).is_ok_and(|root| running(&root)),
+        NOW_GAME_RUNNING,
+    )?;
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let file = state_file.clone();
+    let held = slot.share();
+    let done = tauri::async_runtime::spawn_blocking(move || {
+        let (root, record) = installed_root(&file)?;
+        let keys = state::recorded_keys(&file, &record.tag);
+        let door = Door::new(&root, &held, &running, Ownership::Installed);
+        let limit = || state::backups_limit(&file);
+        let plan = Plan::new(Utc::now(), &stamp, &limit, keys.as_ref());
+        let taken = door
+            .enter(|inside| backup::overwrite(inside, &plan, &id))
+            .map_err(|e| refused(&e, NOW_GAME_RUNNING))?;
+        match &taken {
+            Ok(t) => tracing::info!(backup = %id, new = %t.id, pruned = ?t.pruned, "settings backup overwritten"),
+            Err(e) => tracing::info!(backup = %id, error = %e, "settings backup overwrite refused"),
+        }
+        Ok::<_, String>((root, taken))
+    })
+    .await
+    .map_err(|e| format!("the overwrite failed to run: {e}"))?;
+    let (root, taken) = done?;
+    let list = list_with(&state_file, &root, Some(&slot), index_for, &running);
+    drop(slot);
+    match taken {
+        Ok(taken) => Ok(Ut99BackedUp {
+            id: taken.id,
+            pruned: taken.pruned,
+            notes: taken.notes,
+            list: list?,
+        }),
         Err(e) => Err(Ut99LockRefusal {
             message: e.to_string(),
             list: list.ok(),

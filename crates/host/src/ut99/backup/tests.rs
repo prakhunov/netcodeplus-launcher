@@ -2584,3 +2584,411 @@ fn a_fill_writes_only_the_files_still_owed_it() {
     assert_eq!(steps, ["fill User.ini"]);
     assert_eq!(fs::read(&ut).unwrap(), before);
 }
+
+/// The pinned backups of `root`, newest used first.
+fn pinned(root: &Path) -> Vec<String> {
+    list(root)
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.is_pinned)
+        .map(|b| b.id)
+        .collect()
+}
+
+fn plan_at<'a>(stamp: &'a str, minutes: i64, limit: &'a dyn Fn() -> usize) -> Plan<'a> {
+    Plan {
+        now: at(minutes),
+        stamp,
+        limit,
+        free: &room,
+        keys: None,
+    }
+}
+
+/// Overwrite of the backup `id` of `root` at minute `minutes`, keeping
+/// `limit()`, `step` asked before each write.
+fn overwrite_at(
+    root: &Path,
+    minutes: i64,
+    id: &str,
+    limit: &dyn Fn() -> usize,
+    step: &mut Step<'_>,
+) -> Result<Taken, BackupError> {
+    let stamp = format!("20261220-{minutes:06}");
+    guarded(root, |g| {
+        overwrite_with(g, &plan_at(&stamp, minutes, limit), id, step)
+    })
+}
+
+fn ok_step(_: &str) -> io::Result<()> {
+    Ok(())
+}
+
+#[test]
+fn the_newest_copy_of_a_line_is_pinned_when_locked_and_an_older_copy_never_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 0).id;
+    assert!(pinned(&root).is_empty());
+    set_name(&root, &a, Some("Sniper")).unwrap();
+    assert!(pinned(&root).is_empty(), "a name doesn't pin");
+    set_locked(&root, &a, true).unwrap();
+    assert_eq!(pinned(&root), [a.as_str()]);
+    let b = overwrite_at(&root, 1, &a, &kept, &mut ok_step).unwrap().id;
+    assert_eq!(pinned(&root), [b.as_str()]);
+    let copy = load(&root, &b).unwrap().meta;
+    assert_eq!(copy.name.as_deref(), Some("Sniper"));
+    assert!(copy.locked);
+    // The older copy is unlocked by the overwrite, and can't be locked.
+    assert!(!locked_of(&root, &a));
+    assert_eq!(set_locked(&root, &a, false), Err(BackupError::OlderCopy));
+    assert_eq!(set_locked(&root, &a, true), Err(BackupError::OlderCopy));
+    // Only a pinned backup is overwritten.
+    let c = take(&root, 2).id;
+    assert_eq!(
+        overwrite_at(&root, 3, &c, &kept, &mut ok_step).map(|t| t.id),
+        Err(BackupError::NotPinned)
+    );
+    assert_eq!(
+        overwrite_at(&root, 3, &a, &kept, &mut ok_step).map(|t| t.id),
+        Err(BackupError::NotPinned)
+    );
+    assert_eq!(
+        overwrite_at(&root, 3, "20261220-999999", &kept, &mut ok_step).map(|t| t.id),
+        Err(BackupError::Gone)
+    );
+}
+
+#[test]
+fn a_pinned_backup_is_never_pruned_or_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 0).id;
+    set_locked(&root, &a, true).unwrap();
+    for m in 1..8 {
+        take(&root, m);
+    }
+    assert_eq!(pinned(&root), [a]);
+    let others = list(&root).unwrap().iter().filter(|b| !b.is_pinned).count();
+    assert_eq!(others, KEPT);
+}
+
+#[test]
+fn a_stop_at_any_step_of_an_overwrite_before_its_record_leaves_the_old_copy_pinned() {
+    let mut n = 1;
+    loop {
+        let dir = tempfile::tempdir().unwrap();
+        let root = install(dir.path());
+        let a = take(&root, 0).id;
+        set_locked(&root, &a, true).unwrap();
+        fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+        let mut seen = 0;
+        let mut at_record = false;
+        let done = overwrite_at(&root, 1, &a, &kept, &mut |step| {
+            seen += 1;
+            if seen == n {
+                at_record = step == "record";
+                return Err(io::Error::other("stopped"));
+            }
+            Ok(())
+        });
+        assert!(done.is_err(), "step {n}");
+        assert_eq!(pinned(&root), [a.as_str()], "step {n}");
+        assert_eq!(ids_of(&root), [a.as_str()], "step {n}");
+        if at_record {
+            break;
+        }
+        n += 1;
+    }
+}
+
+#[test]
+fn an_overwrite_at_a_limit_of_one_keeps_the_copy_it_replaced_until_the_next_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let one = || 1;
+    take_keeping(&root, 0, &one, &mut ok_step);
+    let a = take_keeping(&root, 1, &one, &mut ok_step).id;
+    set_locked(&root, &a, true).unwrap();
+    // One ordinary backup, the limit: the replaced copy is one too many.
+    take_keeping(&root, 2, &one, &mut ok_step);
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    let b = overwrite_at(&root, 3, &a, &one, &mut ok_step).unwrap();
+    assert!(!b.pruned.contains(&a), "{:?}", b.pruned);
+    // The replaced copy is restorable right after.
+    let back = guarded(&root, |g| restore(g, &a, at(3), &one, None)).unwrap();
+    assert_eq!(back.restored, ["User.ini"]);
+    assert_eq!(read(&root, "User.ini").unwrap(), USER);
+    // It is an ordinary backup now: the next backup's retention deletes it.
+    let next = take_keeping(&root, 4, &one, &mut ok_step);
+    assert!(next.pruned.contains(&a), "{:?}", next.pruned);
+    assert_eq!(pinned(&root), [b.id]);
+}
+
+#[test]
+fn restoring_an_older_copy_never_pins_it_and_unlocking_the_newest_pins_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 0).id;
+    set_locked(&root, &a, true).unwrap();
+    let b = overwrite_at(&root, 1, &a, &kept, &mut ok_step).unwrap().id;
+    // Restoring the old copy makes it the most recently used, not the newest.
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    guarded(&root, |g| restore(g, &a, at(10), &kept, None)).unwrap();
+    assert_eq!(ids_of(&root)[0], a, "listed first, as used last");
+    assert_eq!(pinned(&root), [b.as_str()]);
+    // Retention keeps the pinned copy and counts the old one.
+    for m in 20..27 {
+        take(&root, m);
+        assert!(ids_of(&root).contains(&b), "minute {m}");
+        let others = list(&root).unwrap().iter().filter(|x| !x.is_pinned).count();
+        assert!(others <= KEPT, "minute {m}");
+    }
+    let others = list(&root).unwrap();
+    assert_eq!(others.iter().filter(|x| !x.is_pinned).count(), KEPT);
+    // Unlocked, nothing of that line is pinned, and stays so read again.
+    set_locked(&root, &b, false).unwrap();
+    assert!(pinned(&root).is_empty());
+    assert!(pinned(&root).is_empty());
+}
+
+#[test]
+fn a_name_a_lock_and_a_mark_survive_each_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let id = take(&root, 0).id;
+    let other = take(&root, 1).id;
+    set_name(&root, &other, Some("x")).unwrap();
+    assert!(!locked_of(&root, &other), "a name doesn't lock");
+    set_name(&root, &id, Some("  Sniper  ")).unwrap();
+    set_locked(&root, &id, true).unwrap();
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    guarded(&root, |g| restore(g, &id, at(10), &kept, None)).unwrap();
+    let marked = load(&root, &id).unwrap().meta;
+    assert_eq!(marked.restored_at, Some(at(10)));
+    assert_eq!(marked.name.as_deref(), Some("Sniper"));
+    assert!(marked.locked);
+    set_name(&root, &id, Some("iCTF")).unwrap();
+    let renamed = load(&root, &id).unwrap().meta;
+    assert_eq!(renamed.name.as_deref(), Some("iCTF"));
+    assert!(renamed.locked);
+    assert_eq!(renamed.restored_at, Some(at(10)));
+    set_locked(&root, &id, false).unwrap();
+    assert_eq!(load(&root, &id).unwrap().meta.name.as_deref(), Some("iCTF"));
+    // Duplicates are allowed; an empty name takes the name away.
+    set_name(&root, &other, Some("iCTF")).unwrap();
+    set_name(&root, &id, Some("   ")).unwrap();
+    assert_eq!(load(&root, &id).unwrap().meta.name, None);
+    assert_eq!(load(&root, &id).unwrap().meta.restored_at, Some(at(10)));
+}
+
+#[test]
+fn a_bad_name_is_refused_with_nothing_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let id = take(&root, 0).id;
+    let base = backups_dir(&root);
+    let before = files_under(&base);
+    let long = "é".repeat(41);
+    for bad in [
+        long.as_str(),
+        "a\nb",
+        "a\rb",
+        "tab\there",
+        "a\u{2028}b",
+        "nul\0",
+    ] {
+        assert_eq!(
+            set_name(&root, &id, Some(bad)),
+            Err(BackupError::BadName),
+            "{bad:?}"
+        );
+        assert_eq!(files_under(&base), before, "{bad:?}");
+    }
+    assert_eq!(
+        set_name(&root, "20261220-999999", Some(&long)),
+        Err(BackupError::BadName)
+    );
+    // Characters are counted, not bytes; anything else is kept as typed,
+    // and nothing is named after it.
+    let forty = "é".repeat(40);
+    set_name(&root, &id, Some(&forty)).unwrap();
+    assert_eq!(load(&root, &id).unwrap().meta.name, Some(forty));
+    set_name(&root, &id, Some("<b>\"x\" & 'y'</b> ../..\\a")).unwrap();
+    assert_eq!(
+        load(&root, &id).unwrap().meta.name.as_deref(),
+        Some("<b>\"x\" & 'y'</b> ../..\\a")
+    );
+    assert_eq!(entries(&base).unwrap(), [id]);
+}
+
+#[test]
+fn a_name_on_a_backup_gone_or_being_deleted_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, ids) = stopped_at(dir.path(), &|id| format!("retire {id}"));
+    let base = backups_dir(&root);
+    let before = files_under(&base);
+    assert_eq!(
+        set_name(&root, &ids[0], Some("Sniper")),
+        Err(BackupError::Gone)
+    );
+    assert_eq!(
+        set_name(&root, "20261220-999999", Some("Sniper")),
+        Err(BackupError::Gone)
+    );
+    assert_eq!(files_under(&base), before);
+}
+
+#[test]
+fn a_backup_json_of_an_earlier_launcher_reads_unnamed_unlocked_and_of_its_own_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let id = take(&root, 0).id;
+    let path = backups_dir(&root).join(&id).join(META_FILE);
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(json.get("line").is_some(), "every capture writes its line");
+    assert!(json.get("name").is_none() && json.get("locked").is_none());
+    json.as_object_mut().unwrap().remove("line");
+    fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    let listed = list(&root).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].is_pinned && !listed[0].meta.locked);
+    assert_eq!(listed[0].meta.name, None);
+    assert_eq!(listed[0].line(), id);
+    set_locked(&root, &id, true).unwrap();
+    assert_eq!(pinned(&root), [id.as_str()]);
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(json.get("line").is_none());
+}
+
+#[test]
+fn every_capture_starts_a_line_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    take(&root, 0);
+    take(&root, 1);
+    let lines: std::collections::BTreeSet<String> = list(&root)
+        .unwrap()
+        .iter()
+        .map(|b| b.line().to_string())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert!(lines.iter().all(|l| l.len() == 32));
+}
+
+/// Lock A, Overwrite it (B), restore A, unlock B, then backups until the
+/// line is gone: nothing of it is pinned at any point after the unlock, and
+/// A never is. `fail` names a step of the Overwrite that fails.
+fn overwritten_then_unlocked(fail: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 0).id;
+    set_locked(&root, &a, true).unwrap();
+    let b = overwrite_at(&root, 1, &a, &kept, &mut |step| {
+        if step == fail {
+            return Err(io::Error::other("stopped"));
+        }
+        Ok(())
+    })
+    .unwrap()
+    .id;
+    assert_eq!(pinned(&root), [b.as_str()], "{fail}");
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    guarded(&root, |g| restore(g, &a, at(10), &kept, None)).unwrap();
+    assert_eq!(pinned(&root), [b.as_str()], "{fail}");
+    set_locked(&root, &b, false).unwrap();
+    assert!(pinned(&root).is_empty(), "{fail}");
+    for m in 20..40 {
+        take(&root, m);
+        assert!(pinned(&root).is_empty(), "{fail}: minute {m}");
+        let ids = ids_of(&root);
+        // The newest copy never goes before the older one.
+        assert!(!ids.contains(&a) || ids.contains(&b), "{fail}: minute {m}");
+    }
+    assert!(!ids_of(&root).contains(&a) && !ids_of(&root).contains(&b));
+}
+
+#[test]
+fn an_unlocked_line_is_never_pinned_again_as_its_copies_go() {
+    overwritten_then_unlocked("");
+}
+
+#[test]
+fn without_the_overwrite_s_unlock_of_the_old_copy_retention_still_never_pins_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 0).id;
+    set_locked(&root, &a, true).unwrap();
+    let unlock = format!("unlock {a}");
+    let b = overwrite_at(&root, 1, &a, &kept, &mut |step| {
+        if step == unlock {
+            return Err(io::Error::other("stopped"));
+        }
+        Ok(())
+    })
+    .unwrap()
+    .id;
+    // Stopped between the capture and the unlock of the old copy: exactly
+    // one copy, the new one, is pinned, the old one still says locked.
+    assert_eq!(pinned(&root), [b.as_str()]);
+    assert!(locked_of(&root, &a));
+    // Unlock of the head can't be used here (it unlocks the old copy too);
+    // write the head's own lock away as an earlier launcher would have.
+    let path = backups_dir(&root).join(&b).join(META_FILE);
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("locked");
+    fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+    assert!(pinned(&root).is_empty());
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    guarded(&root, |g| restore(g, &a, at(10), &kept, None)).unwrap();
+    for m in 20..40 {
+        take(&root, m);
+        assert!(pinned(&root).is_empty(), "minute {m}");
+        let ids = ids_of(&root);
+        assert!(!ids.contains(&a) || ids.contains(&b), "minute {m}");
+    }
+}
+
+#[test]
+fn unlock_of_the_newest_copy_unlocks_the_older_ones_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 0).id;
+    set_locked(&root, &a, true).unwrap();
+    let unlock = format!("unlock {a}");
+    let b = overwrite_at(&root, 1, &a, &kept, &mut |step| {
+        if step == unlock {
+            return Err(io::Error::other("stopped"));
+        }
+        Ok(())
+    })
+    .unwrap()
+    .id;
+    assert!(locked_of(&root, &a));
+    // A stop at the newest copy's own write leaves it pinned, the older one
+    // already unlocked.
+    let mut tries = 0;
+    let err = set_locked_with(&root, &b, false, &mut |from, to| {
+        tries += 1;
+        if tries == 2 {
+            return Err(io::Error::other("stopped"));
+        }
+        fs::rename(from, to)
+    });
+    assert_eq!(err, Err(BackupError::Io("stopped".into())));
+    assert!(!locked_of(&root, &a));
+    assert_eq!(pinned(&root), [b.as_str()]);
+    set_locked(&root, &b, false).unwrap();
+    assert!(pinned(&root).is_empty());
+}
+
+#[test]
+fn an_overwrite_unlocks_the_copy_it_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 0).id;
+    set_locked(&root, &a, true).unwrap();
+    let b = overwrite_at(&root, 1, &a, &kept, &mut ok_step).unwrap().id;
+    assert!(!locked_of(&root, &a));
+    assert_eq!(pinned(&root), [b]);
+}

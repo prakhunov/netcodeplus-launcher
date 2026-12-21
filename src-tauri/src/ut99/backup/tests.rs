@@ -12,8 +12,9 @@ use ncp_host::ut99::switch::{game_dir, Recovery};
 use super::super::boundary_tests::{installed, record, Slot};
 use super::super::state;
 use super::{
-    begin_step, dismiss_at, finish_restore, list_at, lock_claimed, restore_claimed, restore_inside,
-    settle_left_step, Asked, Restoring, Ut99Backups, NOTED_WHILE_HELD, RETIRED,
+    begin_step, change_claimed, dismiss_at, finish_restore, list_at, overwrite_claimed,
+    restore_claimed, restore_inside, settle_left_step, Asked, Change, Restoring, Ut99Backups,
+    NOTED_WHILE_HELD, RETIRED,
 };
 
 /// Record in the state that the latest settings step on `root` took the
@@ -929,10 +930,10 @@ fn lock_is_refused_while_the_install_is_busy_and_works_while_the_game_runs() {
     let Err(busy) = super::super::install::InstallSlot::claim() else {
         panic!("the install slot is held");
     };
-    let refusal = tauri::async_runtime::block_on(lock_claimed(
+    let refusal = tauri::async_runtime::block_on(change_claimed(
         fx.state.clone(),
         a.clone(),
-        true,
+        Change::Lock(true),
         |_| None,
         &|_: &Path| false,
     ))
@@ -942,10 +943,10 @@ fn lock_is_refused_while_the_install_is_busy_and_works_while_the_game_runs() {
     drop(held);
     assert!(!fx.list().backups[0].locked);
     let game_runs = |_: &Path| true;
-    let list = tauri::async_runtime::block_on(lock_claimed(
+    let list = tauri::async_runtime::block_on(change_claimed(
         fx.state.clone(),
         a.clone(),
-        true,
+        Change::Lock(true),
         |_| None,
         &game_runs,
     ))
@@ -953,10 +954,10 @@ fn lock_is_refused_while_the_install_is_busy_and_works_while_the_game_runs() {
     assert_eq!(list.backups.len(), 1);
     assert!(list.backups[0].locked);
     assert!(fx.list().backups[0].locked);
-    let list = tauri::async_runtime::block_on(lock_claimed(
+    let list = tauri::async_runtime::block_on(change_claimed(
         fx.state.clone(),
         a,
-        false,
+        Change::Lock(false),
         |_| None,
         &game_runs,
     ))
@@ -977,10 +978,10 @@ fn a_lock_of_a_gone_backup_carries_the_list_without_it() {
     let a = fx.take(0);
     let b = fx.take(1);
     fs::remove_dir_all(backup::backups_dir(&fx.root).join(&b)).unwrap();
-    let refusal = tauri::async_runtime::block_on(lock_claimed(
+    let refusal = tauri::async_runtime::block_on(change_claimed(
         fx.state.clone(),
         b,
-        true,
+        Change::Lock(true),
         |_| None,
         &|_: &Path| false,
     ))
@@ -989,4 +990,129 @@ fn a_lock_of_a_gone_backup_carries_the_list_without_it() {
     let list = refusal.list.expect("the list as it is now");
     let ids: Vec<String> = list.backups.into_iter().map(|b| b.id).collect();
     assert_eq!(ids, [a]);
+}
+
+/// Rename of `id` to `name` as the command does, `running` asked about the
+/// game.
+fn rename(
+    fx: &Fx,
+    id: &str,
+    name: &str,
+    running: &(dyn ncp_host::ut99::boundary::GameProbe + Sync),
+) -> Result<Ut99Backups, super::Ut99LockRefusal> {
+    tauri::async_runtime::block_on(change_claimed(
+        fx.state.clone(),
+        id.to_string(),
+        Change::Name(name.to_string()),
+        |_| None,
+        running,
+    ))
+}
+
+/// Rename waits for no game: refused only while another command holds the
+/// install slot, with nothing changed; it names while the game runs, and an
+/// empty name takes the name away.
+#[test]
+fn rename_is_refused_while_the_install_is_busy_and_works_while_the_game_runs() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = super::super::install::slot_turn();
+    let fx = fixture();
+    recorded(&fx);
+    let a = fx.take(0);
+    let held = super::super::install::InstallSlot::claim().unwrap();
+    let Err(busy) = super::super::install::InstallSlot::claim() else {
+        panic!("the install slot is held");
+    };
+    let refusal = rename(&fx, &a, "Sniper", &|_: &Path| false).unwrap_err();
+    assert_eq!(refusal.message, busy);
+    assert_eq!(refusal.list, None);
+    drop(held);
+    assert_eq!(fx.list().backups[0].name, None);
+    let game_runs = |_: &Path| true;
+    let list = rename(&fx, &a, "  Sniper ", &game_runs).unwrap();
+    assert_eq!(list.backups[0].name.as_deref(), Some("Sniper"));
+    assert!(!list.backups[0].locked, "a name doesn't lock");
+    let list = rename(&fx, &a, "", &game_runs).unwrap();
+    assert_eq!(list.backups[0].name, None);
+    let refusal = rename(&fx, &a, &"x".repeat(41), &game_runs).unwrap_err();
+    assert_eq!(refusal.message, BackupError::BadName.to_string());
+    assert!(refusal.list.is_some());
+}
+
+/// A Rename of a backup gone meanwhile is refused with the host's sentence
+/// and the list as it is now, without it.
+#[test]
+fn a_rename_of_a_gone_backup_carries_the_list_without_it() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = super::super::install::slot_turn();
+    let fx = fixture();
+    recorded(&fx);
+    let a = fx.take(0);
+    let b = fx.take(1);
+    fs::remove_dir_all(backup::backups_dir(&fx.root).join(&b)).unwrap();
+    let refusal = rename(&fx, &b, "Sniper", &|_: &Path| false).unwrap_err();
+    assert_eq!(refusal.message, BackupError::Gone.to_string());
+    let ids: Vec<String> = refusal
+        .list
+        .expect("the list as it is now")
+        .backups
+        .into_iter()
+        .map(|b| b.id)
+        .collect();
+    assert_eq!(ids, [a]);
+}
+
+/// Overwrite needs the game closed and the install slot, like Back up now;
+/// it is refused, with the list, once the backup is no longer pinned; done,
+/// the new copy is pinned and the replaced one is listed, unpinned.
+#[test]
+fn overwrite_needs_the_game_closed_and_a_pinned_backup() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = super::super::install::slot_turn();
+    let fx = fixture();
+    recorded(&fx);
+    let a = fx.take(0);
+    let b = fx.take(1);
+    backup::set_locked(&fx.root, &a, true).unwrap();
+    let run = |id: &str, running: fn(&Path) -> bool| {
+        tauri::async_runtime::block_on(overwrite_claimed(
+            fx.state.clone(),
+            id.to_string(),
+            |_| None,
+            running,
+        ))
+    };
+    let before = fx.ids();
+    let refusal = run(&a, |_| true).unwrap_err();
+    assert_eq!(refusal.message, super::NOW_GAME_RUNNING);
+    assert_eq!(fx.ids(), before);
+    let held = super::super::install::InstallSlot::claim().unwrap();
+    let Err(busy) = super::super::install::InstallSlot::claim() else {
+        panic!("the install slot is held");
+    };
+    assert_eq!(run(&a, |_| false).unwrap_err().message, busy);
+    drop(held);
+    assert_eq!(fx.ids(), before);
+    let refusal = run(&b, |_| false).unwrap_err();
+    assert_eq!(refusal.message, BackupError::NotPinned.to_string());
+    assert!(refusal.list.is_some_and(|l| l.backups.len() == 2));
+    let done = run(&a, |_| false).unwrap();
+    let pinned: Vec<&str> = done
+        .list
+        .backups
+        .iter()
+        .filter(|x| x.pinned)
+        .map(|x| x.id.as_str())
+        .collect();
+    assert_eq!(pinned, [done.id.as_str()]);
+    let old = done.list.backups.iter().find(|x| x.id == a).expect("kept");
+    assert!(old.older && !old.pinned);
+    let refusal = run(&a, |_| false).unwrap_err();
+    assert_eq!(refusal.message, BackupError::NotPinned.to_string());
 }

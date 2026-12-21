@@ -19,11 +19,16 @@
 //! backup deletes old ones: a restore without one marks the backup it put
 //! back and deletes none. A deletion that fails is a note, not an error.
 //!
-//! The player can lock a backup ([`set_locked`], `locked` in its
-//! `backup.json`, kept in its own folder so it outlives the launcher's
-//! state): a locked backup is never deleted by the launcher and is not
-//! counted toward [`Plan::limit`]; the lock is read again right before a
-//! deletion starts, so one taken meanwhile keeps the backup.
+//! Every backup belongs to a line ([`Meta::line`]: a hidden id each capture
+//! writes, the folder's name for backups of earlier launchers). The player
+//! can lock a backup ([`set_locked`], `locked` in its `backup.json`, kept in
+//! its own folder so it outlives the launcher's state) and name it
+//! ([`set_name`]). The newest copy of a line by creation, when locked, is
+//! pinned ([`Backup::is_pinned`]): never deleted by the launcher and not
+//! counted toward [`Plan::limit`]; the pin is read again right before a
+//! deletion starts, so a lock taken meanwhile keeps the backup. Overwrite
+//! ([`overwrite`]) takes a new backup of the pinned one's line with its name
+//! and lock: the copy it replaces is ordinary from then on.
 //!
 //! The folders are made fresh with plain names, nothing followed through a
 //! link (the folder `backups` itself included), the files placed with moves
@@ -216,6 +221,17 @@ pub struct Meta {
     /// launchers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    /// The name the player gave it ([`set_name`]); duplicates are allowed.
+    /// Shown only as text, never used in a path. Absent when none, and in
+    /// backups of earlier launchers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The hidden id of the line of copies it belongs to: a fresh random one
+    /// at every capture, or the overwritten backup's ([`overwrite`]).
+    /// Absent in backups of earlier launchers, read as the folder's name
+    /// ([`Backup::line`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
 }
 
 /// The settings of a PG settings list by name only, no values: per file
@@ -270,6 +286,13 @@ pub struct Backup {
     /// Each file's bytes, `None` for a file the game didn't have, in
     /// [`ORDER`].
     copies: Vec<(SettingsFile, Option<Vec<u8>>)>,
+    /// It is the newest copy of its line ([`Self::line`]) by creation, never
+    /// by last use. Set only by [`list`]; `false` elsewhere.
+    pub is_newest: bool,
+    /// It is pinned: [`Self::is_newest`] and locked. Never deleted by the
+    /// launcher, not counted toward the limit. Set only by [`list`]; `false`
+    /// elsewhere.
+    pub is_pinned: bool,
 }
 
 impl Backup {
@@ -316,6 +339,13 @@ impl Backup {
         self.meta
             .restored_at
             .map_or(self.meta.at, |r| r.max(self.meta.at))
+    }
+
+    /// The hidden id of its line of copies: [`Meta::line`], or its folder's
+    /// name for a backup of an earlier launcher.
+    #[must_use]
+    pub fn line(&self) -> &str {
+        self.meta.line.as_deref().unwrap_or(&self.id)
     }
 }
 
@@ -478,6 +508,17 @@ pub enum BackupError {
     /// The backup is gone or its deletion started: nothing was changed.
     #[error("That backup isn't there any more.")]
     Gone,
+    /// A name that is too long or holds a control character or a line
+    /// break: nothing was changed.
+    #[error("A name can have up to 40 characters.")]
+    BadName,
+    /// Overwrite of a backup that is not locked (or has a newer copy) any
+    /// more: nothing was changed.
+    #[error("That backup isn't locked any more, so nothing was overwritten.")]
+    NotPinned,
+    /// Lock or Unlock of a backup that has a newer copy: nothing was changed.
+    #[error("That backup has a newer copy, so it can't be locked or unlocked.")]
+    OlderCopy,
 }
 
 /// Where a restore stopped ([`BackupError::PartWay`]).
@@ -616,18 +657,21 @@ pub(crate) fn capture_with(
     step: &mut Step<'_>,
 ) -> Result<Taken, BackupError> {
     let held = read_now(inside)?;
-    capture_held(inside, reason, plan, keep, held, step)
+    capture_held(inside, reason, plan, keep, held, None, step)
 }
 
 /// [`capture_with`] of the files as `held` holds them, read by the caller:
 /// what the backup holds is exactly what the caller's later steps compare
-/// against.
+/// against. `profile`: the line and name of the pinned backup it overwrites
+/// ([`overwrite`]): the new one gets them and is locked, in its one write of
+/// `backup.json`; `None`: a fresh line, no name, not locked.
 fn capture_held(
     inside: &Closed<'_>,
     reason: Reason,
     plan: &Plan<'_>,
     keep: &[&str],
     held: Held,
+    profile: Option<(&str, Option<&str>)>,
     step: &mut Step<'_>,
 ) -> Result<Taken, BackupError> {
     let record = match inside.record() {
@@ -654,7 +698,9 @@ fn capture_held(
         reason,
         restored_at: None,
         pg_keys: plan.keys.cloned(),
-        locked: false,
+        locked: profile.is_some(),
+        name: profile.and_then(|(_, name)| name.map(str::to_string)),
+        line: Some(profile.map_or_else(fresh_line, |(line, _)| line.to_string())),
         files: held
             .files
             .iter()
@@ -882,8 +928,11 @@ fn write_retiring(base: &Path, entries: &[Retiring]) -> io::Result<()> {
 }
 
 /// Delete the backups of `root` beyond the `limit()` most recently used,
-/// oldest first, never one of `keep` nor a locked one; locked ones are not
-/// counted. `limit()` is asked again before
+/// oldest first, never one of `keep` nor a pinned one; pinned ones are not
+/// counted. The newest copy of a line (by creation) is never deleted while
+/// an older copy of it is there: its oldest copy goes in its place, however
+/// recently used, so a line loses its newest copy only as its last one.
+/// `limit()` is asked again before
 /// every single deletion, so a number saved while this runs decides the
 /// deletions that are still to come; deletions an earlier prune started
 /// are finished first ([`finish_recorded`]). Returns the ones deleted and a
@@ -896,13 +945,14 @@ fn prune(
     step: &mut Step<'_>,
 ) -> (Vec<String>, Vec<String>) {
     let base = backups_dir(root);
-    let all: Vec<Backup> = match list(root) {
-        Ok(all) => all.into_iter().filter(|b| !b.meta.locked).collect(),
+    let listed: Vec<Backup> = match list(root) {
+        Ok(all) => all,
         Err(e) => {
             tracing::warn!(error = %e, "old backups not looked at");
             return (Vec::new(), Vec::new());
         }
     };
+    let all: Vec<&Backup> = listed.iter().filter(|b| !b.is_pinned).collect();
     if !base.exists() {
         return (Vec::new(), Vec::new());
     }
@@ -920,13 +970,32 @@ fn prune(
     };
     finish_recorded(root, &mut record, &mut notes, step);
     let mut pruned = Vec::new();
-    for (at, old) in all.iter().enumerate().rev() {
+    // Gone (or tried) this pass, and the newest copies spared for an older
+    // one: a slot that comes to a backup already gone takes a spared one.
+    let mut done: Vec<&str> = Vec::new();
+    let mut spared: Vec<&Backup> = Vec::new();
+    for (at, slot) in all.iter().enumerate().rev() {
         if at < limit() {
             break;
         }
-        if keep.contains(&old.id.as_str()) {
+        if keep.contains(&slot.id.as_str()) {
             continue;
         }
+        let candidate = if done.contains(&slot.id.as_str()) {
+            match spared.pop() {
+                Some(spared) => spared,
+                None => continue,
+            }
+        } else {
+            *slot
+        };
+        let Some(old) = in_place_of(&listed, candidate, keep, &pruned) else {
+            continue;
+        };
+        if old.id != candidate.id {
+            spared.push(candidate);
+        }
+        done.push(&old.id);
         match delete(root, &old.id, &mut record, step) {
             Ok(true) => pruned.push(old.id.clone()),
             Ok(false) => {}
@@ -937,6 +1006,35 @@ fn prune(
         }
     }
     (pruned, notes)
+}
+
+/// What a prune deletes for `candidate` among the backups `listed`, those
+/// in `gone` deleted already: `candidate` itself, unless it is the newest copy of its
+/// line (by creation) with an older copy still there; then the oldest such
+/// copy, or nothing when every one is in `keep`.
+fn in_place_of<'a>(
+    listed: &'a [Backup],
+    candidate: &'a Backup,
+    keep: &[&str],
+    gone: &[String],
+) -> Option<&'a Backup> {
+    let created = |b: &Backup| (b.meta.at, b.id.clone());
+    let older: Vec<&Backup> = listed
+        .iter()
+        .filter(|b| {
+            b.line() == candidate.line() && !gone.contains(&b.id) && created(b) < created(candidate)
+        })
+        .collect();
+    let newer = listed.iter().any(|b| {
+        b.line() == candidate.line() && !gone.contains(&b.id) && created(b) > created(candidate)
+    });
+    if newer || older.is_empty() {
+        return Some(candidate);
+    }
+    older
+        .into_iter()
+        .filter(|b| !keep.contains(&b.id.as_str()))
+        .min_by_key(|b| created(b))
 }
 
 /// What is at `dir` right now: `Ok(None)` when it is certainly gone, the
@@ -1092,10 +1190,10 @@ fn delete(
         .ok_or_else(|| io::Error::other("its folder can't be identified"))?;
     step(&format!("record {id}"))?;
     // A lock taken since the candidates were chosen keeps the backup.
-    if load(root, id)
-        .ok_or_else(|| io::Error::other("it changed"))?
-        .meta
-        .locked
+    if list(root)
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .iter()
+        .any(|b| b.id == id && b.is_pinned)
     {
         return Ok(false);
     }
@@ -1210,6 +1308,25 @@ pub fn list(root: &Path) -> Result<Vec<Backup>, BackupError> {
             &a.id,
         ))
     });
+    // Per line, its newest copy by creation (made last; the folder name
+    // breaks a tie), never by last use, is pinned when it is locked.
+    let mut newest: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (at, b) in found.iter().enumerate() {
+        let key = (b.meta.at, b.id.as_str());
+        newest
+            .entry(b.line().to_string())
+            .and_modify(|best| {
+                if key > (found[*best].meta.at, found[*best].id.as_str()) {
+                    *best = at;
+                }
+            })
+            .or_insert(at);
+    }
+    for at in newest.into_values() {
+        let b = &mut found[at];
+        b.is_newest = true;
+        b.is_pinned = b.meta.locked;
+    }
     Ok(found)
 }
 
@@ -1281,26 +1398,42 @@ fn load(root: &Path, id: &str) -> Option<Backup> {
         id: id.to_string(),
         meta,
         copies: copies_read,
+        is_newest: false,
+        is_pinned: false,
     })
 }
 
-/// Lock (`locked`) or unlock the complete backup `id` of the install at
-/// `root` ([`Meta::locked`]): its `backup.json` is rewritten whole beside
-/// the folder `backups/<id>` (never inside it, so the backup stays complete
-/// throughout), synced, and moved over the old one in one step. Right
-/// before every try of that move, the first and each one after a transient
-/// lock ([`commit::retrying`]), the folder must still be the one read, a
-/// complete backup with the `backup.json` bytes read, whose deletion has
-/// not started. The copies and the rest of `backup.json` are never changed.
-/// Already so: nothing is written.
+/// The most characters a backup's name has, after trimming.
+pub const NAME_CHARS: usize = 40;
+
+/// The name `name` saves: trimmed; `None` (no name) when absent, empty or
+/// only white space.
 ///
 /// # Errors
 ///
-/// [`BackupError::Gone`] when its folder is gone, another one, or its
-/// deletion started; [`BackupError::NotABackup`] for a folder that is not a
-/// complete backup or whose `backup.json` changed; [`BackupError::Io`] when
-/// `backups` is a link or not a folder, or a read or write failed. Nothing
-/// is changed on any error.
+/// [`BackupError::BadName`]: more than [`NAME_CHARS`] characters, or a
+/// control character or line break in it.
+pub fn valid_name(name: Option<&str>) -> Result<Option<String>, BackupError> {
+    let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(None);
+    };
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if name.chars().count() > NAME_CHARS || name.chars().any(breaks) {
+        return Err(BackupError::BadName);
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// Lock (`locked`) or unlock the complete backup `id` of the install at
+/// `root` ([`Meta::locked`]), as [`update_meta_with`] writes it; only the
+/// newest copy of its line ([`Backup::line`], by creation): a lock on an
+/// older copy would pin nothing. Unlock also unlocks every older copy of
+/// the line, oldest first, before the newest.
+///
+/// # Errors
+///
+/// [`BackupError::OlderCopy`] for an older copy; otherwise as
+/// [`update_meta_with`].
 pub fn set_locked(root: &Path, id: &str, locked: bool) -> Result<(), BackupError> {
     set_locked_with(root, id, locked, &mut |from, to| fs::rename(from, to))
 }
@@ -1313,6 +1446,171 @@ pub(crate) fn set_locked_with(
     locked: bool,
     rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), BackupError> {
+    let (one, all) = listed_one(root, id)?;
+    let mut older: Vec<&Backup> = all
+        .iter()
+        .filter(|o| o.line() == one.line() && o.id != one.id)
+        .collect();
+    if older
+        .iter()
+        .any(|o| (o.meta.at, &o.id) > (one.meta.at, &one.id))
+    {
+        return Err(BackupError::OlderCopy);
+    }
+    let set = |locked: bool| {
+        move |meta: &Meta| Meta {
+            locked,
+            ..meta.clone()
+        }
+    };
+    // Unlock: every older copy first, the newest last, so no older copy is
+    // left locked to be pinned once the newest is gone, and a stop part-way
+    // leaves the newest still pinned.
+    if !locked {
+        older.retain(|o| o.meta.locked);
+        older.sort_by(|a, b| (a.meta.at, &a.id).cmp(&(b.meta.at, &b.id)));
+        for o in older {
+            update_meta_with(root, &o.id, &set(false), rename)?;
+        }
+    }
+    update_meta_with(root, id, &set(locked), rename)
+}
+
+/// Name the complete backup `id` of the install at `root` ([`Meta::name`],
+/// checked by [`valid_name`] before anything is read); `None` or an empty
+/// name takes the name away. A name doesn't lock. Written as
+/// [`update_meta_with`] writes.
+///
+/// # Errors
+///
+/// [`BackupError::BadName`] before anything is read or written; otherwise
+/// as [`update_meta_with`].
+pub fn set_name(root: &Path, id: &str, name: Option<&str>) -> Result<(), BackupError> {
+    let name = valid_name(name)?;
+    update_meta_with(
+        root,
+        id,
+        &|meta| Meta {
+            name: name.clone(),
+            ..meta.clone()
+        },
+        &mut |from, to| fs::rename(from, to),
+    )
+}
+
+/// A fresh, random line id ([`Meta::line`]): hidden, never shown.
+fn fresh_line() -> String {
+    use std::hash::BuildHasher;
+    let mut h = Sha256::new();
+    for n in 0u8..4 {
+        h.update(
+            std::collections::hash_map::RandomState::new()
+                .hash_one(n)
+                .to_le_bytes(),
+        );
+    }
+    h.update(Utc::now().to_rfc3339().as_bytes());
+    h.update(std::process::id().to_le_bytes());
+    h.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The backup `id` of `root` as listed, after [`lockable`] (gone or being
+/// deleted: [`BackupError::Gone`]), with every backup listed.
+fn listed_one(root: &Path, id: &str) -> Result<(Backup, Vec<Backup>), BackupError> {
+    lockable(root, id)?;
+    let all = list(root)?;
+    let one = all
+        .iter()
+        .find(|b| b.id == id)
+        .cloned()
+        .ok_or(BackupError::Gone)?;
+    Ok((one, all))
+}
+
+/// Overwrite the pinned backup `id` ([`Backup::is_pinned`]) with the
+/// settings files of the game in use: a backup of its line with its name,
+/// locked, all in the one write of its `backup.json`, so it is the pinned
+/// copy from then on; until then `id` is. The copy replaced is an ordinary
+/// backup from then on: kept by this backup's own retention pass, counted
+/// from the next one.
+///
+/// # Errors
+///
+/// [`BackupError::Gone`] or [`BackupError::NotPinned`] before anything is
+/// written; otherwise as [`capture`].
+pub fn overwrite(inside: &Closed<'_>, plan: &Plan<'_>, id: &str) -> Result<Taken, BackupError> {
+    overwrite_with(inside, plan, id, &mut |_| Ok(()))
+}
+
+/// [`overwrite`] with `step` asked right before each write.
+pub(crate) fn overwrite_with(
+    inside: &Closed<'_>,
+    plan: &Plan<'_>,
+    id: &str,
+    step: &mut Step<'_>,
+) -> Result<Taken, BackupError> {
+    let (old, _) = listed_one(inside.root(), id)?;
+    if !old.is_pinned {
+        return Err(BackupError::NotPinned);
+    }
+    let held = read_now(inside)?;
+    let taken = capture_held(
+        inside,
+        Reason::Manual,
+        plan,
+        &[id],
+        held,
+        Some((old.line(), old.meta.name.as_deref())),
+        step,
+    )?;
+    // The copy replaced keeps no lock: once the new one is gone it must not
+    // be pinned again. Best effort: the retention pass never deletes the
+    // newest copy of a line before its older ones.
+    let unlocked = step(&format!("unlock {id}"))
+        .map_err(|e| io_error(&e))
+        .and_then(|()| {
+            update_meta_with(
+                inside.root(),
+                id,
+                &|meta| Meta {
+                    locked: false,
+                    ..meta.clone()
+                },
+                &mut |from, to| fs::rename(from, to),
+            )
+        });
+    if let Err(e) = unlocked {
+        tracing::warn!(backup = %id, error = %e, "an overwritten backup couldn't be unlocked");
+    }
+    Ok(taken)
+}
+
+/// Rewrite `backup.json` of the complete backup `id` of `root` as `change`
+/// makes it of the one read: written whole beside the folder
+/// `backups/<id>` (never inside it, so the backup stays complete
+/// throughout), synced, and moved over the old one in one step. Right
+/// before every try of that move, the first and each one after a transient
+/// lock ([`commit::retrying`]), the folder must still be the one read, a
+/// complete backup with the `backup.json` bytes read, whose deletion has
+/// not started. The copies are never changed. Nothing to change: nothing is
+/// written.
+///
+/// # Errors
+///
+/// [`BackupError::Gone`] when its folder is gone, another one, or its
+/// deletion started; [`BackupError::NotABackup`] for a folder that is not a
+/// complete backup or whose `backup.json` changed; [`BackupError::Io`] when
+/// `backups` is a link or not a folder, or a read or write failed. Nothing
+/// is changed on any error.
+fn update_meta_with(
+    root: &Path,
+    id: &str,
+    change: &dyn Fn(&Meta) -> Meta,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), BackupError> {
     let base = backups_dir(root);
     let dir = base.join(id);
     let identity = crate::ut99::switch::readable_identity(&dir);
@@ -1321,13 +1619,10 @@ pub(crate) fn set_locked_with(
     let read = read_here(&dir.join(META_FILE))
         .map_err(|e| io_error(&e))?
         .ok_or(BackupError::Gone)?;
-    if source.meta.locked == locked {
+    let meta = change(&source.meta);
+    if meta == source.meta {
         return Ok(());
     }
-    let meta = Meta {
-        locked,
-        ..source.meta.clone()
-    };
     let json = serde_json::to_vec_pretty(&meta).map_err(|e| BackupError::Io(e.to_string()))?;
     let mut tmp = NamedTempFile::new_in(&base).map_err(|e| io_error(&e))?;
     tmp.write_all(&json).map_err(|e| io_error(&e))?;
@@ -1577,6 +1872,7 @@ pub(crate) fn restore_onto_with(
                 &Plan { limit, ..*plan },
                 &[id],
                 now_held.clone(),
+                None,
                 step,
             )?
         }),

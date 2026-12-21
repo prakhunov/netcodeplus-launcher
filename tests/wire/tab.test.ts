@@ -74,8 +74,19 @@ import {
   stepBackup,
   stepLine,
   isLocked,
+  isPinned,
+  lockButton,
   lockRefusal,
   setLockedCall,
+  renameCall,
+  overwriteCall,
+  overwriteQuestion,
+  splitBackups,
+  otherToggle,
+  backupTitle,
+  backupCellsHtml,
+  backupAria,
+  NO_PINNED,
   LOCKED_NOT_COUNTED,
   type Ut99BackedUp,
   type Ut99Backup,
@@ -238,6 +249,20 @@ test("the note at the top shows each line until it is followed or dismissed", ()
 
 const backupsWire = read("backups.json") as {
   list: { command: string; args: unknown; returns: { name: string; value: Ut99Backups }[] };
+  rename: {
+    command: string;
+    args: { id: string; name: string };
+    requests: { name: string; args: { id: string; name: string } }[];
+    returns: { name: string; value: Ut99Backups }[];
+    refusals: { name: string; value: Ut99LockRefusal }[];
+  };
+  overwrite: {
+    command: string;
+    args: { id: string };
+    requests: { name: string; args: { id: string } }[];
+    returns: { name: string; value: Ut99BackedUp }[];
+    refusals: { name: string; value: Ut99LockRefusal }[];
+  };
   lock: {
     command: string;
     args: { id: string; locked: boolean };
@@ -289,7 +314,12 @@ const BACKUP_KEYS = {
   removes: 1,
   pg_values: 1,
   locked: 1,
+  name: 1,
+  pinned: 1,
+  older: 1,
 } satisfies Record<keyof Ut99Backup, 1>;
+// The backend sends these only when set.
+const ROW_OPTIONAL_KEYS = ["locked", "name", "older", "pinned"];
 const REFUSAL_KEYS = {
   message: 1,
   backup: 1,
@@ -324,10 +354,11 @@ const keys = (o: object) => Object.keys(o).sort();
 function checkList(list: Ut99Backups, name: string): void {
   assert.deepEqual(keys(list), keys(LIST_KEYS), name);
   for (const b of list.backups) {
-    // `locked` comes only when true.
-    const sent = keys(b).filter((k) => k !== "locked");
-    assert.deepEqual(sent, keys(BACKUP_KEYS).filter((k) => k !== "locked"), `${name}: ${b.id}`);
-    if ("locked" in b) assert.equal(b.locked, true, `${name}: ${b.id}`);
+    // `locked`, `pinned` and `older` come only when true, `name` only when set.
+    const sent = keys(b).filter((k) => !ROW_OPTIONAL_KEYS.includes(k));
+    assert.deepEqual(sent, keys(BACKUP_KEYS).filter((k) => !ROW_OPTIONAL_KEYS.includes(k)), `${name}: ${b.id}`);
+    for (const k of ["locked", "pinned", "older"] as const) if (k in b) assert.equal(b[k], true, `${name}: ${b.id} ${k}`);
+    if ("name" in b) assert.equal(typeof b.name === "string" && b.name !== "", true, `${name}: ${b.id}`);
     assert.deepEqual(keys(b.reason), REASON_KEYS[b.reason.kind], `${name}: ${b.id}`);
     assert.deepEqual(keys(b.build), ["arch", "tag"], `${name}: ${b.id}`);
   }
@@ -513,7 +544,7 @@ test("a restore says what it did: put back, put back without a backup, or alread
 test("with automatic backups off a step asks once, and its button decides `backup`", () => {
   const steps: BackupStep[] = [
     { kind: "reset", file: "User.ini" },
-    { kind: "restore", date: "20 Dec 2026 at 10:15", removes: [] },
+    { kind: "restore", date: "2026-12-20 10:15", removes: [] },
     { kind: "import", settings: "12 settings" },
   ];
   const prompts = steps.map(backupPrompt);
@@ -527,7 +558,7 @@ test("with automatic backups off a step asks once, and its button decides `backu
     },
     {
       title: "Restore settings",
-      text: "Put your settings back as they were on 20 Dec 2026 at 10:15?\n\nBack up your current settings first?",
+      text: "Put your settings back as they were on 2026-12-20 10:15?\n\nBack up your current settings first?",
       yes: "Back up and restore",
       no: "Restore without a backup",
       cancel: "Cancel",
@@ -764,22 +795,22 @@ test("a backup of another build is restored like any other: the tab sends it, an
   assert.equal(b.same_build, false);
   assert.deepEqual(restoreCall(b, other.args.backup, other.args.undo, other.args.removes), { command: backupsWire.restore.command, args: other.args });
   assert.equal(otherBuildText(b), "Made on v469e (32-bit)");
-  const date = "10 Dec 2026 at 21:30";
+  const date = "2026-12-10 21:30";
   // Automatic backups on: one confirmation.
   assert.equal(
     restoreQuestion(restoreStep(b, date)),
-    "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now get PG's values. Your current settings are backed up first.",
+    "Put your settings back as they were on 2026-12-10 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now get PG's values. Your current settings are backed up first.",
   );
   const unrecorded = { ...b, pg_values: "no_record" as const };
   assert.equal(
     restoreQuestion(restoreStep(unrecorded, date)),
-    "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now keep the game's own defaults. Your current settings are backed up first.",
+    "Put your settings back as they were on 2026-12-10 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now keep the game's own defaults. Your current settings are backed up first.",
   );
   // Automatic backups off: the one question with three buttons, which claims no backup.
   const asked = backupPrompt(restoreStep(b, date));
   assert.equal(
     asked.text,
-    "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now get PG's values.\n\nBack up your current settings first?",
+    "Put your settings back as they were on 2026-12-10 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now get PG's values.\n\nBack up your current settings first?",
   );
   assert.equal(asked.yes, "Back up and restore");
   assert.equal(asked.no, "Restore without a backup");
@@ -787,7 +818,7 @@ test("a backup of another build is restored like any other: the tab sends it, an
   const same = backups.find((x) => x.same_build);
   if (!same) throw new Error("the fixture has no backup of the installed build");
   assert.deepEqual(restoreStep(same, date), { kind: "restore", date, removes: [] });
-  assert.equal(restoreQuestion(restoreStep(same, date)), "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nYour settings as they are now are saved as a new backup first.");
+  assert.equal(restoreQuestion(restoreStep(same, date)), "Put your settings back as they were on 2026-12-10 21:30?\n\nYour settings as they are now are saved as a new backup first.");
 });
 
 test("a step names the settings new in this build that got PG's values: a few, then how many more", () => {
@@ -896,7 +927,7 @@ test("an Undo the backend refuses because the step changed shows the step as it 
 });
 
 test("Restore sends the files its question named as deleted, even when the list changed while it was open", () => {
-  const date = "20 Dec 2026 at 10:15";
+  const date = "2026-12-20 10:15";
   // The question for B named InstaGibPlus.ini.
   const asked = restoreStep(stepB, date);
   assert.deepEqual(asked.removes, ["InstaGibPlus.ini"]);
@@ -953,7 +984,7 @@ test("Last backup is the backup made last, not the one used last", () => {
 });
 
 test("Restore names the settings files it deletes, before and after", () => {
-  const date = "20 Dec 2026 at 10:15";
+  const date = "2026-12-20 10:15";
   const one = stepB;
   const two = { ...stepB, removes: ["User.ini", "InstaGibPlus.ini"] };
   assert.equal(rowRemovesText(one), "Restoring it deletes your InstaGibPlus.ini.");
@@ -962,12 +993,12 @@ test("Restore names the settings files it deletes, before and after", () => {
   // Backed up first without asking.
   assert.equal(
     restoreQuestion(restoreStep(one, date)),
-    "Put your settings back as they were on 20 Dec 2026 at 10:15?\n\nRestore deletes your InstaGibPlus.ini, because this backup doesn't have it.\n\nYour settings as they are now are saved as a new backup first.",
+    "Put your settings back as they were on 2026-12-20 10:15?\n\nRestore deletes your InstaGibPlus.ini, because this backup doesn't have it.\n\nYour settings as they are now are saved as a new backup first.",
   );
   // Asked: without a backup the files are lost.
   assert.equal(
     backupPrompt(restoreStep(two, date)).text,
-    "Put your settings back as they were on 20 Dec 2026 at 10:15?\n\nRestore deletes your User.ini and InstaGibPlus.ini, because this backup doesn't have them. If you restore without a backup, you can't get them back.\n\nBack up your current settings first?",
+    "Put your settings back as they were on 2026-12-20 10:15?\n\nRestore deletes your User.ini and InstaGibPlus.ini, because this backup doesn't have them. If you restore without a backup, you can't get them back.\n\nBack up your current settings first?",
   );
   // An empty backup deletes all three.
   const empty = { ...stepB, files: [], removes: ["UnrealTournament.ini", "User.ini", "InstaGibPlus.ini"] };
@@ -983,8 +1014,8 @@ test("Restore names the settings files it deletes, before and after", () => {
 
 test("a backup of another build promises PG's values only when the backend says Restore can add them", () => {
   const other = undoWire.list_b.backups[2];
-  const date = "10 Dec 2026 at 21:30";
-  const head = "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup.";
+  const date = "2026-12-10 21:30";
+  const head = "Put your settings back as they were on 2026-12-10 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup.";
   // Offline: PG's list for this build isn't at hand.
   assert.equal(other.pg_values, "no_list");
   assert.equal(
@@ -1046,4 +1077,95 @@ test("a Repair that asks again after it made a settings backup says so, and the 
   assert.deepEqual(repairStoppedLines({ taken: "x", pruned: [] }), [REPAIR_BACKED_UP]);
   assert.equal(prunedText(["a"]), "To keep the number of backups you chose, the launcher deleted 1 old backup.");
   assert.equal(prunedText([]), null);
+});
+
+// ---- Locked and the other backups; names and times ----
+
+test("pinned rows always show under Locked; every other row is behind Show other backups (N)", () => {
+  const after = backupsWire.overwrite.returns[0].value;
+  checkList(after.list, "after Overwrite");
+  const split = splitBackups(after.list.backups);
+  assert.deepEqual(split.pinned.map((b) => b.id), [after.id]);
+  assert.deepEqual(
+    split.other.map((b) => b.id),
+    after.list.backups.filter((b) => b.id !== after.id).map((b) => b.id),
+  );
+  assert.equal(otherToggle(split.other, false), `Show other backups (${split.other.length})`);
+  assert.equal(otherToggle(split.other, true), "Hide other backups");
+  assert.equal(otherToggle([], false), null);
+  // A row says it is pinned; locked alone (an older copy) is not pinned.
+  const row = after.list.backups[1];
+  assert.deepEqual(splitBackups([{ ...row, locked: true }]).pinned, []);
+  assert.deepEqual(splitBackups([{ ...row, locked: true, pinned: true }]).pinned.length, 1);
+  assert.equal(isPinned(row), false);
+  // Every pinned row, however many: no cut there.
+  const many = Array.from({ length: 12 }, (_, n) => ({ ...row, id: `p${n}`, pinned: true, locked: true }));
+  assert.equal(splitBackups(many).pinned.length, 12);
+  assert.equal(NO_PINNED, "Lock a backup to keep it here. The launcher never deletes a locked backup.");
+});
+
+test("Lock or Unlock on the newest copy only, Overwrite on a pinned row", () => {
+  const after = backupsWire.overwrite.returns[0].value.list.backups;
+  const old = after.find((b) => b.id === backupsWire.overwrite.args.id);
+  if (!old) throw new Error("the replaced copy is listed");
+  assert.equal(old.older, true);
+  assert.equal(lockButton(old), null);
+  assert.equal(lockButton(after[0]), "Unlock");
+  assert.equal(lockButton(backupsWire.list.returns[1].value.backups[0]), "Lock");
+  assert.deepEqual(overwriteCall(backupsWire.overwrite.args.id), { command: backupsWire.overwrite.command, args: backupsWire.overwrite.args });
+  for (const r of backupsWire.overwrite.requests) assert.deepEqual(overwriteCall(r.args.id).args, r.args, r.name);
+  // The row Overwrite was offered on was pinned.
+  const shown = backupsWire.lock.returns[0].value.backups.find((b) => b.id === backupsWire.overwrite.args.id);
+  assert.equal(shown && isPinned(shown), true);
+  for (const r of backupsWire.overwrite.refusals) {
+    assert.deepEqual(lockRefusal(r.value), { message: r.value.message, list: r.value.list ?? null }, r.name);
+  }
+});
+
+test("Rename sends the name as typed; a refusal keeps its list", () => {
+  assert.deepEqual(renameCall(backupsWire.rename.args.id, backupsWire.rename.args.name), {
+    command: backupsWire.rename.command,
+    args: backupsWire.rename.args,
+  });
+  for (const r of backupsWire.rename.requests) assert.deepEqual(renameCall(r.args.id, r.args.name).args, r.args, r.name);
+  assert.equal(backupsWire.rename.requests[1].args.name, "");
+  for (const r of backupsWire.rename.refusals) {
+    assert.deepEqual(lockRefusal(r.value), { message: r.value.message, list: r.value.list ?? null }, r.name);
+  }
+  for (const r of backupsWire.rename.returns) checkList(r.value, r.name);
+});
+
+test("a row's title is its name, else its time; the name is escaped everywhere it is shown", () => {
+  const date = (at: string) => `[${at}]`;
+  const plain = backupsWire.list.returns[1].value.backups[0];
+  assert.equal(backupTitle(plain, date), date(plain.at));
+  assert.deepEqual(backupCellsHtml(plain, date), { title: `[${plain.at}]`, sub: backupCellsHtml(plain, date).sub });
+  const name = `<b>"x" & 'y'</b>`;
+  const b = { ...plain, name, reason: { kind: "import" as const, source: "C:\\UT" } };
+  assert.equal(backupTitle(b, date), name);
+  const cells = backupCellsHtml(b, date);
+  const escaped = "&lt;b&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/b&gt;";
+  assert.equal(cells.title, `<strong class="ut99-backups-name">${escaped}</strong>`);
+  assert.equal(cells.sub.startsWith(`[${plain.at}] · `), true);
+  for (const html of [cells.title, cells.sub, backupAria("Restore", b, date), backupAria("Overwrite", b, date)]) {
+    assert.equal(html.includes("<b>") || html.includes(`"x"`), false, html);
+  }
+  assert.equal(backupAria("Restore", b, date), `Restore the backup &quot;${escaped}&quot;`);
+  // Dialogs and the top line are plain text (a dialog, or escaped by the
+  // tab): the name as typed, in quotes.
+  assert.equal(overwriteQuestion(b, date), `Overwrite "${name}" with your current settings? The copy it replaces moves to the other backups.`);
+  assert.equal(overwriteQuestion(plain, date), `Overwrite [${plain.at}] with your current settings? The copy it replaces moves to the other backups.`);
+  assert.equal(restoreQuestion(restoreStep(b, "2026-12-20 10:15")).startsWith(`Restore "${name}"? It puts your settings back as they were on 2026-12-20 10:15.`), true);
+  assert.equal(backupPrompt(restoreStep(b, "2026-12-20 10:15")).text.startsWith(`Restore "${name}"?`), true);
+  const line = stepLine(b, date);
+  assert.equal(line?.text, `You imported settings from C:\\UT on [${b.at}] (backup "${name}").`);
+});
+
+test("a backup's time reads YYYY-MM-DD HH:MM, with seconds when two share a minute", () => {
+  assert.equal(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(when("2026-12-20T10:15:05Z")), true, when("2026-12-20T10:15:05Z"));
+  assert.equal(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:05$/.test(when("2026-12-20T10:15:05Z", true)), true, when("2026-12-20T10:15:05Z", true));
+  const two = datesFor(["2026-12-20T10:15:05Z", "2026-12-20T10:15:40Z", "2026-12-20T11:00:00Z"]);
+  assert.equal(/:40$/.test(two("2026-12-20T10:15:40Z")), true, two("2026-12-20T10:15:40Z"));
+  assert.equal(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(two("2026-12-20T11:00:00Z")), true, two("2026-12-20T11:00:00Z"));
+  assert.equal(when("not a time"), "not a time");
 });

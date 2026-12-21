@@ -3,6 +3,8 @@
 // The requests of ut99.ts whose values the backend compares with its own,
 // built here without the page so tests/wire can check them.
 
+import { escape } from "./ut99-format.js";
+
 // Mirrors ncp_manifest::ut99::Arch (kebab-case).
 export type Ut99Arch = "windows-amd64" | "windows-x86";
 
@@ -290,6 +292,15 @@ export interface Ut99Backup {
   // The player locked it: the launcher never deletes it and doesn't count it
   // toward the number kept. Left out unless locked.
   locked?: boolean;
+  // The name the player gave it. Plain text: shown only escaped, never
+  // used as a path. Left out unless named.
+  name?: string;
+  // The newest copy of its line and locked: never deleted, not counted.
+  // Left out unless so.
+  pinned?: boolean;
+  // An older copy of an overwritten backup: no Lock or Unlock on it. Left
+  // out unless so.
+  older?: boolean;
 }
 
 export type Ut99PgValues = "added" | "no_list" | "no_record";
@@ -395,6 +406,87 @@ export function lockRefusal(err: unknown): Ut99LockRefusal {
 
 // Under the number of backups kept.
 export const LOCKED_NOT_COUNTED = "Locked backups are never deleted and don't count toward this number.";
+
+// The most characters a name has; the backend refuses more.
+export const NAME_MAX = 40;
+
+// The name of `b`, plain text; null when it has none.
+export function backupName(b: Ut99Backup): string | null {
+  return b.name !== undefined && b.name !== "" ? b.name : null;
+}
+
+// What Rename of the backup `id` sends: `name` as typed (the backend trims
+// it; empty takes the name away). Works while the game runs; the backend
+// answers the list afterwards, or refuses as Lock does.
+export function renameCall(id: string, name: string): { command: "ut99_backup_rename"; args: { id: string; name: string } } {
+  return { command: "ut99_backup_rename", args: { id, name } };
+}
+
+// What Overwrite of the pinned backup `id` sends. Needs the game closed; the
+// backend answers as Back up now does, or refuses as Lock does.
+export function overwriteCall(id: string): { command: "ut99_backup_overwrite"; args: { id: string } } {
+  return { command: "ut99_backup_overwrite", args: { id } };
+}
+
+// Pinned: the newest copy of its line and locked. Never deleted, not
+// counted; it shows under Locked and offers Overwrite.
+export function isPinned(b: Ut99Backup): boolean {
+  return b.pinned === true;
+}
+
+// The rows always shown (pinned, every one) and the other backups, both in
+// the backend's order.
+export function splitBackups(backups: readonly Ut99Backup[]): { pinned: Ut99Backup[]; other: Ut99Backup[] } {
+  return { pinned: backups.filter(isPinned), other: backups.filter((b) => !isPinned(b)) };
+}
+
+// The toggle of the other backups: its text, null when there are none.
+export function otherToggle(other: readonly Ut99Backup[], open: boolean): string | null {
+  if (other.length === 0) return null;
+  return open ? "Hide other backups" : `Show other backups (${other.length})`;
+}
+
+// The Lock button of a row: "Lock", "Unlock", or null on an older copy of an
+// overwritten backup (a lock there would pin nothing).
+export function lockButton(b: Ut99Backup): "Lock" | "Unlock" | null {
+  if (b.older === true) return null;
+  return isLocked(b) ? "Unlock" : "Lock";
+}
+
+// A row's title (plain text): its name, or its time as `date` says it.
+export function backupTitle(b: Ut99Backup, date: (at: string) => string): string {
+  return backupName(b) ?? date(b.at);
+}
+
+// How a sentence names `b` (plain text): "Sniper" in quotes, or its time.
+export function backupCalled(b: Ut99Backup, date: (at: string) => string): string {
+  const name = backupName(b);
+  return name === null ? date(b.at) : `"${name}"`;
+}
+
+// A row's title and the smaller text after it, as HTML (escaped): the name
+// in bold, or the time; then, for a named row, its time, and what made it.
+export function backupCellsHtml(b: Ut99Backup, date: (at: string) => string): { title: string; sub: string } {
+  const name = backupName(b);
+  const made = backupRowText(b, date);
+  return name === null
+    ? { title: escape(date(b.at)), sub: escape(made) }
+    : { title: `<strong class="ut99-backups-name">${escape(name)}</strong>`, sub: escape(`${date(b.at)} · ${made}`) };
+}
+
+// A button's aria-label (escaped for an attribute): "Restore the backup
+// "Sniper"", "Lock the backup 2026-12-20 10:15".
+export function backupAria(verb: string, b: Ut99Backup, date: (at: string) => string): string {
+  return escape(`${verb} the backup ${backupCalled(b, date)}`);
+}
+
+// What Overwrite asks (plain text: a dialog).
+export function overwriteQuestion(b: Ut99Backup, date: (at: string) => string): string {
+  return `Overwrite ${backupCalled(b, date)} with your current settings? The copy it replaces moves to the other backups.`;
+}
+
+// Under Locked when nothing is pinned.
+export const NO_PINNED = "Lock a backup to keep it here. The launcher never deletes a locked backup.";
 
 // What Restore of `b` sends; `backup` from [`backupArg`]. `undo`: clicked
 // in the note's line about the step, so the backend restores it only while
@@ -564,15 +656,25 @@ function removesText(files: readonly string[]): string {
 // Its `removes` are the names the question shows, and the ones the
 // restore request sends.
 export function restoreStep(b: Ut99Backup, date: string): RestoreStep {
+  const name = backupName(b);
+  const named = name === null ? {} : { name };
   return b.same_build
-    ? { kind: "restore", date, removes: [...b.removes] }
-    : { kind: "restore", date, removes: [], other: { build: `${b.build.tag} (${archLabel(b.build.arch)})`, pg: b.pg_values } };
+    ? { kind: "restore", date, removes: [...b.removes], ...named }
+    : { kind: "restore", date, removes: [], other: { build: `${b.build.tag} (${archLabel(b.build.arch)})`, pg: b.pg_values }, ...named };
+}
+
+// The first sentence of a restore question (plain text): by the backup's
+// name when it has one.
+function restoreAsk(step: RestoreStep): string {
+  return step.name === undefined
+    ? `Put your settings back as they were on ${step.date}?`
+    : `Restore "${step.name}"? It puts your settings back as they were on ${step.date}.`;
 }
 
 // What a restore `step` ([`restoreStep`]) asks when the launcher backs up
 // without asking.
 export function restoreQuestion(step: RestoreStep): string {
-  const ask = `Put your settings back as they were on ${step.date}?`;
+  const ask = restoreAsk(step);
   if (!step.other) {
     const removes = removesText(step.removes);
     return `${ask}\n\n${removes ? `${removes}\n\n` : ""}Your settings as they are now are saved as a new backup first.`;
@@ -629,20 +731,22 @@ export const PG_NOT_ADDED = {
 } as const;
 
 // The note's line about the step backup `b` (plain text) and its button;
-// null for a backup no step made.
+// null for a backup no step made. A named backup is named after its date.
 export function stepLine(b: Ut99Backup, date: (at: string) => string): { text: string; button: string } | null {
+  const name = backupName(b);
+  const on = name === null ? date(b.at) : `${date(b.at)} (backup "${name}")`;
   switch (b.reason.kind) {
     case "import":
-      return { text: `You imported settings from ${b.reason.source} on ${date(b.at)}.`, button: "Undo the import" };
+      return { text: `You imported settings from ${b.reason.source} on ${on}.`, button: "Undo the import" };
     case "restore_pg":
-      return { text: `You restored PG's ${b.reason.file} on ${date(b.at)}.`, button: "Undo" };
+      return { text: `You restored PG's ${b.reason.file} on ${on}.`, button: "Undo" };
     case "restore":
-      return { text: `You put back your settings from ${date(b.reason.from)} on ${date(b.at)}.`, button: "Undo" };
+      return { text: `You put back your settings from ${date(b.reason.from)} on ${on}.`, button: "Undo" };
     case "use_pg_all":
-      return { text: `You set your settings to PG's values on ${date(b.at)}.`, button: "Undo" };
+      return { text: `You set your settings to PG's values on ${on}.`, button: "Undo" };
     case "clean_reinstall":
       return {
-        text: `You made a clean reinstall on ${date(b.at)}. Your settings from before are saved as a backup.`,
+        text: `You made a clean reinstall on ${on}. Your settings from before are saved as a backup.`,
         button: "Restore my settings",
       };
     // Those steps carry the settings over: nothing to undo.
@@ -709,12 +813,14 @@ export interface BackupPrompt {
 
 // `removes`: the settings files it deletes (a backup's `removes`).
 // `other`: the backup was made on another build (`build` named as a row
-// names it); `pg`: its `pg_values`.
+// names it); `pg`: its `pg_values`. `name`: the backup's name, plain text,
+// when it has one.
 export interface RestoreStep {
   kind: "restore";
   date: string;
   removes: string[];
   other?: { build: string; pg: Ut99PgValues | null };
+  name?: string;
 }
 
 export type BackupStep =
@@ -750,7 +856,7 @@ export function backupPrompt(step: BackupStep): BackupPrompt {
         : "";
       return {
         title: "Restore settings",
-        text: `Put your settings back as they were on ${step.date}?\n\n${lost}${step.other ? `${otherBuildRestore(step.other.build, step.other.pg)}\n\n` : ""}${ASK}`,
+        text: `${restoreAsk(step)}\n\n${lost}${step.other ? `${otherBuildRestore(step.other.build, step.other.pg)}\n\n` : ""}${ASK}`,
         yes: "Back up and restore",
         no: "Restore without a backup",
         cancel: "Cancel",

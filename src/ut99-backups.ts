@@ -1,11 +1,14 @@
 // ---- UT99 tab: the "Settings backups" box ------------------------------------
 //
-// A full-width strip: whether the launcher backs up by itself or asks, the
-// newest backup, Back up now, how many backups are kept (Change opens the
-// number), and Show backups, which opens the list (newest first, the newest
-// few until Show all). Back up now takes one, Restore puts one back, Lock
-// keeps one from ever being deleted (it works while the game runs). Read
-// errors and results stay outside the list, so they show while it is closed.
+// A full-width strip, "Settings profiles": whether the launcher backs up by
+// itself or asks, Back up now, every pinned backup (locked, the newest copy
+// of its line) under Locked, the newest other backup, how many backups are
+// kept (Change opens the number), and Show other backups, which opens the
+// rest (newest first, the newest few until Show all). Restore puts one back,
+// Lock and Unlock pin and unpin, Rename names, Overwrite saves the current
+// settings over a pinned one; Lock, Unlock and Rename work while the game
+// runs. Read errors and results stay outside the list, so they show while
+// it is closed.
 // The note at the top of the tab offers Restore of the backend's step
 // backup as its Undo (data-ut99-backup="restore" there too) and its Dismiss
 // (data-ut99-backup="dismiss-step"). The commands and their answers are
@@ -24,18 +27,29 @@ import {
   archLabel,
   backsUpAutomatically,
   backupNowCall,
+  backupAria,
+  backupCalled,
+  backupCellsHtml,
+  backupName,
   backupReasonText,
-  backupRowText,
   backupsKeptOf,
   backupsListCall,
   dismissStepCall,
   isLocked,
+  isPinned,
   LOCKED_NOT_COUNTED,
+  lockButton,
   lockRefusal,
+  NAME_MAX,
+  NO_PINNED,
   newestMade,
+  otherToggle,
+  overwriteCall,
+  overwriteQuestion,
   otherBuildText,
   restoreQuestion,
   refusalShown,
+  renameCall,
   restoreRefusal,
   restoreRequest,
   restoreStep,
@@ -45,6 +59,7 @@ import {
   setLockedCall,
   shownBackups,
   shownStep,
+  splitBackups,
   type Ut99BackedUp,
   type Ut99Backup,
   type Ut99Backups,
@@ -83,6 +98,10 @@ const box = {
   keptText: null as string | null,
   // The number is being saved.
   saving: false,
+  // The backup whose name is being edited (Rename pressed); null: none.
+  renaming: null as string | null,
+  // What the name field holds while the player edits it.
+  nameText: "",
 };
 
 let hooks: BackupsHooks = {
@@ -180,31 +199,56 @@ export function notesHtml(notes: readonly string[]): string {
   return notes.map((n) => `<div class="src">${escape(n)}</div>`).join("");
 }
 
-// `off`: Restore is off (the game runs or another change runs); `lockOff`:
-// Lock is off (another change of the box runs), never for the game.
+// The rows of one table: a title cell (the name in bold, or the time; then
+// the time of a named row and what made it, smaller), the build, and the
+// row's buttons. `off`: Restore and Overwrite are off (the game runs or
+// another change runs); `lockOff`: Lock, Unlock and Rename are off (another
+// change of the box runs), never for the game.
 function rowHtml(b: Ut99Backup, off: string, lockOff: string, date: (at: string) => string): string {
-  const at = escape(date(b.at));
+  const id = escape(b.id);
   const other = b.same_build
     ? ""
     : ` <span class="ut99-backups-other" title="${escape(otherBuildText(b))}">Other build</span>`;
   const build = `${escape(b.build.tag)} · ${escape(archLabel(b.build.arch))}${other}`;
-  const locked = isLocked(b);
-  const mark = locked ? ` <span class="ut99-backups-locked">Locked</span>` : "";
-  const action = `<button type="button" class="ut99-secondary" data-ut99-backup="restore" data-id="${escape(b.id)}" aria-label="Restore the backup from ${at}"${off}>Restore</button>`;
-  const lock = `<button type="button" class="ut99-secondary" data-ut99-backup="lock" data-id="${escape(b.id)}" data-lock="${!locked}" aria-label="${locked ? "Unlock" : "Lock"} the backup from ${at}"${lockOff}>${locked ? "Unlock" : "Lock"}</button>`;
+  const mark = isLocked(b) ? ` <span class="ut99-backups-locked">Locked</span>` : "";
+  const cells = backupCellsHtml(b, date);
+  const lockText = lockButton(b);
+  const buttons = [
+    `<button type="button" class="ut99-secondary" data-ut99-backup="restore" data-id="${id}" aria-label="${backupAria("Restore", b, date)}"${off}>Restore</button>`,
+    isPinned(b)
+      ? `<button type="button" class="ut99-secondary" data-ut99-backup="overwrite" data-id="${id}" aria-label="${backupAria("Overwrite", b, date)}"${off}>Overwrite</button>`
+      : "",
+    lockText === null
+      ? ""
+      : `<button type="button" class="ut99-secondary" data-ut99-backup="lock" data-id="${id}" data-lock="${lockText === "Lock"}" aria-label="${backupAria(lockText, b, date)}"${lockOff}>${lockText}</button>`,
+    `<button type="button" class="ut99-secondary" data-ut99-backup="rename" data-id="${id}" aria-label="${backupAria("Rename", b, date)}"${lockOff}>Rename</button>`,
+  ].join("");
+  const title =
+    box.renaming === b.id
+      ? `<div class="ut99-row ut99-backups-rename"><input id="ut99-backups-name" type="text" maxlength="${NAME_MAX}" aria-label="${backupAria("Name for", b, date)}" value="${escape(box.nameText)}"${lockOff} />
+      <button type="button" class="ut99-secondary" data-ut99-backup="save-name" data-id="${id}"${lockOff}>Save</button>
+      <button type="button" class="link-btn" data-ut99-backup="cancel-name"${lockOff}>Cancel</button></div>`
+      : `${cells.title}${mark}`;
   const removes = rowRemovesText(b);
   return `<tr${b.same_build ? "" : ` class="ut99-backups-cross"`}>
-    <td class="ut99-backups-when">${at}${mark}</td>
-    <td class="ut99-backups-reason">${escape(backupRowText(b, date))}${
+    <td class="ut99-backups-when">${title}<div class="ut99-backups-sub">${cells.sub}</div>${
       removes === null ? "" : `<div class="ut99-backups-removes">${escape(removes)}</div>`
     }</td>
     <td class="ut99-backups-build">${build}</td>
-    <td class="ut99-backups-act">${action}${lock}</td></tr>`;
+    <td class="ut99-backups-act">${buttons}</td></tr>`;
 }
 
-// The open list: what a backup holds, the rows, and Show all.
-function historyHtml(list: Ut99Backups, off: string, lockOff: string): string {
-  const shown = shownBackups(list.backups, box.all);
+// A table of `rows`.
+function tableHtml(rows: readonly Ut99Backup[], off: string, lockOff: string, date: (at: string) => string): string {
+  return `<table class="ut99-backups-table">
+      <thead><tr><th scope="col">Backup</th><th scope="col">Game build</th><th scope="col"><span class="ut99-backups-sr">Actions</span></th></tr></thead>
+      <tbody>${rows.map((b) => rowHtml(b, off, lockOff, date)).join("")}</tbody>
+    </table>`;
+}
+
+// The other backups, opened: what a backup holds, the rows, and Show all.
+function historyHtml(list: Ut99Backups, other: readonly Ut99Backup[], off: string, lockOff: string): string {
+  const shown = shownBackups(other, box.all);
   const date = backupDate();
   const more =
     shown.more === null
@@ -216,10 +260,7 @@ function historyHtml(list: Ut99Backups, off: string, lockOff: string): string {
   return `<div id="ut99-backups-history" class="ut99-backups-history">
     <div class="src">Restore puts your settings files back as they were at that time. These are your settings files only: to go back to the game build you had before an update, use Restore previous build under Advanced options.</div>
     ${cross}
-    <table class="ut99-backups-table">
-      <thead><tr><th scope="col">When</th><th scope="col">Reason</th><th scope="col">Game build</th><th scope="col"><span class="ut99-backups-sr">Restore or lock</span></th></tr></thead>
-      <tbody>${shown.rows.map((b) => rowHtml(b, off, lockOff, date)).join("")}</tbody>
-    </table>${more}</div>`;
+    ${tableHtml(shown.rows, off, lockOff, date)}${more}</div>`;
 }
 
 // The number of backups kept: the line with Change, or, after Change (or
@@ -241,10 +282,11 @@ function keptHtml(kept: number | undefined): string {
 }
 
 // The box. `locked` while the game runs or may run, or another change runs:
-// Back up now and Restore are off then. The number of backups kept only
-// changes the launcher's state, so it is never off; Lock changes only the
-// backups, outside the game folder, so it is off only while the box runs
-// a change.
+// Back up now, Restore and Overwrite are off then. The number of backups
+// kept only changes the launcher's state, so it is never off; Lock, Unlock
+// and Rename change only the backups, outside the game folder, so they are
+// off only while the box runs a change. The pinned backups always show,
+// every one; the others behind the toggle.
 export function backupsHtml(locked: boolean): string {
   const off = locked || box.busy ? " disabled" : "";
   const lockOff = box.busy ? " disabled" : "";
@@ -254,7 +296,8 @@ export function backupsHtml(locked: boolean): string {
   const badge = auto
     ? `<span class="ut99-backups-badge ut99-backups-auto" title="Back up before imports, resets and build changes.">Automatic</span>`
     : `<span class="ut99-backups-badge" title="Choose whether to back up before imports, resets and build changes.">Ask every time</span>`;
-  const newest = newestMade(list?.backups ?? []);
+  const split = splitBackups(list?.backups ?? []);
+  const newest = newestMade(split.other);
   const date = backupDate();
   let summary = "";
   if (box.readError !== null) {
@@ -264,18 +307,23 @@ export function backupsHtml(locked: boolean): string {
   } else if (newest) {
     summary = `<div class="src ut99-backups-last">Last backup: <strong>${escape(date(newest.at))}</strong> · ${escape(backupReasonText(newest.reason, date))}</div>`;
   }
-  const count = list?.backups.length ?? 0;
-  const toggle =
-    count === 0 || box.readError !== null
+  const pinned =
+    list === null || box.readError !== null
       ? ""
-      : `<button type="button" class="link-btn ut99-backups-toggle" data-ut99-backup="history" aria-expanded="${box.open}" aria-controls="ut99-backups-history">${
-          box.open ? "Hide backups" : "Show backups"
-        } (${count})</button>`;
-  const history = box.open && list && count > 0 && box.readError === null ? historyHtml(list, off, lockOff) : "";
+      : `<h4 class="ut99-backups-part">Locked</h4>${
+          split.pinned.length === 0 ? `<div class="src">${escape(NO_PINNED)}</div>` : tableHtml(split.pinned, off, lockOff, date)
+        }`;
+  const toggleText = box.readError === null ? otherToggle(split.other, box.open) : null;
+  const toggle =
+    toggleText === null
+      ? ""
+      : `<button type="button" class="link-btn ut99-backups-toggle" data-ut99-backup="history" aria-expanded="${box.open}" aria-controls="ut99-backups-history">${escape(toggleText)}</button>`;
+  const history = box.open && list && toggleText !== null ? historyHtml(list, split.other, off, lockOff) : "";
   return `<div id="ut99-backups" class="ut99-card ut99-backups">
     <div class="ut99-row ut99-backups-head">
-      <h3>Settings backups</h3>${badge}
+      <h3>Settings profiles</h3>${badge}
       <button type="button" class="ut99-secondary" data-ut99-backup="now"${off}>Back up now</button></div>
+    ${pinned}
     ${summary}
     <div class="ut99-row ut99-backups-bar">${toggle}${keptHtml(kept)}</div>
     <div class="src ut99-backups-locked-note">${escape(LOCKED_NOT_COUNTED)}</div>
@@ -448,6 +496,71 @@ async function setLocked(id: string, locked: boolean): Promise<void> {
   redrawFocus(`[data-ut99-backup="lock"][data-id="${CSS.escape(id)}"]`);
 }
 
+// Rename opens the name field on the row `id` with its name; Cancel (or
+// Esc) closes it and forgets what was typed.
+function editName(id: string | null): void {
+  const b = id === null ? undefined : box.list?.backups.find((x) => x.id === id);
+  box.renaming = b ? b.id : null;
+  box.nameText = b ? (backupName(b) ?? "") : "";
+  if (id === null) clearResult("backups");
+  redrawFocus(box.renaming === null ? `[data-ut99-backup="now"]` : "#ut99-backups-name");
+}
+
+// Save (or Enter) of the name field: the list the backend answers is kept
+// and the field closes; a refusal shows its sentence in the box and the
+// list it carries, and the field stays open with what was typed while the
+// backup is still listed.
+async function saveName(): Promise<void> {
+  const id = box.renaming;
+  if (box.busy || id === null) return;
+  const input = document.getElementById("ut99-backups-name") as HTMLInputElement | null;
+  box.nameText = input?.value ?? box.nameText;
+  box.busy = true;
+  startUt99Action();
+  hooks.redraw();
+  try {
+    const call = renameCall(id, box.nameText);
+    keep(await invoke<Ut99Backups>(call.command, call.args));
+    box.renaming = null;
+  } catch (err) {
+    const r = lockRefusal(err);
+    showResult("backups", `<span class="ut99-danger">${escape(r.message)}</span>`);
+    if (r.list !== null) keep(r.list);
+    if (!box.list?.backups.some((b) => b.id === id)) box.renaming = null;
+  } finally {
+    box.busy = false;
+  }
+  redrawFocus(box.renaming === null ? `[data-ut99-backup="rename"][data-id="${CSS.escape(id)}"]` : "#ut99-backups-name");
+}
+
+// Overwrite of the pinned backup `id`, once its question is answered: the
+// list the backend answers is kept; a refusal shows its sentence in the box
+// and the list it carries.
+async function overwrite(id: string): Promise<void> {
+  if (box.busy) return;
+  const b = box.list?.backups.find((x) => x.id === id && isPinned(x));
+  if (!b) return;
+  const date = backupDate();
+  const yes = await confirm(overwriteQuestion(b, date), { title: "Overwrite", kind: "warning", okLabel: "Overwrite", cancelLabel: "Cancel" });
+  if (!yes || box.busy) return;
+  box.busy = true;
+  startUt99Action();
+  hooks.redraw();
+  try {
+    const call = overwriteCall(id);
+    const r = await invoke<Ut99BackedUp>(call.command, call.args);
+    keep(r.list);
+    showResult("backups", `<span class="ok">✓ Saved your current settings in ${escape(backupCalled(b, date))}.</span>${notesHtml(r.notes)}`);
+  } catch (err) {
+    const r = lockRefusal(err);
+    showResult("backups", `<span class="ut99-danger">${escape(r.message)}</span>`);
+    if (r.list !== null) keep(r.list);
+  } finally {
+    box.busy = false;
+  }
+  hooks.redraw();
+}
+
 export function initUt99Backups(given: BackupsHooks): void {
   hooks = given;
   if (wired) return;
@@ -461,6 +574,10 @@ export function initUt99Backups(given: BackupsHooks): void {
     else if (action === "restore") void restore(btn.dataset.id ?? "", !btn.closest("#ut99-backups"));
     else if (action === "dismiss-step") void dismissStep(btn.dataset.id ?? "");
     else if (action === "lock") void setLocked(btn.dataset.id ?? "", btn.dataset.lock === "true");
+    else if (action === "overwrite") void overwrite(btn.dataset.id ?? "");
+    else if (action === "rename") editName(btn.dataset.id ?? null);
+    else if (action === "save-name") void saveName();
+    else if (action === "cancel-name") editName(null);
     else if (action === "kept") void saveBackupsKept();
     else if (action === "edit-kept") editKept(true);
     else if (action === "cancel-kept") editKept(false);
@@ -474,12 +591,26 @@ export function initUt99Backups(given: BackupsHooks): void {
   });
   view?.addEventListener("input", (ev) => {
     const t = ev.target as HTMLInputElement | null;
+    if (t?.id === "ut99-backups-name") {
+      box.nameText = t.value;
+      return;
+    }
     if (t?.id !== "ut99-backups-kept") return;
     box.keptText = t.value;
     clearResult("backups");
   });
   view?.addEventListener("keydown", (ev) => {
     const t = ev.target as HTMLInputElement | null;
+    if (t?.id === "ut99-backups-name" && !t.disabled) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void saveName();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        editName(null);
+      }
+      return;
+    }
     if (t?.id !== "ut99-backups-kept" || t.disabled) return;
     if (ev.key === "Enter") {
       ev.preventDefault();

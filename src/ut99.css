@@ -294,7 +294,7 @@
 .ut99-backups-table td { padding: 6px 12px 6px 0; vertical-align: middle; }
 .ut99-backups-table tbody tr + tr td { border-top: 1px solid var(--row-sep); }
 .ut99-backups-table th:last-child, .ut99-backups-act { padding-right: 0; text-align: right; width: 1%; }
-.ut99-backups-when { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ut99-backups-when { font-variant-numeric: tabular-nums; }
 .ut99-backups-build { white-space: nowrap; }
 .ut99-backups-other {
   margin-left: 6px;
@@ -315,6 +315,10 @@
   font-weight: 600;
 }
 #ut99-backups .ut99-backups-act button + button { margin-left: 6px; }
+.ut99-backups-name { color: var(--txt); font-weight: 700; }
+.ut99-backups-sub { margin-top: 2px; color: var(--txt-dim); font-size: 12px; }
+.ut99-backups-part { margin: 10px 0 4px; font-size: 13px; font-weight: 600; }
+.ut99-backups-rename input { max-width: 22em; }
 .ut99-backups-cross .ut99-backups-build { box-shadow: inset 3px 0 0 var(--orange); padding-left: 8px; }
 .ut99-backups-removes { margin-top: 2px; color: var(--txt); font-size: 12px; font-weight: 600; }
 #ut99-backups .ut99-backups-act button { min-height: 30px; padding-block: 2px; white-space: nowrap; }

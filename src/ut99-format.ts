@@ -16,15 +16,16 @@ export function size(bytes: number): string {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
 }
 
-// An RFC 3339 time as the tab says it: "20 Dec 2026 at 19:16", local time,
+// An RFC 3339 time as the tab says it: "2026-12-20 19:16", local time,
 // with seconds ("19:16:05") when `seconds`; the text as sent when it isn't
 // a time.
 export function when(at: string, seconds = false): string {
   const d = new Date(at);
   if (Number.isNaN(d.getTime())) return at;
-  const date = d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
-  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", ...(seconds ? { second: "2-digit" } : {}) });
-  return `${date} at ${time}`;
+  const two = (n: number) => String(n).padStart(2, "0");
+  const day = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}${seconds ? `:${two(d.getSeconds())}` : ""}`;
+  return `${day} ${time}`;
 }
 
 // How times are said next to the times `ats`: as [`when`] says them, with

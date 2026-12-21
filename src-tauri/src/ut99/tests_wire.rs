@@ -165,7 +165,7 @@ fn listed_in_order(name: &str, list: &super::backup::Ut99Backups) {
         assert!(used(&pair[0]) >= used(&pair[1]), "{name}: {pair:?}");
     }
     assert!(
-        list.backups.iter().filter(|b| !b.locked).count()
+        list.backups.iter().filter(|b| !b.pinned).count()
             <= ncp_host::ut99::state::MOST_BACKUPS_KEPT as usize,
         "{name}"
     );
@@ -179,13 +179,16 @@ fn listed_in_order(name: &str, list: &super::backup::Ut99Backups) {
 
 #[test]
 fn the_backups_list_the_tab_reads_is_what_the_backend_sends() {
-    for section in ["list", "dismiss", "lock"] {
+    for section in ["list", "dismiss", "lock", "rename"] {
         for (name, value) in cases(section, "returns") {
             let list: super::backup::Ut99Backups = round_trips(&name, &value);
             listed_in_order(&name, &list);
         }
     }
-    for (name, value) in cases("back_up_now", "returns") {
+    for (name, value) in cases("back_up_now", "returns")
+        .into_iter()
+        .chain(cases("overwrite", "returns"))
+    {
         let done: super::backup::Ut99BackedUp = round_trips(&name, &value);
         listed_in_order(&name, &done.list);
     }
@@ -735,4 +738,116 @@ fn a_refused_lock_carries_the_sentence_and_the_list() {
     listed_in_order("gone", &list);
     let busy: super::backup::Ut99LockRefusal = round_trips(&refusals[1].0, &refusals[1].1);
     assert_eq!(busy.list, None);
+}
+
+/// What Rename sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameArgs {
+    id: String,
+    name: String,
+}
+
+/// What Overwrite sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OverwriteArgs {
+    id: String,
+}
+
+/// Rename names the row and sends the name as typed (empty takes it away);
+/// Overwrite names the pinned row. A request without a field is refused.
+#[test]
+fn rename_and_overwrite_send_the_row_as_the_commands_take_it() {
+    let all = read("backups.json");
+    let asked: Vec<(String, String)> = cases("rename", "requests")
+        .into_iter()
+        .map(|(n, a)| {
+            let a: RenameArgs = serde_json::from_value(a).unwrap_or_else(|e| panic!("{n}: {e}"));
+            (a.id, a.name)
+        })
+        .collect();
+    let id = all["rename"]["args"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    assert_eq!(
+        asked,
+        [
+            (id.clone(), "Sniper".to_string()),
+            (id.clone(), String::new())
+        ]
+    );
+    for lacking in ["id", "name"] {
+        let mut args = all["rename"]["args"].clone();
+        args.as_object_mut().expect("args").remove(lacking);
+        assert!(
+            serde_json::from_value::<RenameArgs>(args).is_err(),
+            "{lacking}"
+        );
+    }
+    let shown: OverwriteArgs =
+        serde_json::from_value(all["overwrite"]["args"].clone()).expect("args");
+    for (n, a) in cases("overwrite", "requests") {
+        let a: OverwriteArgs = serde_json::from_value(a).unwrap_or_else(|e| panic!("{n}: {e}"));
+        assert_eq!(a.id, shown.id);
+    }
+    assert!(serde_json::from_value::<OverwriteArgs>(serde_json::json!({})).is_err());
+    // The row Overwrite is offered on is pinned in the list it was shown in.
+    let (_, before) = &cases("lock", "returns")[0];
+    let before: super::backup::Ut99Backups = round_trips("after Lock", before);
+    assert!(before.backups.iter().any(|b| b.id == shown.id && b.pinned));
+}
+
+/// A row without `name`, `pinned` or `older` reads as unnamed, unpinned and
+/// the newest copy; the overwritten copy says `older`, the new one `pinned`.
+#[test]
+fn a_row_is_named_pinned_or_older_only_when_it_says_so() {
+    let (_, list) = &cases("list", "returns")[1];
+    for field in ["name", "pinned", "older"] {
+        assert!(list["backups"][0].get(field).is_none(), "{field}");
+    }
+    let row: super::backup::Ut99Backup = round_trips("a plain row", &list["backups"][0].clone());
+    assert!(row.name.is_none() && !row.pinned && !row.older);
+    let (_, done) = &cases("overwrite", "returns")[0];
+    let done: super::backup::Ut99BackedUp = round_trips("after Overwrite", done);
+    let all = read("backups.json");
+    let old = all["overwrite"]["args"]["id"].as_str().expect("id");
+    let pinned: Vec<&str> = done
+        .list
+        .backups
+        .iter()
+        .filter(|b| b.pinned)
+        .map(|b| b.id.as_str())
+        .collect();
+    assert_eq!(pinned, [done.id.as_str()]);
+    let older = done
+        .list
+        .backups
+        .iter()
+        .find(|b| b.id == old)
+        .expect("kept");
+    assert!(older.older && !older.pinned && !older.locked);
+    assert_eq!(older.name.as_deref(), Some("Sniper"));
+}
+
+/// A refused Rename or Overwrite carries the host's sentence, and the list
+/// as it is now when it could be read.
+#[test]
+fn a_refused_rename_or_overwrite_carries_the_sentence_and_the_list() {
+    use ncp_host::ut99::backup::BackupError;
+    let rename = cases("rename", "refusals");
+    let bad: super::backup::Ut99LockRefusal = round_trips(&rename[0].0, &rename[0].1);
+    assert_eq!(bad.message, BackupError::BadName.to_string());
+    assert!(bad.list.is_some());
+    let gone: super::backup::Ut99LockRefusal = round_trips(&rename[1].0, &rename[1].1);
+    assert_eq!(gone.message, BackupError::Gone.to_string());
+    let over = cases("overwrite", "refusals");
+    let not: super::backup::Ut99LockRefusal = round_trips(&over[0].0, &over[0].1);
+    assert_eq!(not.message, BackupError::NotPinned.to_string());
+    let list = not.list.expect("the list as it is now");
+    listed_in_order("no longer locked", &list);
+    let running: super::backup::Ut99LockRefusal = round_trips(&over[1].0, &over[1].1);
+    assert_eq!(running.message, super::backup::NOW_GAME_RUNNING);
+    assert_eq!(running.list, None);
 }
