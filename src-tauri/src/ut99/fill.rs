@@ -4,20 +4,27 @@
 //!
 //! The fill is owed durably: [`owe`] writes it into the UT99 state right
 //! before the switch, with the setting names recorded for the build left
-//! ([`state::recorded_keys`]), so a launcher stopped between the switch and
-//! the fill adds them later, and no backup is needed for it. [`settle_held`]
-//! applies it once the build switched to is the one in use and PG's list
-//! for that build is at hand, with the game closed; it runs right after the
-//! switch and every time the required settings are kept (the tab's status
-//! and settings checks). It is cleared once applied, or when it can never
-//! apply: the install went back to another build (a switch rolled back),
+//! ([`state::recorded_keys`]) and the settings files carried, so a launcher
+//! stopped between the switch and the fill adds them later, and no backup
+//! is needed for it. The fill owed before stays in the record until the
+//! switch is seen done: a switch that fails or is undone leaves it owed.
+//! [`settle_held`] applies it once the build switched to is the one in use
+//! and PG's list for that build is at hand, with the game closed; it runs
+//! right after the switch and every time the required settings are kept
+//! (the tab's status and settings checks). Only the files still owed it
+//! are written: an exact Restore that replaced or removed a file takes that
+//! file out ([`retire`]). It is cleared once applied, or when it can never
+//! apply: the install is on another build (a switch rolled back), no file
+//! is still owed it (none was carried: a clean tree's files stay its own),
 //! no setting names were recorded for the build left, or PG publishes no
 //! list for the build in use. A fill that could not be written stays owed.
 //! The switch itself never waits for or depends on it.
 //!
 //! The tab is told once what was added, or why nothing was
-//! ([`take_notice`]).
+//! ([`take_notice`]); the settings added by a fill that stopped part-way
+//! are told with the ones a later try adds.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -98,9 +105,12 @@ fn notify(root: &Path, filled: Ut99Filled) {
 
 /// Right before a switch of the install at `root` from `from` (the tree in
 /// use; `None` when nothing is carried: a first install or a clean
-/// reinstall) to `to` by `step`: owe the fill when the builds differ, owe
-/// none when nothing is carried, and leave an owed fill as it is for a
-/// rebuild of the same build. Never fails: what stops it is only logged.
+/// reinstall) to `to` by `step`: owe the fill when the builds differ, and
+/// leave an owed fill as it is for a rebuild of the same build. Going back
+/// from a clean tree carries none of its settings files, so nothing is owed
+/// to them. The fill owed for the tree in use stays in the record as its
+/// prior until the switch is seen done. Never fails: what stops it is only
+/// logged.
 pub(super) fn owe(
     state_file: &Path,
     root: &Path,
@@ -108,19 +118,102 @@ pub(super) fn owe(
     from: Option<&BuildRecord>,
     to: Build,
 ) {
-    let owed = match from {
-        None => None,
-        Some(from) if Build::of(from) == to => return,
-        Some(from) => Some(Box::new(OwedFill {
-            root: root.to_path_buf(),
-            step,
-            from: Build::of(from),
-            from_keys: state::recorded_keys(state_file, &from.tag),
-            to,
-        })),
+    if from.is_some_and(|from| Build::of(from) == to) {
+        return;
+    }
+    let in_use = match from {
+        Some(from) => Some(Build::of(from)),
+        None => ncp_host::ut99::owner::installed(root)
+            .ok()
+            .map(|record| Build::of(&record)),
     };
-    if let Err(e) = state::update(state_file, |s| s.owed_fill = owed) {
+    let carried = from.filter(|from| !(step == FillStep::RestorePrevious && from.clean_install));
+    let from_keys = carried.and_then(|from| state::recorded_keys(state_file, &from.tag));
+    let owed = OwedFill {
+        root: root.to_path_buf(),
+        step,
+        from: in_use.clone().unwrap_or_else(|| to.clone()),
+        to,
+        from_keys,
+        files: carried.is_none().then(BTreeSet::new),
+        prior: None,
+    };
+    let noted = state::update(state_file, |s| {
+        let prior = s
+            .owed_fill
+            .take()
+            .and_then(|before| owed_for(*before, root, in_use.as_ref()));
+        s.owed_fill = Some(Box::new(OwedFill {
+            prior: prior.map(Box::new),
+            ..owed
+        }));
+    });
+    if let Err(e) = noted {
         tracing::warn!(error = %e, "the settings owed after the switch couldn't be noted");
+    }
+}
+
+/// Of `owed` and its prior, the one owed to the build `in_use` at `root`,
+/// without a prior of its own.
+fn owed_for(owed: OwedFill, root: &Path, in_use: Option<&Build>) -> Option<OwedFill> {
+    let applies = |o: &OwedFill| o.root == root && Some(&o.to) == in_use;
+    if applies(&owed) {
+        Some(OwedFill {
+            prior: None,
+            ..owed
+        })
+    } else {
+        owed.prior
+            .map(|prior| OwedFill {
+                prior: None,
+                ..*prior
+            })
+            .filter(applies)
+    }
+}
+
+/// Every settings file, by name.
+fn every_file() -> BTreeSet<String> {
+    backup::ORDER.iter().map(|f| f.name().to_string()).collect()
+}
+
+/// An exact Restore at `root` replaced or removed the settings files named
+/// `files` (`User.ini`, …): they hold what the backup held, so the fill
+/// owed is no longer owed to them; to the other files it still is. Safe to
+/// call again, and when nothing is owed. Never fails: what stops it is only
+/// logged.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the backup restore calls it once it is wired in")
+)]
+pub(super) fn retire(state_file: &Path, root: &Path, files: &[&str]) {
+    let owed_here = |o: &OwedFill| o.root == root;
+    let any = state::read(state_file)
+        .ok()
+        .and_then(|s| s.owed_fill)
+        .is_some_and(|o| owed_here(&o) || o.prior.as_deref().is_some_and(owed_here));
+    if !any || files.is_empty() {
+        return;
+    }
+    let narrow = |o: &mut OwedFill| {
+        if owed_here(o) {
+            let mut left = o.files.take().unwrap_or_else(every_file);
+            for file in files {
+                left.remove(*file);
+            }
+            o.files = Some(left);
+        }
+    };
+    let retired = state::update(state_file, |s| {
+        if let Some(owed) = s.owed_fill.as_deref_mut() {
+            narrow(owed);
+            if let Some(prior) = owed.prior.as_deref_mut() {
+                narrow(prior);
+            }
+        }
+    });
+    if let Err(e) = retired {
+        tracing::warn!(error = %e, "the settings owed after the switch couldn't be updated after a restore");
     }
 }
 
@@ -132,7 +225,7 @@ pub(super) fn settle_held(
     list_for: impl Fn(&str) -> List,
     game_running: impl Fn(&Path) -> bool,
 ) {
-    let Some(owed) = state::read(state_file).ok().and_then(|s| s.owed_fill) else {
+    let Some(noted) = state::read(state_file).ok().and_then(|s| s.owed_fill) else {
         return;
     };
     // Put in order first: a switch stopped part-way is finished or undone.
@@ -143,8 +236,25 @@ pub(super) fn settle_held(
             return;
         }
     };
-    if root != owed.root || Build::of(&record) != owed.to {
-        tracing::info!(to = %owed.to.tag, "settings owed after the switch: another build is in use; none owed");
+    // The switch done: its fill. Not done: the one owed before it.
+    let Some(owed) = owed_for((*noted).clone(), &root, Some(&Build::of(&record))) else {
+        tracing::info!(to = %noted.to.tag, "settings owed after the switch: another build is in use; none owed");
+        return clear(state_file, &noted, None);
+    };
+    if owed != *noted {
+        let adopted = state::update(state_file, |s| {
+            if s.owed_fill.as_deref() == Some(&*noted) {
+                s.owed_fill = Some(Box::new(owed.clone()));
+            }
+        });
+        if let Err(e) = adopted {
+            tracing::warn!(error = %e, "settings owed after the switch: not settled now");
+            return;
+        }
+    }
+    let only = owed.files.clone().unwrap_or_else(every_file);
+    if only.is_empty() {
+        tracing::info!(to = %owed.to.tag, "settings owed after the switch: no file carried is still owed them");
         return clear(state_file, &owed, None);
     }
     let Some(old) = &owed.from_keys else {
@@ -171,10 +281,11 @@ pub(super) fn settle_held(
         &CallerHolds,
         &probe,
         Ownership::Installed,
-        |inside| backup::fill_new(inside, &index, old),
+        |inside| backup::fill_new(inside, &index, old, &only),
     );
     match filled {
         Ok(Ok(added)) => {
+            let added = with_earlier(&root, owed.step, added);
             tracing::info!(to = %owed.to.tag, added = added.len(), "settings owed after the switch: added");
             let notice = (!added.is_empty()).then_some(Ut99Filled {
                 step: owed.step,
@@ -183,9 +294,15 @@ pub(super) fn settle_held(
             });
             clear(state_file, &owed, notice);
         }
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "settings owed after the switch: not written; tried again later");
-            notify(&root, not_added(&owed, FillNotAdded::NotWritten));
+        Ok(Err(stopped)) => {
+            tracing::warn!(error = %stopped, "settings owed after the switch: not written; tried again later");
+            notify(
+                &root,
+                Ut99Filled {
+                    added: with_earlier(&root, owed.step, stopped.added),
+                    ..not_added(&owed, FillNotAdded::NotWritten)
+                },
+            );
         }
         Err(Refused::GameRunning) => {
             tracing::info!(
@@ -196,6 +313,29 @@ pub(super) fn settle_held(
             tracing::warn!(error = %e, "settings owed after the switch: not settled");
         }
     }
+}
+
+/// `added` after the settings an earlier try of the fill by `step` at
+/// `root` added before it stopped, while the tab has not shown them yet;
+/// each once.
+fn with_earlier(root: &Path, step: FillStep, added: Vec<String>) -> Vec<String> {
+    let mut notices = NOTICE.lock().unwrap_or_else(PoisonError::into_inner);
+    let earlier = notices
+        .iter()
+        .position(|(about, n)| {
+            about == root && n.step == step && n.not_added == Some(FillNotAdded::NotWritten)
+        })
+        .map(|at| notices.remove(at).1.added)
+        .unwrap_or_default();
+    earlier
+        .into_iter()
+        .chain(added)
+        .fold(Vec::new(), |mut all, key| {
+            if !all.contains(&key) {
+                all.push(key);
+            }
+            all
+        })
 }
 
 /// [`settle_held`] when no install, update or Play holds the install slot.

@@ -15,7 +15,7 @@ use ncp_manifest::ut99::Arch;
 
 use super::super::boundary_tests::{installed, record, Slot};
 use super::super::state;
-use super::{owe, settle_held, take_notice, FillNotAdded, List, Ut99Filled};
+use super::{owe, retire, settle_held, take_notice, FillNotAdded, List, Ut99Filled};
 
 fn index(settings: &[(&str, &str)]) -> Index {
     Index {
@@ -254,11 +254,11 @@ fn a_clean_reinstall_owes_nothing_and_a_rebuild_of_the_same_build_keeps_what_is_
     let same = Build::of(&record());
     fx.owe(FillStep::Update, &same);
     assert!(fx.owed());
-    // A clean reinstall carries nothing: nothing is owed.
+    // A clean reinstall carries nothing: once it is in, nothing is owed.
     owe(&fx.state, &fx.root, FillStep::Update, None, rc8());
-    assert!(!fx.owed());
     fx.switched(&rc8());
     fx.settle(held, false);
+    assert!(!fx.owed());
     assert_eq!(fx.user(), BEFORE);
     // A Repair of the same build owes nothing either.
     let fx = fixture();
@@ -434,4 +434,223 @@ fn restoring_the_backup_from_before_an_update_keeps_pg_s_values_for_new_settings
     assert_eq!(done.new_settings, NewSettings::Added(vec!["NewKey".into()]));
     assert_eq!(fx.user(), AFTER);
     assert!(fx.user().starts_with(BEFORE));
+}
+
+/// The names recorded for the build `v469f-rc8`: a list of its own, which
+/// lacks `NewKey` as the one for `v469f-rc7` does.
+fn rc8_keys(fx: &Fx) {
+    state::remember_keys(
+        &fx.state,
+        "v469f-rc8",
+        &index(&[("OldGone", "1"), ("BOnly", "3")]),
+    );
+}
+
+fn rc7() -> Build {
+    Build::of(&record())
+}
+
+/// The fill owed after an update is deferred; an exact Restore then puts
+/// back `User.ini` as a backup held it, without `NewKey`: the fill owed to
+/// that file is no longer owed, so `NewKey` is never appended to it later.
+/// Retiring a file not owed, or once more, or with nothing owed, changes
+/// nothing.
+#[test]
+fn an_exact_restore_of_a_file_retires_the_fill_owed_to_it() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fx = fixture();
+    let _ = take_notice(Some(&game_dir(&fx.root)));
+    fx.owe(FillStep::Update, &rc8());
+    fx.switched(&rc8());
+    // Not settled: PG's list is not read yet this session.
+    fx.settle(|| List::Unknown, false);
+    assert!(fx.owed());
+    // The restore wrote the backup's `User.ini`, which lacks `NewKey`.
+    let restored = b"[Mine]\r\nUser.ini=4\r\n";
+    fs::write(game_dir(&fx.root).join("System/User.ini"), restored).unwrap();
+    // Another root's restore is not this one's.
+    retire(&fx.state, &fx.root.with_file_name("Other"), &["User.ini"]);
+    retire(&fx.state, &fx.root, &["User.ini"]);
+    retire(&fx.state, &fx.root, &["User.ini"]);
+    // Restarted, online, the list at hand.
+    fx.settle(held, false);
+    assert_eq!(fx.user(), restored);
+    assert!(!fx.owed());
+    assert_eq!(take_notice(Some(&game_dir(&fx.root))), None);
+    // Nothing owed: retiring is a no-op.
+    retire(&fx.state, &fx.root, &["User.ini"]);
+    assert!(!fx.owed());
+    // Only the restored file is retired: the others still get the fill.
+    let fx = fixture();
+    fx.owe(FillStep::Update, &rc8());
+    fx.switched(&rc8());
+    retire(&fx.state, &fx.root, &["UnrealTournament.ini"]);
+    fx.settle(held, false);
+    assert_eq!(fx.user(), AFTER);
+    assert!(!fx.owed());
+}
+
+/// Clean reinstall of `v469f-rc8` over `v469f-rc7`, then Restore previous
+/// build, gone back at once or recovered at the next start: the clean tree
+/// carried none of its settings files, so `v469f-rc7` keeps its own
+/// `User.ini` (no `NewKey`, though the names recorded for `v469f-rc8` lack
+/// it), also at a later check.
+#[test]
+fn going_back_from_a_clean_reinstall_owes_nothing_and_keeps_the_old_build_s_own_files() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for recovered in [false, true] {
+        let fx = fixture();
+        let _ = take_notice(Some(&game_dir(&fx.root)));
+        rc8_keys(&fx);
+        // The clean reinstall: `v469f-rc7` aside in `game.old`, a clean
+        // `v469f-rc8` with PG's settings in use.
+        owe(&fx.state, &fx.root, FillStep::Update, None, rc8());
+        fs::rename(game_dir(&fx.root), old_dir(&fx.root)).unwrap();
+        fs::create_dir_all(game_dir(&fx.root).join("System")).unwrap();
+        let mut clean = record();
+        clean.tag = "v469f-rc8".into();
+        clean.sha256 = ncp_manifest::Sha256Digest::from_bytes([2; 32]);
+        clean.clean_install = true;
+        clean.save(&game_dir(&fx.root)).unwrap();
+        fs::write(game_dir(&fx.root).join("System/User.ini"), b"[Mine]\r\n").unwrap();
+        fx.settle(held, false);
+        assert!(!fx.owed());
+        // Restore previous build.
+        let from = ncp_host::ut99::owner::installed(&fx.root).unwrap();
+        owe(
+            &fx.state,
+            &fx.root,
+            FillStep::RestorePrevious,
+            Some(&from),
+            rc7(),
+        );
+        if recovered {
+            // Stopped after the trees moved: the next start finishes it.
+            fs::rename(game_dir(&fx.root), staging_dir(&fx.root)).unwrap();
+            fs::rename(old_dir(&fx.root), game_dir(&fx.root)).unwrap();
+            let journal = serde_json::json!({
+                "operation": "revert",
+                "incoming": "game.old",
+                "outgoing": "game.new",
+                "moves": [],
+            });
+            fs::write(
+                journal_path(&fx.root),
+                serde_json::to_vec(&journal).unwrap(),
+            )
+            .unwrap();
+        } else {
+            let probe = |_: &Path| false;
+            Door::new(&fx.root, &Slot, &probe, Ownership::Root)
+                .enter(ncp_host::ut99::switch::revert)
+                .unwrap()
+                .unwrap();
+        }
+        fx.settle(held, false);
+        let context = format!("recovered {recovered}");
+        assert!(!journal_path(&fx.root).exists(), "{context}");
+        assert_eq!(
+            BuildRecord::load(&game_dir(&fx.root)).unwrap().tag,
+            "v469f-rc7",
+            "{context}"
+        );
+        assert_eq!(fx.user(), BEFORE, "{context}");
+        assert!(!fx.owed(), "{context}");
+        assert_eq!(take_notice(Some(&game_dir(&fx.root))), None, "{context}");
+        // A later check adds nothing either.
+        fx.settle(held, false);
+        assert_eq!(fx.user(), BEFORE, "{context}");
+    }
+}
+
+/// The fill of an update to `v469f-rc8` is still owed when a switch back
+/// starts and then fails before its first move, or is rolled back: the
+/// fill owed for `v469f-rc8` stays owed and is added once PG's list is at
+/// hand, also after a further switch that did not happen either.
+#[test]
+fn a_switch_that_did_not_happen_keeps_the_fill_owed_before_it() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (step, twice) in [
+        (FillStep::Update, false),
+        (FillStep::RestorePrevious, false),
+        (FillStep::Update, true),
+    ] {
+        let context = format!("{step:?}, twice {twice}");
+        let fx = fixture();
+        let _ = take_notice(Some(&game_dir(&fx.root)));
+        rc8_keys(&fx);
+        fx.owe(FillStep::Update, &rc8());
+        fx.switched(&rc8());
+        fx.settle(|| List::Unknown, false);
+        assert!(fx.owed(), "{context}");
+        // The switch back is owed, then stops: `v469f-rc8` stays in use.
+        fx.owe(step, &rc7());
+        if twice {
+            fx.settle(|| List::Unknown, false);
+            fx.owe(step, &rc7());
+        }
+        fx.settle(held, false);
+        assert_eq!(fx.user(), AFTER, "{context}");
+        assert!(!fx.owed(), "{context}");
+        assert_eq!(
+            take_notice(Some(&game_dir(&fx.root))).map(|n| (n.step, n.added)),
+            Some((FillStep::Update, vec!["NewKey".to_string()])),
+            "{context}"
+        );
+    }
+}
+
+/// A fill stopped after its first file: `UnrealTournament.ini` got
+/// `UtNew`, and the tab holds that try's notice. The next try writes the
+/// rest: nothing is added twice, and the notice names each setting added
+/// by either try once.
+#[test]
+fn a_fill_retried_after_a_partial_stop_tells_every_setting_once() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fx = fixture();
+    let _ = take_notice(Some(&game_dir(&fx.root)));
+    fn both() -> List {
+        let mut pg = newer();
+        pg.known.push(Known {
+            file: SettingsFile::UnrealTournament,
+            section: "Mine".into(),
+            key: "UtNew".into(),
+            value: "2".into(),
+        });
+        List::Held(Arc::new(pg))
+    }
+    fx.owe(FillStep::Update, &rc8());
+    fx.switched(&rc8());
+    // What the first try left: its file written, its notice not shown.
+    let ut = game_dir(&fx.root).join("System/UnrealTournament.ini");
+    let ut_filled: &[u8] = b"[Mine]\r\nUnrealTournament.ini=1\r\nUtNew=2\r\n";
+    fs::write(&ut, ut_filled).unwrap();
+    super::notify(
+        fx.root.as_path(),
+        Ut99Filled {
+            step: FillStep::Update,
+            added: vec!["UtNew".into()],
+            not_added: Some(FillNotAdded::NotWritten),
+        },
+    );
+    fx.settle(both, false);
+    assert!(!fx.owed());
+    assert_eq!(fx.user(), AFTER);
+    assert_eq!(fs::read(&ut).unwrap(), ut_filled, "added once");
+    assert_eq!(
+        take_notice(Some(&game_dir(&fx.root))),
+        Some(Ut99Filled {
+            step: FillStep::Update,
+            added: vec!["UtNew".into(), "NewKey".into()],
+            not_added: None,
+        })
+    );
 }

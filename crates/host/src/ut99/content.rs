@@ -1289,6 +1289,20 @@ pub struct Downloaded {
     pub updated: Vec<String>,
     /// Files that failed their checks when placed, with why.
     pub place_failed: Vec<(String, String)>,
+    /// Files of a mod's release that were here and checked but stayed out
+    /// of the game in this round: another file of the release changed while
+    /// the round ran, so the release the game had stays. Files that were the
+    /// player's before the round began are not among them.
+    pub held_back: Vec<String>,
+}
+
+impl Downloaded {
+    /// Whether the round left out a file it could have put in: a download
+    /// that failed, a file that failed its checks, or a release held back.
+    #[must_use]
+    pub fn incomplete(&self) -> bool {
+        !self.failed.is_empty() || !self.place_failed.is_empty() || !self.held_back.is_empty()
+    }
 }
 
 /// Download the zip of every file the game lacks and that is not here
@@ -2202,6 +2216,12 @@ pub struct Replaced {
     /// stopped (a cancel, the game started, an error): the player's file
     /// is where it was.
     pub untouched: Vec<String>,
+    /// Index paths of a repaired mod's other files that PG's copy went into
+    /// with the release, under a name that was free.
+    pub placed: Vec<String>,
+    /// Index paths of a repaired mod's other files whose earlier copy of
+    /// PG's was replaced with the release's.
+    pub updated: Vec<String>,
 }
 
 impl Replaced {
@@ -2780,6 +2800,19 @@ fn repair_mod(
         for &i in &job.personal {
             out.replaced.push(index.files[i].path.clone());
         }
+        // The rest of the release that moved in with them.
+        for m in moved.iter().filter(|m| {
+            job.personal
+                .iter()
+                .all(|&p| index.files[p].path != m.file.path)
+        }) {
+            let list = if m.aside.is_some() {
+                &mut out.updated
+            } else {
+                &mut out.placed
+            };
+            list.push(m.file.path.clone());
+        }
         for (i, _, at) in kept {
             out.kept.push((index.files[i].path.clone(), at));
         }
@@ -3328,7 +3361,12 @@ fn place_set(
             }
             Ok(true)
         }
-        Some(false) => keep_old_release(index, set, standings, layout.game).map(|()| true),
+        Some(false) => {
+            c.done
+                .held_back
+                .extend(set.iter().map(|&i| index.files[i].path.clone()));
+            keep_old_release(index, set, standings, layout.game).map(|()| true)
+        }
         None => Ok(true),
     }
 }
@@ -7495,9 +7533,44 @@ mod tests {
             [("System/AimTrainerMoves.ini".to_string(), kept_at.clone())]
         );
         assert_eq!(moves, 1);
+        // The rest of the release is reported as replaced, the player's
+        // file only once (as kept).
+        let mut updated = out.updated.clone();
+        updated.sort();
+        let mut rest: Vec<String> = new
+            .iter()
+            .map(|i| i.entry.path.clone())
+            .filter(|p| p != "System/AimTrainerMoves.ini")
+            .collect();
+        rest.sort();
+        assert_eq!(updated, rest);
+        assert!(out.placed.is_empty(), "{:?}", out.placed);
         assert_release(&s, &new);
         assert_eq!(fs::read(&kept_at).unwrap(), b"my moves");
         assert_eq!(trainer(&index, &s), Trainer::Ready);
+    }
+
+    /// Repairing the player's trainer file while the trainer's map is
+    /// missing puts the map in with the release: it is reported as placed,
+    /// the player's file as replaced and kept, each once.
+    #[test]
+    fn a_repaired_trainer_reports_its_missing_map_as_placed() {
+        let s = Setup::new();
+        let (new, index) = trainer_without_map(&s);
+        fs::write(s.game().join("System/AimTrainerMoves.ini"), b"my moves").unwrap();
+        let refs: Vec<&Item> = new.iter().collect();
+        let (out, end, _) = repair_with(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &["System/AimTrainerMoves.ini", "Maps/DM-AimRange.unr"],
+            &AtomicBool::new(false),
+        );
+        end.unwrap();
+        assert_eq!(out.replaced, ["System/AimTrainerMoves.ini"]);
+        assert_eq!(out.placed, ["Maps/DM-AimRange.unr"]);
+        assert!(out.updated.is_empty(), "{:?}", out.updated);
+        assert_release(&s, &new);
     }
 
     /// A trainer file that already held PG's bytes is not fetched; edited
@@ -7920,11 +7993,37 @@ mod tests {
             "{done:?}"
         );
         assert!(!s.game().join("Maps/DM-AimRange.unr").exists());
+        // This round's refusal is reported, not a quiet success.
+        assert_eq!(done.held_back, ["Maps/DM-AimRange.unr"]);
+        assert!(done.incomplete());
         assert_eq!(fs::read(&moves).unwrap(), b"my new moves");
         let t = totals_of_game(&s, &index);
         assert_eq!(t.other, ["System/AimTrainerMoves.ini"]);
         assert_eq!(t.absent, ["Maps/DM-AimRange.unr"]);
         assert!(none_of_ours(&s.game()));
+    }
+
+    /// The moves file was the player's before the round began and the map
+    /// is missing: that customisation is not this round's refusal, so
+    /// nothing is reported as held back.
+    #[test]
+    fn a_trainer_file_customised_before_the_round_is_not_reported_as_held_back() {
+        let s = Setup::new();
+        let (new, index) = trainer_without_map(&s);
+        fs::write(s.game().join("System/AimTrainerMoves.ini"), b"my moves").unwrap();
+        let refs: Vec<&Item> = new.iter().collect();
+        let (done, end) = into_game(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+        );
+        end.unwrap();
+        assert!(done.held_back.is_empty(), "{done:?}");
+        assert_eq!(
+            fs::read(s.game().join("System/AimTrainerMoves.ini")).unwrap(),
+            b"my moves"
+        );
     }
 
     /// A file of the trainer that matched when the round began is removed
@@ -7975,6 +8074,8 @@ mod tests {
         };
         let d = round(&s, &index, &mut fetch, &AtomicBool::new(false)).unwrap();
         assert!(d.placed.is_empty() && d.updated.is_empty(), "{d:?}");
+        assert!(!d.held_back.is_empty(), "{d:?}");
+        assert!(d.incomplete());
         for i in old
             .iter()
             .filter(|i| i.entry.path != "System/AimTrainerMoves.ini")
