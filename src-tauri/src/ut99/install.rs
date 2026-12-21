@@ -4038,11 +4038,21 @@ fn revert_held(
         free,
         game_running,
         &super::fill::session_list,
+        &previous_build_now,
     )
 }
 
+/// What going back says when the previous build is gone.
+const NO_PREVIOUS: &str = "The previous build isn't there any more, so nothing was changed.";
+
+/// The previous build of an install as one look at it finds it.
+type PreviousNow<'a> = &'a dyn Fn(&Path) -> Result<Option<PreviousBuild>, SwitchError>;
+
 /// [`revert_held`] with PG's settings list for a build tag from `list_for`,
-/// for the settings owed after going back ([`super::fill::settle_held`]).
+/// for the settings owed after going back ([`super::fill::settle_held`]),
+/// and the previous build from `previous_now`: looked at once, after the
+/// recovery; a look that fails or finds none stops it with neither tree
+/// moved and nothing backed up.
 fn revert_listing(
     state_file: &Path,
     slot: &dyn SlotHeld,
@@ -4050,14 +4060,18 @@ fn revert_listing(
     free: fn(&Path) -> Option<u64>,
     game_running: fn(&Path) -> bool,
     list_for: &dyn Fn(&str) -> super::fill::List,
+    previous_now: PreviousNow<'_>,
 ) -> Result<(PathBuf, ncp_host::ut99::switch::SwitchSummary), String> {
     let root = state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?;
     if game_running(&root) {
         return Err(REVERT_WHILE_OPEN.into());
     }
     recover_owned(&root, || game_running(&root))?;
-    // Without a previous build the revert refuses: no backup for it.
-    if backup && matches!(previous_build_now(&root), Ok(Some(_))) {
+    let previous = previous_now(&root)
+        .map_err(|e| e.to_string())?
+        .ok_or(NO_PREVIOUS)?;
+    // A backup asked for is taken, or nothing moves.
+    if backup {
         switch_backup(
             state_file,
             &root,
@@ -4066,20 +4080,18 @@ fn revert_listing(
             game_running,
         )?;
     }
-    if let Ok(Some(previous)) = previous_build_now(&root) {
-        let to = ncp_host::ut99::backup::Build {
-            tag: previous.tag,
-            arch: previous.arch,
-        };
-        let from = owner::installed(&root).ok();
-        super::fill::owe(
-            state_file,
-            &root,
-            FillStep::RestorePrevious,
-            from.as_ref(),
-            to,
-        );
-    }
+    let to = ncp_host::ut99::backup::Build {
+        tag: previous.tag,
+        arch: previous.arch,
+    };
+    let from = owner::installed(&root).ok();
+    super::fill::owe(
+        state_file,
+        &root,
+        FillStep::RestorePrevious,
+        from.as_ref(),
+        to,
+    );
     let summary =
         boundary::with_closed_owned_game(&root, slot, &game_running, Ownership::Root, revert)
             .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
@@ -4256,7 +4268,7 @@ pub async fn ut99_reset_settings(
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let now = chrono::Utc::now();
     let archive = download.path.clone();
-    let step_root = root.clone();
+    let state_bg = state_file.clone();
     let sha256 = preset.sha256;
     let limit_file = state_file.clone();
     let held = slot.share();
@@ -4270,10 +4282,9 @@ pub async fn ut99_reset_settings(
         } else {
             PcSettings::default()
         };
-        reset_installed(
-            &root,
-            &held,
-            &game_running_in,
+        reset_as_step(
+            &state_bg,
+            (&root, &held, &game_running_in),
             (&archive, &sha256),
             file,
             &pc,
@@ -4285,7 +4296,7 @@ pub async fn ut99_reset_settings(
     .await;
     // Fetched again for the next reset; the install's own copy is pruned too.
     remove_download(&download.path);
-    let reset = reset.map_err(|e| format!("the reset step failed to run: {e}"))??;
+    let (reset, unrecorded) = reset.map_err(|e| format!("the reset step failed to run: {e}"))??;
     tracing::info!(
         file = file.name(),
         backup = ?reset.backup,
@@ -4293,24 +4304,52 @@ pub async fn ut99_reset_settings(
         kept = reset.kept.len(),
         "settings reset done"
     );
-    super::backup::note_step(&state_file, &step_root, reset.backup.clone())?;
+    let mut notes = reset.notes;
+    notes.extend(unrecorded);
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     Ok(Ut99Reset {
         status: current_status(&state_file, None)?,
         backup: reset.backup,
         pruned: reset.pruned,
-        notes: reset.notes,
+        notes,
         kept: reset.kept,
     })
+}
+
+/// [`reset_installed`] as a settings step of the state file `state_file`:
+/// recorded right before the file is replaced (a record that fails changes
+/// nothing) and settled with whether it was. Returns the reset and the
+/// sentence about a step that couldn't be settled after the file changed.
+fn reset_as_step(
+    state_file: &Path,
+    (root, slot, probe): (&Path, &dyn SlotHeld, &dyn GameProbe),
+    preset: (&Path, &Sha256Digest),
+    file: SettingsFile,
+    pc: &PcSettings,
+    backup: Option<&ncp_host::ut99::backup::Plan<'_>>,
+) -> Result<(Reset, Option<String>), String> {
+    let mut under_way = None;
+    let mut writing = |taken: Option<&str>| {
+        let begun = super::backup::begin_step(state_file, root, taken, &[file.name()])
+            .map_err(|e| not_noted(&e))?;
+        under_way = Some(begun);
+        Ok(())
+    };
+    let reset = reset_installed(root, slot, probe, preset, file, pc, backup, &mut writing);
+    let changed: &[&str] = if reset.is_ok() { &[file.name()] } else { &[] };
+    let unrecorded = under_way.and_then(|step| step.settle(changed).err());
+    reset.map(|reset| (reset, unrecorded))
 }
 
 /// What [`ut99_reset_settings`] does once the preset is downloaded and
 /// verified at `archive`: unpack it and make the file outside the game
 /// ([`prepare_reset`]), then, inside the boundary of `root` (the game closed
 /// by `probe`, the root the launcher's), take the settings backup `backup`
-/// asks for and replace the file ([`commit_reset`]). The game is looked for after the unpacking, not
-/// before.
+/// asks for and replace the file ([`commit_reset`]), asking `writing` right
+/// before it is replaced (a refusal changes nothing). The game is looked
+/// for after the unpacking, not before.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reset_installed(
     root: &Path,
     slot: &dyn SlotHeld,
@@ -4319,6 +4358,7 @@ pub(super) fn reset_installed(
     file: SettingsFile,
     pc: &PcSettings,
     backup: Option<&ncp_host::ut99::backup::Plan<'_>>,
+    writing: &mut dyn FnMut(Option<&str>) -> Result<(), String>,
 ) -> Result<Reset, String> {
     let failed = |e: ncp_host::ut99::preset::PresetError| match e {
         // Its sentence says what happened and that nothing changed.
@@ -4327,7 +4367,7 @@ pub(super) fn reset_installed(
     };
     let prepared = prepare_reset(archive, sha256, &game_dir(root), file, pc).map_err(failed)?;
     boundary::with_closed_owned_game(root, slot, probe, Ownership::Installed, |inside| {
-        commit_reset(inside, &prepared, backup)
+        commit_reset(inside, &prepared, backup, writing)
     })
     .map_err(|e| refused_text(root, &e, GAME_RUNNING))?
     .map_err(failed)
@@ -9650,6 +9690,62 @@ mod switch_backup_tests {
         assert_eq!(user_ini(&root), b"[Old]\r\n");
     }
 
+    /// The previous build is looked at once: a look that fails (a file held
+    /// for a moment) stops Restore previous build with neither tree moved
+    /// and no backup, even when a second look would have found it; one that
+    /// finds none says so.
+    #[test]
+    fn restore_previous_build_whose_one_look_fails_moves_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = at_the_limit(dir.path());
+        previous_build(&root);
+        fs::write(game_dir(&root).join("System/User.ini"), b"[Edited]\r\n").unwrap();
+        let trees = crate::ut99::boundary_tests::snapshot(&root);
+        let listed = backup::list(&root).unwrap();
+        let looks = std::cell::Cell::new(0);
+        let first_fails = |root: &Path| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 {
+                return Err(SwitchError::NotStarted(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "held by another program",
+                )));
+            }
+            previous_build_now(root)
+        };
+        let err = revert_listing(
+            &state_file,
+            &crate::ut99::boundary_tests::Slot,
+            true,
+            room,
+            closed,
+            &super::super::fill::session_list,
+            &first_fails,
+        )
+        .unwrap_err();
+        assert!(err.contains("held by another program"), "{err}");
+        assert_eq!(crate::ut99::boundary_tests::snapshot(&root), trees);
+        assert_eq!(backup::list(&root).unwrap(), listed, "no backup");
+
+        let none = |_: &Path| -> Result<Option<PreviousBuild>, SwitchError> { Ok(None) };
+        let err = revert_listing(
+            &state_file,
+            &crate::ut99::boundary_tests::Slot,
+            true,
+            room,
+            closed,
+            &super::super::fill::session_list,
+            &none,
+        )
+        .unwrap_err();
+        assert_eq!(err, NO_PREVIOUS);
+        assert_eq!(crate::ut99::boundary_tests::snapshot(&root), trees);
+        assert_eq!(backup::list(&root).unwrap(), listed, "no backup");
+    }
+
     #[test]
     fn an_update_that_fails_after_its_backup_keeps_it_and_the_step() {
         let _serial = crate::ut99::content::tests::GLOBALS
@@ -9681,6 +9777,106 @@ mod switch_backup_tests {
             game
         );
         assert_eq!(step(&state_file, &root).as_deref(), Some("20261219-100000"));
+    }
+
+    /// Restore PG settings of `User.ini` at `root` as the command does, with
+    /// a backup when `backed`, the step noted in `state_file`.
+    fn reset_user(
+        dir: &Path,
+        root: &Path,
+        state_file: &Path,
+        backed: bool,
+    ) -> Result<(Reset, Option<String>), String> {
+        let (zip, sha) = crate::ut99::boundary_tests::preset_zip(dir);
+        let plan = backup::Plan::new(chrono::Utc::now(), "20261220-120000", &|| 20, None);
+        reset_as_step(
+            state_file,
+            (root, &crate::ut99::boundary_tests::Slot, &|_: &Path| false),
+            (&zip, &sha),
+            SettingsFile::User,
+            &PcSettings::default(),
+            backed.then_some(&plan),
+        )
+    }
+
+    const EARLIER: &str = "20261219-100000";
+
+    /// Restore PG settings is a settings step: with a backup Undo offers it,
+    /// without one the step is cleared.
+    #[test]
+    fn restore_pg_settings_is_the_step_with_or_without_a_backup() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for backed in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = installed(dir.path());
+            let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+            state::update(&state_file, |s| s.set_settings_step(&root, Some(EARLIER.into())))
+                .unwrap();
+            let (reset, note) = reset_user(dir.path(), &root, &state_file, backed).unwrap();
+            assert_eq!(note, None);
+            assert_eq!(user_ini(&root), b"[Engine.Input]\r\nW=MoveForward\r\n");
+            assert_eq!(reset.backup.is_some(), backed);
+            assert_eq!(step(&state_file, &root), reset.backup, "{backed}");
+        }
+    }
+
+    /// Its step can't be recorded before the file is replaced: nothing is
+    /// changed and the earlier step stays.
+    #[test]
+    fn restore_pg_settings_whose_step_cant_be_recorded_changes_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let root = installed(dir.path());
+        let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| s.set_settings_step(&root, Some(EARLIER.into()))).unwrap();
+        let before = user_ini(&root);
+        state::refuse_writes(
+            &state_file,
+            Some(|before, after| before.pending_step.is_none() && after.pending_step.is_some()),
+        );
+        let err = reset_user(dir.path(), &root, &state_file, true).unwrap_err();
+        state::refuse_writes(&state_file, None);
+        assert!(err.ends_with("so nothing was changed."), "{err}");
+        assert_eq!(user_ini(&root), before);
+        assert_eq!(step(&state_file, &root).as_deref(), Some(EARLIER));
+    }
+
+    /// The file is replaced but the step can't be settled: the answer keeps
+    /// the backup and adds a note; Undo offers this backup, also after the
+    /// next start, never the earlier step.
+    #[test]
+    fn restore_pg_settings_whose_step_cant_be_settled_offers_its_own_backup() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let root = installed(dir.path());
+        let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| s.set_settings_step(&root, Some(EARLIER.into()))).unwrap();
+        state::refuse_writes(
+            &state_file,
+            Some(|before, after| before.pending_step.is_some() && after.pending_step.is_none()),
+        );
+        let (reset, note) = reset_user(dir.path(), &root, &state_file, true).unwrap();
+        state::refuse_writes(&state_file, None);
+        let id = reset.backup.expect("a backup");
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.starts_with("The launcher couldn't note this change")),
+            "{note:?}"
+        );
+        assert_eq!(step(&state_file, &root).as_deref(), Some(id.as_str()));
+        super::super::backup::settle_left_step(
+            &state_file,
+            &root,
+            ncp_host::ut99::switch::Recovery::Nothing,
+        );
+        assert!(state::read(&state_file).unwrap().pending_step.is_none());
+        assert_eq!(step(&state_file, &root).as_deref(), Some(id.as_str()));
     }
 }
 
@@ -10122,6 +10318,7 @@ mod fill_switch_tests {
             |_| None,
             |_| false,
             &holds_a,
+            &previous_build_now,
         )
         .unwrap();
         assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc7");
