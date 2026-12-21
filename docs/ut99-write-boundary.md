@@ -133,6 +133,16 @@ backup recorded for its own build in `backup.json`), composed in memory and
 committed once with `replace_if`; a file it doesn't hold is left as it is.
 The setting names come from `ut99-pg-keys.json` beside the tab's state file,
 written when a settings list is verified, never inside the install root.
+
+An update to another tag or architecture and Restore previous build carry the
+player's settings files into another build; the same rule then adds PG's value
+for each setting new in that build (`backup::fill_new`, one `replace_if` per
+file, composed in memory). What is owed is written into the UT99 state
+(`owed_fill`, with the setting names of the build left) right before the switch,
+and settled after it and whenever the required settings are kept, with the game
+closed: applied once that build is in use and its list is at hand, dropped when
+the install is on another build (a switch rolled back) or nothing can be added.
+The switch never depends on it.
 Only as many as the
 player sets (most recently made or put back first; the number is read
 right before each retention pass) are kept: a verified backup is renamed to
@@ -293,7 +303,7 @@ sites listed).
 | `H/import/apply.rs` `apply_with`, `apply` | G | New / Atomic | everything after the read and plan runs in one `door.enter`; recheck before the first pack and before the first settings file; every file a `Dest` |
 | `H/import/dest.rs` `made` | G | folder | `folder_at` inside the boundary |
 | `H/import/mod.rs` `write_file` | G | New | takes `&Closed`; `file_at` |
-| `H/backup.rs` `capture`, `restore`, `prune` | G / root | New (copies, `backup.json`), `replace_if` / `remove_if` (settings files), rename (`backup.json` marked, a backup renamed to `<id>.removing`) | take `&Closed`; the backup folder made with `in_root("backups/…")`, no link at `backups` or below; each settings file a `Dest` made right before its change |
+| `H/backup.rs` `capture`, `restore`, `fill_new`, `prune` | G / root | New (copies, `backup.json`), `replace_if` / `remove_if` (settings files), rename (`backup.json` marked, a backup renamed to `<id>.removing`) | take `&Closed`; the backup folder made with `in_root("backups/…")`, no link at `backups` or below; each settings file a `Dest` made right before its change |
 | `H/tune.rs` `apply` | G | Atomic | read, edit, recheck, write inside the boundary; `Dest`s |
 | `H/tune.rs` `apply_in_build`, `H/ini.rs` `save`, `staged_beside` | N | atomic rename | `pub(crate)`: `game.new` and the scratch only; `staged_beside` also feeds `replace_atomic` |
 | `H/force.rs` `enforce`, `H/practice.rs` `reset` | G | Atomic | take `&Closed`, write through `tune::apply` |

@@ -1346,7 +1346,7 @@ pub(super) fn with_index<T>(game: &Path, read: impl FnOnce(Option<&ContentIndex>
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::time::Instant;
 
@@ -1500,8 +1500,9 @@ mod tests {
         assert_eq!(fetch.inner.0, 1);
     }
 
-    /// Serialises the tests that use the module's statics.
-    static GLOBALS: Mutex<()> = Mutex::new(());
+    /// Serialises the tests that use the module's statics, and those of
+    /// other modules that change the installed tree (a recovered switch).
+    pub(in crate::ut99) static GLOBALS: Mutex<()> = Mutex::new(());
 
     /// A stop (Cancel) ends a file download at once while its server sends
     /// nothing, before the headers and after the first bytes: the install

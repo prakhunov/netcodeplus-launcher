@@ -91,6 +91,7 @@ use ncp_host::ut99::record::{BuildRecord, SettingsFrom, RECORD_FILE};
 use ncp_host::ut99::stage::{
     image_approved, stage, PatchArchive, ProcessRunner, StagePhase, UccRunner, GAME_EXE,
 };
+use ncp_host::ut99::state::FillStep;
 use ncp_host::ut99::switch::{
     begin_staging, check_previous_build, discard_old, discard_staged, game_dir, journal_path,
     kept_dir, old_dir, previous_build_now, recover, retired_dir, retiring_mark, revert,
@@ -1327,7 +1328,7 @@ pub(super) fn installed_root(state_file: &Path) -> Result<(PathBuf, BuildRecord)
 
 /// [`installed_root`], with `game_running` asked whether the game is open
 /// in the recorded root (only while a switch is pending).
-fn installed_root_with(
+pub(super) fn installed_root_with(
     state_file: &Path,
     game_running: impl Fn(&Path) -> bool,
 ) -> Result<(PathBuf, BuildRecord), String> {
@@ -3278,6 +3279,14 @@ async fn make_and_switch(
     // Windows changed at the player's request: a later stop says so.
     let installed_on_request = runtime_first.is_some() && exact.installer == Installer::Asked(true);
 
+    // The build switched to, and whether the player's files are carried into
+    // it: what is owed to them is noted right before the switch.
+    let to = ncp_host::ut99::backup::Build {
+        tag: exact.tag.clone(),
+        arch: exact.arch,
+    };
+    let carried = !exact.fresh;
+    let owe_file = state_file.to_path_buf();
     let inputs = BuildInputs {
         image: image.path.clone(),
         image_sha256: image.sha256,
@@ -3311,7 +3320,19 @@ async fn make_and_switch(
                 pg_list,
                 super::content::authorized,
             ),
-            |done| emit(&app_bg, "switch", done, 1),
+            |done| {
+                if done == 0 {
+                    let from = carried.then(|| owner::installed(&root).ok()).flatten();
+                    super::fill::owe(
+                        &owe_file,
+                        &root,
+                        FillStep::Update,
+                        from.as_ref(),
+                        to.clone(),
+                    );
+                }
+                emit(&app_bg, "switch", done, 1);
+            },
         )
     })
     .await
@@ -3331,6 +3352,7 @@ async fn make_and_switch(
         take_settings_origin(s, &record);
     })?;
     tracing::info!(tag = %record.tag, arch = ?record.arch, preset = record.preset.is_some(), settings_from = ?record.settings_from, "UT99 build switched in");
+    super::fill::settle_held(state_file, super::fill::session_list, game_running_in);
     prune_downloads(&root, &downloads, patch_name);
     Ok(Made { downloads, client })
 }
@@ -3962,6 +3984,20 @@ fn revert_held(
             game_running,
         )?;
     }
+    if let Ok(Some(previous)) = previous_build_now(&root) {
+        let to = ncp_host::ut99::backup::Build {
+            tag: previous.tag,
+            arch: previous.arch,
+        };
+        let from = owner::installed(&root).ok();
+        super::fill::owe(
+            state_file,
+            &root,
+            FillStep::RestorePrevious,
+            from.as_ref(),
+            to,
+        );
+    }
     let summary =
         boundary::with_closed_owned_game(&root, slot, &game_running, Ownership::Root, revert)
             .map_err(|e| refused_text(&root, &e, REVERT_WHILE_OPEN))?
@@ -3973,6 +4009,7 @@ fn revert_held(
     let record = BuildRecord::load(&game_dir(&root)).map_err(|e| e.to_string())?;
     state::update(state_file, |s| went_back_to(s, &record))?;
     tracing::info!(tag = %record.tag, arch = ?record.arch, "UT99 went back to the previous build");
+    super::fill::settle_held(state_file, super::fill::session_list, game_running);
     Ok((root, summary))
 }
 

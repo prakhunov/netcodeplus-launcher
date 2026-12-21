@@ -400,6 +400,31 @@ export function newSettingsText(step: string, keys: readonly string[]): string {
     : `${step} added PG's values for ${keys.length} settings that are new in this build: ${names}.`;
 }
 
+// What the launcher did, after an update or Restore previous build carried
+// the settings files into another build, about the settings new in it.
+// Mirrors src-tauri ut99::fill::Ut99Filled.
+export interface Ut99Filled {
+  step: "update" | "restore_previous";
+  // The keys that got PG's value, one per setting.
+  added: string[];
+  not_added: "no_record" | "unpublished" | "not_written" | null;
+}
+
+// The sentence for `f`.
+export function filledText(f: Ut99Filled): string {
+  const step = f.step === "update" ? "Update" : "Restore previous build";
+  switch (f.not_added) {
+    case null:
+      return newSettingsText(step, f.added);
+    case "no_record":
+      return `${step} didn't add PG's values for settings that are new in this build, because the launcher doesn't know which settings your previous build had. They keep the game's own defaults.`;
+    case "unpublished":
+      return `${step} didn't add PG's values for settings that are new in this build, because PG has no settings list for this build. They keep the game's own defaults.`;
+    case "not_written":
+      return `${step} couldn't add PG's values for settings that are new in this build yet. The launcher tries again the next time it checks your settings while the game is closed.`;
+  }
+}
+
 // How many setting names a result names before "and N more".
 const NAMES_SHOWN = 3;
 

@@ -50,6 +50,7 @@ import {
   restoreQuestion,
   restoreStep,
   newSettingsText,
+  filledText,
   restoreRefusal,
   restoredText,
   stepBackup,
@@ -697,5 +698,28 @@ test("a step names the settings new in this build that got PG's values: a few, t
   assert.equal(
     newSettingsText("Update", ["A", "B", "C", "D", "E"]),
     "Update added PG's values for 5 settings that are new in this build: A, B, C and 2 more.",
+  );
+});
+
+test("after a switch that carried the settings files, the tab says once what got PG's values, or why nothing did", () => {
+  assert.equal(
+    filledText({ step: "update", added: ["VkLowLatency"], not_added: null }),
+    "Update added PG's value for 1 setting that is new in this build: VkLowLatency.",
+  );
+  assert.equal(
+    filledText({ step: "restore_previous", added: ["A", "B", "C", "D"], not_added: null }),
+    "Restore previous build added PG's values for 4 settings that are new in this build: A, B, C and 1 more.",
+  );
+  assert.equal(
+    filledText({ step: "update", added: [], not_added: "no_record" }),
+    "Update didn't add PG's values for settings that are new in this build, because the launcher doesn't know which settings your previous build had. They keep the game's own defaults.",
+  );
+  assert.equal(
+    filledText({ step: "update", added: [], not_added: "unpublished" }),
+    "Update didn't add PG's values for settings that are new in this build, because PG has no settings list for this build. They keep the game's own defaults.",
+  );
+  assert.equal(
+    filledText({ step: "update", added: [], not_added: "not_written" }),
+    "Update couldn't add PG's values for settings that are new in this build yet. The launcher tries again the next time it checks your settings while the game is closed.",
   );
 });
