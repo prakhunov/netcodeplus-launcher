@@ -512,7 +512,24 @@
           ]
         }
       }
-    ]
+    ],
+    "requests": [
+      {
+        "name": "with a backup first",
+        "args": {
+          "id": "20261220-101500",
+          "backup": true
+        }
+      },
+      {
+        "name": "without a backup (automatic backups off, the player said no)",
+        "args": {
+          "id": "20261220-101500",
+          "backup": false
+        }
+      }
+    ],
+    "note_requests": "backup is required: a request without it is refused. Each request case pairs with the return of the same backup choice (backup null when false)."
   },
   "restore_pg": {
     "command": "ut99_reset_settings",
@@ -550,7 +567,24 @@
         "name": "too little disk space",
         "value": "There isn't enough free disk space for a settings backup (1.1 MB needed, 512 KB free), so nothing was changed."
       }
-    ]
+    ],
+    "requests": [
+      {
+        "name": "with a backup first",
+        "args": {
+          "file": "User.ini",
+          "backup": true
+        }
+      },
+      {
+        "name": "without a backup",
+        "args": {
+          "file": "User.ini",
+          "backup": false
+        }
+      }
+    ],
+    "note_requests": "backup is required: a request without it is refused. Each request case pairs with the return of the same backup choice (backup null when false)."
   },
   "import_done": {
     "command": "ut99_import_apply",
@@ -593,7 +627,28 @@
           "message": "There isn't enough free disk space for a settings backup (1.1 MB needed, 512 KB free), so nothing was changed."
         }
       }
-    ]
+    ],
+    "requests": [
+      {
+        "name": "with a backup first",
+        "args": {
+          "list": 7,
+          "digest": "c0ffee",
+          "rows": "(the rows, as before)",
+          "backup": true
+        }
+      },
+      {
+        "name": "without a backup",
+        "args": {
+          "list": 7,
+          "digest": "c0ffee",
+          "rows": "(the rows, as before)",
+          "backup": false
+        }
+      }
+    ],
+    "note_requests": "backup is required: a request without it is refused. Each request case pairs with the return of the same backup choice (backup null when false)."
   },
   "removed": {
     "commands": [

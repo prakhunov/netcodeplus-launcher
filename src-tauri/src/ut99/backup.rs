@@ -1,0 +1,330 @@
+//! The UT99 tab's "Settings backups" box ([`ncp_host::ut99::backup`]).
+//!
+//! - [`ut99_backups_list`]: every backup of the install, newest first, and
+//!   the one the latest settings step took ([`Ut99Backups::step`]). Reads
+//!   only, no network, works while the game runs.
+//! - [`ut99_backup_now`]: take one, with the install slot held and the game
+//!   closed.
+//! - [`ut99_backup_restore`]: put one back, under the same rules, after a
+//!   new backup when the tab asks for one.
+//! - [`ut99_backup_dismiss_step`]: forget the latest step, so the tab offers
+//!   no Undo until the next one.
+//!
+//! The log gets one line per backup and restore: ids and file names, never
+//! a value.
+
+use std::path::Path;
+
+use chrono::{Local, SecondsFormat, Utc};
+use ncp_host::ut99::backup::{self, Backup, BackupError, Build, Plan, Reason, Restored};
+use ncp_host::ut99::boundary::{Door, Ownership, Refused};
+use ncp_host::ut99::owner;
+use ncp_host::ut99::record::BuildRecord;
+use serde::Serialize;
+use tauri::AppHandle;
+
+use super::install::{game_running_at, installed_root, InstallSlot, NOT_INSTALLED};
+use super::process::game_running_in;
+use super::state;
+
+/// What Back up now says while the game runs.
+const NOW_GAME_RUNNING: &str = "Close Unreal Tournament first. It saves its settings when it closes, so the backup would miss your latest changes.";
+
+/// What Restore says while the game runs.
+const RESTORE_GAME_RUNNING: &str =
+    "Close Unreal Tournament first. It saves its settings when it closes and would undo the restore.";
+
+/// One backup as the tab lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ut99Backup {
+    /// Its folder's name, sent back with Restore.
+    pub id: String,
+    /// When it was made, RFC 3339 in UTC.
+    pub at: String,
+    /// What made it.
+    pub reason: Reason,
+    /// The build it was made on.
+    pub build: Build,
+    /// It can be put back on the installed build.
+    pub restorable: bool,
+    /// The settings files it holds.
+    pub files: Vec<String>,
+}
+
+/// The backups of the install, and the one the latest settings step took.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ut99Backups {
+    /// Every complete backup, newest first.
+    pub backups: Vec<Ut99Backup>,
+    /// The backup the latest import, Restore PG settings or restore took,
+    /// while it is listed and restorable; `None` otherwise ([`step_of`]).
+    pub step: Option<String>,
+}
+
+/// What Back up now did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ut99BackedUp {
+    /// The new backup.
+    pub id: String,
+    /// Older backups deleted to keep five.
+    pub pruned: Vec<String>,
+    /// Sentences about older backups that couldn't be deleted.
+    pub notes: Vec<String>,
+    /// The list afterwards.
+    pub list: Ut99Backups,
+}
+
+/// What Restore did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ut99Restored {
+    /// The backup taken first; `None` when the tab asked for none.
+    pub backup: Option<String>,
+    /// The files put back.
+    pub restored: Vec<String>,
+    /// The files removed: the backup didn't have them.
+    pub removed: Vec<String>,
+    /// Older backups deleted to keep five.
+    pub pruned: Vec<String>,
+    /// Sentences about older backups that couldn't be deleted.
+    pub notes: Vec<String>,
+    /// The list afterwards.
+    pub list: Ut99Backups,
+}
+
+/// Why Restore did nothing or stopped part-way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ut99RestoreRefusal {
+    /// The sentence for the tab.
+    pub message: String,
+    /// The backup taken first, when one was.
+    pub backup: Option<String>,
+    /// The files already put back.
+    pub restored: Vec<String>,
+    /// The files not put back.
+    pub left: Vec<String>,
+}
+
+impl From<String> for Ut99RestoreRefusal {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            backup: None,
+            restored: Vec::new(),
+            left: Vec::new(),
+        }
+    }
+}
+
+impl From<BackupError> for Ut99RestoreRefusal {
+    fn from(e: BackupError) -> Self {
+        let message = e.to_string();
+        match e {
+            BackupError::PartWay {
+                backup,
+                restored,
+                left,
+                ..
+            } => Self {
+                message,
+                backup,
+                restored,
+                left,
+            },
+            BackupError::Io(_)
+            | BackupError::Space { .. }
+            | BackupError::NotABackup
+            | BackupError::OtherBuild { .. } => Self::from(message),
+        }
+    }
+}
+
+/// `backup` as the tab lists it, `restorable` on the installed build.
+fn listed(backup: &Backup, installed: &BuildRecord) -> Ut99Backup {
+    Ut99Backup {
+        id: backup.id.clone(),
+        at: backup.meta.at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        reason: backup.meta.reason.clone(),
+        build: backup.meta.build.clone(),
+        restorable: backup.restorable(installed),
+        files: backup.files().into_iter().map(str::to_string).collect(),
+    }
+}
+
+/// The latest step's backup `noted` (the UT99 state's, for this install),
+/// only while it is in `backups` and restorable; never another one.
+fn step_of(noted: Option<&str>, backups: &[Ut99Backup]) -> Option<String> {
+    let noted = noted?;
+    backups
+        .iter()
+        .find(|b| b.id == noted && b.restorable)
+        .map(|b| b.id.clone())
+}
+
+/// The list for the install at `root` with the state file `state_file`.
+fn list_at(state_file: &Path, root: &Path) -> Result<Ut99Backups, String> {
+    let installed = owner::installed(root).map_err(|e| e.to_string())?;
+    let backups: Vec<Ut99Backup> = backup::list(root)
+        .map_err(|e| e.to_string())?
+        .iter()
+        .map(|b| listed(b, &installed))
+        .collect();
+    let state = state::read(state_file)?;
+    let step = step_of(state.settings_step(root), &backups);
+    Ok(Ut99Backups { backups, step })
+}
+
+/// Note in the UT99 state that a settings step ran on the install at
+/// `root`, with the backup `backup` it took (`None`: none).
+pub(super) fn note_step(
+    state_file: &Path,
+    root: &Path,
+    backup: Option<String>,
+) -> Result<(), String> {
+    state::update(state_file, |s| s.set_settings_step(root, backup)).map(drop)
+}
+
+/// The install root the state file names, for the commands that only read.
+fn recorded_root(state_file: &Path) -> Result<std::path::PathBuf, String> {
+    Ok(state::read(state_file)?
+        .install_path
+        .ok_or(NOT_INSTALLED)?)
+}
+
+/// Every backup of the install, newest first, and the latest step's.
+#[tauri::command]
+pub fn ut99_backups_list(app: AppHandle) -> Result<Ut99Backups, String> {
+    let state_file = state::path(&app)?;
+    list_at(&state_file, &recorded_root(&state_file)?)
+}
+
+/// Forget the latest settings step: nothing is offered to undo until the
+/// next one. Every backup stays.
+#[tauri::command]
+pub fn ut99_backup_dismiss_step(app: AppHandle) -> Result<Ut99Backups, String> {
+    let state_file = state::path(&app)?;
+    let root = recorded_root(&state_file)?;
+    note_step(&state_file, &root, None)?;
+    list_at(&state_file, &root)
+}
+
+/// Claim the install slot, then make sure the game is closed.
+fn claim(game_running: impl FnOnce() -> bool, running: &str) -> Result<InstallSlot, String> {
+    let slot = InstallSlot::claim()?;
+    if game_running() {
+        return Err(running.into());
+    }
+    Ok(slot)
+}
+
+/// The sentence for a boundary that refused.
+fn refused(e: &Refused, running: &str) -> String {
+    match e {
+        Refused::GameRunning => running.to_string(),
+        Refused::NotOurs(e) => e.to_string(),
+    }
+}
+
+/// Take a backup of the settings files now.
+#[tauri::command]
+pub async fn ut99_backup_now(app: AppHandle) -> Result<Ut99BackedUp, String> {
+    let state_file = state::path(&app)?;
+    let slot = claim(|| game_running_at(&state_file), NOW_GAME_RUNNING)?;
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let file = state_file.clone();
+    let held = slot.share();
+    let taken = tauri::async_runtime::spawn_blocking(move || {
+        let (root, _) = installed_root(&file)?;
+        let door = Door::new(&root, &held, &game_running_in, Ownership::Installed);
+        let plan = Plan::new(Utc::now(), &stamp);
+        let taken = door
+            .enter(|inside| backup::capture(inside, Reason::Manual, &plan, &[]))
+            .map_err(|e| refused(&e, NOW_GAME_RUNNING))?
+            .map_err(|e| e.to_string())?;
+        tracing::info!(backup = %taken.id, pruned = ?taken.pruned, "settings backed up");
+        Ok::<_, String>((root, taken))
+    })
+    .await
+    .map_err(|e| format!("the backup failed to run: {e}"))?;
+    drop(slot);
+    let (root, taken) = taken?;
+    Ok(Ut99BackedUp {
+        id: taken.id,
+        pruned: taken.pruned,
+        notes: taken.notes,
+        list: list_at(&state_file, &root)?,
+    })
+}
+
+/// Put the backup `id` back, after a new backup when `backup`.
+#[tauri::command]
+pub async fn ut99_backup_restore(
+    app: AppHandle,
+    id: String,
+    backup: bool,
+) -> Result<Ut99Restored, Ut99RestoreRefusal> {
+    let state_file = state::path(&app)?;
+    let slot = claim(|| game_running_at(&state_file), RESTORE_GAME_RUNNING)?;
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let file = state_file.clone();
+    let held = slot.share();
+    let done = tauri::async_runtime::spawn_blocking(move || {
+        let (root, _) = installed_root(&file)?;
+        let door = Door::new(&root, &held, &game_running_in, Ownership::Installed);
+        let plan = Plan::new(Utc::now(), &stamp);
+        let done = door
+            .enter(|inside| backup::restore(inside, &id, backup.then_some(&plan)))
+            .map_err(|e| Ut99RestoreRefusal::from(refused(&e, RESTORE_GAME_RUNNING)))?;
+        Ok::<_, Ut99RestoreRefusal>((root, id, done))
+    })
+    .await
+    .map_err(|e| Ut99RestoreRefusal::from(format!("the restore failed to run: {e}")))?;
+    drop(slot);
+    let (root, id, done) = done?;
+    finish_restore(&state_file, &root, &id, done)
+}
+
+/// Note the step and answer the tab: a restore that put anything back, all
+/// of it or part, is the latest step.
+fn finish_restore(
+    state_file: &Path,
+    root: &Path,
+    id: &str,
+    done: Result<Restored, BackupError>,
+) -> Result<Ut99Restored, Ut99RestoreRefusal> {
+    match done {
+        Ok(done) => {
+            tracing::info!(
+                from = %id,
+                backup = ?done.backup,
+                restored = ?done.restored,
+                removed = ?done.removed,
+                pruned = ?done.pruned,
+                "settings backup restored"
+            );
+            note_step(state_file, root, done.backup.clone())?;
+            Ok(Ut99Restored {
+                backup: done.backup,
+                restored: done.restored,
+                removed: done.removed,
+                pruned: done.pruned,
+                notes: done.notes,
+                list: list_at(state_file, root)?,
+            })
+        }
+        Err(e) => {
+            tracing::warn!(from = %id, error = %e, "settings backup restore refused or stopped");
+            if let BackupError::PartWay {
+                backup, restored, ..
+            } = &e
+            {
+                if !restored.is_empty() {
+                    note_step(state_file, root, backup.clone())?;
+                }
+            }
+            Err(e.into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -52,13 +52,16 @@
 //! - [`practice`]: the game type the game's Practice Session window opens
 //!   on, put back after the aim trainer.
 //! - [`import`]: bringing a player's settings over from another UT99
-//!   folder, which is only read, with an undo.
+//!   folder, which is only read.
+//! - [`backup`]: the settings backups taken before the settings files are
+//!   changed, and putting one back.
 //! - [`verified`]: a downloaded file read through the handle its digest was
 //!   checked on.
 //! - [`tree`]: the sizes and digests of a built tree's own files, PG's
 //!   published list of them, and the checks of a tree against both.
 
 pub mod aimtrainer;
+pub mod backup;
 pub mod boundary;
 pub mod check;
 pub mod commit;

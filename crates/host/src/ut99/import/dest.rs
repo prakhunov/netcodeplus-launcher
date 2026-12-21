@@ -1,6 +1,5 @@
-//! The folders of the launcher's install that an import and its undo write
-//! into: `System`, the pack folders (`Textures`, `Sounds`), `LauncherImport`
-//! and the snapshot folders in it.
+//! The folders of the launcher's install that an import writes into:
+//! `System` and the pack folders (`Textures`, `Sounds`).
 //!
 //! Each one, and every folder from the game folder down to it, must be a
 //! plain folder ([`crate::ut99::links`]): a link or, on Windows, a junction
@@ -15,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::read::find_in;
-use super::{snapshot_dir, ImportError, SNAPSHOTS};
+use super::ImportError;
 use crate::ut99::boundary::Closed;
 use crate::ut99::links;
 
@@ -54,21 +53,6 @@ pub(crate) fn made(inside: &Closed<'_>, game: &Path, name: &str) -> Result<PathB
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(ImportError::io(&e)),
     }
-    links::plain_below(game, &dir).map_err(|e| refused(&e))?;
-    Ok(dir)
-}
-
-/// The snapshot folder `folder` of the game folder `game`, refused when it,
-/// `LauncherImport` or a folder above them is a link or a file. Writes
-/// nothing.
-///
-/// # Errors
-///
-/// [`ImportError::NoImport`] for a name that is not a snapshot folder's,
-/// [`ImportError::Io`] naming the folder.
-pub(crate) fn snapshot(game: &Path, folder: &str) -> Result<PathBuf, ImportError> {
-    snapshot_dir(game, folder).ok_or(ImportError::NoImport)?;
-    let dir = checked(game, SNAPSHOTS)?.join(folder);
     links::plain_below(game, &dir).map_err(|e| refused(&e))?;
     Ok(dir)
 }

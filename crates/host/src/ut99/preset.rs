@@ -171,6 +171,10 @@ pub enum PresetError {
         /// The settings file's name.
         file: String,
     },
+    /// The settings backup taken first failed or found too little disk
+    /// space: nothing was changed. The sentence says why.
+    #[error("{0}")]
+    Backup(String),
 }
 
 /// Why a file is not read: its name is a link or junction.
@@ -351,9 +355,12 @@ impl SettingsFile {
 /// What [`commit_reset`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reset {
-    /// The dated copy of the file that was replaced; `None` when the game
-    /// had no such file.
-    pub backup: Option<PathBuf>,
+    /// The settings backup taken first; `None` when the player wanted none.
+    pub backup: Option<String>,
+    /// Older backups deleted to keep five.
+    pub pruned: Vec<String>,
+    /// Sentences about older backups that couldn't be deleted.
+    pub notes: Vec<String>,
     /// Packages of the preset the game did not have and now has, as
     /// `/`-separated paths relative to the game folder (`Textures/X.utx`).
     pub placed: Vec<String>,
@@ -437,16 +444,17 @@ pub fn prepare_reset(
 /// never replaced: with the same bytes it is left alone, with other bytes it
 /// is reported in [`Reset::kept`]. Packages the preset no longer has stay.
 ///
-/// Then the new file is staged complete beside its place, and whether the
-/// game has the file is looked at again. When it has (found under any
-/// spelling), it is copied beside itself as `<name>.backup-<stamp>.ini`, or
-/// `<name>.backup-<stamp>-2.ini` and up when that is taken, so no backup is
-/// ever overwritten (the game reads no file of that name); the new file
-/// replaces it in one step only while it still holds the bytes the backup
-/// holds, compared again right before every try ([`commit::replace_if`]).
-/// When the game has no such file, the new one is placed with no backup,
-/// never over a file that showed up meanwhile ([`commit::place_new`]).
-/// `stamp` is the local time as `YYYYMMDD-HHMMSS`.
+/// First, when the player wants one, a settings backup is taken
+/// ([`super::backup::capture`], reason restore_pg): complete before anything
+/// else is written, and refused with nothing written when the disk has too
+/// little room for it. Then the packages, then the new file is staged
+/// complete beside its place, and whether the game has the file is looked
+/// at again. When it has (found under any spelling), the new file replaces
+/// it in one step only while it still holds the bytes backed up (without a
+/// backup: the bytes read right before), compared again right before every
+/// try ([`commit::replace_if`]). When the game has no such file, the new one
+/// is placed only where nothing is, never over a file that showed up
+/// meanwhile ([`commit::place_new`]).
 ///
 /// Every package placed and the settings file, once in, are noted in the
 /// game's record as placed by the launcher with the bytes put there
@@ -462,9 +470,9 @@ pub fn prepare_reset(
 pub fn commit_reset(
     inside: &Closed<'_>,
     prepared: &PreparedReset,
-    stamp: &str,
+    backup: Option<&super::backup::Plan<'_>>,
 ) -> Result<Reset, PresetError> {
-    commit_reset_with(inside, prepared, stamp, &mut || {}, &mut |from, to| {
+    commit_reset_with(inside, prepared, backup, &mut || {}, &mut |from, to| {
         fs::rename(from, to)
     })
 }
@@ -475,7 +483,7 @@ pub fn commit_reset(
 fn commit_reset_with(
     inside: &Closed<'_>,
     prepared: &PreparedReset,
-    stamp: &str,
+    backup: Option<&super::backup::Plan<'_>>,
     between: &mut dyn FnMut(),
     rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> Result<Reset, PresetError> {
@@ -498,6 +506,24 @@ fn commit_reset_with(
     };
     // A link in its place is refused before anything is read or placed.
     linked(&existing(&Folder::open(&tree, 0)?)?)?;
+    let taken = match backup {
+        Some(plan) => Some(
+            super::backup::capture(
+                inside,
+                super::backup::Reason::RestorePg {
+                    file: file.name().to_string(),
+                },
+                plan,
+                &[],
+            )
+            .map_err(|e| PresetError::Backup(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let (backup, pruned, notes) = match &taken {
+        Some(t) => (Some(t.id.clone()), t.pruned.clone(), t.notes.clone()),
+        None => (None, Vec::new(), Vec::new()),
+    };
     let (placed, kept) = place_packages(inside, prepared.scratch.path(), &prepared.written)?;
     let system = Folder::open(&tree, 0)?;
     let tmp = copy_to_temp(&prepared.source, &system.path)?;
@@ -520,6 +546,10 @@ fn commit_reset_with(
         }
     };
     let Some(current) = existing else {
+        // Backed up as there: it went meanwhile.
+        if taken.as_ref().is_some_and(|t| t.held.bytes(file).is_some()) {
+            return Err(changed());
+        }
         let target = system.path.join(file.name());
         let dest = inside
             .file_at(&target)
@@ -528,7 +558,9 @@ fn commit_reset_with(
             Ok(()) => {
                 note(&target);
                 Ok(Reset {
-                    backup: None,
+                    backup,
+                    pruned,
+                    notes,
                     placed,
                     kept,
                 })
@@ -537,12 +569,22 @@ fn commit_reset_with(
             Err(e) => Err(io_error("place file", &target)(e)),
         };
     };
-    let backup = write_backup(inside, &current, &system.path, file, stamp)?;
     let dest = inside
         .file_at(&current)
         .map_err(io_error("place file", &current))?;
-    // What the backup holds is what is replaced, at every try.
-    let expected = fs::read(&backup).map_err(io_error("read", &backup))?;
+    // What the backup holds is what is replaced, at every try; without a
+    // backup, what the file holds right now.
+    let expected = match &taken {
+        Some(t) => t.held.bytes(file).ok_or_else(changed)?.to_vec(),
+        None => {
+            if is_link(&current)? {
+                return Err(PresetError::Linked {
+                    file: file.name().to_string(),
+                });
+            }
+            fs::read(&current).map_err(io_error("read", &current))?
+        }
+    };
     match commit::replace_if_with(inside, tmp, &dest, Some(expected.as_slice()), rename) {
         Ok(()) => {}
         Err(e) if commit::is_changed(&e) => return Err(changed()),
@@ -550,7 +592,9 @@ fn commit_reset_with(
     }
     note(&current);
     Ok(Reset {
-        backup: Some(backup),
+        backup,
+        pruned,
+        notes,
         placed,
         kept,
     })
@@ -692,75 +736,6 @@ fn spelled_in(dir: &Path, name: &str) -> Result<PathBuf, PresetError> {
     Err(io_error("find", &dir.join(name))(
         io::ErrorKind::NotFound.into(),
     ))
-}
-
-/// Copy `current` to a new file `<stem>.backup-<stamp>[-n].ini` in `dir`,
-/// never over an existing one, flushed to disk. Returns its path.
-pub(super) fn write_backup(
-    inside: &Closed<'_>,
-    current: &Path,
-    dir: &Path,
-    file: SettingsFile,
-    stamp: &str,
-) -> Result<PathBuf, PresetError> {
-    // Looked at again right before it is opened: never read through a link.
-    if is_link(current)? {
-        return Err(io_error("read", current)(io::Error::other(LINKED)));
-    }
-    let mut from = File::open(current).map_err(io_error("open", current))?;
-    backup_from(inside, &mut from, dir, file, stamp)
-}
-
-/// `bytes` as a new file `<stem>.backup-<stamp>[-n].ini` in `dir`, never
-/// over an existing one, flushed to disk: the copy holds exactly the bytes
-/// the caller read. Returns its path.
-pub(super) fn write_backup_of(
-    inside: &Closed<'_>,
-    bytes: &[u8],
-    dir: &Path,
-    file: SettingsFile,
-    stamp: &str,
-) -> Result<PathBuf, PresetError> {
-    backup_from(inside, &mut &bytes[..], dir, file, stamp)
-}
-
-/// What `from` holds as a new dated backup of `file` in `dir`.
-fn backup_from(
-    inside: &Closed<'_>,
-    from: &mut dyn Read,
-    dir: &Path,
-    file: SettingsFile,
-    stamp: &str,
-) -> Result<PathBuf, PresetError> {
-    let stem = file.name().trim_end_matches(".ini");
-    for n in 1u32.. {
-        let name = if n == 1 {
-            format!("{stem}.backup-{stamp}.ini")
-        } else {
-            format!("{stem}.backup-{stamp}-{n}.ini")
-        };
-        let path = dir.join(name);
-        let dest = inside
-            .file_at(&path)
-            .map_err(io_error("create backup", &path))?;
-        let mut out = match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest.path())
-        {
-            Ok(out) => out,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(io_error("create backup", &path)(e)),
-        };
-        let copied = io::copy(from, &mut out).and_then(|_| out.sync_all());
-        if let Err(e) = copied {
-            drop(out);
-            let _ = fs::remove_file(&path);
-            return Err(io_error("write backup", &path)(e));
-        }
-        return Ok(path);
-    }
-    unreachable!("a u32's worth of backups in one second")
 }
 
 fn apply_with(

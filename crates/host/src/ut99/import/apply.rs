@@ -14,52 +14,47 @@
 //! into that is a link or a file ([`super::dest`]). Then, with the game
 //! checked closed once more:
 //!
-//! 1. a snapshot folder `game/LauncherImport/<stamp>` gets a byte-for-byte
-//!    copy of every settings file the import writes (only those), and the
-//!    record ([`super::Record`]) with `state: writing`;
-//! 2. the game is looked for again (the copies take a moment), and the
-//!    settings list the list was made with must still be the accepted one;
-//!    then every pack the ticked rows need is copied, each with a move that
-//!    never replaces a file. Only a pack the list showed, with the bytes it
-//!    was checked with, is copied. A file of that name that is already
-//!    there counts only when it holds the same bytes; otherwise the import
-//!    stops, as the list no longer matches. Any other failure stops it too,
-//!    naming the pack. Either way no settings file has been touched yet, and
-//!    packs already copied stay (they are the player's own and replace
-//!    nothing);
+//! 1. when the player wants one, a settings backup is taken
+//!    ([`crate::ut99::backup::capture`], reason import): complete before
+//!    anything else is written, and every file the import writes must still
+//!    hold the bytes the list was made from;
+//! 2. the game is looked for again, and the settings list the list was
+//!    made with must still be the accepted one; then every pack the ticked
+//!    rows need is copied, each with a move that never replaces a file.
+//!    Only a pack the list showed, with the bytes it was checked with, is
+//!    copied. A file of that name that is already there counts only when it
+//!    holds the same bytes; otherwise the import stops, as the list no
+//!    longer matches. Any other failure stops it too, naming the pack.
+//!    Either way no settings file has been touched yet, and packs already
+//!    copied stay (they are the player's own and replace nothing);
 //! 3. right before the first settings file is written, everything the
 //!    writes rest on is looked at again: the game is closed, the settings
 //!    list is still the accepted one, the folders are plain, and every
-//!    settings file still holds the bytes copied in 1 (or is still
-//!    missing). Packs can take a while, and an editor save or the game in
-//!    that time would otherwise be written over and be in neither the copy
-//!    nor the result. Then every file's new text is staged complete beside
-//!    it. Any difference or a file that can't be staged stops the import
-//!    with no settings file touched;
-//! 4. the settings list must still be the accepted one; then the import is
-//!    named the latest ([`super::latest`]), so Undo finds it from here on,
-//!    whatever happens next;
-//! 5. each settings file is written once, every value through
+//!    settings file still holds the bytes the list was made from (or is
+//!    still missing). Then every file's new text is staged complete beside
+//!    it, and the settings list must still be the accepted one. Any
+//!    difference or a file that can't be staged stops the import with no
+//!    settings file touched;
+//! 4. each settings file is written once, every value through
 //!    [`IniDoc::set`] ([`tune::edit_doc`]); a section the file lacks is
 //!    added at its end. Right before each file, `System` is looked at again
 //!    and the settings list must still be the accepted one; one that was
 //!    withdrawn or replaced stops the import there. A file the install had
-//!    replaces it in one step, only while it still holds the bytes copied
-//!    in 1, compared again right before every try ([`commit::replace_if`]):
-//!    one changed since stops the import there. One it didn't have is
-//!    placed only where nothing is, never over a file that showed up
-//!    meanwhile ([`commit_ini`]);
-//! 6. the record gets the files' new digests and `state: done`.
+//!    replaces it in one step, only while it still holds the bytes the list
+//!    was made from (the bytes backed up), compared again right before every
+//!    try ([`commit::replace_if`]): one changed since stops the import
+//!    there. One it didn't have is placed only where nothing is, never over
+//!    a file that showed up meanwhile ([`commit_ini`]).
 //!
-//! A failure in 5 or 6 leaves `state: writing`, names the file it stopped
-//! at and the files already written, and Undo puts the copies back.
+//! An import that stops in 4 names the file it stopped at and the files
+//! already written; the backup taken in 1 is how the player goes back. A
+//! backup already complete when the import stops before writing simply
+//! stays, as any other.
 
 use std::collections::HashSet;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::TempPath;
@@ -67,10 +62,9 @@ use tempfile::TempPath;
 use super::plan::{self, Context, Entry, Target};
 use super::policy::{self, Group};
 use super::read::{self, find_in};
-use super::{dest, latest, package};
-use super::{
-    write_file, FileRecord, Fingerprint, ImportError, Record, State, RECORD_SCHEMA, SNAPSHOTS,
-};
+use super::{dest, package};
+use super::{write_file, ImportError};
+use crate::ut99::backup::{self, Reason};
 use crate::ut99::boundary::{Closed, Door, Refused};
 use crate::ut99::commit;
 use crate::ut99::ini::{read_game_file, IniDoc};
@@ -309,40 +303,22 @@ pub fn choose<'a>(preview: &'a plan::Preview, picks: &[Pick]) -> Result<Choice<'
 /// What [`apply`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
-    /// The snapshot folder's name in `game/LauncherImport`.
-    pub folder: String,
-    /// The record as saved.
-    pub record: Record,
+    /// The backup taken first; `None` when the player wanted none.
+    pub backup: Option<String>,
+    /// Older backups deleted to keep five.
+    pub pruned: Vec<String>,
+    /// Sentences about older backups that couldn't be deleted.
+    pub notes: Vec<String>,
+    /// How many settings were written.
+    pub settings: usize,
+    /// The settings files written.
+    pub files: Vec<String>,
+    /// Packs copied, as `Folder/Name` relative to the game folder.
+    pub packs: Vec<String>,
     /// How many rows and settings came over, per group, in list order.
     pub groups: Vec<(Group, usize, usize)>,
     /// Sentences for the result: what an answer did, what was left out.
     pub lines: Vec<String>,
-}
-
-/// The snapshot folder for `stamp` in `game`: `<stamp>`, or `<stamp>-2` and
-/// up when that is taken. Created here, with `LauncherImport` when missing,
-/// both plain folders.
-fn new_snapshot(
-    inside: &Closed<'_>,
-    game: &Path,
-    stamp: &str,
-) -> Result<(String, PathBuf), ImportError> {
-    let parent = dest::made(inside, game, SNAPSHOTS)?;
-    for n in 1u32..10_000 {
-        let name = if n == 1 {
-            stamp.to_string()
-        } else {
-            format!("{stamp}-{n}")
-        };
-        let dir = parent.join(&name);
-        let dest = inside.folder_at(&dir).map_err(|e| ImportError::io(&e))?;
-        match fs::create_dir(dest.path()) {
-            Ok(()) => return Ok((name, dir)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(ImportError::io(&e)),
-        }
-    }
-    Err(ImportError::Io("too many imports in one second".into()))
 }
 
 /// What the tab sends with Import, and what the list it was shown rests on.
@@ -361,14 +337,18 @@ pub struct Request<'a> {
     /// the launcher accepts for this build; asked before anything is
     /// written, before the packs and before the settings files.
     pub accepted: &'a dyn Fn() -> bool,
+    /// Told the backup taken (`None`: none) right before the first settings
+    /// file is written, so the caller knows the import changed them even
+    /// when it stops after that.
+    pub writing: &'a dyn Fn(Option<&str>),
 }
 
 /// Write the rows of `request` the player saw into the install behind
 /// `door`, as the module docs say. Everything is read and checked first;
 /// the writes run inside the boundary ([`Door::enter`]: the root proved the
 /// launcher's and the game closed right then), which is asked again right
-/// before the first settings file is written. `stamp` names the snapshot
-/// folder (local time as `YYYYMMDD-HHMMSS`).
+/// before the first settings file is written. With `backup` a settings
+/// backup is taken first ([`backup::capture`]); without, none.
 ///
 /// # Errors
 ///
@@ -378,25 +358,22 @@ pub struct Request<'a> {
 /// with no row or nothing to write, [`ImportError::Unanswered`] when the
 /// only rows sent have an unanswered question, [`ImportError::GameRunning`],
 /// [`ImportError::Io`] for a
-/// folder that is a link; nothing is written for any of them before the
-/// snapshot, and no settings file after it. [`ImportError::Io`] while
-/// writing.
+/// folder that is a link or too little disk space for the backup; nothing
+/// is written for any of them, and no settings file once the backup is
+/// taken. [`ImportError::Io`] while writing.
 pub fn apply(
     door: &Door<'_>,
     request: Request<'_>,
     ctx: &Context<'_>,
-    stamp: &str,
-    now: DateTime<Utc>,
+    backup: Option<&backup::Plan<'_>>,
 ) -> Result<Applied, ImportError> {
     apply_with(
         door,
         request,
         ctx,
-        (stamp, now),
+        backup,
         &mut Steps {
-            place_pack: &mut |inside, dir, target, bytes| {
-                write_file(inside, dir, target, bytes, false)
-            },
+            place_pack: &mut |inside, dir, target, bytes| write_file(inside, dir, target, bytes),
             write_ini: &mut commit_ini,
         },
     )
@@ -451,7 +428,7 @@ pub fn apply_with(
     door: &Door<'_>,
     request: Request<'_>,
     ctx: &Context<'_>,
-    (stamp, now): (&str, DateTime<Utc>),
+    backup: Option<&backup::Plan<'_>>,
     steps: &mut Steps<'_>,
 ) -> Result<Applied, ImportError> {
     let root = door.root();
@@ -461,10 +438,9 @@ pub fn apply_with(
         picks,
         packs: shown_packs,
         accepted,
+        writing,
     } = request;
-    let build = owner::installed(root)
-        .map_err(|e| ImportError::NotOurs(e.to_string()))?
-        .tag;
+    owner::installed(root).map_err(|e| ImportError::NotOurs(e.to_string()))?;
     let game = game_dir(root);
     let old = read::read_folder(picked, root).map_err(ImportError::Folder)?;
     let target = Target::load(&game).map_err(ImportError::Target)?;
@@ -572,114 +548,77 @@ pub fn apply_with(
 
     // Every folder the import writes into, before anything is written.
     dest::checked(&game, "System")?;
-    dest::checked(&game, SNAPSHOTS)?;
     for (pack, _, _) in &packs {
         dest::checked(&game, &pack.folder)?;
     }
     let source = old.source.clone();
+    let settings = groups.iter().map(|(_, _, n)| n).sum();
     door.enter(|inside| {
-        let (folder, dir) = new_snapshot(inside, &game, stamp)?;
-        let mut record = Record {
-            schema: RECORD_SCHEMA,
-            source,
-            at: now,
-            build,
-            state: State::Writing,
-            files: Vec::new(),
-            packs: Vec::new(),
-            settings: groups.iter().map(|(_, _, n)| n).sum(),
+        let taken = match backup {
+            Some(plan) => Some(
+                backup::capture(inside, Reason::Import { source }, plan, &[])
+                    .map_err(|e| ImportError::Io(e.to_string()))?,
+            ),
+            None => None,
         };
-        for (current, _) in &docs {
-            let name = current.file.name();
-            let before = match &current.bytes {
-                Some(bytes) => {
-                    write_file(inside, &dir, &dir.join(name), bytes, false)
-                        .map_err(|e| ImportError::io(&e))?;
-                    Some(Fingerprint::of(bytes))
-                }
-                None => None,
-            };
-            record.files.push(FileRecord {
-                name: name.to_string(),
-                before,
-                after: None,
-            });
+        // The backup holds what each file the import writes holds now: the
+        // bytes the list was made from, or the list is stale.
+        if let Some(taken) = &taken {
+            if docs
+                .iter()
+                .any(|(current, _)| taken.held.bytes(current.file) != current.bytes.as_deref())
+            {
+                return Err(ImportError::Changed);
+            }
         }
-        record.save(inside, &dir)?;
-
-        // The boundary's checks again right before the first pack: the
-        // copies above take a moment, and a game started meanwhile gets no
-        // pack and no settings file.
-        if let Err(e) = inside.recheck() {
-            record.save(inside, &dir)?;
-            return Err(refused(e));
-        }
+        // The boundary's checks again right before the first pack: a game
+        // started meanwhile gets no pack and no settings file.
+        inside.recheck().map_err(refused)?;
         // The settings list may have been withdrawn or replaced meanwhile.
         if !accepted() {
-            record.save(inside, &dir)?;
             return Err(ImportError::Changed);
         }
         // Every pack first: no settings file may name a pack that isn't there.
+        let mut copied = Vec::new();
         for (pack, bytes, sha) in &packs {
-            let placed = match dest::made(inside, &game, &pack.folder) {
-                Ok(folder_path) => place(inside, steps, &folder_path, &pack.name, bytes, sha)
-                    .map_err(|e| {
-                        if e.kind() == io::ErrorKind::AlreadyExists {
-                            ImportError::Changed
-                        } else {
-                            ImportError::Io(format!(
-                                "Couldn't copy {} into this install ({e}). Your settings files weren't changed.",
-                                pack.name
-                            ))
-                        }
-                    }),
-                Err(e) => Err(e),
-            };
-            match placed {
-                Ok(true) => record.packs.push(format!("{}/{}", pack.folder, pack.name)),
-                Ok(false) => {}
-                Err(e) => {
-                    record.save(inside, &dir)?;
-                    return Err(e);
+            let folder_path = dest::made(inside, &game, &pack.folder)?;
+            let placed = place(inside, steps, &folder_path, &pack.name, bytes, sha).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    ImportError::Changed
+                } else {
+                    ImportError::Io(format!(
+                        "Couldn't copy {} into this install ({e}). Your settings files weren't changed.",
+                        pack.name
+                    ))
                 }
+            })?;
+            if placed {
+                copied.push(format!("{}/{}", pack.folder, pack.name));
             }
         }
 
-        let (system, writes) = match commit_point(inside, &game, &folder, &docs)
-            .and_then(|w| if accepted() { Ok(w) } else { Err(ImportError::Changed) })
-        {
-            Ok(writes) => writes,
-            Err(e) => {
-                record.save(inside, &dir)?;
-                return Err(e);
-            }
-        };
+        let (system, writes) = commit_point(inside, &game, &docs)?;
+        if !accepted() {
+            return Err(ImportError::Changed);
+        }
         // Every file's new text staged complete beside it before any is
         // written: one that can't be staged stops the import with no
         // settings file touched.
         let mut staged = Vec::with_capacity(docs.len());
         for ((current, doc), path) in docs.iter().zip(&writes) {
-            match doc.staged_beside(path) {
-                Ok(tmp) => staged.push(tmp),
-                Err(e) => {
-                    record.save(inside, &dir)?;
-                    return Err(ImportError::Io(format!(
-                        "Couldn't prepare {} ({e}). Your settings files weren't changed.",
-                        current.file.name()
-                    )));
-                }
-            }
+            staged.push(doc.staged_beside(path).map_err(|e| {
+                ImportError::Io(format!(
+                    "Couldn't prepare {} ({e}). Your settings files weren't changed.",
+                    current.file.name()
+                ))
+            })?);
         }
         // The settings list again once everything is staged: one withdrawn
-        // or replaced meanwhile gets no settings file, and Undo keeps
-        // pointing at the import before.
+        // or replaced meanwhile gets no settings file.
         if !accepted() {
-            record.save(inside, &dir)?;
             return Err(ImportError::Changed);
         }
-        record.save(inside, &dir)?;
-        let snapshots = dest::checked(&game, SNAPSHOTS)?;
-        latest::point(inside, &snapshots, &folder)?;
+        writing(taken.as_ref().map(|t| t.id.as_str()));
 
         let names: Vec<&str> = docs
             .iter()
@@ -707,9 +646,9 @@ pub fn apply_with(
                     "PG's settings list for this build changed while the import ran".into(),
                 ));
             }
-            // Written only over the bytes copied in the snapshot, compared
-            // again right before every try: an edit made since is never
-            // written over.
+            // Written only over the bytes the list was made from (the bytes
+            // backed up), compared again right before every try: an edit
+            // made since is never written over.
             (steps.write_ini)(inside, tmp, path, current.bytes.as_deref()).map_err(|e| {
                 stop(if commit::is_changed(&e) {
                     format!(
@@ -726,19 +665,17 @@ pub fn apply_with(
                 })
             })?;
         }
-        for (file, (_, doc)) in record.files.iter_mut().zip(&docs) {
-            file.after = Some(Fingerprint::of(&doc.to_bytes()));
-        }
-        record.state = State::Done;
-        dest::still(&game, &[dir.as_path()]).map_err(|e| {
-            ImportError::Io(format!(
-                "{e}. Your settings files were written, but the import couldn't note that it finished."
-            ))
-        })?;
-        record.save(inside, &dir)?;
+        let (backup, pruned, notes) = match taken {
+            Some(t) => (Some(t.id), t.pruned, t.notes),
+            None => (None, Vec::new(), Vec::new()),
+        };
         Ok(Applied {
-            folder,
-            record,
+            backup,
+            pruned,
+            notes,
+            settings,
+            files: names.iter().map(|n| (*n).to_string()).collect(),
+            packs: copied,
             groups,
             lines,
         })
@@ -804,19 +741,16 @@ fn place(
 /// Everything the settings writes rest on, looked at again right before the
 /// first one (module docs, step 3): the boundary's checks (the game closed,
 /// the root the launcher's) are asked again ([`Closed::recheck`]), `System`
-/// and the snapshot folder `folder` are plain folders, and every file of
-/// `docs` holds the bytes it had when the copies were made, or is still
-/// missing. Returns `System` and the path each file is written at, in the
+/// is a plain folder, and every file of `docs` holds the bytes the list was
+/// made from, or is still missing. Returns `System` and the path each file is written at, in the
 /// order of `docs`.
 fn commit_point(
     inside: &Closed<'_>,
     game: &Path,
-    folder: &str,
     docs: &[(&plan::TargetFile, IniDoc)],
 ) -> Result<(PathBuf, Vec<PathBuf>), ImportError> {
     inside.recheck().map_err(refused)?;
     let system = dest::made(inside, game, "System")?;
-    dest::snapshot(game, folder)?;
     let mut paths = Vec::with_capacity(docs.len());
     for (current, _) in docs {
         let name = current.file.name();
