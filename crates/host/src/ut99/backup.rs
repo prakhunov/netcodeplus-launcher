@@ -1287,29 +1287,40 @@ fn load(root: &Path, id: &str) -> Option<Backup> {
 /// Lock (`locked`) or unlock the complete backup `id` of the install at
 /// `root` ([`Meta::locked`]): its `backup.json` is rewritten whole beside
 /// the folder `backups/<id>` (never inside it, so the backup stays complete
-/// throughout), synced, and moved over the old one in one step, only while
-/// the backup is still the one read and its deletion has not started. The
-/// copies and the rest of `backup.json` are never changed. Already so:
-/// nothing is written.
+/// throughout), synced, and moved over the old one in one step. Right
+/// before every try of that move, the first and each one after a transient
+/// lock ([`commit::retrying`]), the folder must still be the one read, a
+/// complete backup with the `backup.json` bytes read, whose deletion has
+/// not started. The copies and the rest of `backup.json` are never changed.
+/// Already so: nothing is written.
 ///
 /// # Errors
 ///
-/// [`BackupError::Gone`] when its folder is gone or its deletion started;
-/// [`BackupError::NotABackup`] for a folder that is not a complete backup;
-/// [`BackupError::Io`] when `backups` is a link or not a folder, or a read
-/// or write failed. Nothing is changed on any error.
+/// [`BackupError::Gone`] when its folder is gone, another one, or its
+/// deletion started; [`BackupError::NotABackup`] for a folder that is not a
+/// complete backup or whose `backup.json` changed; [`BackupError::Io`] when
+/// `backups` is a link or not a folder, or a read or write failed. Nothing
+/// is changed on any error.
 pub fn set_locked(root: &Path, id: &str, locked: bool) -> Result<(), BackupError> {
-    set_locked_with(root, id, locked, &mut |_| Ok(()))
+    set_locked_with(root, id, locked, &mut |from, to| fs::rename(from, to))
 }
 
-/// [`set_locked`] with `step` asked right before the write.
+/// [`set_locked`] with each try of the move made by `rename`. Tests fail a
+/// try here.
 pub(crate) fn set_locked_with(
     root: &Path,
     id: &str,
     locked: bool,
-    step: &mut Step<'_>,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> Result<(), BackupError> {
+    let base = backups_dir(root);
+    let dir = base.join(id);
+    let identity = crate::ut99::switch::readable_identity(&dir);
     let source = lockable(root, id)?;
+    let identity = identity.ok_or(BackupError::Gone)?;
+    let read = read_here(&dir.join(META_FILE))
+        .map_err(|e| io_error(&e))?
+        .ok_or(BackupError::Gone)?;
     if source.meta.locked == locked {
         return Ok(());
     }
@@ -1318,15 +1329,50 @@ pub(crate) fn set_locked_with(
         ..source.meta.clone()
     };
     let json = serde_json::to_vec_pretty(&meta).map_err(|e| BackupError::Io(e.to_string()))?;
-    let base = backups_dir(root);
     let mut tmp = NamedTempFile::new_in(&base).map_err(|e| io_error(&e))?;
     tmp.write_all(&json).map_err(|e| io_error(&e))?;
     let tmp = commit::finish(tmp).map_err(|e| io_error(&e))?;
-    step("lock")?;
-    if lockable(root, id)? != source {
+    let target = dir.join(META_FILE);
+    let mut refused = None;
+    let moved = commit::retrying(|| {
+        if let Err(e) = still_lockable(root, id, &identity, &source, &read) {
+            refused = Some(e);
+            return Err(io::Error::other("refused"));
+        }
+        rename(&tmp, &target)
+    });
+    if let Some(e) = refused {
+        return Err(e);
+    }
+    // Once moved the temporary file is gone from its name; only a failed
+    // one is deleted (on drop).
+    moved.map(|()| {
+        let _ = tmp.keep();
+    })?;
+    Ok(())
+}
+
+/// `Ok` while the backup `id` of `root` is still the folder of `identity`,
+/// [`lockable`], the backup `source` with `backup.json` holding exactly
+/// `read`.
+fn still_lockable(
+    root: &Path,
+    id: &str,
+    identity: &str,
+    source: &Backup,
+    read: &[u8],
+) -> Result<(), BackupError> {
+    if lockable(root, id)? != *source {
         return Err(BackupError::NotABackup);
     }
-    commit::persist_over(tmp, &base.join(id).join(META_FILE)).map_err(|e| io_error(&e))
+    let dir = backups_dir(root).join(id);
+    if crate::ut99::switch::readable_identity(&dir).as_deref() != Some(identity) {
+        return Err(BackupError::Gone);
+    }
+    if read_here(&dir.join(META_FILE)).ok().flatten().as_deref() != Some(read) {
+        return Err(BackupError::NotABackup);
+    }
+    Ok(())
 }
 
 /// The complete backup `id` of `root` whose deletion has not started.

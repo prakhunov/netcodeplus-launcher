@@ -2450,12 +2450,111 @@ fn a_lock_stopped_before_its_move_leaves_the_old_backup_json() {
     let id = take(&root, 0).id;
     let base = backups_dir(&root);
     let before = files_under(&base);
-    let err = set_locked_with(&root, &id, true, &mut |step| {
-        assert_eq!(step, "lock");
+    let err = set_locked_with(&root, &id, true, &mut |_, _| {
         Err(io::Error::other("stopped"))
     })
     .unwrap_err();
     assert_eq!(err, BackupError::Io("stopped".into()));
     assert_eq!(files_under(&base), before);
     assert!(!list(&root).unwrap()[0].meta.locked);
+}
+
+/// Lock the only backup of a fresh install while its first try of the move
+/// meets a transient lock, `meanwhile` run in that wait (given the
+/// backups folder and the id); returns the root, the id, the result and
+/// the tries made.
+fn lock_while_waiting(
+    dir: &Path,
+    meanwhile: &dyn Fn(&Path, &str),
+) -> (PathBuf, String, Result<(), BackupError>, usize) {
+    let root = install(dir);
+    let id = take(&root, 0).id;
+    let base = backups_dir(&root);
+    let mut tries = 0;
+    let done = set_locked_with(&root, &id, true, &mut |from, to| {
+        tries += 1;
+        if tries == 1 {
+            meanwhile(&base, &id);
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        fs::rename(from, to)
+    });
+    (root, id, done, tries)
+}
+
+#[test]
+fn a_backup_folder_swapped_while_a_lock_waits_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    let (root, id, done, tries) = lock_while_waiting(dir.path(), &|base, id| {
+        fs::rename(base.join(id), &elsewhere).unwrap();
+        copy_tree(&elsewhere, &base.join(id));
+    });
+    assert_eq!(done, Err(BackupError::Gone));
+    assert_eq!(tries, 1);
+    let base = backups_dir(&root);
+    assert_eq!(
+        fs::read(base.join(&id).join(META_FILE)).unwrap(),
+        fs::read(elsewhere.join(META_FILE)).unwrap()
+    );
+    assert!(!locked_of(&root, &id));
+    // The staged file is gone.
+    assert_eq!(entries(&base).unwrap(), [id]);
+}
+
+#[test]
+fn a_deletion_started_while_a_lock_waits_wins_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = std::cell::RefCell::new(Vec::new());
+    let (root, id, done, tries) = lock_while_waiting(dir.path(), &|base, id| {
+        let identity = crate::ut99::switch::readable_identity(&base.join(id)).unwrap();
+        write_retiring(
+            base,
+            &[Retiring {
+                id: id.to_string(),
+                identity,
+            }],
+        )
+        .unwrap();
+        *before.borrow_mut() = fs::read(base.join(id).join(META_FILE)).unwrap();
+    });
+    assert_eq!(done, Err(BackupError::Gone));
+    assert_eq!(tries, 1);
+    let base = backups_dir(&root);
+    assert_eq!(
+        fs::read(base.join(&id).join(META_FILE)).unwrap(),
+        *before.borrow()
+    );
+    let mut expected = vec![id, RETIRING_FILE.to_string()];
+    expected.sort();
+    assert_eq!(entries(&base).unwrap(), expected);
+}
+
+#[test]
+fn a_backup_json_rewritten_while_a_lock_waits_is_not_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let compact = std::cell::RefCell::new(Vec::new());
+    let (root, id, done, tries) = lock_while_waiting(dir.path(), &|base, id| {
+        let path = base.join(id).join(META_FILE);
+        let meta: Meta = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        *compact.borrow_mut() = serde_json::to_vec(&meta).unwrap();
+        fs::write(&path, &*compact.borrow()).unwrap();
+    });
+    assert_eq!(done, Err(BackupError::NotABackup));
+    assert_eq!(tries, 1);
+    let base = backups_dir(&root);
+    assert_eq!(
+        fs::read(base.join(&id).join(META_FILE)).unwrap(),
+        *compact.borrow()
+    );
+    assert_eq!(entries(&base).unwrap(), [id]);
+}
+
+#[test]
+fn a_lock_that_meets_a_transient_lock_goes_in_on_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, id, done, tries) = lock_while_waiting(dir.path(), &|_, _| {});
+    assert_eq!(done, Ok(()));
+    assert_eq!(tries, 2);
+    assert!(locked_of(&root, &id));
 }
