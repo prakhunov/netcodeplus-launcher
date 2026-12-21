@@ -1031,35 +1031,30 @@ pub fn switch_replacing(
 
 /// [`switch_replacing`] for a switch that also needs PG's list of files it
 /// was approved against to still be the one offered: `listed` is asked
-/// together with the boundary's checks, right before anything changes (an
-/// earlier tree's demos and screenshots carried, its leftovers deleted)
-/// and right before the journal is saved. Once the trees moved, a no only
-/// leaves an earlier tree's leftovers for the next operation to delete.
+/// right before the journal is saved and inside each try of every move
+/// before the first irreversible one, as the last thing before the move:
+/// demos and screenshots carried out of an earlier tree, the previous build
+/// retired, or the game in use moved aside.
 ///
 /// # Errors
 ///
 /// As [`switch_replacing`]; [`SwitchError::ListChanged`] when `listed`
-/// says no before anything changed.
+/// says no: nothing of the trees moved, and what the refused try wrote is
+/// undone.
 pub fn switch_listed(
     inside: &Closed<'_>,
     may: MayReplace<'_>,
     listed: &dyn Fn() -> bool,
 ) -> Result<SwitchSummary, SwitchError> {
-    let still = || {
-        recheck(inside)?;
-        if listed() {
-            Ok(())
-        } else {
-            Err(SwitchError::ListChanged)
-        }
-    };
-    replace_with(
+    let still = || recheck(inside);
+    replace_listed(
         inside.root(),
         Operation::Switch,
         may,
         move_once,
         Journal::save,
         &still,
+        listed,
     )
 }
 
@@ -1577,8 +1572,49 @@ where
     F: FnMut(&Path, &Path) -> io::Result<()>,
     S: FnOnce(&Journal, &Path) -> io::Result<()>,
 {
+    replace_listed(root, operation, may, rename, save, still, &|| true)
+}
+
+/// [`replace_with`], with `listed` saying whether PG's list of files the
+/// operation was approved against is still the one offered: asked right
+/// before the journal is saved, and inside each try of every move before
+/// the first irreversible one (an earlier tree's demos and screenshots
+/// carried, the previous build retired, or the game in use moved aside),
+/// as the last thing before the move. A no there moves nothing, undoes
+/// what that try wrote (the journal, the note, a mark) and is
+/// [`SwitchError::ListChanged`].
+fn replace_listed<F, S>(
+    root: &Path,
+    operation: Operation,
+    may: MayReplace<'_>,
+    rename: F,
+    save: S,
+    still: Still<'_>,
+    listed: &dyn Fn() -> bool,
+) -> Result<SwitchSummary, SwitchError>
+where
+    F: FnMut(&Path, &Path) -> io::Result<()>,
+    S: FnOnce(&Journal, &Path) -> io::Result<()>,
+{
     let once = std::cell::RefCell::new(rename);
     let mut rename = |from: &Path, to: &Path| commit::retrying(|| (once.borrow_mut())(from, to));
+    // `withdrawn` remembers a no of `listed`.
+    let withdrawn = std::cell::Cell::new(false);
+    let offered = || {
+        if listed() {
+            Ok(())
+        } else {
+            withdrawn.set(true);
+            Err(io::Error::other("PG's list of files changed"))
+        }
+    };
+    let refused = |e: SwitchError| {
+        if withdrawn.get() {
+            SwitchError::ListChanged
+        } else {
+            e
+        }
+    };
     let journal_file = journal_path(root);
     if exists(&journal_file).map_err(SwitchError::NotStarted)? {
         return Err(SwitchError::Interrupted {
@@ -1606,8 +1642,16 @@ where
             if operation == Operation::Switch {
                 remove_mark(&staging_mark(root));
             }
-            rename(incoming, game).map_err(|e| {
-                SwitchError::NotStarted(annotate(e, "move the new build into place", incoming))
+            commit::retrying(|| {
+                offered()?;
+                (once.borrow_mut())(incoming, game)
+            })
+            .map_err(|e| {
+                refused(SwitchError::NotStarted(annotate(
+                    e,
+                    "move the new build into place",
+                    incoming,
+                )))
             })?;
             return Ok(SwitchSummary {
                 carried: 0,
@@ -1649,20 +1693,31 @@ where
     agreed(root, replaced, may)?;
     // Whether the previous build to replace is still the one agreed to,
     // asked again right before each try of each move out of it; `changed`
-    // remembers a no.
+    // remembers a no. PG's list is asked last, right before the move.
     let only = match (operation, may) {
         (Operation::Switch, MayReplace::Only(Some(agreed))) if leftover => Some(agreed),
         _ => None,
     };
     let changed = std::cell::Cell::new(false);
-    let approved = || match only {
-        Some(agreed) if !agreed.is_at(outgoing) => {
-            changed.set(true);
-            Err(io::Error::other(
-                "the previous build is not the one agreed to any more",
-            ))
+    let approved = || {
+        match only {
+            Some(agreed) if !agreed.is_at(outgoing) => {
+                changed.set(true);
+                return Err(io::Error::other(
+                    "the previous build is not the one agreed to any more",
+                ));
+            }
+            _ => {}
         }
-        _ => Ok(()),
+        offered()
+    };
+    // The refusal for a no of `approved`.
+    let not_approved = || {
+        if changed.get() {
+            no_longer_agreed(root)
+        } else {
+            SwitchError::ListChanged
+        }
     };
     let mut guarded = |from: &Path, to: &Path| {
         commit::retrying(|| {
@@ -1694,16 +1749,28 @@ where
     // A tree an earlier operation did not finish deleting goes first. The
     // tree in `outgoing` stays until this operation is done, but gives its
     // demos and screenshots to the game in use now, which carries them on
-    // with the rest.
-    clear_retired(root, Some(game), &mut rename, still)?;
+    // with the rest. PG's list is asked before each of those moves.
+    {
+        let still = || {
+            still()?;
+            offered().map_err(|_| SwitchError::ListChanged)
+        };
+        let mut offered_rename = |from: &Path, to: &Path| {
+            commit::retrying(|| {
+                offered()?;
+                (once.borrow_mut())(from, to)
+            })
+        };
+        clear_retired(root, Some(game), &mut offered_rename, &still).map_err(refused)?;
+    }
     if leftover {
         let still = || {
             still()?;
             approved().map_err(SwitchError::NotStarted)
         };
         let salvaged = salvage(root, outgoing, Some(game), &mut guarded, &still);
-        if changed.get() {
-            return Err(no_longer_agreed(root));
+        if changed.get() || withdrawn.get() {
+            return Err(not_approved());
         }
         salvaged?;
     }
@@ -1727,7 +1794,7 @@ where
     // asked again right before the first move.
     still()?;
     if approved().is_err() {
-        return Err(no_longer_agreed(root));
+        return Err(not_approved());
     }
     // From here until the trees are whole again, done or undone, the journal
     // lets the next start put them in order. Nothing has moved yet.
@@ -1747,10 +1814,19 @@ where
     }
 
     let mut done = Done::default();
+    // Without a previous build to retire, moving the game in use aside is
+    // the first move: approved inside each try, as the last thing before.
+    let mut aside = |from: &Path, to: &Path| {
+        commit::retrying(|| {
+            approved()?;
+            (once.borrow_mut())(from, to)
+        })
+    };
     match move_trees(
         root,
         &trees,
         leftover.then_some(&mut retire),
+        &mut aside,
         &plan.moves,
         &plan.displaced,
         &mut done,
@@ -1819,8 +1895,8 @@ where
             }
             // Undone with the journal gone: asked again, as before anything
             // moved.
-            if changed.get() && !journal_path(root).exists() {
-                return Err(no_longer_agreed(root));
+            if (changed.get() || withdrawn.get()) && !journal_path(root).exists() {
+                return Err(not_approved());
             }
             Err(error)
         }
@@ -1832,10 +1908,11 @@ where
 /// which marks it first, when there is one) to [`retired_dir`], the game in
 /// use to `outgoing`, the incoming tree to `game`, its copies that give way
 /// to the player's to [`DISPLACED`], then the player's files.
-fn move_trees<F, G>(
+fn move_trees<F, G, H>(
     root: &Path,
     trees: &Trees,
     retire: Option<&mut G>,
+    aside: &mut H,
     moves: &[Move],
     displaced: &[PathBuf],
     done: &mut Done,
@@ -1844,14 +1921,18 @@ fn move_trees<F, G>(
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
     G: FnMut(&Path, &Path) -> io::Result<()>,
+    H: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    if let Some(retire) = retire {
-        retire(&trees.outgoing, &trees.retired)
-            .map_err(|e| annotate(e, "move the previous build away", &trees.outgoing))?;
-        done.retired = true;
-    }
-    rename(&trees.game, &trees.outgoing)
-        .map_err(|e| annotate(e, "move the game in use aside", &trees.game))?;
+    let moved_aside = match retire {
+        Some(retire) => {
+            retire(&trees.outgoing, &trees.retired)
+                .map_err(|e| annotate(e, "move the previous build away", &trees.outgoing))?;
+            done.retired = true;
+            rename(&trees.game, &trees.outgoing)
+        }
+        None => aside(&trees.game, &trees.outgoing),
+    };
+    moved_aside.map_err(|e| annotate(e, "move the game in use aside", &trees.game))?;
     done.moved_aside = true;
     rename(&trees.incoming, &trees.game)
         .map_err(|e| annotate(e, "move the new build into place", &trees.incoming))?;
@@ -4351,6 +4432,121 @@ mod tests {
             matches!(recover_with(root, move_entry).unwrap(), Recovery::Nothing),
             "{at:?}"
         );
+    }
+
+    /// When PG's list a Repair was approved against is withdrawn.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WithdrawnAt {
+        /// After the walk, before the previous build's demos move.
+        BeforeSalvage,
+        /// While the move of the previous build's first demo into the game
+        /// waits to be tried again.
+        SalvageRetryWait,
+        /// While the journal is saved.
+        JournalSaved,
+        /// While the first move of the trees waits to be tried again.
+        RetryWait,
+    }
+
+    /// PG's list is withdrawn at `at`, with a previous build to retire
+    /// (`leftover`) or none: the switch is refused before any tree moves,
+    /// what it wrote is undone (journal, note, marks) and nothing is left to
+    /// recover. The trees are byte for byte as they were, but for the
+    /// previous build's demo the game got before the list changed.
+    fn a_withdrawn_list_moves_no_tree(at: WithdrawnAt, leftover: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let may = if leftover {
+            previous_and_staged(root);
+            Some(previous_build_now(root).unwrap().unwrap())
+        } else {
+            installed(root);
+            None
+        };
+        let mut before = snapshot(root);
+        let note_before = fs::read(root.join(OLD_NOTE)).ok();
+        let offered = std::cell::Cell::new(true);
+        let listed = || offered.get();
+        let calls = std::cell::Cell::new(0);
+        let still = || {
+            calls.set(calls.get() + 1);
+            if at == WithdrawnAt::BeforeSalvage && calls.get() == 1 {
+                offered.set(false);
+            }
+            Ok(())
+        };
+        let save = |journal: &Journal, root: &Path| {
+            Journal::save(journal, root)?;
+            if at == WithdrawnAt::JournalSaved {
+                offered.set(false);
+            }
+            Ok(())
+        };
+        let mut waited = false;
+        let rename = |from: &Path, to: &Path| {
+            let first = if leftover {
+                to == retired_dir(root).as_path()
+            } else {
+                from == game_dir(root).as_path() && to == old_dir(root).as_path()
+            };
+            let now = if first {
+                Some(WithdrawnAt::RetryWait)
+            } else if from.starts_with(old_dir(root)) && to.starts_with(game_dir(root)) {
+                Some(WithdrawnAt::SalvageRetryWait)
+            } else {
+                None
+            };
+            if now == Some(at) && !waited {
+                waited = true;
+                offered.set(false);
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            move_entry(from, to)
+        };
+        let may = match &may {
+            Some(shown) => MayReplace::Only(Some(shown)),
+            None => MayReplace::Any,
+        };
+        let err = replace_listed(root, Operation::Switch, may, rename, save, &still, &listed)
+            .unwrap_err();
+        let context = format!("{at:?}, leftover {leftover}");
+        assert!(matches!(err, SwitchError::ListChanged), "{context}: {err}");
+        let salvaged = leftover
+            && !matches!(
+                at,
+                WithdrawnAt::BeforeSalvage | WithdrawnAt::SalvageRetryWait
+            );
+        if salvaged {
+            // The previous build's demo went to the game before the change.
+            let demo = before.remove(&key("game.old/Demos/kept-back.dem")).unwrap();
+            before.insert(key("game/Demos/kept-back.dem"), demo);
+            before.entry(key("game/Demos")).or_insert(None);
+        }
+        assert_eq!(snapshot(root), before, "{context}");
+        assert_eq!(fs::read(root.join(OLD_NOTE)).ok(), note_before, "{context}");
+        assert!(!journal_path(root).exists(), "{context}");
+        assert!(
+            matches!(recover_with(root, move_entry).unwrap(), Recovery::Nothing),
+            "{context}"
+        );
+    }
+
+    #[test]
+    fn a_list_withdrawn_before_the_previous_build_s_demos_move_moves_nothing() {
+        a_withdrawn_list_moves_no_tree(WithdrawnAt::BeforeSalvage, true);
+        a_withdrawn_list_moves_no_tree(WithdrawnAt::SalvageRetryWait, true);
+    }
+
+    #[test]
+    fn a_list_withdrawn_while_the_journal_is_saved_moves_no_tree() {
+        a_withdrawn_list_moves_no_tree(WithdrawnAt::JournalSaved, false);
+        a_withdrawn_list_moves_no_tree(WithdrawnAt::JournalSaved, true);
+    }
+
+    #[test]
+    fn a_list_withdrawn_while_the_first_move_waits_to_be_retried_moves_no_tree() {
+        a_withdrawn_list_moves_no_tree(WithdrawnAt::RetryWait, false);
+        a_withdrawn_list_moves_no_tree(WithdrawnAt::RetryWait, true);
     }
 
     #[test]
