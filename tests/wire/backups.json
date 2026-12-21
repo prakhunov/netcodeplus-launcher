@@ -627,6 +627,20 @@
         }
       },
       {
+        "name": "a file couldn't be put back after another was",
+        "value": {
+          "message": "User.ini couldn't be put back (access is denied). UnrealTournament.ini is back as it was. Click Restore again.",
+          "backup": "20261220-111500",
+          "restored": [
+            "UnrealTournament.ini"
+          ],
+          "left": [
+            "User.ini",
+            "InstaGibPlus.ini"
+          ]
+        }
+      },
+      {
         "name": "a backup of another build",
         "value": {
           "message": "This backup was made on v469e (32-bit). It can't be put back on this build.",
@@ -682,7 +696,8 @@
       }
     ],
     "note_requests": "backup is required: a request without it is refused. Each request case pairs with the return of the same backup choice (backup null when false).",
-    "note_already": "already: the settings files already were as the backup holds them; no backup was taken, nothing was written, the backup is still marked as used (restored_at) and the latest step is unchanged. The tab says: Your settings already are as they were on {date}."
+    "note_already": "already: the settings files already were as the backup holds them; no backup was taken, nothing was written, the backup is still marked as used (restored_at) and the latest step is unchanged. The tab says: Your settings already are as they were on {date}.",
+    "note_refusals": "A restore that stops once a file is back (the next file changed meanwhile, or writing it failed) answers with backup (the backup taken first, or null), restored and left, and the tab offers Restore again. A file that changed at the first write is named in left with restored empty. Any other failure before a file is back is a plain refusal: backup null, restored and left empty, nothing changed."
   },
   "restore_pg": {
     "command": "ut99_reset_settings",

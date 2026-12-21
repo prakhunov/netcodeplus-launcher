@@ -325,7 +325,7 @@ pub enum BackupError {
     },
     /// A file changed while it was put back: it and the files after it are
     /// as they were.
-    #[error("{}", part_way(&.0.file, &.0.restored))]
+    #[error("{}", part_way(&.0.file, &.0.restored, .0.error.as_deref()))]
     PartWay(Box<PartWay>),
 }
 
@@ -345,6 +345,9 @@ pub struct PartWay {
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
+    /// Why it stopped when the file did not change: the failure, in the
+    /// system's words; `None` when the file changed meanwhile.
+    pub error: Option<String>,
 }
 
 impl From<io::Error> for BackupError {
@@ -364,10 +367,13 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// The sentence of [`BackupError::PartWay`].
-fn part_way(file: &str, restored: &[String]) -> String {
-    let first = format!(
-        "{file} changed while the launcher was putting your settings back, so it was left as it is."
-    );
+fn part_way(file: &str, restored: &[String], error: Option<&str>) -> String {
+    let first = match error {
+        None => format!(
+            "{file} changed while the launcher was putting your settings back, so it was left as it is."
+        ),
+        Some(error) => format!("{file} couldn't be put back ({error})."),
+    };
     match restored {
         [] => format!("{first} Click Restore again."),
         [one] => format!("{first} {one} is back as it was. Click Restore again."),
@@ -1221,8 +1227,11 @@ fn put_back(
         if want.as_deref() == have.as_deref() {
             continue;
         }
+        // Changed meanwhile, or any failure once an earlier file is back:
+        // where it stopped. A failure before any write changes nothing.
         let stopped = |e: io::Error| {
-            if commit::is_changed(&e) || e.kind() == io::ErrorKind::AlreadyExists {
+            let changed = commit::is_changed(&e) || e.kind() == io::ErrorKind::AlreadyExists;
+            if changed || !back.is_empty() {
                 let mut left = vec![name.to_string()];
                 left.extend(
                     source.copies[i + 1..]
@@ -1237,6 +1246,7 @@ fn put_back(
                     left,
                     pruned: done.pruned.clone(),
                     notes: done.notes.clone(),
+                    error: (!changed).then(|| e.to_string()),
                 }))
             } else {
                 io_error(&e)
@@ -1244,23 +1254,30 @@ fn put_back(
         };
         // The place is looked at right before each change: a System swapped
         // for a link after an earlier file stops the restore there.
-        match want {
-            Some(bytes) => {
-                step(&format!("put back {name}"))?;
-                let dest = inside.file_at(&path).map_err(|e| io_error(&e))?;
-                let mut tmp = NamedTempFile::new_in(&system).map_err(|e| io_error(&e))?;
-                tmp.write_all(bytes).map_err(|e| io_error(&e))?;
-                let tmp = commit::finish(tmp).map_err(|e| io_error(&e))?;
-                commit::replace_if(inside, tmp, &dest, have.as_deref()).map_err(stopped)?;
-                done.restored.push(name.to_string());
+        let written = (|| -> io::Result<bool> {
+            match want {
+                Some(bytes) => {
+                    step(&format!("put back {name}"))?;
+                    let dest = inside.file_at(&path)?;
+                    let mut tmp = NamedTempFile::new_in(&system)?;
+                    tmp.write_all(bytes)?;
+                    let tmp = commit::finish(tmp)?;
+                    commit::replace_if(inside, tmp, &dest, have.as_deref())?;
+                    Ok(true)
+                }
+                None => {
+                    step(&format!("remove {name}"))?;
+                    let dest = inside.file_at(&path)?;
+                    commit::remove_if(inside, &dest, have.as_deref().unwrap_or_default())?;
+                    Ok(false)
+                }
             }
-            None => {
-                let Some(have) = &have else { continue };
-                step(&format!("remove {name}"))?;
-                let dest = inside.file_at(&path).map_err(|e| io_error(&e))?;
-                commit::remove_if(inside, &dest, have).map_err(stopped)?;
-                done.removed.push(name.to_string());
-            }
+        })()
+        .map_err(stopped)?;
+        if written {
+            done.restored.push(name.to_string());
+        } else {
+            done.removed.push(name.to_string());
         }
         back.push(name.to_string());
     }

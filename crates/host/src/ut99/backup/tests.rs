@@ -1050,3 +1050,76 @@ fn a_retired_folder_swapped_before_its_deletion_is_untouched() {
     assert_eq!(files_under(&retired).len(), 3);
     assert_eq!(list(&root).unwrap().len(), 5);
 }
+
+/// Restore the first of two backups, both files changed since, with
+/// `injected` failing the write of `at` (a failure that is not a change).
+fn restore_failing(
+    backup: bool,
+    file: &str,
+) -> (
+    PathBuf,
+    tempfile::TempDir,
+    String,
+    Result<Restored, BackupError>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let first = take(&root, 0).id;
+    fs::write(
+        game_dir(&root).join("System/UnrealTournament.ini"),
+        b"ut now",
+    )
+    .unwrap();
+    fs::write(game_dir(&root).join("System/User.ini"), b"user now").unwrap();
+    let plan = Plan {
+        now: at(10),
+        stamp: "20261220-000010",
+        free: &room,
+    };
+    let wanted = format!("put back {file}");
+    let done = guarded(&root, |g| {
+        restore_with(g, &first, at(10), backup.then_some(&plan), &mut |step| {
+            if step == wanted {
+                return Err(io::Error::other("the drive is full"));
+            }
+            Ok(())
+        })
+    });
+    (root, dir, first, done)
+}
+
+#[test]
+fn any_failure_after_a_file_is_back_is_a_part_way_result_and_marks_the_backup() {
+    for backup in [true, false] {
+        let (root, _dir, first, done) = restore_failing(backup, "User.ini");
+        let err = done.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "User.ini couldn't be put back (the drive is full). UnrealTournament.ini is back as it was. Click Restore again."
+        );
+        let BackupError::PartWay(stop) = &err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(stop.restored, ["UnrealTournament.ini"]);
+        assert_eq!(stop.left, ["User.ini"]);
+        assert_eq!(stop.backup.is_some(), backup);
+        assert_eq!(stop.error.as_deref(), Some("the drive is full"));
+        assert_eq!(read(&root, "UnrealTournament.ini").unwrap(), UT);
+        assert_eq!(read(&root, "User.ini").unwrap(), b"user now");
+        let listed = list(&root).unwrap();
+        assert_eq!(listed[0].id, first, "{backup}");
+        assert_eq!(listed[0].meta.restored_at, Some(at(10)));
+    }
+}
+
+#[test]
+fn a_failure_at_the_first_write_changes_nothing() {
+    let (root, _dir, first, done) = restore_failing(false, "UnrealTournament.ini");
+    let err = done.unwrap_err();
+    assert!(matches!(err, BackupError::Io(_)), "{err:?}");
+    assert_eq!(read(&root, "UnrealTournament.ini").unwrap(), b"ut now");
+    assert_eq!(read(&root, "User.ini").unwrap(), b"user now");
+    let listed = list(&root).unwrap();
+    assert_eq!(listed[0].id, first);
+    assert_eq!(listed[0].meta.restored_at, None);
+}

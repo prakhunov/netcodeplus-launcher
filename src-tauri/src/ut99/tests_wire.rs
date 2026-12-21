@@ -233,6 +233,9 @@ fn the_backup_refusals_the_tab_shows_are_the_backends_sentences() {
                 left: refusal.left.clone(),
                 pruned: Vec::new(),
                 notes: Vec::new(),
+                error: name
+                    .contains("couldn't be put back")
+                    .then(|| "access is denied".to_string()),
             }))
             .into(),
         };
