@@ -263,7 +263,7 @@ fn an_export_imported_into_another_install_gives_the_list_of_the_folder() {
             packs: &from_zip.packs,
             accepted: &|| true,
             writing: &|_, _| Ok(()),
-            wrote: &|_| {},
+            progress: &|_| {},
         },
         &Context {
             index: &index,

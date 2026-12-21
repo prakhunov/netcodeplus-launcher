@@ -152,14 +152,22 @@ interface Choice {
 interface Refusal {
   kind: "changed" | "unanswered" | "other";
   message: string;
+  // What Import did before it stopped; null when the failure says nothing
+  // about it (not a refusal from Import).
+  done: { notes: string[]; written: string[] } | null;
 }
 
 // A refusal from Import, or any other failure as one of kind `other`.
 function refusal(err: unknown): Refusal {
   if (typeof err === "object" && err !== null && "kind" in err && "message" in err) {
-    return { kind: (err as Refusal).kind, message: String((err as Refusal).message) };
+    const r = err as { kind: Refusal["kind"]; message: unknown; notes?: string[]; written?: unknown };
+    return {
+      kind: r.kind,
+      message: String(r.message),
+      done: Array.isArray(r.written) ? { notes: r.notes ?? [], written: r.written as string[] } : null,
+    };
   }
-  return { kind: "other", message: String(err) };
+  return { kind: "other", message: String(err), done: null };
 }
 
 // Under the reason when the list was read again and some ticks went back
@@ -1099,11 +1107,13 @@ async function apply(): Promise<void> {
     redraw();
   } catch (err) {
     const refused = refusal(err);
-    showResult("import", `<span class="warn">${escape(refused.message)}</span>`);
-    // An import that stopped after it changed a settings file made a backup
-    // first: the list is out of date. Unread, it may be: the list goes.
+    showResult("import", `<span class="warn">${escape(refused.message)}</span>${notesHtml(refused.done?.notes ?? [])}`);
+    // An import that stopped after it changed a settings file: the list is
+    // out of date and goes. Import says which files it wrote; when it can't
+    // (another failure) and the backups moved on or can't be read, the
+    // list goes too. A backup alone doesn't make the list out of date.
     const now = await refreshStatus();
-    if (now === undefined ? refused.kind === "other" : now !== before) dropList();
+    if (refused.done ? refused.done.written.length > 0 : now === undefined ? refused.kind === "other" : now !== before) dropList();
     else if (refused.kind === "changed") relist = true;
     // The unanswered question is shown: the search and the filter are
     // cleared, so its row is in view, and its group opens.

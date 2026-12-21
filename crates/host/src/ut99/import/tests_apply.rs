@@ -11,7 +11,7 @@ use chrono::Utc;
 use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 
-use super::apply::{Answer, Applied, Pick, Request, Steps, Unticked, Writing};
+use super::apply::{Answer, Applied, Pick, Progress, Request, Steps, Unticked, Writing};
 use super::package::tests::sound_pack;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::read::read_folder;
@@ -117,14 +117,14 @@ impl Fx {
         )
     }
 
-    /// [`Self::import_accepting`] telling `writing` before the first
-    /// settings file and `wrote` after each ([`Request::writing`],
-    /// [`Request::wrote`]).
+    /// [`Self::import_accepting`] telling `writing` before anything in the
+    /// game is changed and `progress` after each step
+    /// ([`Request::writing`], [`Request::progress`]).
     fn import_telling(
         &self,
         plan: &Plan,
         (game_closed, accepted): (&dyn Fn() -> bool, &dyn Fn() -> bool),
-        (writing, wrote): (&Writing<'_>, &dyn Fn(&str)),
+        (writing, progress): (&Writing<'_>, &dyn Fn(Progress<'_>)),
         steps: &mut Steps<'_>,
     ) -> Result<Applied, ImportError> {
         let picks: Vec<Pick> = plan
@@ -147,7 +147,7 @@ impl Fx {
                 packs: &plan.packs,
                 accepted,
                 writing,
-                wrote,
+                progress,
             },
             &Context {
                 index: &self.index,
@@ -165,7 +165,9 @@ impl Fx {
             plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    super::write_file(g, dir, target, bytes, accepted)
+                },
                 write_ini: &mut super::apply::commit_ini,
             },
         )
@@ -530,9 +532,9 @@ fn a_game_started_before_the_first_pack_gets_no_pack_and_no_settings_file() {
             &plan,
             &closed,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| {
+                place_pack: &mut |g, dir, target, bytes, accepted| {
                     placed += 1;
-                    super::write_file(g, dir, target, bytes)
+                    super::write_file(g, dir, target, bytes, accepted)
                 },
                 write_ini: &mut super::apply::commit_ini,
             },
@@ -555,9 +557,9 @@ fn a_settings_file_saved_while_packs_are_copied_stops_the_import() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| {
+                place_pack: &mut |g, dir, target, bytes, accepted| {
                     fx.write("User.ini", &edited);
-                    super::write_file(g, dir, target, bytes)
+                    super::write_file(g, dir, target, bytes, accepted)
                 },
                 write_ini: &mut super::apply::commit_ini,
             },
@@ -582,9 +584,9 @@ fn a_settings_file_made_while_packs_are_copied_stops_the_import() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| {
+                place_pack: &mut |g, dir, target, bytes, accepted| {
                     fx.write("UnrealTournament.ini", THEIRS);
-                    super::write_file(g, dir, target, bytes)
+                    super::write_file(g, dir, target, bytes, accepted)
                 },
                 write_ini: &mut super::apply::commit_ini,
             },
@@ -608,7 +610,9 @@ fn a_missing_settings_file_is_made_without_replacing_one_that_showed_up() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    super::write_file(g, dir, target, bytes, accepted)
+                },
                 write_ini: &mut |g, tmp, path, new, accepted| {
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
@@ -646,7 +650,9 @@ fn a_settings_file_edited_while_another_is_written_stops_the_import_there() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    super::write_file(g, dir, target, bytes, accepted)
+                },
                 write_ini: &mut |g, tmp, path, new, accepted| {
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
@@ -692,7 +698,9 @@ fn a_missing_settings_file_that_can_t_be_placed_is_not_left_empty() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    super::write_file(g, dir, target, bytes, accepted)
+                },
                 write_ini: &mut |g, tmp, path, new, accepted| {
                     if new.is_none() {
                         return Err(io::Error::other("disk full"));
@@ -725,7 +733,9 @@ fn a_failure_on_the_second_file_is_put_back_by_the_import_s_backup() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    super::write_file(g, dir, target, bytes, accepted)
+                },
                 write_ini: &mut |g, tmp, path, new, accepted| {
                     writes += 1;
                     if writes == 2 {
@@ -763,7 +773,7 @@ fn a_pack_that_fails_changes_no_settings_file_and_keeps_both_backups() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |_, _, _, _| Err(io::Error::other("disk full")),
+                place_pack: &mut |_, _, _, _, _| Err(io::Error::other("disk full")),
                 write_ini: &mut super::apply::commit_ini,
             },
         )
@@ -806,7 +816,9 @@ fn import_with_locked_game_ini_accepting(
         &|| true,
         accepted,
         &mut Steps {
-            place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+            place_pack: &mut |g, dir, target, bytes, accepted| {
+                super::write_file(g, dir, target, bytes, accepted)
+            },
             write_ini: &mut |g, tmp, path, expected, accepted| {
                 if !path.ends_with("UnrealTournament.ini") {
                     return super::apply::commit_ini(g, tmp, path, expected, accepted);
@@ -890,28 +902,61 @@ fn a_new_settings_file_whose_place_is_locked_once_is_placed_on_a_retry() {
     assert!(game.contains("SoundVolume=200"), "{game}");
 }
 
+/// Everything under `root` but the backups folder, with its bytes.
+fn game_tree(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let backups = backup::backups_dir(root);
+    tree_of(root)
+        .into_iter()
+        .filter(|(p, _)| !p.starts_with(&backups))
+        .collect()
+}
+
+/// [`with_pack`] with a second hit sound pack.
+fn with_two_packs() -> Fx {
+    let fx = with_pack();
+    fs::write(fx.old.join("Sounds/MoreSounds.uax"), sound_pack()).unwrap();
+    fs::write(
+        fx.old.join("System/InstaGibPlus.ini"),
+        "[ClientSettings]\r\nsHitSound[0]=MySounds.(All).Ding\r\n\
+         sHitSound[1]=MoreSounds.(All).Ding\r\nbShowFPS=True\r\n",
+    )
+    .unwrap();
+    fx
+}
+
+/// What `progress` was told, written out.
+fn told(progress: &std::cell::RefCell<Vec<String>>, p: Progress<'_>) {
+    progress.borrow_mut().push(match p {
+        Progress::Backup { id, .. } => format!("backup {id}"),
+        Progress::Pack(name) => format!("pack {name}"),
+        Progress::File(name) => format!("file {name}"),
+    });
+}
+
 #[test]
-fn a_refusal_before_the_first_settings_file_writes_none() {
-    let fx = fixture();
+fn a_step_that_cannot_be_recorded_changes_nothing_in_the_game() {
+    let fx = with_pack();
     let plan = fx.plan();
-    let before = fx.system_bytes();
-    let told: std::cell::RefCell<Vec<(Option<String>, Vec<String>)>> = Default::default();
+    assert_eq!(plan.packs.len(), 1);
+    let before = game_tree(&fx.root);
+    let asked: std::cell::RefCell<Vec<(Option<String>, Vec<String>)>> = Default::default();
+    let progress: std::cell::RefCell<Vec<String>> = Default::default();
     let err = fx
         .import_telling(
             &plan,
             (&|| true, &|| true),
             (
                 &|backup, files| {
-                    told.borrow_mut().push((
+                    asked.borrow_mut().push((
                         backup.map(str::to_string),
                         files.iter().map(|f| (*f).to_string()).collect(),
                     ));
                     Err("The launcher couldn't save which settings step comes next.".into())
                 },
-                &|name| panic!("{name} written"),
+                &|p| told(&progress, p),
             ),
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |_, _, target, _, _| panic!("{} copied", target.display()),
                 write_ini: &mut |_, _, path, _, _| panic!("{} written", path.display()),
             },
         )
@@ -919,35 +964,42 @@ fn a_refusal_before_the_first_settings_file_writes_none() {
     assert_eq!(
         err,
         ImportError::Io(
-            "The launcher couldn't save which settings step comes next. Your settings files weren't changed."
+            "The launcher couldn't save which settings step comes next. Your settings files and the game weren't changed."
                 .into()
         )
     );
-    // Told once, with the backup taken and every file the import writes.
-    let told = told.into_inner();
-    assert_eq!(told.len(), 1);
-    assert_eq!(told[0].0, fx.import_backup());
+    // Asked once, with the backup taken and every file the import writes;
+    // the backup was told first.
+    let backup = fx.import_backup().unwrap();
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0.as_deref(), Some(backup.as_str()));
     assert_eq!(
-        told[0].1,
+        asked[0].1,
         ["InstaGibPlus.ini", "UnrealTournament.ini", "User.ini"]
     );
-    // Every settings file byte for byte as it was, no staged file left.
-    assert_eq!(fx.system_bytes(), before);
+    assert_eq!(progress.into_inner(), [format!("backup {backup}")]);
+    // The whole install byte for byte as it was but the new backup: no pack,
+    // no settings file, no staged file.
+    assert_eq!(game_tree(&fx.root), before);
+    assert!(!fx.game().join("Sounds/MySounds.uax").exists());
 }
 
 #[test]
-fn an_import_stopped_part_way_names_exactly_the_files_written() {
-    let fx = fixture();
+fn an_import_stopped_part_way_tells_exactly_what_it_did() {
+    let fx = with_pack();
     let plan = fx.plan();
-    let wrote: std::cell::RefCell<Vec<String>> = Default::default();
+    let progress: std::cell::RefCell<Vec<String>> = Default::default();
     let mut n = 0;
     let err = fx
         .import_telling(
             &plan,
             (&|| true, &|| true),
-            (&|_, _| Ok(()), &|name| wrote.borrow_mut().push(name.into())),
+            (&|_, _| Ok(()), &|p| told(&progress, p)),
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    super::write_file(g, dir, target, bytes, accepted)
+                },
                 write_ini: &mut |g, tmp, path, expected, accepted| {
                     n += 1;
                     if n == 2 {
@@ -959,12 +1011,78 @@ fn an_import_stopped_part_way_names_exactly_the_files_written() {
         )
         .unwrap_err();
     assert!(matches!(err, ImportError::Io(_)), "{err:?}");
-    assert_eq!(wrote.into_inner(), ["InstaGibPlus.ini"]);
+    assert_eq!(
+        progress.into_inner(),
+        [
+            format!("backup {}", fx.import_backup().unwrap()),
+            "pack Sounds/MySounds.uax".to_string(),
+            "file InstaGibPlus.ini".to_string(),
+        ]
+    );
     assert_ne!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
     assert_eq!(
         fx.read("UnrealTournament.ini").unwrap(),
         TARGET_GAME.as_bytes()
     );
+}
+
+#[test]
+fn a_settings_list_withdrawn_while_a_pack_waits_copies_it_not() {
+    let fx = with_two_packs();
+    let plan = fx.plan();
+    assert_eq!(plan.packs.len(), 2);
+    let before = fx.system_bytes();
+    let withdrawn = std::cell::Cell::new(false);
+    let progress: std::cell::RefCell<Vec<String>> = Default::default();
+    let mut tries = 0;
+    let err = fx
+        .import_telling(
+            &plan,
+            (&|| true, &|| !withdrawn.get()),
+            (&|_, _| Ok(()), &|p| told(&progress, p)),
+            &mut Steps {
+                // The second pack's name is held once; the list is withdrawn
+                // while that try waits.
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    if !target.ends_with("MoreSounds.uax") {
+                        return super::write_file(g, dir, target, bytes, accepted);
+                    }
+                    super::write_file_with(g, dir, target, bytes, accepted, &mut |_| {
+                        tries += 1;
+                        if tries == 1 {
+                            withdrawn.set(true);
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                        Ok(())
+                    })
+                },
+                write_ini: &mut |_, _, path, _, _| panic!("{} written", path.display()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "PG's settings list for this build changed while the import ran, so MoreSounds.uax wasn't copied. Your settings files weren't changed."
+                .into()
+        )
+    );
+    // The pack copied before is told, and stays; the waiting one isn't there.
+    assert_eq!(
+        progress.into_inner(),
+        [
+            format!("backup {}", fx.import_backup().unwrap()),
+            "pack Sounds/MySounds.uax".to_string(),
+        ]
+    );
+    assert!(fx.game().join("Sounds/MySounds.uax").exists());
+    assert!(!fx.game().join("Sounds/MoreSounds.uax").exists());
+    let left: Vec<_> = fs::read_dir(fx.game().join("Sounds"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["MySounds.uax"]);
+    assert_eq!(fx.system_bytes(), before);
 }
 
 #[test]
@@ -1044,7 +1162,9 @@ fn a_settings_list_withdrawn_once_the_files_are_staged_writes_nothing() {
                 asked.get() <= 3
             },
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    super::write_file(g, dir, target, bytes, accepted)
+                },
                 write_ini: &mut |_, _, path, _, _| panic!("{} written", path.display()),
             },
         )
@@ -1079,7 +1199,9 @@ fn a_settings_list_withdrawn_after_the_first_file_stops_the_import_there() {
             &|| true,
             &|| written.get() == 0,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    super::write_file(g, dir, target, bytes, accepted)
+                },
                 write_ini: &mut |g, tmp, path, expected, accepted| {
                     super::apply::commit_ini(g, tmp, path, expected, accepted)?;
                     written.set(written.get() + 1);
@@ -1282,7 +1404,9 @@ fn an_import_stops_when_system_turns_into_a_link_after_the_first_file() {
             &plan,
             &|| true,
             &mut Steps {
-                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                place_pack: &mut |g, dir, target, bytes, accepted| {
+                    super::write_file(g, dir, target, bytes, accepted)
+                },
                 write_ini: &mut |g, tmp, path, new, accepted| {
                     super::apply::commit_ini(g, tmp, path, new, accepted)?;
                     // Right after the first file, System becomes a link.
@@ -1529,7 +1653,7 @@ fn import_picks(fx: &Fx, plan: &Plan, picks: &[Pick]) -> Result<Applied, ImportE
             packs: &plan.packs,
             accepted: &|| true,
             writing: &|_, _| Ok(()),
-            wrote: &|_| {},
+            progress: &|_| {},
         },
         &Context {
             index: &fx.index,
@@ -1538,7 +1662,9 @@ fn import_picks(fx: &Fx, plan: &Plan, picks: &[Pick]) -> Result<Applied, ImportE
         (STAMP, Utc::now()),
         &|| true,
         &mut Steps {
-            place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+            place_pack: &mut |g, dir, target, bytes, accepted| {
+                super::write_file(g, dir, target, bytes, accepted)
+            },
             write_ini: &mut super::apply::commit_ini,
         },
     )
@@ -2100,7 +2226,7 @@ fn too_little_space_for_the_backup_refuses_the_import_before_anything_is_written
             packs: &plan.packs,
             accepted: &|| true,
             writing: &|_, _| panic!("no settings file may be written"),
-            wrote: &|_| panic!("no settings file may be written"),
+            progress: &|_| panic!("no settings file may be written"),
         },
         &Context {
             index: &fx.index,

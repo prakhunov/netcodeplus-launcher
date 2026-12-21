@@ -22,7 +22,7 @@ use chrono::{Local, Utc};
 use ncp_host::ut99::backup::Plan as BackupPlan;
 use ncp_host::ut99::boundary::{Door, Ownership};
 use ncp_host::ut99::check::{Client, Index};
-use ncp_host::ut99::import::apply::{self, Applied, ChoiceView, Pick, Request, Unticked};
+use ncp_host::ut99::import::apply::{self, Applied, ChoiceView, Pick, Progress, Request, Unticked};
 use ncp_host::ut99::import::plan::{self, Context, Plan, Preview, Reserved, Target};
 use ncp_host::ut99::import::{export, read, unpack, ImportError};
 use ncp_host::ut99::owner;
@@ -53,6 +53,24 @@ const PART_WAY: &str = "Your settings from before the import are saved as a back
 const PART_WAY_UNSAVED: &str =
     "There is no backup of your settings from before this import, so it can't be undone.";
 
+/// Added to the error of an import that took a backup and then stopped
+/// before it changed a settings file.
+const BACKUP_MADE: &str =
+    "A backup of your settings was made first. It is listed under Show backups.";
+
+/// The sentence naming the crosshair and hit sound files an import copied
+/// into the game before it stopped (`Folder/Name`); they stay.
+fn copied_sentence(copied: &[String]) -> String {
+    match copied {
+        [one] => format!("{one} was already copied into the game and stays there."),
+        [rest @ .., last] => format!(
+            "{} and {last} were already copied into the game and stay there.",
+            rest.join(", ")
+        ),
+        [] => String::new(),
+    }
+}
+
 /// What kind of refusal Import's error is, for the tab to act on without
 /// reading the sentence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -67,13 +85,29 @@ pub enum Ut99ImportRefusalKind {
 }
 
 /// Why Import did nothing or stopped: the sentence the tab shows and its
-/// kind.
+/// kind, and what it did before it stopped.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Ut99ImportRefusal {
     /// What kind of refusal.
     pub kind: Ut99ImportRefusalKind,
     /// The sentence for the tab.
     pub message: String,
+    /// What the import did before it stopped.
+    #[serde(flatten)]
+    pub done: Box<Ut99ImportSoFar>,
+}
+
+/// What an import did before it stopped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Ut99ImportSoFar {
+    /// The settings backup it took; `None`: none.
+    pub backup: Option<String>,
+    /// Older backups deleted to keep the limit when it was taken.
+    pub pruned: Vec<String>,
+    /// Sentences about older backups that couldn't be deleted.
+    pub notes: Vec<String>,
+    /// The settings files it wrote.
+    pub written: Vec<String>,
 }
 
 impl From<String> for Ut99ImportRefusal {
@@ -81,6 +115,7 @@ impl From<String> for Ut99ImportRefusal {
         Self {
             kind: Ut99ImportRefusalKind::Other,
             message,
+            done: Box::default(),
         }
     }
 }
@@ -94,7 +129,7 @@ impl From<ImportError> for Ut99ImportRefusal {
         };
         Self {
             kind,
-            message: e.to_string(),
+            ..Self::from(e.to_string())
         }
     }
 }
@@ -443,9 +478,19 @@ fn apply_held(
         *step.borrow_mut() = Some(begun);
         Ok(())
     };
-    // The settings files written, in order.
-    let written: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
-    let wrote = |name: &str| written.borrow_mut().push(name.to_string());
+    // What the import did, as it was told.
+    let so_far: std::cell::RefCell<Ut99ImportSoFar> = std::cell::RefCell::default();
+    let copied: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    let progress = |p: Progress<'_>| match p {
+        Progress::Backup { id, pruned, notes } => {
+            let mut so_far = so_far.borrow_mut();
+            so_far.backup = Some(id.to_string());
+            so_far.pruned = pruned.to_vec();
+            so_far.notes = notes.to_vec();
+        }
+        Progress::Pack(name) => copied.borrow_mut().push(name.to_string()),
+        Progress::File(name) => so_far.borrow_mut().written.push(name.to_string()),
+    };
     let applied = write(
         &root,
         Request {
@@ -456,7 +501,7 @@ fn apply_held(
             packs: &shown.plan.packs,
             accepted: &accepted,
             writing: &begin,
-            wrote: &wrote,
+            progress: &progress,
         },
         &Context {
             index: &index,
@@ -464,37 +509,36 @@ fn apply_held(
         },
     );
     // The step settled with the files written; a sentence when that failed.
-    let written = written.into_inner();
-    let step = step.into_inner();
-    let backup = step.as_ref().and_then(|s| s.backup().map(str::to_string));
-    let settled = step.and_then(|s| {
-        let changed: Vec<&str> = written.iter().map(String::as_str).collect();
+    let so_far = so_far.into_inner();
+    let settled = step.into_inner().and_then(|s| {
+        let changed: Vec<&str> = so_far.written.iter().map(String::as_str).collect();
         s.settle(&changed).err()
     });
     if let Some(line) = &settled {
-        tracing::warn!(error = %line, written = ?written, "settings import: the settings step wasn't recorded");
+        tracing::warn!(error = %line, written = ?so_far.written, "settings import: the settings step wasn't recorded");
     }
     let mut applied = match applied {
         Ok(applied) => applied,
         Err(e) => {
-            let settled = settled.map_or(String::new(), |line| format!(" {line}"));
-            if written.is_empty() {
-                tracing::warn!(error = %e, "settings import: no settings file changed");
-                let mut refusal = Ut99ImportRefusal::from(e);
-                refusal.message.push_str(&settled);
-                return Err(refusal);
+            let copied = copied.into_inner();
+            tracing::warn!(error = %e, written = ?so_far.written, packs = ?copied, backup = ?so_far.backup, "settings import: stopped");
+            let mut refusal = Ut99ImportRefusal::from(e);
+            // Every sentence after the reason says what the import did before
+            // it stopped: never that nothing changed when something did.
+            let mut said = vec![refusal.message.trim_end_matches('.').to_string() + "."];
+            if !copied.is_empty() {
+                said.push(copied_sentence(&copied));
             }
-            // Settings files changed: this import is the latest settings step.
-            tracing::warn!(error = %e, written = ?written, "settings import: stopped while writing the settings files");
-            let then = if backup.is_some() {
-                PART_WAY
-            } else {
-                PART_WAY_UNSAVED
-            };
-            return Err(Ut99ImportRefusal::from(format!(
-                "{}. {then}{settled}",
-                e.to_string().trim_end_matches('.')
-            )));
+            match (so_far.written.is_empty(), so_far.backup.is_some()) {
+                (false, true) => said.push(PART_WAY.to_string()),
+                (false, false) => said.push(PART_WAY_UNSAVED.to_string()),
+                (true, true) => said.push(BACKUP_MADE.to_string()),
+                (true, false) => {}
+            }
+            said.extend(settled);
+            refusal.message = said.join(" ");
+            refusal.done = Box::new(so_far);
+            return Err(refusal);
         }
     };
     if let Some(line) = settled {
@@ -1019,7 +1063,9 @@ mod tests {
         move |root, request, ctx| {
             let mut n = 0;
             let mut place =
-                |_: &Closed<'_>, _: &Path, target: &Path, bytes: &[u8]| fs::write(target, bytes);
+                |_: &Closed<'_>, _: &Path, target: &Path, bytes: &[u8], _: &dyn Fn() -> bool| {
+                    fs::write(target, bytes)
+                };
             let mut write = |g: &Closed<'_>,
                              tmp,
                              path: &Path,
@@ -1130,16 +1176,15 @@ mod tests {
         assert_eq!(user(&fx), USER);
         assert!(!game_dir(&fx.root).join("LauncherImport").exists());
         // The game is looked for after the list was compared, right before
-        // the snapshot, again right before the packs, again right before the
-        // settings files are staged and once more after the step is
-        // recorded, right before the first settings file.
+        // the snapshot, again right before the packs and again right before
+        // the first settings file.
         let asked = AtomicUsize::new(0);
         import(&fx, &preview, &|| {
             asked.fetch_add(1, Ordering::SeqCst);
             false
         })
         .unwrap();
-        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
         assert!(user(&fx).contains("HudMode=2"));
     }
 
@@ -1265,6 +1310,10 @@ mod tests {
             serde_json::json!({
                 "kind": "unanswered",
                 "message": ImportError::Unanswered.to_string(),
+                "backup": null,
+                "pruned": [],
+                "notes": [],
+                "written": [],
             })
         );
         assert_eq!(
@@ -1410,17 +1459,36 @@ mod tests {
             &fx.state,
             Some(|before, after| before.pending_step.is_none() && after.pending_step.is_some()),
         );
-        let err = import_with(&fx, &preview, plain("20261218-140300", &|| false));
+        let picks = picks(&preview);
+        let err = apply_held(
+            &fx.state,
+            &shown_of(&fx, &preview),
+            (&preview.digest, &picks, &[]),
+            session,
+            |_| Some(Reserved::new([])),
+            plain("20261218-140300", &|| false),
+        );
         state::refuse_writes(&fx.state, None);
         let err = err.unwrap_err();
         assert!(
-            err.starts_with("The launcher couldn't note this change ("),
-            "{err}"
+            err.message
+                .starts_with("The launcher couldn't note this change ("),
+            "{err:?}"
         );
+        // The backup taken first is named and carried; nothing else changed.
         assert!(
-            err.ends_with(". Your settings files weren't changed."),
-            "{err}"
+            err.message.ends_with(
+                ". Your settings files and the game weren't changed. A backup of your settings was made first. It is listed under Show backups."
+            ),
+            "{err:?}"
         );
+        let made = err.done.backup.clone().unwrap();
+        assert_ne!(made, first);
+        assert!(ncp_host::ut99::backup::list(&fx.root)
+            .unwrap()
+            .iter()
+            .any(|b| b.id == made));
+        assert!(err.done.written.is_empty());
         // Every settings file byte for byte as it was; the earlier import is
         // still the one Undo offers.
         assert_eq!(settings(&fx), before);
@@ -1461,6 +1529,20 @@ mod tests {
         // older one.
         let pending = state::read(&fx.state).unwrap().pending_step.unwrap();
         assert_eq!(pending.backup.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn the_files_copied_before_a_stop_are_named_each() {
+        let names =
+            |n: &[&str]| copied_sentence(&n.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            names(&["Sounds/A.uax"]),
+            "Sounds/A.uax was already copied into the game and stays there."
+        );
+        assert_eq!(
+            names(&["Sounds/A.uax", "Textures/B.utx", "Sounds/C.uax"]),
+            "Sounds/A.uax, Textures/B.utx and Sounds/C.uax were already copied into the game and stay there."
+        );
     }
 
     #[test]
