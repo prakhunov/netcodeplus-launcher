@@ -57,3 +57,49 @@ pub(crate) fn plan(stamp: &str, now: DateTime<Utc>) -> crate::ut99::backup::Plan
 fn unknown(_: &Path) -> Option<u64> {
     None
 }
+
+/// Put the backup `id` of `root` back, after a new backup named `stamp`
+/// when there is one, the game closed while `game_closed` says so.
+pub(crate) fn restore(
+    root: &Path,
+    id: &str,
+    stamp: Option<&str>,
+    game_closed: &dyn Fn() -> bool,
+) -> Result<crate::ut99::backup::Restored, crate::ut99::backup::BackupError> {
+    with_door(root, game_closed, |d| {
+        d.enter(|inside| {
+            let plan = stamp.map(|s| plan(s, Utc::now()));
+            crate::ut99::backup::restore(inside, id, Utc::now(), plan.as_ref())
+        })
+        .map_err(|e| crate::ut99::backup::BackupError::Io(format!("{e:?}")))?
+    })
+}
+
+/// [`restore`] without a new backup, `step` asked right before each write.
+pub(crate) fn restore_stepping(
+    root: &Path,
+    id: &str,
+    step: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<crate::ut99::backup::Restored, crate::ut99::backup::BackupError> {
+    with_door(root, &|| true, |d| {
+        d.enter(|inside| crate::ut99::backup::restore_with(inside, id, Utc::now(), None, step))
+            .map_err(|e| crate::ut99::backup::BackupError::Io(format!("{e:?}")))?
+    })
+}
+
+/// [`apply`] with a backup asked for and too little free space for it.
+pub(crate) fn apply_short_of_space(
+    root: &Path,
+    request: Request<'_>,
+    ctx: &Context<'_>,
+) -> Result<Applied, ImportError> {
+    let tight = |_: &Path| Some(512 * 1024);
+    let plan = crate::ut99::backup::Plan {
+        now: Utc::now(),
+        stamp: "20261218-150000",
+        free: &tight,
+    };
+    with_door(root, &|| true, |d| {
+        super::apply::apply(d, request, ctx, Some(&plan))
+    })
+}

@@ -191,7 +191,7 @@
         }
       }
     ],
-    "note": "Reads only, no network, works while the game runs. backups: every complete backup, newest first, at most five. step: the backup taken by the latest settings-changing step (import, Restore PG settings, restore) for this install, while that backup is still listed and restorable; null when the latest such step ran without a backup, after Dismiss, when that backup was deleted or is of another build, and before any step. Never another backup in its place. Back up now leaves it as it was. Order: newest first by the later of at and restored_at (a backup that was put back counts as used then); restored_at is null for one never restored."
+    "note": "Reads only, no network, works while the game runs. backups: every complete backup, newest first, at most five. step: the backup taken by the latest settings-changing step (import, Restore PG settings, restore) for this install, while that backup is still listed and restorable; null when the latest such step ran without a backup, after Dismiss, when that backup was deleted or is of another build, and before any step. Never another backup in its place. Back up now leaves it as it was. Order: newest first by the later of at and restored_at (a backup that was put back counts as used then); on a tie the one put back comes first; restored_at is null for one never restored."
   },
   "dismiss": {
     "command": "ut99_backup_dismiss_step",
@@ -387,6 +387,24 @@
           "list": {
             "backups": [
               {
+                "id": "20261220-101500",
+                "at": "2026-12-20T09:15:00Z",
+                "restored_at": "2026-12-20T10:15:00Z",
+                "reason": {
+                  "kind": "import",
+                  "source": "C:\\UnrealTournament"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "restorable": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini"
+                ]
+              },
+              {
                 "id": "20261220-111500",
                 "at": "2026-12-20T10:15:00Z",
                 "restored_at": null,
@@ -403,24 +421,6 @@
                   "UnrealTournament.ini",
                   "User.ini",
                   "InstaGibPlus.ini"
-                ]
-              },
-              {
-                "id": "20261220-101500",
-                "at": "2026-12-20T09:15:00Z",
-                "restored_at": "2026-12-20T10:15:00Z",
-                "reason": {
-                  "kind": "import",
-                  "source": "C:\\UnrealTournament"
-                },
-                "build": {
-                  "tag": "v469f-rc7",
-                  "arch": "windows-amd64"
-                },
-                "restorable": true,
-                "files": [
-                  "UnrealTournament.ini",
-                  "User.ini"
                 ]
               }
             ],

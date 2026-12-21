@@ -107,6 +107,7 @@ fn unpacked(root: &Path) -> bool {
 
 #[test]
 fn restore_pg_settings_looks_for_the_game_after_unpacking() {
+    let plan = ncp_host::ut99::backup::Plan::new(chrono::Utc::now(), "20261219-120000");
     let dir = tempfile::tempdir().unwrap();
     let root = installed(dir.path());
     let (zip, sha) = preset_zip(dir.path());
@@ -120,14 +121,14 @@ fn restore_pg_settings_looks_for_the_game_after_unpacking() {
         (&zip, &sha),
         SettingsFile::User,
         &PcSettings::default(),
-        "20261219-120000",
+        Some(&plan),
     )
     .unwrap_err();
     assert!(err.starts_with("Close Unreal Tournament first"), "{err}");
     assert_eq!(snapshot(&game_dir(&root)), before);
     assert!(!unpacked(&root), "the scratch folder is gone");
 
-    // Closed: the file is replaced and the dated copy kept.
+    // Closed: the file is replaced after a backup.
     let probe = |_: &Path| false;
     super::install::reset_installed(
         &root,
@@ -136,7 +137,7 @@ fn restore_pg_settings_looks_for_the_game_after_unpacking() {
         (&zip, &sha),
         SettingsFile::User,
         &PcSettings::default(),
-        "20261219-120000",
+        Some(&plan),
     )
     .unwrap();
     let system = game_dir(&root).join("System");
@@ -145,7 +146,10 @@ fn restore_pg_settings_looks_for_the_game_after_unpacking() {
         b"[Engine.Input]\r\nW=MoveForward\r\n"
     );
     assert_eq!(
-        fs::read(system.join("User.backup-20261219-120000.ini")).unwrap(),
+        fs::read(
+            ncp_host::ut99::backup::backups_dir(&root).join("20261219-120000/System/User.ini")
+        )
+        .unwrap(),
         b"[Mine]\r\nUser.ini=1\r\n"
     );
 }

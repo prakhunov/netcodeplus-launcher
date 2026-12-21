@@ -11,9 +11,12 @@
 //! `backup.json`, with no link in it, is a backup ([`list`]); anything else
 //! under `backups` is never listed, counted, restored or deleted.
 //!
-//! Only the [`KEEP`] newest backups are kept: once a new one is complete,
-//! older ones are deleted, oldest first, never the one just made nor one a
-//! restore reads from. A deletion that fails is a note, not an error.
+//! Only the [`KEEP`] most recently used backups are kept, by the later of
+//! when each was made and when it was last put back ([`Backup::used`]):
+//! once a new one is complete, older ones are deleted, oldest first, never
+//! the one just made nor one a restore reads from. A backup put back is
+//! marked so (`restored_at`) and so is kept. A deletion that fails is a
+//! note, not an error.
 //!
 //! The folders are made fresh with plain names, nothing followed through a
 //! link (the folder `backups` itself included), the files placed with moves
@@ -24,11 +27,12 @@
 //!
 //! [`restore`] takes a new backup of the files as they are first (when the
 //! player wants one), then puts each file back only while it still holds
-//! exactly the bytes backed up, or read right before its change without a
-//! backup, compared again right before every try ([`commit::replace_if`],
+//! exactly the bytes backed up, or (without a backup) the bytes all three
+//! held when read first, compared again right before every try ([`commit::replace_if`],
 //! [`commit::remove_if`]); a file that changed meanwhile stops it there,
-//! written over by nothing. Every state it can stop in is a valid one, so
-//! no journal is needed: Restore runs again.
+//! written over by nothing. Once a file is put back, the backup restored is
+//! marked so (`restored_at` in its `backup.json`). Every state it can stop
+//! in is a valid one, so no journal is needed: Restore runs again.
 //!
 //! Folders `game/LauncherImport` and files `*.backup-*.ini` that earlier
 //! launchers made are never read or touched.
@@ -162,6 +166,9 @@ pub struct Meta {
     pub reason: Reason,
     /// All three settings files, in [`ORDER`].
     pub files: Vec<FileEntry>,
+    /// When it was last put back; absent when never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_at: Option<DateTime<Utc>>,
 }
 
 /// A complete backup, its copies checked against its [`Meta`].
@@ -192,6 +199,15 @@ impl Backup {
     #[must_use]
     pub fn restorable(&self, installed: &BuildRecord) -> bool {
         self.meta.build == Build::of(installed)
+    }
+
+    /// When it was last made or put back, whichever is later: the order of
+    /// the list and of what is kept.
+    #[must_use]
+    pub fn used(&self) -> DateTime<Utc> {
+        self.meta
+            .restored_at
+            .map_or(self.meta.at, |r| r.max(self.meta.at))
     }
 }
 
@@ -306,22 +322,26 @@ pub enum BackupError {
     },
     /// A file changed while it was put back: it and the files after it are
     /// as they were.
-    #[error("{}", part_way(file, restored))]
-    PartWay {
-        /// The file that changed.
-        file: String,
-        /// The backup taken first; `None` without.
-        backup: Option<String>,
-        /// The files already put back.
-        restored: Vec<String>,
-        /// The files not put back: the one that changed, and those after it
-        /// that needed a change.
-        left: Vec<String>,
-        /// Older backups deleted to keep [`KEEP`].
-        pruned: Vec<String>,
-        /// Sentences about older backups that couldn't be deleted.
-        notes: Vec<String>,
-    },
+    #[error("{}", part_way(&.0.file, &.0.restored))]
+    PartWay(Box<PartWay>),
+}
+
+/// Where a restore stopped ([`BackupError::PartWay`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartWay {
+    /// The file that changed.
+    pub file: String,
+    /// The backup taken first; `None` without.
+    pub backup: Option<String>,
+    /// The files already put back.
+    pub restored: Vec<String>,
+    /// The files not put back: the one that changed, and those after it
+    /// that needed a change.
+    pub left: Vec<String>,
+    /// Older backups deleted to keep [`KEEP`].
+    pub pruned: Vec<String>,
+    /// Sentences about older backups that couldn't be deleted.
+    pub notes: Vec<String>,
 }
 
 impl From<io::Error> for BackupError {
@@ -387,7 +407,10 @@ pub(crate) type Step<'a> = dyn FnMut(&str) -> io::Result<()> + 'a;
 ///
 /// [`BackupError::Io`] for a link or a read that failed.
 pub fn read_now(inside: &Closed<'_>) -> Result<Held, BackupError> {
-    let system = inside.folder("System").map_err(|e| io_error(&e))?.into_path();
+    let system = inside
+        .folder("System")
+        .map_err(|e| io_error(&e))?
+        .into_path();
     let mut files = Vec::with_capacity(ORDER.len());
     for file in ORDER {
         files.push(read_one(&system, file)?);
@@ -455,6 +478,7 @@ pub(crate) fn capture_with(
         at: plan.now,
         build: Build::of(&record),
         reason,
+        restored_at: None,
         files: held
             .files
             .iter()
@@ -501,7 +525,7 @@ pub(crate) fn capture_with(
         take_away(&base.join(&id), &made);
         return Err(e);
     }
-    let (pruned, notes) = prune(inside.root(), &[&[id.as_str()], keep].concat());
+    let (pruned, notes) = prune(inside.root(), &[&[id.as_str()], keep].concat(), step);
     Ok(Taken {
         id,
         held,
@@ -531,7 +555,11 @@ fn fill(
     for (file, _, bytes) in &held.files {
         if let Some(bytes) = bytes {
             step(&format!("copy {}", file.name()))?;
-            let at = place_in_root(inside, &format!("{BACKUPS}/{id}/{COPIES}/{}", file.name()), bytes)?;
+            let at = place_in_root(
+                inside,
+                &format!("{BACKUPS}/{id}/{COPIES}/{}", file.name()),
+                bytes,
+            )?;
             made.push(at);
         }
     }
@@ -591,48 +619,156 @@ fn hex_digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Delete the backups of `root` beyond the [`KEEP`] newest, oldest first,
-/// never one of `keep`. Returns the ones deleted and a sentence for each one
-/// that couldn't be.
-fn prune(root: &Path, keep: &[&str]) -> (Vec<String>, Vec<String>) {
+/// The name a backup's folder gets once its deletion starts. Only a folder
+/// that [`load`] verified as complete right before is renamed to it, and its
+/// contents are deleted copies first and `backup.json` last, so a folder of
+/// that name is the launcher's only while [`leftover`] finds it consistent:
+/// the same proof a backup needs before it is deleted at all. A nonce file
+/// would add a second write that can itself be interrupted, leaving a
+/// folder without its proof.
+const REMOVING: &str = ".removing";
+
+/// Delete the backups of `root` beyond the [`KEEP`] most recently used,
+/// oldest first, never one of `keep`; deletions an earlier prune started
+/// are finished first. Returns the ones deleted and a sentence for each one
+/// that couldn't be. `step` is asked before each change.
+fn prune(root: &Path, keep: &[&str], step: &mut Step<'_>) -> (Vec<String>, Vec<String>) {
+    let mut notes = Vec::new();
+    for id in leftovers(root)
+        .into_iter()
+        .filter(|id| leftover(root, id).is_some())
+    {
+        if let Err(e) = finish_removal(root, &id, step) {
+            tracing::warn!(backup = %id, error = %e, "an old backup couldn't be deleted");
+            notes.push(not_deleted(&id, &e));
+        }
+    }
     let all = match list(root) {
         Ok(all) => all,
         Err(e) => {
             tracing::warn!(error = %e, "old backups not looked at");
-            return (Vec::new(), Vec::new());
+            return (Vec::new(), notes);
         }
     };
     let mut pruned = Vec::new();
-    let mut notes = Vec::new();
     for old in all.iter().skip(KEEP).rev() {
         if keep.contains(&old.id.as_str()) {
             continue;
         }
-        match delete(root, &old.id) {
+        match delete(root, &old.id, step) {
             Ok(()) => pruned.push(old.id.clone()),
             Err(e) => {
                 tracing::warn!(backup = %old.id, error = %e, "an old backup couldn't be deleted");
-                notes.push(format!(
-                    "An old backup ({}) couldn't be deleted: {e}. The launcher tries again after the next backup.",
-                    old.id
-                ));
+                notes.push(not_deleted(&old.id, &e));
             }
         }
     }
     (pruned, notes)
 }
 
+/// The note for a backup whose deletion failed: it stays listed, or its
+/// rest is deleted by the next prune.
+fn not_deleted(id: &str, e: &io::Error) -> String {
+    format!("An old backup ({id}) couldn't be deleted: {e}. The launcher tries again after the next backup.")
+}
+
+/// The ids of the folders `<id>.removing` under `backups`.
+fn leftovers(root: &Path) -> Vec<String> {
+    let base = backups_dir(root);
+    if !matches!(links::plain_folder(&base), Ok(true)) {
+        return Vec::new();
+    }
+    let mut ids: Vec<String> = entries(&base)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|name| name.strip_suffix(REMOVING).map(str::to_string))
+        .filter(|id| plain_id(id))
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// What is left of the backup `id` whose deletion started: the copies still
+/// there, each matching the `backup.json` still there, in a plain folder
+/// with nothing else; an empty folder is what the last step leaves. `None`
+/// for anything else, which is then never touched.
+fn leftover(root: &Path, id: &str) -> Option<Vec<&'static str>> {
+    let dir = backups_dir(root).join(format!("{id}{REMOVING}"));
+    if !links::plain_folder(&dir).ok()? {
+        return None;
+    }
+    let top = entries(&dir)?;
+    if top.is_empty() {
+        return Some(Vec::new());
+    }
+    if !top.iter().all(|n| n == COPIES || n == META_FILE) || !top.iter().any(|n| n == META_FILE) {
+        return None;
+    }
+    let meta: Meta = serde_json::from_slice(&read_here(&dir.join(META_FILE)).ok()??).ok()?;
+    if meta.schema != SCHEMA || meta.files.len() != ORDER.len() {
+        return None;
+    }
+    if !top.iter().any(|n| n == COPIES) {
+        return Some(Vec::new());
+    }
+    let copies = dir.join(COPIES);
+    if !links::plain_folder(&copies).ok()? {
+        return None;
+    }
+    let there = entries(&copies)?;
+    let mut left = Vec::new();
+    for (file, entry) in ORDER.into_iter().zip(&meta.files) {
+        if entry.name != file.name() {
+            return None;
+        }
+        if !there.iter().any(|n| n == file.name()) {
+            continue;
+        }
+        let bytes = read_here(&copies.join(file.name())).ok()??;
+        if !entry.present || entry.sha256.as_deref() != Some(hex_digest(&bytes).as_str()) {
+            return None;
+        }
+        left.push(file.name());
+    }
+    (there.len() == left.len()).then_some(left)
+}
+
 /// Delete the backup `id` of `root`, looked at again right before: only a
-/// complete backup ([`load`]) is deleted. `backup.json` goes first, so a
-/// deletion that stops part-way leaves a folder that is not a backup.
-fn delete(root: &Path, id: &str) -> io::Result<()> {
-    let backup = load(root, id).ok_or_else(|| io::Error::other("it changed"))?;
-    let dir = backups_dir(root).join(id);
-    fs::remove_file(dir.join(META_FILE))?;
-    for name in backup.files() {
+/// complete backup ([`load`]) is renamed to `<id>.removing` (never over
+/// anything there), then emptied ([`finish_removal`]).
+fn delete(root: &Path, id: &str, step: &mut Step<'_>) -> io::Result<()> {
+    load(root, id).ok_or_else(|| io::Error::other("it changed"))?;
+    let base = backups_dir(root);
+    let to = base.join(format!("{id}{REMOVING}"));
+    if fs::symlink_metadata(&to).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is in the way", to.display()),
+        ));
+    }
+    step(&format!("retire {id}"))?;
+    fs::rename(base.join(id), &to)?;
+    finish_removal(root, id, step)
+}
+
+/// Delete what is left of the backup `id` ([`leftover`]): its copies, then
+/// `System`, then `backup.json`, then the folder.
+fn finish_removal(root: &Path, id: &str, step: &mut Step<'_>) -> io::Result<()> {
+    let left = leftover(root, id).ok_or_else(|| io::Error::other("it changed"))?;
+    let dir = backups_dir(root).join(format!("{id}{REMOVING}"));
+    for name in left {
+        step(&format!("delete {id} {name}"))?;
         fs::remove_file(dir.join(COPIES).join(name))?;
     }
-    fs::remove_dir(dir.join(COPIES))?;
+    if dir.join(COPIES).exists() {
+        step(&format!("delete {id} {COPIES}"))?;
+        fs::remove_dir(dir.join(COPIES))?;
+    }
+    if dir.join(META_FILE).exists() {
+        step(&format!("delete {id} {META_FILE}"))?;
+        fs::remove_file(dir.join(META_FILE))?;
+    }
+    step(&format!("delete {id}"))?;
     fs::remove_dir(&dir)
 }
 
@@ -658,7 +794,13 @@ pub fn list(root: &Path) -> Result<Vec<Backup>, BackupError> {
             found.push(backup);
         }
     }
-    found.sort_by(|a, b| b.meta.at.cmp(&a.meta.at).then_with(|| b.id.cmp(&a.id)));
+    found.sort_by(|a, b| {
+        (b.used(), b.meta.restored_at.is_some(), &b.id).cmp(&(
+            a.used(),
+            a.meta.restored_at.is_some(),
+            &a.id,
+        ))
+    });
     Ok(found)
 }
 
@@ -735,7 +877,8 @@ fn load(root: &Path, id: &str) -> Option<Backup> {
 /// Put the settings files of the game in use back as the backup `id` holds
 /// them (see the module docs): with `plan`, a new backup of them as they
 /// are is taken first (reason [`Reason::Restore`]); without, each file is
-/// read right before its change.
+/// read right before its change. Once a file is put back, the backup `id`
+/// is marked as put back at `now`.
 ///
 /// # Errors
 ///
@@ -745,15 +888,17 @@ fn load(root: &Path, id: &str) -> Option<Backup> {
 pub fn restore(
     inside: &Closed<'_>,
     id: &str,
+    now: DateTime<Utc>,
     plan: Option<&Plan<'_>>,
 ) -> Result<Restored, BackupError> {
-    restore_with(inside, id, plan, &mut |_| Ok(()))
+    restore_with(inside, id, now, plan, &mut |_| Ok(()))
 }
 
 /// [`restore`] with `step` asked right before each write.
 pub(crate) fn restore_with(
     inside: &Closed<'_>,
     id: &str,
+    now: DateTime<Utc>,
     plan: Option<&Plan<'_>>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
@@ -780,44 +925,82 @@ pub(crate) fn restore_with(
         )?),
         None => None,
     };
-    let result = put_back(inside, &source, taken.as_ref(), step);
-    // Pruned once more once the restore is over, the source no longer
-    // protected: no more than KEEP backups remain after any attempt.
-    let Some(taken) = &taken else {
-        return result;
+    let mut result = put_back(inside, &source, taken.as_ref(), step);
+    let changed = match &result {
+        Ok(done) => !done.restored.is_empty() || !done.removed.is_empty(),
+        Err(BackupError::PartWay(stop)) => !stop.restored.is_empty(),
+        Err(_) => false,
     };
-    let (pruned, notes) = prune(inside.root(), &[taken.id.as_str()]);
-    match result {
-        Ok(mut done) => {
-            done.pruned.extend(pruned);
-            done.notes.extend(notes);
-            Ok(done)
-        }
-        Err(BackupError::PartWay {
-            file,
-            backup,
-            restored,
-            left,
-            pruned: mut before,
-            notes: mut said,
-        }) => {
-            before.extend(pruned);
-            said.extend(notes);
-            Err(BackupError::PartWay {
-                file,
-                backup,
-                restored,
-                left,
-                pruned: before,
-                notes: said,
-            })
-        }
-        Err(e) => Err(e),
+    if !changed {
+        return result;
     }
+    // Marked as put back, it is now the most recently used, so a prune
+    // keeps it. Unmarked, it stays protected only by the step above.
+    let (pruned, mut notes) = match mark(inside, &source, now, step) {
+        Ok(()) => prune(
+            inside.root(),
+            &[taken.as_ref().map_or(id, |t| t.id.as_str())],
+            step,
+        ),
+        Err(e) => {
+            tracing::warn!(backup = %id, error = %e, "a restored backup couldn't be marked");
+            (
+                Vec::new(),
+                vec![format!(
+                    "The backup you put back couldn't be marked as used ({e}), so it may be deleted when the launcher keeps your 5 newest backups."
+                )],
+            )
+        }
+    };
+    match &mut result {
+        Ok(done) => {
+            done.pruned.extend(pruned);
+            done.notes.append(&mut notes);
+        }
+        Err(BackupError::PartWay(stop)) => {
+            stop.pruned.extend(pruned);
+            stop.notes.append(&mut notes);
+        }
+        Err(_) => {}
+    }
+    result
+}
+
+/// Rewrite `backup.json` of `source` with `restored_at` set to `now`: the
+/// new file is written whole beside the folder `backups/<id>` (never inside
+/// it, so the backup stays complete throughout), synced, and moved over the
+/// old one in one step. The copies are never touched.
+fn mark(
+    inside: &Closed<'_>,
+    source: &Backup,
+    now: DateTime<Utc>,
+    step: &mut Step<'_>,
+) -> Result<(), BackupError> {
+    let meta = Meta {
+        restored_at: Some(now),
+        ..source.meta.clone()
+    };
+    let json = serde_json::to_vec_pretty(&meta).map_err(|e| BackupError::Io(e.to_string()))?;
+    let base = backups_dir(inside.root());
+    if !links::plain_folder(&base).map_err(|_| refused_base(&base))? {
+        return Err(BackupError::NotABackup);
+    }
+    let dest = inside
+        .in_root(&format!("{BACKUPS}/{}/{META_FILE}", source.id))
+        .map_err(|e| io_error(&e))?;
+    step("mark")?;
+    let mut tmp = NamedTempFile::new_in(&base).map_err(|e| io_error(&e))?;
+    tmp.write_all(&json).map_err(|e| io_error(&e))?;
+    let tmp = commit::finish(tmp).map_err(|e| io_error(&e))?;
+    if load(inside.root(), &source.id).as_ref() != Some(source) {
+        return Err(BackupError::NotABackup);
+    }
+    commit::persist_over(tmp, dest.path()).map_err(|e| io_error(&e))
 }
 
 /// The writes of [`restore_with`]: each file of `source` put back,
-/// conditional on the bytes `taken` holds (without: read right before).
+/// conditional on the bytes `taken` holds (without: all three read first,
+/// so a link refuses before anything is written).
 fn put_back(
     inside: &Closed<'_>,
     source: &Backup,
@@ -825,8 +1008,17 @@ fn put_back(
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
     let taken = taken.cloned();
-    inside.recheck().map_err(|e| BackupError::Io(e.to_string()))?;
-    let system = inside.folder("System").map_err(|e| io_error(&e))?.into_path();
+    inside
+        .recheck()
+        .map_err(|e| BackupError::Io(e.to_string()))?;
+    let system = inside
+        .folder("System")
+        .map_err(|e| io_error(&e))?
+        .into_path();
+    let held = match &taken {
+        Some(t) => t.held.clone(),
+        None => read_now(inside)?,
+    };
     let mut done = Restored {
         backup: taken.as_ref().map(|t| t.id.clone()),
         restored: Vec::new(),
@@ -837,18 +1029,12 @@ fn put_back(
     let mut back: Vec<String> = Vec::new();
     for (i, (file, want)) in source.copies.iter().enumerate() {
         let name = file.name();
-        // The bytes this change is conditional on: as backed up, or read
-        // right now without a backup.
-        let (path, have) = match &taken {
-            Some(t) => (
-                t.held.path(*file).map(Path::to_path_buf).unwrap_or_else(|| system.join(name)),
-                t.held.bytes(*file).map(<[u8]>::to_vec),
-            ),
-            None => {
-                let (_, path, bytes) = read_one(&system, *file)?;
-                (path, bytes)
-            }
-        };
+        // The bytes this change is conditional on: as backed up, or as read
+        // just now without a backup.
+        let path = held
+            .path(*file)
+            .map_or_else(|| system.join(name), Path::to_path_buf);
+        let have = held.bytes(*file).map(<[u8]>::to_vec);
         if want.as_deref() == have.as_deref() {
             continue;
         }
@@ -858,28 +1044,27 @@ fn put_back(
                 left.extend(
                     source.copies[i + 1..]
                         .iter()
-                        .filter(|(f, w)| match &taken {
-                            Some(t) => w.as_deref() != t.held.bytes(*f),
-                            None => true,
-                        })
+                        .filter(|(f, w)| w.as_deref() != held.bytes(*f))
                         .map(|(f, _)| f.name().to_string()),
                 );
-                BackupError::PartWay {
+                BackupError::PartWay(Box::new(PartWay {
                     file: name.to_string(),
                     backup: done.backup.clone(),
                     restored: back.clone(),
                     left,
                     pruned: done.pruned.clone(),
                     notes: done.notes.clone(),
-                }
+                }))
             } else {
                 io_error(&e)
             }
         };
-        let dest = inside.file_at(&path).map_err(|e| io_error(&e))?;
+        // The place is looked at right before each change: a System swapped
+        // for a link after an earlier file stops the restore there.
         match want {
             Some(bytes) => {
                 step(&format!("put back {name}"))?;
+                let dest = inside.file_at(&path).map_err(|e| io_error(&e))?;
                 let mut tmp = NamedTempFile::new_in(&system).map_err(|e| io_error(&e))?;
                 tmp.write_all(bytes).map_err(|e| io_error(&e))?;
                 let tmp = commit::finish(tmp).map_err(|e| io_error(&e))?;
@@ -889,6 +1074,7 @@ fn put_back(
             None => {
                 let Some(have) = &have else { continue };
                 step(&format!("remove {name}"))?;
+                let dest = inside.file_at(&path).map_err(|e| io_error(&e))?;
                 commit::remove_if(inside, &dest, have).map_err(stopped)?;
                 done.removed.push(name.to_string());
             }

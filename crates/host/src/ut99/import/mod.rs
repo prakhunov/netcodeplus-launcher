@@ -107,7 +107,8 @@ pub(crate) fn write_file(
         .file_at(target)
         .map_err(|e| annotate(e, "place file", target))?;
     let tmp = staged_in(dir, bytes)?;
-    crate::ut99::commit::place_new(inside, tmp, &dest).map_err(|e| annotate(e, "place file", target))
+    crate::ut99::commit::place_new(inside, tmp, &dest)
+        .map_err(|e| annotate(e, "place file", target))
 }
 
 /// `bytes` in a temporary file in `dir`, flushed to disk and closed, ready

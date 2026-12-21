@@ -1,4 +1,4 @@
-//! The import from end to end: the list, Import and Undo, on folders made
+//! The import from end to end: the list, Import and going back with its backup, on folders made
 //! here. The old files are shaped like real ones (sections, keys, line
 //! endings, mod sections) with made-up values.
 
@@ -15,9 +15,9 @@ use super::look;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::policy::{self, Group};
 use super::read::read_folder;
-use super::shim::{apply, apply_with, undo};
-use super::undo::last;
-use super::{ImportError, Record, State, SNAPSHOTS};
+use super::shim::{apply, apply_with, restore};
+use super::ImportError;
+use crate::ut99::backup::{self, BackupError};
 use crate::ut99::check::{Checked, ForceMark, Index, Known};
 use crate::ut99::ini::IniDoc;
 use crate::ut99::preset::SettingsFile;
@@ -276,6 +276,7 @@ fn import(fx: &Fx, plan: &Plan, ids: &[&str]) -> Result<super::apply::Applied, I
             picks: &picks,
             packs: &plan.packs,
             accepted: &|| true,
+            writing: &|_| {},
         },
         &Context {
             index: &index,
@@ -1246,6 +1247,7 @@ fn import_logged(
             picks: &picks,
             packs: &plan.packs,
             accepted: &|| true,
+            writing: &|_| {},
         },
         &Context {
             index: &index,
@@ -1263,7 +1265,7 @@ fn import_logged(
                 if let Some(theirs) = race {
                     fs::write(target, theirs)?;
                 }
-                super::write_file(g, dir, target, bytes, false)
+                super::write_file(g, dir, target, bytes)
             },
             write_ini: &mut |g, tmp, path, new| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -1301,15 +1303,15 @@ fn every_pack_is_in_place_before_any_settings_file_is_written() {
         ]
     );
     assert_eq!(
-        applied.record.packs,
+        applied.packs,
         ["Textures/MyXHair.utx", "Sounds/MySounds.uax"]
     );
     assert_eq!(
         fs::read(fx.game().join("Sounds/MySounds.uax")).unwrap(),
         pack(&[], &["Ding"])
     );
-    // Undo leaves the packs.
-    undo(&fx.root, &applied.folder, "20261218-150000", &|| true).unwrap();
+    // Putting the backup back leaves the packs.
+    restore(&fx.root, applied.backup.as_deref().unwrap(), None, &|| true).unwrap();
     assert!(fx.game().join("Sounds/MySounds.uax").is_file());
 }
 
@@ -1326,9 +1328,8 @@ fn a_failed_copy_leaves_every_settings_file_as_it_was() {
     assert_eq!(system_bytes(&fx), before);
     // The pack copied before the failure stays: it is the player's own.
     assert!(fx.game().join("Textures/MyXHair.utx").is_file());
-    // The snapshot was taken before the first write of any kind.
-    let dir = fx.game().join(SNAPSHOTS).join(STAMP);
-    assert_eq!(Record::load(&dir).unwrap().packs, ["Textures/MyXHair.utx"]);
+    // The backup was taken before the first write of any kind.
+    assert_eq!(backup::list(&fx.root).unwrap().len(), 1);
 }
 
 /// [`apply_with`] for every row of `plan`, with the packs `shown` as the
@@ -1353,6 +1354,7 @@ fn import_shown(
             picks: &picks,
             packs: shown,
             accepted,
+            writing: &|_| {},
         },
         &Context {
             index: &index,
@@ -1364,7 +1366,7 @@ fn import_shown(
             place_pack: &mut |g, dir, target, bytes| {
                 let name = target.file_name().unwrap().to_string_lossy().into_owned();
                 packs.borrow_mut().push(format!("pack {name}"));
-                super::write_file(g, dir, target, bytes, false)
+                super::write_file(g, dir, target, bytes)
             },
             write_ini: &mut |g, tmp, path, new| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -1409,7 +1411,7 @@ fn a_settings_list_withdrawn_while_the_import_runs_stops_it_before_the_settings_
     let err = import_shown(&fx, &plan, &plan.packs, &|| false, &log).unwrap_err();
     assert_eq!(err, ImportError::Changed);
     assert!(log.borrow().is_empty());
-    assert!(!fx.game().join(SNAPSHOTS).exists());
+    assert!(!backup::backups_dir(&fx.root).exists());
 
     // Withdrawn while the copies are made: no pack, no settings file.
     let asked = &std::cell::Cell::new(0);
@@ -1431,7 +1433,6 @@ fn a_settings_list_withdrawn_while_the_import_runs_stops_it_before_the_settings_
     assert_eq!(err, ImportError::Changed);
     assert_eq!(*log.borrow(), ["pack MyXHair.utx", "pack MySounds.uax"]);
     assert_eq!(system_bytes(&fx), before);
-    assert!(super::undo::latest(&fx.root).is_none());
 
     // The same list all along: imported.
     let fx = fixture();
@@ -1448,7 +1449,7 @@ fn a_same_name_pack_counts_only_with_the_same_bytes() {
     let plan = plan_of(&fx);
     fs::write(fx.game().join("Sounds/MySounds.uax"), pack(&[], &["Ding"])).unwrap();
     let applied = import(&fx, &plan, &[]).unwrap();
-    assert_eq!(applied.record.packs, ["Textures/MyXHair.utx"]);
+    assert_eq!(applied.packs, ["Textures/MyXHair.utx"]);
     assert_eq!(
         super::read::get(
             &IniDoc::parse(&fx.read("InstaGibPlus.ini")),
@@ -1509,10 +1510,7 @@ fn a_pack_that_shows_up_during_the_copy_is_never_overwritten() {
     let plan = plan_of(&fx);
     let log = Log::default();
     let applied = import_logged(&fx, &plan, &log, None, Some(&pack(&["Cross"], &[]))).unwrap();
-    assert!(
-        applied.record.packs.is_empty(),
-        "nothing of ours was copied"
-    );
+    assert!(applied.packs.is_empty(), "nothing of ours was copied");
     assert_eq!(*log.borrow(), ["pack MyXHair.utx", "ini User.ini"]);
     assert_eq!(
         user_value(&fx, "Botpack.ChallengeHUD", "CrossHairs[0]").as_deref(),
@@ -1536,7 +1534,7 @@ fn only_the_ticked_rows_are_written_and_nothing_else_changes() {
         &["User.ini|Engine.HUD|HudMode", "User.ini|Engine.Input|Q"],
     )
     .unwrap();
-    assert_eq!(applied.record.settings, 2);
+    assert_eq!(applied.settings, 2);
     assert_eq!(
         user_value(&fx, "Engine.HUD", "HudMode").as_deref(),
         Some("2")
@@ -1558,26 +1556,24 @@ fn only_the_ticked_rows_are_written_and_nothing_else_changes() {
     assert_eq!(after, expected);
     assert_eq!(fx.read("UnrealTournament.ini"), before_game);
     assert_eq!(fx.read("InstaGibPlus.ini"), before_igp);
-    // The snapshot holds the old User.ini, and only that.
-    let dir = fx.game().join(SNAPSHOTS).join(STAMP);
-    let mut names: Vec<String> = fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["User.ini", "import.json"]);
-    assert_eq!(fs::read(dir.join("User.ini")).unwrap(), before_user);
-    let record = Record::load(&dir).unwrap();
-    assert_eq!(record.state, State::Done);
-    assert_eq!(record.build, TAG);
-    assert_eq!(record.files.len(), 1);
+    // The backup holds the three files as they were before.
+    let taken = backup::list(&fx.root).unwrap();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(Some(taken[0].id.as_str()), applied.backup.as_deref());
+    assert_eq!(taken[0].meta.build.tag, TAG);
+    let copies = backup::backups_dir(&fx.root)
+        .join(&taken[0].id)
+        .join("System");
+    assert_eq!(fs::read(copies.join("User.ini")).unwrap(), before_user);
     assert_eq!(
-        record.files[0].after,
-        Some(super::Fingerprint::of(&fx.read("User.ini")))
+        fs::read(copies.join("UnrealTournament.ini")).unwrap(),
+        before_game
     );
-    // The record round-trips.
-    let json = serde_json::to_vec(&record).unwrap();
-    assert_eq!(serde_json::from_slice::<Record>(&json).unwrap(), record);
+    assert_eq!(
+        fs::read(copies.join("InstaGibPlus.ini")).unwrap(),
+        before_igp
+    );
+    assert_eq!(applied.files, ["User.ini"]);
 }
 
 #[test]
@@ -1622,6 +1618,7 @@ fn a_section_this_install_lacks_is_added_and_a_missing_file_is_created() {
             picks: &picks,
             packs: &plan.packs,
             accepted: &|| true,
+            writing: &|_| {},
         },
         &Context {
             index: &index,
@@ -1644,23 +1641,11 @@ fn a_section_this_install_lacks_is_added_and_a_missing_file_is_created() {
         .as_deref(),
         Some("True")
     );
-    let created = applied
-        .record
-        .files
-        .iter()
-        .find(|f| f.name == "InstaGibPlus.ini")
-        .unwrap();
-    assert_eq!(created.before, None);
-    // Undo takes the created file out of the way under a backup name.
-    let undone = undo(&fx.root, &applied.folder, "20261218-150000", &|| true).unwrap();
+    assert!(applied.files.contains(&"InstaGibPlus.ini".to_string()));
+    // Putting the backup back removes the file it didn't have.
+    let done = restore(&fx.root, applied.backup.as_deref().unwrap(), None, &|| true).unwrap();
     assert!(!fx.system().join("InstaGibPlus.ini").exists());
-    assert!(undone
-        .backups
-        .contains(&"InstaGibPlus.backup-20261218-150000.ini".to_string()));
-    assert_eq!(
-        fs::read(fx.system().join("InstaGibPlus.backup-20261218-150000.ini")).unwrap(),
-        b"[ClientSettings]\r\nbShowFPS=True\r\n"
-    );
+    assert!(done.removed.contains(&"InstaGibPlus.ini".to_string()));
 }
 
 /// Every file of the install's `System` folder with its bytes.
@@ -1689,7 +1674,7 @@ fn a_stale_list_is_refused_and_nothing_is_written() {
     let before = system_bytes(&fx);
     assert_eq!(import(&fx, &plan, &[]).unwrap_err(), ImportError::Changed);
     assert_eq!(system_bytes(&fx), before);
-    assert!(!fx.game().join(SNAPSHOTS).exists(), "no snapshot folder");
+    assert!(!backup::backups_dir(&fx.root).exists(), "no backup folder");
 
     // The other folder changed since the list.
     fx.write("User.ini", target_user());
@@ -1699,7 +1684,7 @@ fn a_stale_list_is_refused_and_nothing_is_written() {
         old_user_469e().replace("Opacity=12", "Opacity=11"),
     );
     assert_eq!(import(&fx, &plan, &[]).unwrap_err(), ImportError::Changed);
-    assert!(!fx.game().join(SNAPSHOTS).exists());
+    assert!(!backup::backups_dir(&fx.root).exists());
 
     // A row the list never had, or a value it did not show.
     let plan = plan_of(&fx);
@@ -1720,6 +1705,7 @@ fn a_stale_list_is_refused_and_nothing_is_written() {
                 picks,
                 packs: &plan.packs,
                 accepted: &|| true,
+                writing: &|_| {},
             },
             &ctx,
             STAMP,
@@ -1735,7 +1721,7 @@ fn a_stale_list_is_refused_and_nothing_is_written() {
     }];
     assert_eq!(request(&unknown).unwrap_err(), ImportError::Changed);
     assert_eq!(request(&[]).unwrap_err(), ImportError::Nothing);
-    assert!(!fx.game().join(SNAPSHOTS).exists());
+    assert!(!backup::backups_dir(&fx.root).exists());
 }
 
 #[test]
@@ -1754,6 +1740,7 @@ fn the_game_running_refuses_and_nothing_is_written() {
             picks: &picks,
             packs: &plan.packs,
             accepted: &|| true,
+            writing: &|_| {},
         },
         &Context {
             index: &index,
@@ -1766,7 +1753,7 @@ fn the_game_running_refuses_and_nothing_is_written() {
     .unwrap_err();
     assert_eq!(err, ImportError::GameRunning);
     assert_eq!(system_bytes(&fx), before);
-    assert!(!fx.game().join(SNAPSHOTS).exists());
+    assert!(!backup::backups_dir(&fx.root).exists());
 }
 
 #[test]
@@ -1786,10 +1773,7 @@ fn an_install_the_launcher_did_not_make_is_refused() {
         import(&fx, &plan, &[]),
         Err(ImportError::NotOurs(_))
     ));
-    assert!(matches!(
-        undo(&fx.root, STAMP, "20261218-150000", &|| true),
-        Err(ImportError::NotOurs(_))
-    ));
+    assert!(restore(&fx.root, "20261218-140200", None, &|| true).is_err());
     assert_eq!(system_bytes(&fx), before);
 }
 
@@ -1811,6 +1795,7 @@ fn an_install_root_that_is_a_link_is_refused() {
             picks: &picks,
             packs: &plan.packs,
             accepted: &|| true,
+            writing: &|_| {},
         },
         &Context {
             index: &index,
@@ -1824,7 +1809,7 @@ fn an_install_root_that_is_a_link_is_refused() {
 }
 
 #[test]
-fn a_failure_on_the_second_file_leaves_writing_and_undo_restores_all() {
+fn a_failure_on_the_second_file_keeps_the_backup_and_it_puts_all_back() {
     let fx = fixture();
     fx.write_old("User.ini", old_user_469e());
     fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
@@ -1841,6 +1826,7 @@ fn a_failure_on_the_second_file_leaves_writing_and_undo_restores_all() {
             picks: &picks,
             packs: &plan.packs,
             accepted: &|| true,
+            writing: &|_| {},
         },
         &Context {
             index: &index,
@@ -1849,9 +1835,7 @@ fn a_failure_on_the_second_file_leaves_writing_and_undo_restores_all() {
         (STAMP, Utc::now()),
         &|| true,
         &mut super::apply::Steps {
-            place_pack: &mut |g, dir, target, bytes| {
-                super::write_file(g, dir, target, bytes, false)
-            },
+            place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
             write_ini: &mut |g, tmp, path, new| {
                 writes += 1;
                 if writes == 2 {
@@ -1866,32 +1850,25 @@ fn a_failure_on_the_second_file_leaves_writing_and_undo_restores_all() {
     // InstaGibPlus.ini comes first in file order and was written.
     assert_ne!(fx.read("InstaGibPlus.ini"), TARGET_IGP.as_bytes());
     assert_eq!(fx.read("User.ini"), target_user().as_bytes());
-    let dir = fx.game().join(SNAPSHOTS).join(STAMP);
-    assert_eq!(Record::load(&dir).unwrap().state, State::Writing);
-    let shown = last(&fx.root, STAMP).unwrap();
-    assert!(shown.can_undo);
-    undo(&fx.root, STAMP, "20261218-150000", &|| true).unwrap();
-    let after: Vec<(String, Vec<u8>)> = system_bytes(&fx)
-        .into_iter()
-        .filter(|(n, _)| !n.contains(".backup-"))
-        .collect();
-    assert_eq!(after, before);
+    let id = backup::list(&fx.root).unwrap()[0].id.clone();
+    restore(&fx.root, &id, None, &|| true).unwrap();
+    assert_eq!(system_bytes(&fx), before);
 }
 
 #[test]
-fn a_second_import_in_the_same_second_gets_its_own_folder() {
+fn a_second_import_in_the_same_second_gets_its_own_backup() {
     let fx = fixture();
     fx.write_old("User.ini", old_user_469e());
     let first = import(&fx, &plan_of(&fx), &["User.ini|Engine.HUD|HudMode"]).unwrap();
     let second = import(&fx, &plan_of(&fx), &["User.ini|Engine.Input|Q"]).unwrap();
-    assert_eq!(first.folder, STAMP);
-    assert_eq!(second.folder, format!("{STAMP}-2"));
+    assert_eq!(first.backup.as_deref(), Some(STAMP));
+    assert_eq!(second.backup, Some(format!("{STAMP}-2")));
 }
 
-// ---- Undo ------------------------------------------------------------------------
+// ---- going back with the backup ---------------------------------------------------
 
 #[test]
-fn undo_restores_the_exact_bytes_of_all_three_files_and_keeps_dated_copies() {
+fn the_backup_puts_back_the_exact_bytes_of_all_three_files() {
     let fx = fixture();
     // Mixed line endings and a file without a final newline, byte for byte.
     let user = format!(
@@ -1907,119 +1884,62 @@ fn undo_restores_the_exact_bytes_of_all_three_files_and_keeps_dated_copies() {
     fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
     let before = system_bytes(&fx);
     let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
-    assert_eq!(applied.record.files.len(), 3);
+    assert_eq!(applied.files.len(), 3);
     // The game saved its settings since: every file changed again.
     for name in ["User.ini", "UnrealTournament.ini", "InstaGibPlus.ini"] {
         let mut bytes = fx.read(name);
         bytes.extend_from_slice(b"\r\n; played\r\n");
         fx.write(name, bytes);
     }
-    let changed = system_bytes(&fx);
-    let shown = last(&fx.root, &applied.folder).unwrap();
-    assert!(shown.can_undo && shown.changed_since);
-    let undone = undo(&fx.root, &applied.folder, "20261218-151230", &|| true).unwrap();
-    assert_eq!(undone.backups.len(), 3);
-    let after = system_bytes(&fx);
-    for (name, bytes) in &before {
-        assert_eq!(
-            &after.iter().find(|(n, _)| n == name).unwrap().1,
-            bytes,
-            "{name}"
-        );
-    }
-    for (name, bytes) in changed.iter().filter(|(n, _)| n.ends_with(".ini")) {
-        let stem = name.trim_end_matches(".ini");
-        let backup = format!("{stem}.backup-20261218-151230.ini");
-        assert_eq!(
-            &after.iter().find(|(n, _)| *n == backup).unwrap().1,
-            bytes,
-            "{backup}"
-        );
-    }
-    // Undo twice is refused.
-    assert_eq!(
-        undo(&fx.root, &applied.folder, "20261218-151231", &|| true).unwrap_err(),
-        ImportError::NoImport
-    );
-    assert!(!last(&fx.root, &applied.folder).unwrap().can_undo);
+    let id = applied.backup.unwrap();
+    let done = restore(&fx.root, &id, None, &|| true).unwrap();
+    assert_eq!(done.restored.len(), 3);
+    assert_eq!(system_bytes(&fx), before);
+    // Again: nothing left to change.
+    let again = restore(&fx.root, &id, None, &|| true).unwrap();
+    assert!(again.restored.is_empty() && again.removed.is_empty());
+    assert_eq!(system_bytes(&fx), before);
 }
 
 #[test]
-fn backups_never_overwrite_and_a_file_back_as_it_was_gets_no_copy() {
-    let fx = fixture();
-    fx.write_old("User.ini", old_user_469e());
-    fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
-    let before = system_bytes(&fx);
-    let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
-    let shown = last(&fx.root, &applied.folder).unwrap();
-    assert!(!shown.changed_since);
-    // A backup of that name exists already (a reset in the same second).
-    fx.write("User.backup-20261218-151230.ini", b"older");
-    let undone = undo(&fx.root, &applied.folder, "20261218-151230", &|| true).unwrap();
-    assert_eq!(
-        undone.backups,
-        [
-            "InstaGibPlus.backup-20261218-151230.ini",
-            "User.backup-20261218-151230-2.ini"
-        ]
-    );
-    assert_eq!(fx.read("User.backup-20261218-151230.ini"), b"older");
-    let after: Vec<(String, Vec<u8>)> = system_bytes(&fx)
-        .into_iter()
-        .filter(|(n, _)| !n.contains(".backup-"))
-        .collect();
-    assert_eq!(after, before);
-
-    // A file put back by hand to its old bytes gets no copy.
-    let fx = fixture();
-    fx.write_old("User.ini", old_user_469e());
-    fx.write_old("InstaGibPlus.ini", "[ClientSettings]\r\nbShowFPS=True\r\n");
-    let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
-    fx.write("InstaGibPlus.ini", TARGET_IGP);
-    let undone = undo(&fx.root, &applied.folder, "20261218-151230", &|| true).unwrap();
-    assert_eq!(undone.backups, ["User.backup-20261218-151230.ini"]);
-}
-
-#[test]
-fn undo_is_refused_after_a_build_change_and_while_the_game_runs() {
+fn the_backup_is_not_put_back_while_the_game_runs_or_on_another_build() {
     let fx = fixture();
     fx.write_old("User.ini", old_user_469e());
     let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
+    let id = applied.backup.unwrap();
     let imported = fx.read("User.ini");
-    assert_eq!(
-        undo(&fx.root, &applied.folder, "20261218-151230", &|| false).unwrap_err(),
-        ImportError::GameRunning
-    );
+    assert!(restore(&fx.root, &id, None, &|| false).is_err());
     assert_eq!(fx.read("User.ini"), imported);
     let mut record = BuildRecord::load(&fx.game()).unwrap();
     record.tag = "v469f-rc8".into();
     record.save(&fx.game()).unwrap();
-    assert!(!last(&fx.root, &applied.folder).unwrap().can_undo);
-    assert_eq!(
-        undo(&fx.root, &applied.folder, "20261218-151230", &|| true).unwrap_err(),
-        ImportError::OtherBuild
-    );
+    assert!(matches!(
+        restore(&fx.root, &id, None, &|| true).unwrap_err(),
+        BackupError::OtherBuild { .. }
+    ));
     assert_eq!(fx.read("User.ini"), imported);
 }
 
 #[test]
-fn undo_refuses_a_snapshot_that_is_not_the_one_made() {
+fn a_backup_whose_copy_was_edited_is_not_put_back() {
     let fx = fixture();
     fx.write_old("User.ini", old_user_469e());
     let applied = import(&fx, &plan_of(&fx), &[]).unwrap();
+    let id = applied.backup.unwrap();
     let imported = fx.read("User.ini");
-    let copy = fx
-        .game()
-        .join(SNAPSHOTS)
-        .join(&applied.folder)
-        .join("User.ini");
+    let copy = backup::backups_dir(&fx.root)
+        .join(&id)
+        .join("System/User.ini");
     fs::write(&copy, b"[Engine.Input]\r\nQ=other\r\n").unwrap();
-    assert!(matches!(
-        undo(&fx.root, &applied.folder, "20261218-151230", &|| true),
-        Err(ImportError::Io(_))
-    ));
+    assert_eq!(
+        restore(&fx.root, &id, None, &|| true).unwrap_err(),
+        BackupError::NotABackup
+    );
     assert_eq!(fx.read("User.ini"), imported);
-    assert!(last(&fx.root, "../x").is_none());
+    assert_eq!(
+        restore(&fx.root, "../x", None, &|| true).unwrap_err(),
+        BackupError::NotABackup
+    );
 }
 
 // ---- real folders ----------------------------------------------------------------
@@ -2316,9 +2236,8 @@ fn the_picture_rows_come_with_the_rest_and_undo_puts_every_byte_back() {
                 Some("D3D11Drv.D3D11RenderDevice")
             );
 
-            undo(&fx.root, &applied.folder, "20261218-150000", &|| true).unwrap();
-            // Undo keeps what the import wrote as backups; every other
-            // file has its bytes from before the import.
+            restore(&fx.root, applied.backup.as_deref().unwrap(), None, &|| true).unwrap();
+            // Every file has its bytes from before the import.
             let after: Vec<_> = system_bytes(&fx)
                 .into_iter()
                 .filter(|(n, _)| !n.contains(".backup-"))
@@ -2607,8 +2526,8 @@ fn the_renderer_the_old_install_played_with_is_offered_first_and_written_with_th
                 e.key
             );
         }
-        // Undo puts the renderer back with the rest.
-        undo(&fx.root, &applied.folder, "20261219-150000", &|| true).unwrap();
+        // The backup puts the renderer back with the rest.
+        restore(&fx.root, applied.backup.as_deref().unwrap(), None, &|| true).unwrap();
         assert_eq!(fx.read("UnrealTournament.ini"), original);
     });
 }
@@ -2744,6 +2663,7 @@ fn import_steps(
             picks: &picks,
             packs: &plan.packs,
             accepted: &|| true,
+            writing: &|_| {},
         },
         &Context {
             index: &index,
@@ -2752,9 +2672,7 @@ fn import_steps(
         (STAMP, Utc::now()),
         &|| true,
         &mut super::apply::Steps {
-            place_pack: &mut |g, dir, target, bytes| {
-                super::write_file(g, dir, target, bytes, false)
-            },
+            place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
             write_ini: &mut |g, tmp, path, new| {
                 before(path)?;
                 super::apply::commit_ini(g, tmp, path, new)
@@ -2785,7 +2703,7 @@ fn the_renderer_switch_is_written_once_with_the_rest_or_not_at_all() {
         .unwrap_err();
         assert!(matches!(err, ImportError::Io(_)));
         assert_eq!(fx.read("UnrealTournament.ini"), original);
-        undo(&fx.root, STAMP, "20261219-150000", &|| true).unwrap();
+        restore(&fx.root, STAMP, None, &|| true).unwrap();
         let after: Vec<(String, Vec<u8>)> = system_bytes(&fx)
             .into_iter()
             .filter(|(n, _)| !n.contains(".backup-"))

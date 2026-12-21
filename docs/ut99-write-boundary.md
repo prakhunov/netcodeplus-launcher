@@ -88,7 +88,7 @@ impl Dest<'_> { path() -> &Path; pub(crate) into_path() -> PathBuf }
   the command's future is dropped: the build and switch of an install,
   update, Clean reinstall or game-file Repair (`A/install.rs` `on_worker`,
   passed to the recovery, the clearing of `game.new` and the switch), the
-  runtime files, Restore PG settings, PG's content, and import and Undo.
+  runtime files, Restore PG settings, PG's content, import, Back up now and Restore of a backup.
 - `CallerHolds` (`A/install.rs`) is what is left of a stand-in: a
   zero-sized `SlotHeld` for functions whose caller holds the slot and does
   not pass it down (recovery under `installed_root`, `adopt`, `settle_root`,
@@ -109,8 +109,8 @@ Every primitive takes the guard and a `Dest` of the same guard:
 
 | Policy | Function | Old file | Used by |
 |---|---|---|---|
-| New | `place_new(&Closed<'a>, tmp, &Dest<'a>)` | must be free; no-replace move | content single files and mod sets (`move_in`), preset packages, import packs and snapshot copies |
-| Atomic | `replace_atomic(&Closed<'a>, tmp, &Dest<'a>)` | replaced in one rename; never absent | every settings ini write of the game in use (`tune::apply`: renderer, 3D audio, frame cap, mouse, Use PG's value, required settings, practice session; import, Restore PG settings) and the import record |
+| New | `place_new(&Closed<'a>, tmp, &Dest<'a>)` | must be free; no-replace move | content single files and mod sets (`move_in`), preset packages, import packs |
+| Atomic | `replace_atomic(&Closed<'a>, tmp, &Dest<'a>)` | replaced in one rename; never absent | every settings ini write of the game in use (`tune::apply`: renderer, 3D audio, frame cap, mouse, Use PG's value, required settings, practice session; import, Restore PG settings) |
 | Kept | `replace_keeping(&Closed<'a>, tmp, old: &Dest<'a>, new: &Dest<'a>, keep, place)` (crate) | `keep` (`switch::keep_aside`, which makes its kept destination with `in_root("kept/…")`) moves it to `kept/` with no-replace; put back to `old` on failure | Repair (`replace_differing`) |
 | AsideUntilSetIn | `replace_set(&Closed<'a>, Vec<SetFile<'a>>)` (`SetFile { tmp, dest: Dest<'a> }`) | each moved aside beside its file under an own name; all put back on failure; asides deleted only after the last new file is in | runtime DLLs (`vcruntime::commit_files` makes each `Dest` inside the boundary) |
 
@@ -119,9 +119,17 @@ The whole-tree swap (`switch`, `revert`, `discard_old`, `discard_staged`,
 derives every tree, the kept folder, the retired tree and the journal from
 `inside.root()`, so it can't be pointed at another install.
 
-Backups stay exactly as they are: Restore PG settings writes the dated
-`*.backup-*.ini` copy, then replaces atomically; the import's snapshot folder,
-record and `latest.json` are unchanged.
+Settings backups (`backup.rs`) are written into the install root, beside the
+trees, at `backups/<stamp>[-n]`: never inside a tree, so no switch, salvage,
+retirement or `kept` move touches them. Each copy and then `backup.json` is
+placed with a no-replace move; a link at `backups` or below refuses. Import,
+Restore PG settings and Restore take one first when the player wants one;
+Restore puts each file back with `replace_if` / `remove_if`, conditional on
+the bytes just backed up (or read first, without a backup). Only the 5 most
+recently made or put back are kept: a verified backup is renamed to
+`<id>.removing` and emptied, and the next backup finishes a deletion that
+stopped. `game/LauncherImport` folders and `*.backup-*.ini` files of earlier
+launchers are never read or touched.
 
 ## 4. Signatures that take the guard
 
@@ -148,7 +156,8 @@ Host:
   `&Closed`; `recover` takes `&Closed` (the app enters only while a journal is
   pending).
 - `import::apply(.., &Door, ..)`: read, plan and pack checks outside, the
-  snapshot, packs and settings writes inside one entry; `undo_latest(&Closed, ..)`.
+  backup, packs and settings writes inside one entry; `backup::capture(&Closed, ..)`,
+  `backup::restore(&Closed, ..)`.
 
 App: `write_installed` (and through it the renderer, 3D audio, frame cap
 and Use PG's value), `set_mouse` (nothing to write: answered without
@@ -156,7 +165,8 @@ looking for the game; otherwise read, plan and write again inside one
 entry), `enforce_installed(&Closed, when)`, `reset_practice_session(Option<&Closed>)`,
 `ut99_reset_settings`, `place_runtime_files`, `build_and_switch` (two
 entries: clearing `game.new`, then the switch), `ut99_revert`,
-`discard_previous`, `start_from` (section 6), import apply/undo.
+`discard_previous`, `start_from` (section 6), import apply, `ut99_backup_now`,
+`ut99_backup_restore`.
 
 
 ## 5. Reading files in the game folder
@@ -169,11 +179,11 @@ way are checked by the caller (`links::plain_below`, or the boundary's
 
 | Reader | Used by |
 |---|---|
-| `H/ini.rs` `read_game_file` (one refusal sentence, `link_refusal`) | every `IniDoc::load`: the settings check, the required settings, renderer, 3D audio and frame limit, the mouse row, the practice session, every settings write (`tune::apply`); the import's reads of this install (settings files and packages, the files read again before writing, `LauncherImport/latest.json`, an import's record, the copies Undo puts back) |
+| `H/ini.rs` `read_game_file` (one refusal sentence, `link_refusal`) | every `IniDoc::load`: the settings check, the required settings, renderer, 3D audio and frame limit, the mouse row, the practice session, every settings write (`tune::apply`); the import's reads of this install (settings files and packages, the files read again before writing) |
 | `H/tree.rs` `plain_file` | Verify of the game's files (`check_installed`), the runtime DLL check (`A/verify.rs`), Play's preflight (game program and settings files, section 6) |
 | `H/content.rs` `is_link`, `open_plain`, `holds` | PG's maps and files: the files check, Verify and Repair |
 | `H/aimtrainer.rs` (`links::kind` before reading) | the aim trainer's status |
-| `H/import/undo.rs` `not_linked` | Undo, before a backup of a settings file is made |
+| `H/verified.rs` `read_here` (through `backup::read_now`, `backup::load`) | the settings files a backup copies or Restore compares, a backup's copies and `backup.json`; a link refuses before reading |
 
 The folder the player picks for an import is not the launcher's and keeps
 its own rule (`H/import/read.rs`). Downloaded archives (patch, CD image,
@@ -271,10 +281,10 @@ sites listed).
 | `H/preset.rs` `prepare_reset`, `copy_to_temp`, `write_temp`, `apply_with`, `open`, `apply_to_staged`, `apply_to_staged_inner` | N | scratch / staging | scratch folder looked at (`plain_below(root, scratch)`) right before each write; `game.new` is no game in use |
 | `H/vcruntime.rs` `commit_files` | G | Set | takes `&Closed`; each DLL a `Dest` made inside |
 | `H/vcruntime.rs` `write_temp` | G | own temp | staged in `System` before the boundary, placed only by `commit_files` |
-| `H/import/apply.rs` `apply_with`, `new_snapshot`, `apply` | G | New / Atomic | everything after the read and plan runs in one `door.enter`; recheck before the first pack and before the first settings file; every file a `Dest` |
+| `H/import/apply.rs` `apply_with`, `apply` | G | New / Atomic | everything after the read and plan runs in one `door.enter`; recheck before the first pack and before the first settings file; every file a `Dest` |
 | `H/import/dest.rs` `made` | G | folder | `folder_at` inside the boundary |
-| `H/import/mod.rs` `write_file`, `Record::save` | G | New / Atomic | take `&Closed`; `file_at` |
-| `H/import/undo.rs` `undo_with` | G | Atomic with dated backup | inside the boundary; `write_backup` makes a `Dest` |
+| `H/import/mod.rs` `write_file` | G | New | takes `&Closed`; `file_at` |
+| `H/backup.rs` `capture`, `restore`, `prune` | G / root | New (copies, `backup.json`), `replace_if` / `remove_if` (settings files), rename (`backup.json` marked, a backup renamed to `<id>.removing`) | take `&Closed`; the backup folder made with `in_root("backups/…")`, no link at `backups` or below; each settings file a `Dest` made right before its change |
 | `H/tune.rs` `apply` | G | Atomic | read, edit, recheck, write inside the boundary; `Dest`s |
 | `H/tune.rs` `apply_in_build`, `H/ini.rs` `save`, `staged_beside` | N | atomic rename | `pub(crate)`: `game.new` and the scratch only; `staged_beside` also feeds `replace_atomic` |
 | `H/force.rs` `enforce`, `H/practice.rs` `reset` | G | Atomic | take `&Closed`, write through `tune::apply` |

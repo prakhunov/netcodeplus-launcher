@@ -20,6 +20,8 @@ use ncp_host::ut99::backup::{self, Backup, BackupError, Build, Plan, Reason, Res
 use ncp_host::ut99::boundary::{Door, Ownership, Refused};
 use ncp_host::ut99::owner;
 use ncp_host::ut99::record::BuildRecord;
+#[cfg(test)]
+use serde::Deserialize;
 use serde::Serialize;
 use tauri::AppHandle;
 
@@ -28,19 +30,22 @@ use super::process::game_running_in;
 use super::state;
 
 /// What Back up now says while the game runs.
-const NOW_GAME_RUNNING: &str = "Close Unreal Tournament first. It saves its settings when it closes, so the backup would miss your latest changes.";
+pub(super) const NOW_GAME_RUNNING: &str = "Close Unreal Tournament first. It saves its settings when it closes, so the backup would miss your latest changes.";
 
 /// What Restore says while the game runs.
-const RESTORE_GAME_RUNNING: &str =
+pub(super) const RESTORE_GAME_RUNNING: &str =
     "Close Unreal Tournament first. It saves its settings when it closes and would undo the restore.";
 
 /// One backup as the tab lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
 pub struct Ut99Backup {
     /// Its folder's name, sent back with Restore.
     pub id: String,
     /// When it was made, RFC 3339 in UTC.
     pub at: String,
+    /// When it was last put back, RFC 3339 in UTC; `None` when never.
+    pub restored_at: Option<String>,
     /// What made it.
     pub reason: Reason,
     /// The build it was made on.
@@ -53,8 +58,9 @@ pub struct Ut99Backup {
 
 /// The backups of the install, and the one the latest settings step took.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
 pub struct Ut99Backups {
-    /// Every complete backup, newest first.
+    /// Every complete backup, the most recently made or put back first.
     pub backups: Vec<Ut99Backup>,
     /// The backup the latest import, Restore PG settings or restore took,
     /// while it is listed and restorable; `None` otherwise ([`step_of`]).
@@ -63,6 +69,7 @@ pub struct Ut99Backups {
 
 /// What Back up now did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
 pub struct Ut99BackedUp {
     /// The new backup.
     pub id: String,
@@ -76,6 +83,7 @@ pub struct Ut99BackedUp {
 
 /// What Restore did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
 pub struct Ut99Restored {
     /// The backup taken first; `None` when the tab asked for none.
     pub backup: Option<String>,
@@ -93,6 +101,7 @@ pub struct Ut99Restored {
 
 /// Why Restore did nothing or stopped part-way.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize), serde(deny_unknown_fields))]
 pub struct Ut99RestoreRefusal {
     /// The sentence for the tab.
     pub message: String,
@@ -119,16 +128,11 @@ impl From<BackupError> for Ut99RestoreRefusal {
     fn from(e: BackupError) -> Self {
         let message = e.to_string();
         match e {
-            BackupError::PartWay {
-                backup,
-                restored,
-                left,
-                ..
-            } => Self {
+            BackupError::PartWay(stop) => Self {
                 message,
-                backup,
-                restored,
-                left,
+                backup: stop.backup,
+                restored: stop.restored,
+                left: stop.left,
             },
             BackupError::Io(_)
             | BackupError::Space { .. }
@@ -143,6 +147,10 @@ fn listed(backup: &Backup, installed: &BuildRecord) -> Ut99Backup {
     Ut99Backup {
         id: backup.id.clone(),
         at: backup.meta.at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        restored_at: backup
+            .meta
+            .restored_at
+            .map(|r| r.to_rfc3339_opts(SecondsFormat::Secs, true)),
         reason: backup.meta.reason.clone(),
         build: backup.meta.build.clone(),
         restorable: backup.restorable(installed),
@@ -185,9 +193,7 @@ pub(super) fn note_step(
 
 /// The install root the state file names, for the commands that only read.
 fn recorded_root(state_file: &Path) -> Result<std::path::PathBuf, String> {
-    Ok(state::read(state_file)?
-        .install_path
-        .ok_or(NOT_INSTALLED)?)
+    Ok(state::read(state_file)?.install_path.ok_or(NOT_INSTALLED)?)
 }
 
 /// Every backup of the install, newest first, and the latest step's.
@@ -272,7 +278,7 @@ pub async fn ut99_backup_restore(
         let door = Door::new(&root, &held, &game_running_in, Ownership::Installed);
         let plan = Plan::new(Utc::now(), &stamp);
         let done = door
-            .enter(|inside| backup::restore(inside, &id, backup.then_some(&plan)))
+            .enter(|inside| backup::restore(inside, &id, plan.now, backup.then_some(&plan)))
             .map_err(|e| Ut99RestoreRefusal::from(refused(&e, RESTORE_GAME_RUNNING)))?;
         Ok::<_, Ut99RestoreRefusal>((root, id, done))
     })
@@ -313,12 +319,9 @@ fn finish_restore(
         }
         Err(e) => {
             tracing::warn!(from = %id, error = %e, "settings backup restore refused or stopped");
-            if let BackupError::PartWay {
-                backup, restored, ..
-            } = &e
-            {
-                if !restored.is_empty() {
-                    note_step(state_file, root, backup.clone())?;
+            if let BackupError::PartWay(stop) = &e {
+                if !stop.restored.is_empty() {
+                    note_step(state_file, root, stop.backup.clone())?;
                 }
             }
             Err(e.into())

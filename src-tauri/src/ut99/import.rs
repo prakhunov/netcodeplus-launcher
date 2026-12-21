@@ -50,7 +50,8 @@ const NOT_PUBLISHED: &str =
 const PART_WAY: &str = "Your settings from before the import are saved as a backup: click Restore on it under Settings backups to put them back.";
 
 /// [`PART_WAY`] for an import that took no backup.
-const PART_WAY_UNSAVED: &str = "There is no backup of your settings from before this import, so it can't be undone.";
+const PART_WAY_UNSAVED: &str =
+    "There is no backup of your settings from before this import, so it can't be undone.";
 
 /// What kind of refusal Import's error is, for the tab to act on without
 /// reading the sentence.
@@ -457,7 +458,11 @@ fn apply_held(
             // settings step.
             tracing::warn!(error = %e, backup = ?backup, "settings import: stopped while writing the settings files");
             super::backup::note_step(state_file, &root, backup.clone())?;
-            let then = if backup.is_some() { PART_WAY } else { PART_WAY_UNSAVED };
+            let then = if backup.is_some() {
+                PART_WAY
+            } else {
+                PART_WAY_UNSAVED
+            };
             return Err(Ut99ImportRefusal::from(format!(
                 "{}. {then}",
                 e.to_string().trim_end_matches('.')
@@ -1271,7 +1276,7 @@ mod tests {
         // this install didn't have) taken away.
         let probe = |_: &Path| false;
         let door = Door::new(&fx.root, &Slot, &probe, Ownership::Installed);
-        door.enter(|inside| ncp_host::ut99::backup::restore(inside, &id, None))
+        door.enter(|inside| ncp_host::ut99::backup::restore(inside, &id, chrono::Utc::now(), None))
             .unwrap()
             .unwrap();
         assert_eq!(settings(&fx), before);
@@ -1286,14 +1291,15 @@ mod tests {
     }
 
     #[test]
-    fn an_import_refused_before_writing_leaves_the_latest_step_and_one_without_a_backup_clears_it() {
+    fn an_import_refused_before_writing_leaves_the_latest_step_and_one_without_a_backup_clears_it()
+    {
         let fx = fixture();
         let applied = import(&fx, &list(&fx), &|| false).unwrap();
         let first = applied.backup.unwrap();
         // Refused: the game started. The step stays.
         fs::write(
             fx.old.join("System/User.ini"),
-            "[Engine.HUD]\r\nHudMode=1\r\n",
+            "[Engine.HUD]\r\nHudMode=1\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=10\r\n",
         )
         .unwrap();
         let preview = list(&fx);

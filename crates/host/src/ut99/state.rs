@@ -219,6 +219,7 @@ mod tests {
             highest_manifest_sequence: 41,
             mouse_dpi: Some(1600),
             high_priority: false,
+            last_settings_step: None,
         }
     }
 

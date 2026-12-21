@@ -370,7 +370,7 @@ fn unknown_sentence(names: &[String]) -> String {
         ("are", "them")
     };
     format!(
-        "Your settings can't be fully checked, so they can't be exported: {n} setting{} PG checks {are} missing from your files, and PG's settings list doesn't say what the game uses without {them} ({listed}). Restore PG settings under Advanced options puts PG's file back with {them}, and your old file is kept as a dated copy. Then click Export settings again.",
+        "Your settings can't be fully checked, so they can't be exported: {n} setting{} PG checks {are} missing from your files, and PG's settings list doesn't say what the game uses without {them} ({listed}). Restore PG settings under Advanced options puts PG's file back with {them}; your settings are saved as a backup first. Then click Export settings again.",
         if n == 1 { "" } else { "s" }
     )
 }

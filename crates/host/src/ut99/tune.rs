@@ -287,13 +287,13 @@ pub(crate) fn apply_in_build(system: &Path, edits: &[Edit]) -> Result<(), TuneEr
     Ok(())
 }
 
+/// A settings file [`edited`] changed: its path, new text and the bytes read.
+type Edited = (SettingsFile, PathBuf, IniDoc, Vec<u8>);
+
 /// Read every file `edits` are for from `system` and apply them; the files
 /// that changed, with their paths, new text and the bytes read. Writes
 /// nothing.
-fn edited(
-    system: &Path,
-    edits: &[Edit],
-) -> Result<Vec<(SettingsFile, PathBuf, IniDoc, Vec<u8>)>, TuneError> {
+fn edited(system: &Path, edits: &[Edit]) -> Result<Vec<Edited>, TuneError> {
     super::links::plain_folder(system).map_err(|source| TuneError::Io {
         action: "use folder",
         path: system.to_path_buf(),
@@ -670,6 +670,56 @@ VkExclusiveFullscreen=True\r\n";
                 max_hz,
             }),
         }
+    }
+
+    /// The game folder of an install at `<dir>/root` with `game` as its
+    /// `UnrealTournament.ini`; returns the `System` folder.
+    fn live_with(dir: &Path, game: &str) -> PathBuf {
+        let system = dir.join("root/game/System");
+        fs::create_dir_all(&system).unwrap();
+        fs::write(system.join("UnrealTournament.ini"), game).unwrap();
+        system
+    }
+
+    /// [`apply_with`] on the game in use whose first try of the rename
+    /// finds the file locked; `meanwhile` runs then (an editor saving it).
+    fn apply_locked_once(system: &Path, meanwhile: &dyn Fn(&Path)) -> Result<(), TuneError> {
+        let mut tries = 0;
+        crate::ut99::boundary::testing::guarded_system(system, |inside| {
+            apply_with(inside, &pc_edits(&pc(2560, 1440, 165)), &mut |from, to| {
+                tries += 1;
+                if tries == 1 {
+                    meanwhile(to);
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            })
+        })
+    }
+
+    #[test]
+    fn a_save_while_a_locked_write_waits_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = live_with(dir.path(), GAME);
+        let err = apply_locked_once(&system, &|at| fs::write(at, "saved meanwhile").unwrap())
+            .unwrap_err();
+        assert!(matches!(err, TuneError::Changed { .. }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "UnrealTournament.ini changed while the launcher was saving, so nothing was saved. Try again."
+        );
+        assert_eq!(
+            fs::read_to_string(system.join("UnrealTournament.ini")).unwrap(),
+            "saved meanwhile"
+        );
+        // No staged file is left.
+        assert_eq!(fs::read_dir(&system).unwrap().count(), 1);
+        // Unchanged while locked: written on the retry.
+        let system = live_with(&dir.path().join("again"), GAME);
+        apply_locked_once(&system, &|_| {}).unwrap();
+        assert!(fs::read_to_string(system.join("UnrealTournament.ini"))
+            .unwrap()
+            .contains("FullscreenViewportX=2560"));
     }
 
     #[test]

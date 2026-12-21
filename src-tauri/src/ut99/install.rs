@@ -61,7 +61,7 @@
 //!
 //! Two actions put PG's settings back on request. [`ut99_reset_settings`]
 //! replaces one settings file in the installed game with the preset's, after
-//! keeping a dated copy of it. [`ut99_reinstall`] builds a new tree with the
+//! a settings backup when the tab asks for one. [`ut99_reinstall`] builds a new tree with the
 //! preset as a first install does and switches it in clean: of the player's
 //! files only the demos and screenshots are carried in, the tree in use is
 //! kept with everything else as the previous build, and going back to it
@@ -1941,7 +1941,7 @@ enum Settled {
     Work {
         root: PathBuf,
         first_install: bool,
-        state: Ut99State,
+        state: Box<Ut99State>,
     },
 }
 
@@ -1999,7 +1999,7 @@ fn settle_root(
             Ok(Settled::Work {
                 root,
                 first_install: false,
-                state,
+                state: Box::new(state),
             })
         }
         RootChoice::Fresh(_) | RootChoice::Adopt(_) if reinstall => {
@@ -2024,7 +2024,7 @@ fn settle_root(
             Ok(Settled::Work {
                 root,
                 first_install: true,
-                state,
+                state: Box::new(state),
             })
         }
     }
@@ -3925,7 +3925,9 @@ pub async fn ut99_reset_settings(
             (&archive, &sha256),
             file,
             &pc,
-            backup.then(|| ncp_host::ut99::backup::Plan::new(now, &stamp)).as_ref(),
+            backup
+                .then(|| ncp_host::ut99::backup::Plan::new(now, &stamp))
+                .as_ref(),
         )
     })
     .await;

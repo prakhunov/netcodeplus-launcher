@@ -334,7 +334,7 @@ fn with_notice(
 /// does not decode): what it stops, and the Restore button that replaces it.
 fn damaged_text(file: &str, stops: &str) -> String {
     format!(
-        "Your {file} is damaged, so {stops}. Replace it with PG's: Advanced options, Restore PG settings, {file}. Your file is kept as a dated copy."
+        "Your {file} is damaged, so {stops}. Replace it with PG's: Advanced options, Restore PG settings, {file}. Your settings are saved as a backup first."
     )
 }
 

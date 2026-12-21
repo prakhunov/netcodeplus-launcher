@@ -35,7 +35,7 @@
 //!
 //! The one exception is [`reset_file`], run only when the player asks to put
 //! one settings file back to PG's: it replaces that one file in an installed
-//! game, after keeping a dated copy of it. First it places every package of
+//! game, after a settings backup when the player wants one ([`super::backup`]). First it places every package of
 //! the preset the game does not have yet, so the new file never names a
 //! package that is missing; a package already there is never replaced.
 
@@ -176,7 +176,6 @@ pub enum PresetError {
     #[error("{0}")]
     Backup(String),
 }
-
 
 /// Whether `path` is a link or junction, looked at without following it.
 fn is_link(path: &Path) -> Result<bool, PresetError> {
@@ -1391,11 +1390,13 @@ mod tests {
 
     const STAMP: &str = "20261217-153000";
 
-    /// An installed game at `<dir>/root/game` with the player's own three
-    /// settings files, and the standard preset. Returns (game, zip, digest).
+    /// An installed game at `<dir>/root/game` (with the launcher's record)
+    /// with the player's own three settings files, and the standard
+    /// preset. Returns (game, zip, digest).
     fn installed_game(dir: &Path) -> (PathBuf, PathBuf, Sha256Digest) {
         let game = dir.join("root").join("game");
         fs::create_dir_all(game.join("System")).unwrap();
+        recorded(&game);
         for name in ["User.ini", "UnrealTournament.ini", "InstaGibPlus.ini"] {
             fs::write(game.join("System").join(name), format!("mine:{name}")).unwrap();
         }
@@ -1411,12 +1412,39 @@ mod tests {
         tree: &Path,
         file: SettingsFile,
         pc: &PcSettings,
-        stamp: &str,
+        backup: bool,
     ) -> Result<Reset, PresetError> {
         let prepared = prepare_reset(archive, sha256, tree, file, pc)?;
+        let plan = plan();
         crate::ut99::boundary::testing::guarded(tree.parent().unwrap(), |g| {
-            commit_reset(g, &prepared, stamp)
+            commit_reset(g, &prepared, backup.then_some(&plan))
         })
+    }
+
+    fn unknown_space(_: &Path) -> Option<u64> {
+        None
+    }
+
+    /// A backup named [`STAMP`], the free space not looked at.
+    fn plan() -> super::super::backup::Plan<'static> {
+        super::super::backup::Plan {
+            now: chrono::DateTime::from_timestamp(1_766_000_000, 0).unwrap(),
+            stamp: STAMP,
+            free: &unknown_space,
+        }
+    }
+
+    /// The bytes of `name` in the backup [`STAMP`] of the install above `game`.
+    fn backed_up(game: &Path, name: &str) -> String {
+        fs::read_to_string(
+            game.parent()
+                .unwrap()
+                .join("backups")
+                .join(STAMP)
+                .join("System")
+                .join(name),
+        )
+        .unwrap()
     }
 
     fn mine(game: &Path, name: &str) -> String {
@@ -1444,15 +1472,8 @@ mod tests {
         fs::remove_file(&at).unwrap();
         std::os::unix::fs::symlink(&outside, &at).unwrap();
         set_mode(&outside, 0o000);
-        let err = reset_file(
-            &zip,
-            &sha,
-            &game,
-            SettingsFile::User,
-            &pc(2560, 1440),
-            STAMP,
-        )
-        .unwrap_err();
+        let err =
+            reset_file(&zip, &sha, &game, SettingsFile::User, &pc(2560, 1440), true).unwrap_err();
         set_mode(&outside, 0o644);
         assert_eq!(
             err.to_string(),
@@ -1487,14 +1508,7 @@ mod tests {
         let at = game.join("Textures/PGCross.utx");
         std::os::unix::fs::symlink(&outside, &at).unwrap();
         set_mode(&outside, 0o000);
-        let reset = reset_file(
-            &zip,
-            &sha,
-            &game,
-            SettingsFile::User,
-            &pc(2560, 1440),
-            STAMP,
-        );
+        let reset = reset_file(&zip, &sha, &game, SettingsFile::User, &pc(2560, 1440), true);
         set_mode(&outside, 0o644);
         let reset = reset.unwrap();
         assert_eq!(reset.kept, ["PGCross.utx"]);
@@ -1514,7 +1528,7 @@ mod tests {
             commit_reset_with(
                 g,
                 &prepared,
-                STAMP,
+                Some(&plan()),
                 &mut || fs::write(&user, "theirs").unwrap(),
                 &mut |from, to| fs::rename(from, to),
             )
@@ -1522,9 +1536,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, PresetError::Changed { .. }), "{err}");
         assert_eq!(fs::read_to_string(&user).unwrap(), "theirs");
-        assert!(!game.join("System/User.backup-20261217-153000.ini").exists());
 
-        // With no file showing up, the new one is placed without a backup.
+        // With no file showing up, the new one is placed.
         fs::remove_file(&user).unwrap();
         let reset = reset_file(
             &zip,
@@ -1532,7 +1545,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &pc(2560, 1440),
-            STAMP,
+            false,
         )
         .unwrap();
         assert_eq!(reset.backup, None);
@@ -1550,7 +1563,7 @@ mod tests {
         let prepared = prepare_reset(zip, sha, game, SettingsFile::User, &pc(2560, 1440)).unwrap();
         let mut tries = 0;
         crate::ut99::boundary::testing::guarded(game.parent().unwrap(), |g| {
-            commit_reset_with(g, &prepared, STAMP, &mut || {}, &mut |from, to| {
+            commit_reset_with(g, &prepared, Some(&plan()), &mut || {}, &mut |from, to| {
                 tries += 1;
                 if tries == 1 {
                     meanwhile(to);
@@ -1573,11 +1586,8 @@ mod tests {
         assert!(matches!(err, PresetError::Changed { .. }), "{err}");
         assert!(err.to_string().contains("User.ini"), "{err}");
         assert_eq!(fs::read_to_string(&user).unwrap(), "saved meanwhile");
-        // The copy made before is there, and no temporary file is left.
-        assert_eq!(
-            fs::read_to_string(game.join("System/User.backup-20261217-153000.ini")).unwrap(),
-            "mine:User.ini"
-        );
+        // The backup made before is there, and no temporary file is left.
+        assert_eq!(backed_up(&game, "User.ini"), "mine:User.ini");
         let mut system = files_under(&game.join("System"));
         system.retain(|n| !n.ends_with(".ini"));
         assert!(system.is_empty(), "{system:?}");
@@ -1592,10 +1602,8 @@ mod tests {
             fs::read(game.join("System/User.ini")).unwrap(),
             standard_entries()[1].1
         );
-        assert_eq!(
-            fs::read_to_string(reset.backup.unwrap()).unwrap(),
-            "mine:User.ini"
-        );
+        assert_eq!(reset.backup.as_deref(), Some(STAMP));
+        assert_eq!(backed_up(&game, "User.ini"), "mine:User.ini");
     }
 
     /// The launcher's record in `game`, as a build makes it.
@@ -1618,7 +1626,7 @@ mod tests {
 
     /// What Restore placed stays with its build until it is edited: the
     /// settings file made at this PC's resolution, and the packages placed;
-    /// never the dated copy or a package of the player's left as it was.
+    /// never a package of the player's left as it was.
     #[test]
     fn what_restore_placed_is_noted_as_the_launchers_until_it_is_edited() {
         let (dir, _) = setup();
@@ -1632,7 +1640,7 @@ mod tests {
             &game,
             SettingsFile::UnrealTournament,
             &pc(2560, 1440),
-            STAMP,
+            true,
         )
         .unwrap();
         assert_eq!(reset.kept, ["PGCross.utx"]);
@@ -1644,9 +1652,6 @@ mod tests {
         assert!(placed(ini));
         assert!(placed("Sounds/PGHit.uax"));
         assert!(!placed("Textures/PGCross.utx"));
-        assert!(!placed(
-            "System/UnrealTournament.backup-20261217-153000.ini"
-        ));
         // Edited afterwards, it is the player's.
         fs::write(game.join(ini), "edited").unwrap();
         assert!(!placed(ini));
@@ -1665,7 +1670,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &pc(2560, 1440),
-            STAMP,
+            false,
         )
         .unwrap();
         assert_eq!(reset.backup, None);
@@ -1674,21 +1679,17 @@ mod tests {
     }
 
     #[test]
-    fn reset_places_missing_packages_replaces_that_file_and_keeps_a_dated_copy() {
+    fn reset_places_missing_packages_and_replaces_that_file_after_a_backup() {
         let (dir, _) = setup();
         let (game, zip, sha) = installed_game(dir.path());
-        let reset = reset_file(
-            &zip,
-            &sha,
-            &game,
-            SettingsFile::User,
-            &pc(2560, 1440),
-            STAMP,
-        )
-        .unwrap();
-        let backup = reset.backup.unwrap();
-        assert_eq!(backup, game.join("System/User.backup-20261217-153000.ini"));
-        assert_eq!(fs::read_to_string(&backup).unwrap(), "mine:User.ini");
+        let reset =
+            reset_file(&zip, &sha, &game, SettingsFile::User, &pc(2560, 1440), true).unwrap();
+        assert_eq!(reset.backup.as_deref(), Some(STAMP));
+        assert_eq!(backed_up(&game, "User.ini"), "mine:User.ini");
+        assert_eq!(
+            backed_up(&game, "InstaGibPlus.ini"),
+            "mine:InstaGibPlus.ini"
+        );
         assert_eq!(
             fs::read(game.join("System/User.ini")).unwrap(),
             standard_entries()[1].1
@@ -1708,20 +1709,22 @@ mod tests {
             "mine:UnrealTournament.ini"
         );
         assert_eq!(mine(&game, "InstaGibPlus.ini"), "mine:InstaGibPlus.ini");
-        // Nothing else appeared: no temporary file, and the scratch folder
-        // beside the tree is gone.
+        // Nothing else appeared: no temporary file, nothing in the game
+        // folder but the files placed, and the scratch folder beside the
+        // tree is gone (the backups are beside it).
         assert_eq!(
             files_under(&game),
             [
                 "Sounds/PGHit.uax",
                 "System/InstaGibPlus.ini",
                 "System/UnrealTournament.ini",
-                "System/User.backup-20261217-153000.ini",
                 "System/User.ini",
-                "Textures/PGCross.utx"
+                "Textures/PGCross.utx",
+                "launcher-build.json",
+                "launcher-placed.json"
             ]
         );
-        assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 2);
     }
 
     #[test]
@@ -1744,7 +1747,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap();
         assert_eq!(reset.placed, ["Sounds/PGHit.uax"]);
@@ -1767,7 +1770,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap();
         assert_eq!(reset.kept, ["PGCross.utx"]);
@@ -1795,7 +1798,7 @@ mod tests {
             &game,
             SettingsFile::UnrealTournament,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap();
         assert_eq!(reset.placed, ["Textures/PGCross.utx", "Sounds/PGHit.uax"]);
@@ -1822,7 +1825,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap_err();
         assert!(matches!(err, PresetError::Io { .. }), "{err:?}");
@@ -1833,10 +1836,12 @@ mod tests {
                 "System/InstaGibPlus.ini",
                 "System/UnrealTournament.ini",
                 "System/User.ini",
-                "Textures"
+                "Textures",
+                "launcher-build.json"
             ]
         );
-        assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 1);
+        // Only the backup taken first is beside the game.
+        assert_eq!(fs::read_dir(game.parent().unwrap()).unwrap().count(), 2);
     }
 
     #[cfg(unix)]
@@ -1852,7 +1857,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap_err();
         assert!(err.to_string().contains("link"), "{err}");
@@ -1861,7 +1866,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_reset_in_the_same_second_keeps_the_first_backup() {
+    fn a_second_reset_in_the_same_second_gets_its_own_backup() {
         let (dir, _) = setup();
         let (game, zip, sha) = installed_game(dir.path());
         reset_file(
@@ -1870,7 +1875,7 @@ mod tests {
             &game,
             SettingsFile::InstaGibPlus,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap();
         fs::write(game.join("System/InstaGibPlus.ini"), "changed again").unwrap();
@@ -1880,19 +1885,19 @@ mod tests {
             &game,
             SettingsFile::InstaGibPlus,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap()
         .backup
         .unwrap();
+        assert_eq!(second, format!("{STAMP}-2"));
+        let base = game.parent().unwrap().join("backups");
         assert_eq!(
-            second,
-            game.join("System/InstaGibPlus.backup-20261217-153000-2.ini")
+            fs::read_to_string(base.join(&second).join("System/InstaGibPlus.ini")).unwrap(),
+            "changed again"
         );
-        assert_eq!(fs::read_to_string(&second).unwrap(), "changed again");
         assert_eq!(
-            fs::read_to_string(game.join("System/InstaGibPlus.backup-20261217-153000.ini"))
-                .unwrap(),
+            backed_up(&game, "InstaGibPlus.ini"),
             "mine:InstaGibPlus.ini"
         );
     }
@@ -1907,7 +1912,7 @@ mod tests {
             &game,
             SettingsFile::UnrealTournament,
             &pc(3440, 1440),
-            STAMP,
+            true,
         )
         .unwrap();
         let ini = fs::read_to_string(game.join("System/UnrealTournament.ini")).unwrap();
@@ -1927,7 +1932,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap_err();
         assert!(matches!(err, PresetError::Digest { .. }), "{err:?}");
@@ -1938,7 +1943,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap_err();
         assert!(matches!(err, PresetError::Refused { .. }), "{err:?}");
@@ -1950,7 +1955,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &PcSettings::default(),
-            STAMP,
+            true,
         )
         .unwrap_err();
         assert!(matches!(err, PresetError::Missing { .. }), "{err:?}");
@@ -1970,7 +1975,7 @@ mod tests {
             &game,
             SettingsFile::User,
             &PcSettings::default(),
-            STAMP,
+            false,
         )
         .unwrap();
         assert_eq!(reset.backup, None);
@@ -1978,7 +1983,43 @@ mod tests {
             fs::read(game.join("System/User.ini")).unwrap(),
             standard_entries()[1].1
         );
-        assert_eq!(files_under(&game).len(), 5);
+        assert_eq!(files_under(&game).len(), 7);
+    }
+
+    /// Too little free space for the backup asked for: nothing is placed,
+    /// replaced or backed up.
+    #[test]
+    fn too_little_space_for_the_backup_refuses_before_anything_is_written() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        let root = game.parent().unwrap().to_path_buf();
+        let before = files_under(&root);
+        let prepared = prepare_reset(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &PcSettings::default(),
+        )
+        .unwrap();
+        let tight = |_: &Path| Some(512 * 1024);
+        let plan = super::super::backup::Plan {
+            now: chrono::Utc::now(),
+            stamp: STAMP,
+            free: &tight,
+        };
+        let err = crate::ut99::boundary::testing::guarded(&root, |g| {
+            commit_reset(g, &prepared, Some(&plan))
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("There isn't enough free disk space for a settings backup"),
+            "{err}"
+        );
+        drop(prepared);
+        assert_eq!(files_under(&root), before);
+        assert_eq!(mine(&game, "User.ini"), "mine:User.ini");
     }
 
     #[test]
