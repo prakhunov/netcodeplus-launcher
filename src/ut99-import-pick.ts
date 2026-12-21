@@ -53,6 +53,52 @@ export function setGroup(ids: string[], ticked: ReadonlySet<string>, on: boolean
   return next;
 }
 
+// The answers that still count: a ticked row's only. Unticking a row with a
+// question takes its answer back, as if it was never given, so ticking the
+// row again asks again.
+export function answersFor(ticked: ReadonlySet<string>, answers: ReadonlyMap<string, boolean>): Map<string, boolean> {
+  return new Map([...answers].filter(([id]) => ticked.has(id)));
+}
+
+// The answers after the question of row `id` was answered (`yes` null: the
+// answer taken back). A row that isn't ticked takes no answer: its choices
+// are off.
+export function answer(
+  id: string,
+  yes: boolean | null,
+  ticked: ReadonlySet<string>,
+  answers: ReadonlyMap<string, boolean>,
+): Map<string, boolean> {
+  const next = new Map(answers);
+  if (!ticked.has(id)) return next;
+  if (yes === null) next.delete(id);
+  else next.set(id, yes);
+  return next;
+}
+
+// A setting a row writes: where, and the value written.
+export interface Written {
+  file: string;
+  section: string;
+  key: string;
+  yours: string;
+}
+
+// What Import writes at the setting of `e` (its file, section and key,
+// without regard to case), with the rows `rows` written: the value of the
+// last of them that writes it, as Import writes the rows in order; null when
+// none does, and the setting keeps this install's value.
+export function afterValue(
+  rows: readonly { entries: readonly Written[] }[] | null,
+  e: { file: string; section: string; key: string },
+): string | null {
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  return (rows ?? [])
+    .flatMap((r) => r.entries)
+    .filter((w) => same(w.file, e.file) && same(w.section, e.section) && same(w.key, e.key))
+    .reduce<string | null>((_, w) => w.yours, null);
+}
+
 // What a row writes with the answer given to its question (`answers`, by
 // row id): No writes the question's own settings.
 export function rowEntries<E>(r: PickRow<E>, answers: ReadonlyMap<string, boolean>): E[] {
