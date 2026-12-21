@@ -195,8 +195,10 @@
   },
   "dismiss": {
     "command": "ut99_backup_dismiss_step",
-    "args": {},
-    "note": "Forgets the latest step, so nothing is offered until the next step; every backup stays listed. Allowed while the game runs.",
+    "args": {
+      "id": "20261220-111500"
+    },
+    "note": "Forgets the latest step the tab showed: id is the backup of the line shown. The record is cleared only while it still names that id; otherwise nothing changes and the list comes back with the newer step, which the tab then shows. Every backup stays listed. Allowed while the game runs.",
     "returns": [
       {
         "name": "after Dismiss",
@@ -279,8 +281,105 @@
           ],
           "step": null
         }
+      },
+      {
+        "name": "the line shown is stale: a newer step stays",
+        "value": {
+          "backups": [
+            {
+              "id": "20261220-111500",
+              "at": "2026-12-20T10:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "restore",
+                "from": "2026-12-19T18:02:00Z"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            },
+            {
+              "id": "20261220-101500",
+              "at": "2026-12-20T09:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "C:\\UnrealTournament"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini"
+              ]
+            },
+            {
+              "id": "20261219-190200",
+              "at": "2026-12-19T18:02:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "manual"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            },
+            {
+              "id": "20261210-213000-2",
+              "at": "2026-12-10T20:30:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "D:\\Games\\UT99 export.zip"
+              },
+              "build": {
+                "tag": "v469e",
+                "arch": "windows-x86"
+              },
+              "restorable": false,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            }
+          ],
+          "step": "20261220-111500"
+        }
       }
-    ]
+    ],
+    "requests": [
+      {
+        "name": "the line shown",
+        "args": {
+          "id": "20261220-111500"
+        }
+      },
+      {
+        "name": "a line shown before a newer step",
+        "args": {
+          "id": "20261220-101500"
+        }
+      }
+    ],
+    "note_requests": "id is required: a request without it is refused. The first request pairs with the first return, the second with the second."
   },
   "back_up_now": {
     "command": "ut99_backup_now",

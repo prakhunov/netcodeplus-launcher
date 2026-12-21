@@ -95,9 +95,9 @@ export function stepUt99Backup(): Ut99Backup | null {
   return stepBackup(box.list);
 }
 
-// The note's Dismiss of the step line.
-export function stepDismissHtml(): string {
-  return `<button type="button" class="link-btn" data-ut99-backup="dismiss-step"${box.busy ? " disabled" : ""}>Dismiss</button>`;
+// The note's Dismiss of the step line shown, `id` being its backup.
+export function stepDismissHtml(id: string): string {
+  return `<button type="button" class="link-btn" data-ut99-backup="dismiss-step" data-id="${escape(id)}"${box.busy ? " disabled" : ""}>Dismiss</button>`;
 }
 
 // Another install is in use: its list is read again.
@@ -211,15 +211,17 @@ async function restore(id: string, fromNote: boolean): Promise<void> {
   if (fromNote) document.getElementById("ut99-backups")?.scrollIntoView({ block: "nearest" });
 }
 
-// The note's Dismiss of the step: the backend forgets it, then the list is
-// read again.
-async function dismissStep(): Promise<void> {
-  if (box.busy) return;
+// The note's Dismiss of the step line shown (`id`, its backup): the list
+// the backend answers is kept; a refused dismiss reads the list again.
+async function dismissStep(id: string): Promise<void> {
+  if (box.busy || id === "") return;
   box.busy = true;
   startUt99Action();
   hooks.redraw();
   try {
-    keep(await invoke<Ut99Backups>(dismissStepCall.command, dismissStepCall.args));
+    const call = dismissStepCall(id);
+    // The answer is shown as it comes: a newer step's line stays.
+    keep(await invoke<Ut99Backups>(call.command, call.args));
   } catch (err) {
     showResult("tab", `<span class="warn">${escape(errorText(err))}</span>`);
     box.busy = false;
@@ -241,7 +243,7 @@ export function initUt99Backups(given: BackupsHooks): void {
     const action = btn.dataset.ut99Backup;
     if (action === "now") void backUpNow();
     else if (action === "restore") void restore(btn.dataset.id ?? "", !btn.closest("#ut99-backups"));
-    else if (action === "dismiss-step") void dismissStep();
+    else if (action === "dismiss-step") void dismissStep(btn.dataset.id ?? "");
   });
   view?.addEventListener("change", (ev) => {
     const t = ev.target as HTMLInputElement | null;
