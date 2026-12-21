@@ -84,11 +84,11 @@ test("a refusal sent as an object is logged by its sentence", () => {
 
 test("Clean reinstall names the build in its question and sends that build, only while it is still on offer", () => {
   const before = reinstallOffer({ selected, up_to_date: false }, null);
-  assert.ok(before);
+  if (!before) throw new Error("no build to reinstall");
   assert.deepEqual(before, offers.build);
   const question = reinstallQuestion(before);
-  assert.ok(question.startsWith(`Make a clean install of ${selected.tag} (`), question);
-  assert.ok(question.includes(selected.arch === "windows-amd64" ? "(64-bit)" : "(32-bit)"), question);
+  assert.equal(question.startsWith(`Make a clean install of ${selected.tag} (`), true, question);
+  assert.equal(question.includes(selected.arch === "windows-amd64" ? "(64-bit)" : "(32-bit)"), true, question);
   // Nothing changed while the question was open: the build asked about.
   assert.deepEqual(reinstallAfterQuestion(before, reinstallOffer({ selected, up_to_date: false }, null)), before);
   // A check that ended meanwhile with another build, another archive or
