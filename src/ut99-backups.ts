@@ -302,7 +302,7 @@ export function backupsHtml(locked: boolean): string {
   let summary = "";
   if (box.readError !== null) {
     summary = `<div class="ut99-danger">${escape(box.readError)}</div>`;
-  } else if (list && !newest) {
+  } else if (list && list.backups.length === 0) {
     summary = `<div class="src">No backups yet. Use Back up now to save your current settings.</div>`;
   } else if (newest) {
     summary = `<div class="src ut99-backups-last">Last backup: <strong>${escape(date(newest.at))}</strong> · ${escape(backupReasonText(newest.reason, date))}</div>`;
