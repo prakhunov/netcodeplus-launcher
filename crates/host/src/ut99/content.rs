@@ -6691,7 +6691,9 @@ mod tests {
             )
         })
         .unwrap();
-        assert_eq!((d.placed.len(), d.updated.len()), (0, new.len()));
+        // The three names whose earlier copies wait aside are free: placed
+        // there; the two others replace their earlier copies.
+        assert_eq!((d.placed.len(), d.updated.len()), (3, 2));
         for i in &new {
             assert_eq!(
                 fs::read(s.game().join(&i.entry.path)).unwrap(),
