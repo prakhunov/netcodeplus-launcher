@@ -2535,7 +2535,14 @@ async fn install(
     }
     // PG's maps and files, the last step of the bar. When they can't all be
     // had, the game just installed stands and the tab says what to click.
-    let files_note = files_step(&app, &state_file, &root, &slot, manifest.content.as_ref())
+    let step = if first_install {
+        "Install"
+    } else if reinstall {
+        "Clean reinstall"
+    } else {
+        "Update"
+    };
+    let files_note = files_step(&app, &state_file, &root, &slot, manifest.content.as_ref(), step)
         .await
         .unwrap_or_else(Some);
     // Released first: the status reports a running install as "busy".
@@ -2551,19 +2558,20 @@ async fn install(
 
 /// Bring PG's maps and files into the game at `root`
 /// ([`super::content::update_files`]), on the tab's progress bar, for an
-/// install or Update that holds the install slot. `Ok` with the sentence for
-/// the tab when they are not all in (the game stands either way); `Err` only
-/// for the player's cancel.
+/// install or Update (`step`, the button's name) that holds the install
+/// slot. `Ok` with the sentence for the tab when they are not all in (the
+/// game stands either way); `Err` only for the player's cancel.
 async fn files_step(
     app: &AppHandle,
     state_file: &Path,
     root: &Path,
     slot: &InstallSlot,
     entry: Option<&Artifact>,
+    step: &str,
 ) -> Result<Option<String>, String> {
     emit(app, "content", 0, 0);
     let app_p = app.clone();
-    let done = super::content::update_files(
+    let (done, moved) = super::content::update_files(
         state_file,
         root,
         slot,
@@ -2574,21 +2582,50 @@ async fn files_step(
         || CANCEL.load(Ordering::Relaxed),
     )
     .await;
-    files_step_text(done)
+    files_step_text(step, done, &moved)
 }
 
-/// The tab's sentence for how a step that brings PG's files ended: `Ok`
-/// with what is still missing (`None` when nothing), `Err` only for the
-/// player's cancel.
+/// The tab's sentence for how the PG files part of `step` ended (`done`),
+/// having moved the files of `moved` into the game: `Ok` with what is still
+/// missing (`None` when nothing), `Err` only for the player's cancel. Every
+/// result that is not complete (a stop, a cancel, a download that failed
+/// every try) names what went in, in the words Repair uses. A cancel that
+/// moved nothing is the bare "cancelled" the tab looks for.
 pub(super) fn files_step_text(
+    step: &str,
     done: Result<ncp_host::ut99::content::Totals, String>,
+    moved: &ncp_host::ut99::content::Downloaded,
 ) -> Result<Option<String>, String> {
+    let went_in = |stopped| super::content::committed_text(step, stopped, moved);
     match done {
-        Ok(totals) => Ok(super::content::after_update(&totals)),
-        Err(e) if e == "cancelled" => Err(e),
+        Ok(totals) => {
+            let missing = super::content::after_update(&totals);
+            let short = !moved.failed.is_empty() || !moved.place_failed.is_empty();
+            if missing.is_none() && !short {
+                return Ok(None);
+            }
+            let parts: Vec<String> = went_in(false).into_iter().chain(missing).collect();
+            Ok((!parts.is_empty()).then(|| parts.join(" ")))
+        }
+        Err(e) if e == "cancelled" => {
+            let parts = went_in(true);
+            if parts.is_empty() {
+                Err(e)
+            } else {
+                Err(std::iter::once(format!("{step} was cancelled."))
+                    .chain(parts)
+                    .collect::<Vec<_>>()
+                    .join(" "))
+            }
+        }
         Err(e) => {
             tracing::warn!(error = %e, "PG files not all in the game");
-            Ok(Some(e))
+            Ok(Some(
+                std::iter::once(e)
+                    .chain(went_in(true))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ))
         }
     }
 }
@@ -2651,7 +2688,15 @@ async fn repair(
         place_runtime_files(app, manifest, &downloads, &client, &root, slot).await
     })
     .await?;
-    let files_note = files_step(app, state_file, &root, slot, manifest.content.as_ref()).await?;
+    let files_note = files_step(
+        app,
+        state_file,
+        &root,
+        slot,
+        manifest.content.as_ref(),
+        "Update",
+    )
+    .await?;
     Ok((runtime_note, files_note))
 }
 
@@ -5232,6 +5277,59 @@ mod tests {
         for text in [&reinstall, &update] {
             assert!(!text.contains("all in the new build"), "{text}");
         }
+    }
+
+    /// What the PG files part of an Update moved in: `placed` where no file
+    /// was, and `failed` downloads that failed every try.
+    fn moved_in(placed: &[&str], failed: &[&str]) -> ncp_host::ut99::content::Downloaded {
+        ncp_host::ut99::content::Downloaded {
+            placed: placed.iter().map(|p| (*p).to_string()).collect(),
+            failed: failed
+                .iter()
+                .map(|p| ((*p).to_string(), "404".to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Map A went in, then the Update stopped on map B: cancelled by the
+    /// player, or B failed every download try. The result names A, in the
+    /// words Repair uses, with why it stopped. A cancel that moved nothing
+    /// stays the bare word the tab looks for.
+    #[test]
+    fn an_update_that_did_not_get_everything_names_what_went_in() {
+        let a = moved_in(&["Maps/CTF-A.unr"], &[]);
+        assert_eq!(
+            files_step_text("Update", Err("cancelled".into()), &a),
+            Err("Update was cancelled. Before it stopped, Update put PG's copy of Maps\\CTF-A.unr into the game.".to_string())
+        );
+        assert_eq!(
+            files_step_text("Update", Err("cancelled".into()), &moved_in(&[], &[])),
+            Err("cancelled".to_string())
+        );
+        let b_failed = moved_in(&["Maps/CTF-A.unr"], &["Maps/CTF-B.unr"]);
+        let left = ncp_host::ut99::content::Totals {
+            files_missing: 1,
+            maps_missing: 1,
+            absent: vec!["Maps/CTF-B.unr".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            files_step_text("Update", Ok(left), &b_failed),
+            Ok(Some("Update put PG's copy of Maps\\CTF-A.unr into the game. 1 PG map couldn't be downloaded. Click Check for updates to try again.".to_string()))
+        );
+        let stop = "Couldn't get PG's files: disk error. Click Check for updates to try again.";
+        assert_eq!(
+            files_step_text("Install", Err(stop.into()), &a),
+            Ok(Some(format!(
+                "{stop} Before it stopped, Install put PG's copy of Maps\\CTF-A.unr into the game."
+            )))
+        );
+        // Everything in: nothing to say.
+        assert_eq!(
+            files_step_text("Update", Ok(Default::default()), &a),
+            Ok(None)
+        );
     }
 
     /// A going back from a clean reinstall finished by the recovery names
