@@ -813,6 +813,9 @@ pub(super) struct FilesRepaired {
     /// Something in the game folder changed: a file went in, or a file of
     /// the player's is in the kept folder now.
     pub changed: bool,
+    /// What was put in, when `note` doesn't say so: told when a later step
+    /// of the Repair stops.
+    pub placed: Option<String>,
 }
 
 /// Put PG's copy in place of each file of `differ` (paths of the index, as
@@ -893,6 +896,7 @@ where
             note: None,
             finished: differ.is_empty() && absent.is_empty(),
             changed: false,
+            placed: None,
         });
     };
     if !begin_step(tree.generation) || cancelled() {
@@ -1036,7 +1040,8 @@ fn repair_outcome(
         Some(why) => parts.push(why.to_string()),
         None => {}
     }
-    if !finished || d.incomplete() {
+    let told = !finished || d.incomplete();
+    if told {
         parts.extend(committed_text(
             "Repair",
             stop.is_some(),
@@ -1116,8 +1121,14 @@ fn repair_outcome(
     if !finished {
         parts.push(TRY_AGAIN_REPAIR.to_string());
     }
+    let placed = if told {
+        Vec::new()
+    } else {
+        committed_text("Repair", true, &with_release(r, d))
+    };
     FilesRepaired {
         note: (!parts.is_empty()).then(|| parts.join(" ")),
+        placed: (!placed.is_empty()).then(|| placed.join(" ")),
         finished,
         changed: !r.replaced.is_empty()
             || !r.stranded.is_empty()
@@ -2303,6 +2314,7 @@ pub(super) mod tests {
                 note: None,
                 finished: true,
                 changed: false,
+                placed: None,
             }
         );
         assert_eq!(std::fs::read(&in_game).unwrap(), b"my own map");
@@ -2332,6 +2344,7 @@ pub(super) mod tests {
                 note: Some("PG's copy of Maps\\CTF-Test.unr couldn't be put in, so your file stayed in the game folder. Click Verify to check again.".into()),
                 finished: false,
                 changed: false,
+                placed: None,
             }
         );
 
@@ -2352,6 +2365,7 @@ pub(super) mod tests {
                 )),
                 finished: true,
                 changed: true,
+                placed: None,
             }
         );
         *MANIFEST.lock().unwrap() = None;
@@ -2425,6 +2439,36 @@ pub(super) mod tests {
                 .collect(),
             ..content::Downloaded::default()
         }
+    }
+
+    /// A finished Repair of PG's files says nothing about the files it put
+    /// in, but keeps the sentence for a later step that stops; when its own
+    /// note names them already, there is nothing to keep.
+    #[test]
+    fn a_finished_repair_keeps_what_it_put_in_for_a_later_stop() {
+        let asked = ["Maps/CTF-New.unr".to_string()];
+        let out = repair_outcome(
+            &content::Replaced::default(),
+            None,
+            Some(&Totals::default()),
+            &moved(&["Maps/CTF-New.unr"], &[], &[]),
+            &asked,
+        );
+        assert!(out.finished);
+        assert_eq!(out.note, None);
+        assert_eq!(
+            out.placed.as_deref(),
+            Some("Before it stopped, Repair put PG's copy of Maps\\CTF-New.unr into the game.")
+        );
+        let out = repair_outcome(
+            &content::Replaced::default(),
+            Some("cancelled"),
+            None,
+            &moved(&["Maps/CTF-New.unr"], &[], &[]),
+            &asked,
+        );
+        assert!(out.note.is_some_and(|n| n.contains("CTF-New")));
+        assert_eq!(out.placed, None);
     }
 
     /// Cancelled on the second of two missing maps after the first went in:

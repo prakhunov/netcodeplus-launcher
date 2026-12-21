@@ -851,3 +851,38 @@ fn a_refused_rename_or_overwrite_carries_the_sentence_and_the_list() {
     assert_eq!(running.message, super::backup::NOW_GAME_RUNNING);
     assert_eq!(running.list, None);
 }
+
+// ---- Repair stopped by a list change (`repair7.json`) ------------------------------
+
+/// When PG's list changed before the switch, the stop the tab reads is the
+/// backend's, field for field: the build wasn't switched, and the backup
+/// and the moved demos come after it.
+#[test]
+fn a_repair_stopped_by_a_list_change_is_what_the_tab_reads() {
+    let all = read("repair7.json");
+    for name in ["after_backup", "after_recordings_moved"] {
+        let case = &all["list_changed"][name];
+        let taken = case["taken"]
+            .as_object()
+            .map(|t| super::install::RepairTaken {
+                root: std::path::PathBuf::from("/root"),
+                backup: t["backup"].as_str().expect("backup").to_string(),
+                pruned: t["pruned"]
+                    .as_array()
+                    .expect("pruned")
+                    .iter()
+                    .map(|p| p.as_str().expect("an id").to_string())
+                    .collect(),
+            });
+        let sent = super::install::repair_stopped(
+            super::verify::PG_CHANGED_SINCE_VERIFY.into(),
+            taken.as_ref(),
+            case["moved"].as_bool().expect("moved"),
+        );
+        assert_eq!(
+            serde_json::to_value(&sent).unwrap(),
+            case["error"],
+            "{name}"
+        );
+    }
+}
