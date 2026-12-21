@@ -440,10 +440,11 @@ export function splitBackups(backups: readonly Ut99Backup[]): { pinned: Ut99Back
   return { pinned: backups.filter(isPinned), other: backups.filter((b) => !isPinned(b)) };
 }
 
-// The toggle of the automatic backups: its text, null when there are none.
+// The toggle of the automatic backups: its text, with their number either
+// way; null when there are none.
 export function otherToggle(other: readonly Ut99Backup[], open: boolean): string | null {
   if (other.length === 0) return null;
-  return open ? "Hide backups" : `Show backups (${other.length})`;
+  return `${open ? "Hide" : "Show"} backups (${other.length})`;
 }
 
 // After Back up now made `id` (the list `list` as answered): the automatic
@@ -473,14 +474,22 @@ export function backupCalled(b: Ut99Backup, date: (at: string) => string): strin
   return name === null ? date(b.at) : `"${name}"`;
 }
 
-// A row's title and the smaller text after it, as HTML (escaped): the name
-// in bold, or the time; then, for a named row, its time, and what made it.
+// A row's title and the smaller text under it, as HTML (escaped). Title:
+// the name in bold, or else what made the backup, said short. Under it:
+// its time, then what made it (a named row), then when it was last put
+// back. The exact time is [`exactWhen`] of `b.at` (the cell's tooltip).
 export function backupCellsHtml(b: Ut99Backup, date: (at: string) => string): { title: string; sub: string } {
   const name = backupName(b);
-  const made = backupRowText(b, date);
-  return name === null
-    ? { title: escape(date(b.at)), sub: escape(made) }
-    : { title: `<strong class="ut99-backups-name">${escape(name)}</strong>`, sub: escape(`${date(b.at)} · ${made}`) };
+  const reason = backupShortReason(b.reason, date);
+  const sub = [
+    date(b.at),
+    ...(name === null ? [] : [reason]),
+    ...(b.restored_at === null ? [] : [`Restored ${date(b.restored_at)}`]),
+  ].join(" · ");
+  return {
+    title: name === null ? escape(reason) : `<strong class="ut99-backups-name">${escape(name)}</strong>`,
+    sub: escape(sub),
+  };
 }
 
 // A button's aria-label (escaped for an attribute): "Restore the backup
@@ -495,8 +504,8 @@ export function overwriteQuestion(b: Ut99Backup, date: (at: string) => string): 
 }
 
 // Under Profiles: what a profile is, or, when there is none, how to make one.
-export const PROFILES_NOTE = "A profile is a backup you locked. The launcher never deletes it.";
-export const NO_PINNED = "Lock a backup to make it a profile.";
+export const PROFILES_NOTE = "Profiles are settings you keep: Save as profile, or Lock a backup. The launcher never deletes them.";
+export const NO_PINNED = "No profiles yet. Use Save as profile to keep your current settings, or Lock a backup.";
 
 // What Restore of `b` sends; `backup` from [`backupArg`]. `undo`: clicked
 // in the note's line about the step, so the backend restores it only while
@@ -628,6 +637,32 @@ export function backupReasonText(r: Ut99BackupReason, date: (at: string) => stri
       return "Before going back to the previous build";
     case "manual":
       return "You made this backup";
+  }
+}
+
+// What made the backup, said short for its row (plain text; `date`
+// formats a time). Keeps what tells rows apart: the folder imported from,
+// the file, the backup restored, the build updated to.
+export function backupShortReason(r: Ut99BackupReason, date: (at: string) => string): string {
+  switch (r.kind) {
+    case "import":
+      return `Before import from ${r.source}`;
+    case "restore_pg":
+      return `Before Restore PG settings (${r.file})`;
+    case "restore":
+      return `Before restoring ${date(r.from)}`;
+    case "use_pg_all":
+      return "Before Use PG's value for all";
+    case "clean_reinstall":
+      return "Before clean reinstall";
+    case "update":
+      return `Before update to ${r.tag} (${archLabel(r.arch)})`;
+    case "repair_game":
+      return "Before Repair";
+    case "restore_previous":
+      return "Before going back a build";
+    case "manual":
+      return "Manual backup";
   }
 }
 
@@ -946,13 +981,6 @@ export function usePgAllNoBackup(backup: boolean, note: string | null, written: 
 // A step's request arguments with the `backup` it sends ([`backupArg`]).
 export function withBackup<A extends object>(args: A, backup: boolean): A & { backup: boolean } {
   return { ...args, backup };
-}
-
-// What a row says after its date: what made the backup, and when it was
-// last put back.
-export function backupRowText(b: Ut99Backup, date: (at: string) => string): string {
-  const made = backupReasonText(b.reason, date);
-  return b.restored_at === null ? made : `${made}, restored on ${date(b.restored_at)}`;
 }
 
 // What a row adds about the settings files its restore deletes; null when

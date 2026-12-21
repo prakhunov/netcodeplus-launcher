@@ -12,9 +12,9 @@ use ncp_host::ut99::switch::{game_dir, Recovery};
 use super::super::boundary_tests::{installed, record, Slot};
 use super::super::state;
 use super::{
-    begin_step, change_claimed, dismiss_at, finish_restore, list_at, overwrite_claimed,
-    restore_claimed, restore_inside, settle_left_step, Asked, Change, Restoring, Ut99Backups,
-    NOTED_WHILE_HELD, RETIRED,
+    back_up_claimed, begin_step, change_claimed, dismiss_at, finish_restore, list_at,
+    overwrite_claimed, restore_claimed, restore_inside, settle_left_step, Asked, Change, Restoring,
+    Ut99Backups, NOTED_WHILE_HELD, RETIRED,
 };
 
 /// Record in the state that the latest settings step on `root` took the
@@ -1115,4 +1115,67 @@ fn overwrite_needs_the_game_closed_and_a_pinned_backup() {
     assert!(old.older && !old.pinned);
     let refusal = run(&a, |_| false).unwrap_err();
     assert_eq!(refusal.message, BackupError::NotPinned.to_string());
+}
+
+/// Save as profile needs the game closed and the install slot, like Back up
+/// now; a blank or bad name writes nothing; done, the new backup is pinned
+/// with its name, the latest settings step stays and nothing is pruned.
+#[test]
+fn a_profile_needs_the_game_closed_and_a_name_and_keeps_the_step() {
+    let _serial = crate::ut99::content::tests::GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = super::super::install::slot_turn();
+    let fx = fixture();
+    recorded(&fx);
+    let ids: Vec<String> = (0..5).map(|m| fx.take(m)).collect();
+    note_step(&fx.state, &fx.root, Some(ids[0].clone())).unwrap();
+    let run = |name: &str, running: fn(&Path) -> bool| {
+        tauri::async_runtime::block_on(back_up_claimed(
+            fx.state.clone(),
+            Some(name.to_string()),
+            |_| None,
+            running,
+        ))
+    };
+    let before = fx.ids();
+    assert_eq!(
+        run("Sniper", |_| true).unwrap_err(),
+        super::NOW_GAME_RUNNING
+    );
+    let held = super::super::install::InstallSlot::claim().unwrap();
+    let Err(busy) = super::super::install::InstallSlot::claim() else {
+        panic!("the install slot is held");
+    };
+    assert_eq!(run("Sniper", |_| false).unwrap_err(), busy);
+    drop(held);
+    for bad in ["", "  ", "a\nb"] {
+        assert_eq!(
+            run(bad, |_| false).unwrap_err(),
+            BackupError::BadName.to_string(),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(fx.ids(), before);
+    let done = run(" Sniper ", |_| false).unwrap();
+    assert!(done.pruned.is_empty(), "{:?}", done.pruned);
+    let row = done.list.backups.iter().find(|x| x.id == done.id).unwrap();
+    assert!(row.pinned);
+    assert_eq!(row.name.as_deref(), Some("Sniper"));
+    assert_eq!(done.list.backups.iter().filter(|x| x.pinned).count(), 1);
+    for id in &ids {
+        assert!(fx.ids().contains(id), "{id}");
+    }
+    assert_eq!(done.list.step.as_deref(), Some(ids[0].as_str()));
+    assert_eq!(fx.list().step.as_deref(), Some(ids[0].as_str()));
+    // Back up now through the same path still takes an unpinned one.
+    let now = tauri::async_runtime::block_on(back_up_claimed(
+        fx.state.clone(),
+        None,
+        |_| None,
+        |_| false,
+    ))
+    .unwrap();
+    let row = now.list.backups.iter().find(|x| x.id == now.id).unwrap();
+    assert!(!row.pinned && row.name.is_none());
 }

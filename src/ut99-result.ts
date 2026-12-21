@@ -23,6 +23,7 @@ export type Ut99ResultPlace =
   | "mouse"
   | "import"
   | "backups"
+  | "profiles"
   | "check"
   | "checkNotice"
   | "trainer"
@@ -40,6 +41,7 @@ const HOLDER: Record<Ut99ResultPlace, string> = {
   mouse: "ut99-mouse-msg",
   import: "ut99-import-msg",
   backups: "ut99-backups-msg",
+  profiles: "ut99-profiles-msg",
   check: "ut99-check-msg",
   checkNotice: "ut99-check-notice",
   trainer: "ut99-trainer-msg",

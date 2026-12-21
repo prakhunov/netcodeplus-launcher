@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { datesFor, errorText, when } from "../../src/ut99-format.js";
+import { datesFor, errorText, exactWhen, relativeDatesFor, when } from "../../src/ut99-format.js";
 import { applyCall, mouseRequest, type MouseBoxes, type Ut99MouseBasis } from "../../src/ut99-sens-wire.js";
 import {
   firstRepair,
@@ -43,7 +43,7 @@ import {
   type Ut99Pruned,
   type Ut99ResetBackup,
   backupReasonText,
-  backupRowText,
+  backupShortReason,
   backupsListCall,
   otherBuildText,
   restoreCall,
@@ -504,10 +504,21 @@ test("a row says when its backup was last put back", () => {
   const listed = backupsWire.restore.returns[0].value.list?.backups ?? [];
   const restored = listed.find((b) => b.restored_at !== null);
   if (!restored) throw new Error("the fixture has no restored backup");
-  assert.equal(backupRowText(restored, date), "Before the import from C:\\UnrealTournament, restored on <2026-12-20T10:15:00Z>");
+  assert.deepEqual(backupCellsHtml(restored, date), {
+    title: "Before import from C:\\UnrealTournament",
+    sub: "&lt;2026-12-20T09:15:00Z&gt; · Restored &lt;2026-12-20T10:15:00Z&gt;",
+  });
   const never = listed.find((b) => b.restored_at === null);
   if (!never) throw new Error("the fixture has no backup that was never restored");
-  assert.equal(backupRowText(never, date), backupReasonText(never.reason, date));
+  assert.deepEqual(backupCellsHtml(never, date), {
+    title: "Before restoring &lt;2026-12-20T09:15:00Z&gt;",
+    sub: `&lt;${never.at}&gt;`,
+  });
+  // Named: the name first, then the time, what made it and the restore.
+  assert.deepEqual(backupCellsHtml({ ...restored, name: "Sniper" }, date), {
+    title: `<strong class="ut99-backups-name">Sniper</strong>`,
+    sub: "&lt;2026-12-20T09:15:00Z&gt; · Before import from C:\\UnrealTournament · Restored &lt;2026-12-20T10:15:00Z&gt;",
+  });
 });
 
 test("Dismiss sends the backup of the line shown, and the line the answer names stays", () => {
@@ -779,12 +790,29 @@ test("the rows of those backups say which step made them, and the note never off
   const texts = switchWire.backups.map((b) => {
     assert.deepEqual(keys(b.reason), REASON_KEYS[b.reason.kind], b.id);
     assert.equal(stepLine(b, date), null, b.id);
-    return backupReasonText(b.reason, date);
+    return [backupReasonText(b.reason, date), backupShortReason(b.reason, date)];
   });
   assert.deepEqual(texts, [
-    "Before the update to v469f-rc8 (64-bit)",
-    "Before Repair rebuilt the game",
-    "Before going back to the previous build",
+    ["Before the update to v469f-rc8 (64-bit)", "Before update to v469f-rc8 (64-bit)"],
+    ["Before Repair rebuilt the game", "Before Repair"],
+    ["Before going back to the previous build", "Before going back a build"],
+  ]);
+  // Every other reason, said short, keeps its path, file and time.
+  const short = [
+    { kind: "import" as const, source: "C:\\UT" },
+    { kind: "restore_pg" as const, file: "User.ini" },
+    { kind: "restore" as const, from: "2026-12-19T18:02:00Z" },
+    { kind: "use_pg_all" as const },
+    { kind: "clean_reinstall" as const },
+    { kind: "manual" as const },
+  ].map((r) => backupShortReason(r, date));
+  assert.deepEqual(short, [
+    "Before import from C:\\UT",
+    "Before Restore PG settings (User.ini)",
+    "Before restoring <2026-12-19T18:02:00Z>",
+    "Before Use PG's value for all",
+    "Before clean reinstall",
+    "Manual backup",
   ]);
 });
 
@@ -1092,7 +1120,7 @@ test("pinned rows always show under Locked; every other row is behind Show other
     after.list.backups.filter((b) => b.id !== after.id).map((b) => b.id),
   );
   assert.equal(otherToggle(split.other, false), `Show backups (${split.other.length})`);
-  assert.equal(otherToggle(split.other, true), "Hide backups");
+  assert.equal(otherToggle(split.other, true), `Hide backups (${split.other.length})`);
   assert.equal(otherToggle([], false), null);
   // A row says it is pinned; locked alone (an older copy) is not pinned.
   const row = after.list.backups[1];
@@ -1102,8 +1130,8 @@ test("pinned rows always show under Locked; every other row is behind Show other
   // Every pinned row, however many: no cut there.
   const many = Array.from({ length: 12 }, (_, n) => ({ ...row, id: `p${n}`, pinned: true, locked: true }));
   assert.equal(splitBackups(many).pinned.length, 12);
-  assert.equal(NO_PINNED, "Lock a backup to make it a profile.");
-  assert.equal(PROFILES_NOTE, "A profile is a backup you locked. The launcher never deletes it.");
+  assert.equal(NO_PINNED, "No profiles yet. Use Save as profile to keep your current settings, or Lock a backup.");
+  assert.equal(PROFILES_NOTE, "Profiles are settings you keep: Save as profile, or Lock a backup. The launcher never deletes them.");
   assert.equal(LOCKED_NOT_COUNTED, "Profiles are never deleted and don't count toward this number.");
 });
 
@@ -1138,18 +1166,18 @@ test("Rename sends the name as typed; a refusal keeps its list", () => {
   for (const r of backupsWire.rename.returns) checkList(r.value, r.name);
 });
 
-test("a row's title is its name, else its time; the name is escaped everywhere it is shown", () => {
+test("a row's title is its name, else what made it; the name is escaped everywhere it is shown", () => {
   const date = (at: string) => `[${at}]`;
   const plain = backupsWire.list.returns[1].value.backups[0];
   assert.equal(backupTitle(plain, date), date(plain.at));
-  assert.deepEqual(backupCellsHtml(plain, date), { title: `[${plain.at}]`, sub: backupCellsHtml(plain, date).sub });
+  assert.deepEqual(backupCellsHtml(plain, date), { title: "Before restoring [2026-12-19T18:02:00Z]", sub: `[${plain.at}]` });
   const name = `<b>"x" & 'y'</b>`;
   const b = { ...plain, name, reason: { kind: "import" as const, source: "C:\\UT" } };
   assert.equal(backupTitle(b, date), name);
   const cells = backupCellsHtml(b, date);
   const escaped = "&lt;b&gt;&quot;x&quot; &amp; &#39;y&#39;&lt;/b&gt;";
   assert.equal(cells.title, `<strong class="ut99-backups-name">${escaped}</strong>`);
-  assert.equal(cells.sub.startsWith(`[${plain.at}] · `), true);
+  assert.equal(cells.sub, `[${plain.at}] · Before import from C:\\UT`);
   for (const html of [cells.title, cells.sub, backupAria("Restore", b, date), backupAria("Overwrite", b, date)]) {
     assert.equal(html.includes("<b>") || html.includes(`"x"`), false, html);
   }
@@ -1171,6 +1199,40 @@ test("a backup's time reads YYYY-MM-DD HH:MM, with seconds when two share a minu
   assert.equal(/:40$/.test(two("2026-12-20T10:15:40Z")), true, two("2026-12-20T10:15:40Z"));
   assert.equal(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(two("2026-12-20T11:00:00Z")), true, two("2026-12-20T11:00:00Z"));
   assert.equal(when("not a time"), "not a time");
+});
+
+test("the list says Today, Yesterday or the day, with seconds exactly when two times share a minute", () => {
+  // Local times, so the test reads the same in every time zone.
+  const at = (y: number, mo: number, d: number, h: number, mi: number, s = 0) => new Date(y, mo - 1, d, h, mi, s).toISOString();
+  const now = new Date(2026, 11, 21, 0, 30);
+  const today = at(2026, 12, 21, 0, 5);
+  const yesterday = at(2026, 12, 20, 23, 59, 59);
+  const older = at(2026, 12, 18, 9, 7);
+  const lastYear = at(2025, 12, 21, 0, 5);
+  const a = at(2026, 12, 19, 10, 15, 5);
+  const b = at(2026, 12, 19, 10, 15, 40);
+  const all = [today, yesterday, older, lastYear, a, b, a];
+  const date = relativeDatesFor(all, now);
+  assert.equal(date(today), "Today 00:05");
+  assert.equal(date(yesterday), "Yesterday 23:59");
+  assert.equal(date(older), "Dec 18 09:07");
+  // The same day a year earlier is not Today.
+  assert.equal(date(lastYear), "Dec 21, 2025 00:05");
+  assert.equal(date(a), "Dec 19 10:15:05");
+  assert.equal(date(b), "Dec 19 10:15:40");
+  // Seconds exactly where the absolute dates have them; no two times read the same.
+  const absolute = datesFor(all);
+  for (const t of all) assert.equal(date(t).split(":").length, absolute(t).split(":").length, t);
+  assert.equal(new Set(all.map(date)).size, new Set(all).size);
+  assert.equal(date("not a time"), "not a time");
+  // Yesterday across a month end and a year end; older days of last year carry it.
+  assert.equal(relativeDatesFor([], new Date(2026, 11, 1, 8))(at(2026, 11, 30, 0, 0)), "Yesterday 00:00");
+  assert.equal(relativeDatesFor([], new Date(2027, 0, 1, 8))(at(2026, 12, 31, 22, 0)), "Yesterday 22:00");
+  assert.equal(relativeDatesFor([], new Date(2027, 0, 1, 8))(yesterday), "Dec 20, 2026 23:59");
+  // The tooltip: the exact local time to the second.
+  assert.equal(exactWhen(a), when(a, true));
+  assert.equal(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(exactWhen(today)), true, exactWhen(today));
+  assert.equal(exactWhen("not a time"), "not a time");
 });
 
 test("a manual backup opens the automatic backups at its Lock; a profile or a missing row opens nothing", () => {

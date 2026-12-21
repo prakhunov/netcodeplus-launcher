@@ -5,6 +5,8 @@
 //!   only, no network, works while the game runs.
 //! - [`ut99_backup_now`]: take one, with the install slot held and the game
 //!   closed.
+//! - [`ut99_backup_profile`]: save one now under a name, pinned, under the
+//!   same rules.
 //! - [`ut99_backup_restore`]: put one back, under the same rules, after a
 //!   new backup when the tab asks for one. One made on another build gets
 //!   PG's value for each setting the installed build's settings list has
@@ -852,33 +854,63 @@ fn refused(e: &Refused, running: &str) -> String {
 #[tauri::command]
 pub async fn ut99_backup_now(app: AppHandle) -> Result<Ut99BackedUp, String> {
     let state_file = state::path(&app)?;
-    let slot = claim(|| game_running_at(&state_file), NOW_GAME_RUNNING)?;
+    back_up_claimed(state_file, None, session_index, game_running_in).await
+}
+
+/// Save the settings files now as a new backup named `name`, pinned: never
+/// deleted by the launcher and not counted toward the number kept. Checked
+/// as a rename is, and refused when blank. Needs the game closed, like Back
+/// up now, and leaves the latest settings step as it is.
+#[tauri::command]
+pub async fn ut99_backup_profile(app: AppHandle, name: String) -> Result<Ut99BackedUp, String> {
+    let state_file = state::path(&app)?;
+    back_up_claimed(state_file, Some(name), session_index, game_running_in).await
+}
+
+/// [`ut99_backup_now`] (`name`: `None`) and [`ut99_backup_profile`] with the
+/// state file `state_file`, the session's settings lists from `index_for`
+/// and `running` asked whether the game runs in the install. The log never
+/// carries the name.
+pub(super) async fn back_up_claimed(
+    state_file: PathBuf,
+    name: Option<String>,
+    index_for: ListFor,
+    running: fn(&Path) -> bool,
+) -> Result<Ut99BackedUp, String> {
+    let slot = claim(
+        || recorded_root(&state_file).is_ok_and(|root| running(&root)),
+        NOW_GAME_RUNNING,
+    )?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let file = state_file.clone();
     let held = slot.share();
     let taken = tauri::async_runtime::spawn_blocking(move || {
         let (root, record) = installed_root(&file)?;
         let keys = state::recorded_keys(&file, &record.tag);
-        let door = Door::new(&root, &held, &game_running_in, Ownership::Installed);
+        let door = Door::new(&root, &held, &running, Ownership::Installed);
         let limit = || state::backups_limit(&file);
         let plan = Plan::new(Utc::now(), &stamp, &limit, keys.as_ref());
         let taken = door
-            .enter(|inside| backup::capture(inside, Reason::Manual, &plan, &[]))
+            .enter(|inside| match &name {
+                None => backup::capture(inside, Reason::Manual, &plan, &[]),
+                Some(name) => backup::capture_profile(inside, &plan, name),
+            })
             .map_err(|e| refused(&e, NOW_GAME_RUNNING))?
             .map_err(|e| e.to_string())?;
-        tracing::info!(backup = %taken.id, pruned = ?taken.pruned, "settings backed up");
+        let profile = name.is_some();
+        tracing::info!(backup = %taken.id, profile, pruned = ?taken.pruned, "settings backed up");
         Ok::<_, String>((root, taken))
     })
     .await
     .map_err(|e| format!("the backup failed to run: {e}"))?;
     let (root, taken) = taken?;
-    let list = list_at(&state_file, &root, Some(&slot), session_index)?;
+    let list = list_with(&state_file, &root, Some(&slot), index_for, &running);
     drop(slot);
     Ok(Ut99BackedUp {
         id: taken.id,
         pruned: taken.pruned,
         notes: taken.notes,
-        list,
+        list: list?,
     })
 }
 

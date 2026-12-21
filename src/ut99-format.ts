@@ -22,16 +22,60 @@ export function size(bytes: number): string {
 export function when(at: string, seconds = false): string {
   const d = new Date(at);
   if (Number.isNaN(d.getTime())) return at;
-  const two = (n: number) => String(n).padStart(2, "0");
-  const day = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}`;
-  const time = `${two(d.getHours())}:${two(d.getMinutes())}${seconds ? `:${two(d.getSeconds())}` : ""}`;
-  return `${day} ${time}`;
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${clock(d, seconds)}`;
+}
+
+// The exact time of `at`, local, to the second ("2026-12-20 19:16:05"): a
+// row's tooltip; the text as sent when it isn't a time.
+export function exactWhen(at: string): string {
+  return when(at, true);
 }
 
 // How times are said next to the times `ats`: as [`when`] says them, with
 // seconds for a time that another one shares its minute with, so no two of
-// them read the same.
+// them read the same. Confirmations and sentences use it.
 export function datesFor(ats: readonly string[]): (at: string) => string {
+  const seconds = sharedMinutes(ats);
+  return (at) => when(at, seconds(at));
+}
+
+// The backup list's times: "Today 19:16", "Yesterday 19:16", "Dec 18
+// 19:16", "Dec 18, 2025 19:16" (another year than `now`), local time, with
+// seconds exactly when [`datesFor`] adds them, so no two of them read the
+// same either; the text as sent when it isn't a time.
+export function relativeDatesFor(ats: readonly string[], now = new Date()): (at: string) => string {
+  const seconds = sharedMinutes(ats);
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  return (at) => {
+    const d = new Date(at);
+    if (Number.isNaN(d.getTime())) return at;
+    const day = sameDay(d, now)
+      ? "Today"
+      : sameDay(d, yesterday)
+        ? "Yesterday"
+        : `${MONTHS[d.getMonth()]} ${d.getDate()}${d.getFullYear() === now.getFullYear() ? "" : `, ${d.getFullYear()}`}`;
+    return `${day} ${clock(d, seconds(at))}`;
+  };
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+
+function two(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+// "19:16", or "19:16:05" with `seconds`; local time.
+function clock(d: Date, seconds: boolean): string {
+  return `${two(d.getHours())}:${two(d.getMinutes())}${seconds ? `:${two(d.getSeconds())}` : ""}`;
+}
+
+function sameDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+// Whether a time of `ats` shares its local minute with another one of them
+// (the same instant twice is one time).
+function sharedMinutes(ats: readonly string[]): (at: string) => boolean {
   const instants = new Map<string, Set<number>>();
   for (const at of ats) {
     const t = new Date(at).getTime();
@@ -39,7 +83,7 @@ export function datesFor(ats: readonly string[]): (at: string) => string {
     const minute = when(at);
     instants.set(minute, (instants.get(minute) ?? new Set()).add(t));
   }
-  return (at) => when(at, (instants.get(when(at))?.size ?? 0) > 1);
+  return (at) => (instants.get(when(at))?.size ?? 0) > 1;
 }
 
 // A command's error as a sentence: the backend's text, or the `message` of

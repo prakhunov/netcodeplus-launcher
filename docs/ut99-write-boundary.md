@@ -88,7 +88,7 @@ impl Dest<'_> { path() -> &Path; pub(crate) into_path() -> PathBuf }
   the command's future is dropped: the build and switch of an install,
   update, Clean reinstall or game-file Repair (`A/install.rs` `on_worker`,
   passed to the recovery, the clearing of `game.new` and the switch), the
-  runtime files, Restore PG settings, PG's content, import, Back up now and Restore of a backup.
+  runtime files, Restore PG settings, PG's content, import, Back up now, Save as profile and Restore of a backup.
 - `CallerHolds` (`A/install.rs`) is what is left of a stand-in: a
   zero-sized `SlotHeld` for functions whose caller holds the slot and does
   not pass it down (recovery under `installed_root`, `adopt`, `settle_root`,
@@ -185,7 +185,7 @@ entry), `enforce_installed(&Closed, when)`, `reset_practice_session(Option<&Clos
 `ut99_reset_settings`, `place_runtime_files`, `build_and_switch` (two
 entries: clearing `game.new`, then the switch), `ut99_revert`,
 `discard_previous`, `start_from` (section 6), import apply, `ut99_backup_now`,
-`ut99_backup_restore`.
+`ut99_backup_profile`, `ut99_backup_restore`.
 
 
 ## 5. Reading files in the game folder

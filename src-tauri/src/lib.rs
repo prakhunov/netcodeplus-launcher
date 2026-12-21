@@ -278,6 +278,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::backup::ut99_backup_now,
             #[cfg(feature = "ut99")]
+            ut99::backup::ut99_backup_profile,
+            #[cfg(feature = "ut99")]
             ut99::backup::ut99_backup_restore,
             #[cfg(feature = "ut99")]
             ut99::backup::ut99_backup_dismiss_step,

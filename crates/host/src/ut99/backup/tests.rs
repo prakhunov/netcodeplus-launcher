@@ -3042,3 +3042,110 @@ fn a_new_line_writes_no_revision_and_one_without_reads_as_zero() {
     assert!(json.get("rev").is_none());
     assert_eq!(load(&root, &id).unwrap().meta.rev, 0);
 }
+
+/// A named, pinned backup of `root` at minute `minutes`, keeping `limit()`,
+/// `step` asked before each write.
+fn profile_at(
+    root: &Path,
+    minutes: i64,
+    name: &str,
+    limit: &dyn Fn() -> usize,
+    step: &mut Step<'_>,
+) -> Result<Taken, BackupError> {
+    let stamp = format!("20261220-{minutes:06}");
+    guarded(root, |g| {
+        capture_profile_with(g, &plan_at(&stamp, minutes, limit), name, step)
+    })
+}
+
+#[test]
+fn a_profile_is_saved_named_and_pinned_in_its_one_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 0).id;
+    let mut steps = Vec::new();
+    let p = profile_at(&root, 1, "  Sniper  ", &kept, &mut |s| {
+        steps.push(s.to_string());
+        Ok(())
+    })
+    .unwrap();
+    // backup.json is written once, after the copies: never unlocked first.
+    assert_eq!(steps.iter().filter(|s| s.as_str() == "record").count(), 1);
+    let meta = load(&root, &p.id).unwrap().meta;
+    assert_eq!(meta.name.as_deref(), Some("Sniper"));
+    assert!(meta.locked);
+    assert_eq!(meta.rev, 0);
+    assert_eq!(meta.reason, Reason::Manual);
+    assert_ne!(meta.line.as_deref(), Some(load(&root, &a).unwrap().line()));
+    assert_eq!(pinned(&root), [p.id.as_str()]);
+    assert!(!locked_of(&root, &a));
+    // Two profiles of the same name are two lines, both pinned.
+    let q = profile_at(&root, 2, "Sniper", &kept, &mut ok_step).unwrap();
+    let mut both = pinned(&root);
+    both.sort();
+    assert_eq!(both, [p.id.clone(), q.id]);
+}
+
+#[test]
+fn a_profile_name_is_checked_as_a_rename_is_and_must_not_be_blank() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let long = "x".repeat(NAME_CHARS + 1);
+    for bad in ["", "   ", "a\nb", "a\u{2028}b", long.as_str()] {
+        let mut wrote = false;
+        let done = profile_at(&root, 0, bad, &kept, &mut |_| {
+            wrote = true;
+            Ok(())
+        });
+        assert_eq!(done.map(|t| t.id), Err(BackupError::BadName), "{bad:?}");
+        assert!(!wrote, "{bad:?}");
+        assert!(ids_of(&root).is_empty(), "{bad:?}");
+    }
+    let most = "y".repeat(NAME_CHARS);
+    assert!(profile_at(&root, 1, &most, &kept, &mut ok_step).is_ok());
+}
+
+#[test]
+fn a_stop_at_any_step_of_a_profile_before_its_record_leaves_nothing() {
+    let mut n = 1;
+    loop {
+        let dir = tempfile::tempdir().unwrap();
+        let root = install(dir.path());
+        let a = take(&root, 0).id;
+        let mut seen = 0;
+        let mut at_record = false;
+        let done = profile_at(&root, 1, "Sniper", &kept, &mut |step| {
+            seen += 1;
+            if seen == n {
+                at_record = step == "record";
+                return Err(io::Error::other("stopped"));
+            }
+            Ok(())
+        });
+        assert!(done.is_err(), "step {n}");
+        assert!(pinned(&root).is_empty(), "step {n}");
+        assert_eq!(ids_of(&root), [a.as_str()], "step {n}");
+        if at_record {
+            break;
+        }
+        n += 1;
+    }
+}
+
+#[test]
+fn a_profile_prunes_no_backup_and_is_never_pruned_or_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..KEPT as i64).map(|m| take(&root, m).id).collect();
+    let p = profile_at(&root, 10, "Sniper", &kept, &mut ok_step).unwrap();
+    assert!(p.pruned.is_empty(), "{:?}", p.pruned);
+    for id in &ids {
+        assert!(ids_of(&root).contains(id), "{id}");
+    }
+    for m in 20..28 {
+        take(&root, m);
+    }
+    assert_eq!(pinned(&root), [p.id.as_str()]);
+    let others = list(&root).unwrap().iter().filter(|b| !b.is_pinned).count();
+    assert_eq!(others, KEPT);
+}

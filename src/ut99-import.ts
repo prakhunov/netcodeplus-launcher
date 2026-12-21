@@ -22,6 +22,7 @@
 // after a first install and from the old-ini note.
 
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { icon } from "./ut99-icons";
 
 import {
   afterValue,
@@ -682,8 +683,8 @@ function idleHtml(): string {
         <div class="src">Review binds, mouse, HUD and IG+ settings before importing. Choose the folder containing System or a launcher ZIP.</div>
         <div class="src">Your original files stay unchanged.</div>
         <div class="ut99-row ut99-import-btns">
-          <button type="button" class="ut99-secondary" data-ut99-import="pick"${dis}>From UT99 folder…</button>
-          <button type="button" class="ut99-secondary" data-ut99-import="pickzip"${dis}>From ZIP file…</button>
+          <button type="button" class="ut99-secondary" data-ut99-import="pick"${dis}>${icon("folder")}From UT99 folder…</button>
+          <button type="button" class="ut99-secondary" data-ut99-import="pickzip"${dis}>${icon("zip")}From ZIP file…</button>
         </div>
       </section>
       <section class="ut99-import-col" aria-labelledby="ut99-import-out">
@@ -691,7 +692,7 @@ function idleHtml(): string {
         <div class="src">Save your settings, crosshairs and hit sounds in one ZIP file for another PC.</div>
         <div class="src ut99-import-nopw">Saved passwords and binds that might contain one are excluded.</div>
         <div class="ut99-row ut99-import-btns">
-          <button type="button" class="ut99-secondary" data-ut99-import="export"${dis}>${imp.exporting ? "Exporting…" : "Export to ZIP…"}</button>
+          <button type="button" class="ut99-secondary" data-ut99-import="export"${dis}>${icon("export")}${imp.exporting ? "Exporting…" : "Export to ZIP…"}</button>
         </div>
       </section>
     </div>

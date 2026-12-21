@@ -681,9 +681,10 @@ pub(crate) fn capture_with(
 
 /// [`capture_with`] of the files as `held` holds them, read by the caller:
 /// what the backup holds is exactly what the caller's later steps compare
-/// against. `profile`: the line, name and next revision of the pinned backup
-/// it overwrites ([`overwrite`]): the new one gets them and is locked, in its
-/// one write of `backup.json`; `None`: a fresh line, revision 0, no name, not
+/// against. `profile`: the line, name and revision of a pinned backup: the
+/// pinned backup it overwrites ([`overwrite`]) or a new named one
+/// ([`capture_profile`]); the new one gets them and is locked, in its one
+/// write of `backup.json`; `None`: a fresh line, revision 0, no name, not
 /// locked.
 fn capture_held(
     inside: &Closed<'_>,
@@ -1547,6 +1548,47 @@ fn listed_one(root: &Path, id: &str) -> Result<(Backup, Vec<Backup>), BackupErro
         .cloned()
         .ok_or(BackupError::Gone)?;
     Ok((one, all))
+}
+
+/// Save the settings files of the game in use as a new named, pinned
+/// backup: a fresh line, revision 0, the name `name` (checked by
+/// [`valid_name`]; a blank one is refused) and locked, all in the one
+/// write of its `backup.json`, as [`capture`] writes it. Never an
+/// unlocked or unnamed copy first; being pinned, it is not counted toward
+/// the limit, so it makes the retention pass delete nothing it wouldn't
+/// have deleted anyway.
+///
+/// # Errors
+///
+/// [`BackupError::BadName`] before anything is read or written; otherwise
+/// as [`capture`].
+pub fn capture_profile(
+    inside: &Closed<'_>,
+    plan: &Plan<'_>,
+    name: &str,
+) -> Result<Taken, BackupError> {
+    capture_profile_with(inside, plan, name, &mut |_| Ok(()))
+}
+
+/// [`capture_profile`] with `step` asked right before each write.
+pub(crate) fn capture_profile_with(
+    inside: &Closed<'_>,
+    plan: &Plan<'_>,
+    name: &str,
+    step: &mut Step<'_>,
+) -> Result<Taken, BackupError> {
+    let name = valid_name(Some(name))?.ok_or(BackupError::BadName)?;
+    let held = read_now(inside)?;
+    let line = fresh_line();
+    capture_held(
+        inside,
+        Reason::Manual,
+        plan,
+        &[],
+        held,
+        Some((&line, Some(&name), 0)),
+        step,
+    )
 }
 
 /// Overwrite the pinned backup `id` ([`Backup::is_pinned`]) with the
