@@ -49,6 +49,8 @@ import {
   restoreCall,
   restoreQuestion,
   restoreRequest,
+  refusalShown,
+  REMOVALS_CHANGED,
   restoreStep,
   rowRemovesText,
   shownStep,
@@ -277,6 +279,18 @@ const sentBackup = (b: Ut99Backup): Ut99Backup => ({
   removes: b.removes ?? [],
   pg_values: b.pg_values ?? (b.same_build ? null : b.keys_recorded ? "added" : "no_record"),
 });
+const REFUSAL_KEYS = {
+  message: 1,
+  backup: 1,
+  restored: 1,
+  left: 1,
+  step_changed: 1,
+  removals_changed: 1,
+  list: 1,
+} satisfies Record<keyof Ut99RestoreRefusal, 1>;
+// backups.json's refusals gain these with the backend change that sends
+// them; undo.json already has them.
+const PENDING_REFUSAL_KEYS = ["list", "removals_changed", "step_changed"];
 const LIST_KEYS = { backups: 1, step: 1 } satisfies Record<keyof Ut99Backups, 1>;
 const REASON_KEYS: Record<Ut99BackupReason["kind"], string[]> = {
   import: ["kind", "source"],
@@ -315,8 +329,8 @@ test("the backups the backend sends have exactly the fields the tab reads", () =
   }
   for (const r of backupsWire.dismiss.returns) checkList(r.value, "dismiss");
   for (const r of backupsWire.restore.refusals) {
-    assert.deepEqual([...keys(r.value), "step_changed"].sort(), keys({ message: 1, backup: 1, restored: 1, left: 1, step_changed: 1 } satisfies Record<keyof Ut99RestoreRefusal, 1>));
-    assert.deepEqual(restoreRefusal(r.value), { ...r.value, step_changed: null }, r.name);
+    assert.deepEqual([...keys(r.value), ...PENDING_REFUSAL_KEYS].sort(), keys(REFUSAL_KEYS));
+    assert.deepEqual(restoreRefusal(r.value), { ...r.value, step_changed: null, removals_changed: false, list: null }, r.name);
   }
   for (const r of backupsWire.restore_pg.returns) {
     assert.deepEqual(keys(r.value), keys({ ...PRUNED_KEYS, backup: 1, kept: 1 } satisfies Record<keyof Ut99ResetBackup, 1>));
@@ -332,7 +346,7 @@ test("the tab sends the backups commands as the backend takes them", () => {
   assert.deepEqual(dismissStepCall(backupsWire.dismiss.args.id), { command: backupsWire.dismiss.command, args: backupsWire.dismiss.args });
   const listed = backupsWire.list.returns[1].value.backups.find((b) => b.id === backupsWire.restore.args.id);
   if (!listed) throw new Error("the restored backup is not in the list");
-  assert.deepEqual(restoreCall(listed, backupsWire.restore.args.backup, false), { command: backupsWire.restore.command, args: { ...backupsWire.restore.args, undo: false } });
+  assert.deepEqual(restoreCall(listed, backupsWire.restore.args.backup, false, []), { command: backupsWire.restore.command, args: { ...backupsWire.restore.args, undo: false, removes: [] } });
   const pg = backupsWire.restore_pg.args;
   assert.deepEqual(resetSettingsCall(pg.file, pg.backup), { command: backupsWire.restore_pg.command, args: pg });
   // Import sends the rows as before, with `backup`.
@@ -340,7 +354,7 @@ test("the tab sends the backups commands as the backend takes them", () => {
   const sent = withBackup({ list: imp.list, digest: imp.digest, rows: imp.rows }, imp.backup === true);
   assert.deepEqual(sent, imp);
   // A plain sentence is a refusal with nothing put back.
-  assert.deepEqual(restoreRefusal("no"), { message: "no", backup: null, restored: [], left: [], step_changed: null });
+  assert.deepEqual(restoreRefusal("no"), { message: "no", backup: null, restored: [], left: [], step_changed: null, removals_changed: false, list: null });
 });
 
 test("Dismiss of the Undo line takes it away, through the backend's answer", () => {
@@ -389,7 +403,7 @@ test("restore, Restore PG settings and import send `backup` as decided, true and
   for (const q of backupsWire.restore.requests) {
     const b = backups.find((x) => x.id === q.args.id);
     if (!b) throw new Error(`${q.name}: the backup is not in the list`);
-    assert.deepEqual(restoreCall(b, q.args.backup, false), { command: backupsWire.restore.command, args: { ...q.args, undo: false } }, q.name);
+    assert.deepEqual(restoreCall(b, q.args.backup, false, []), { command: backupsWire.restore.command, args: { ...q.args, undo: false, removes: [] } }, q.name);
   }
   for (const q of backupsWire.restore_pg.requests) {
     assert.deepEqual(resetSettingsCall(q.args.file, q.args.backup), { command: backupsWire.restore_pg.command, args: q.args }, q.name);
@@ -693,17 +707,17 @@ test("a backup of another build is restored like any other: the tab sends it, an
   const b = backups.find((x) => x.id === other.args.id);
   if (!b) throw new Error("the backup of another build is not in the list");
   assert.equal(b.same_build, false);
-  assert.deepEqual(restoreCall(b, other.args.backup, false), { command: backupsWire.restore.command, args: { ...other.args, undo: false } });
+  assert.deepEqual(restoreCall(b, other.args.backup, false, []), { command: backupsWire.restore.command, args: { ...other.args, undo: false, removes: [] } });
   assert.equal(otherBuildText(b), "Made on v469e (32-bit)");
   const date = "10 Dec 2026 at 21:30";
   // Automatic backups on: one confirmation.
   assert.equal(
-    restoreQuestion(b, date),
+    restoreQuestion(restoreStep(b, date)),
     "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now get PG's values. Your current settings are backed up first.",
   );
   const unrecorded = { ...b, pg_values: "no_record" as const };
   assert.equal(
-    restoreQuestion(unrecorded, date),
+    restoreQuestion(restoreStep(unrecorded, date)),
     "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nThis backup was made on v469e (32-bit). Your settings files are replaced with the ones from that backup. Settings that are new in the build you have now keep the game's own defaults. Your current settings are backed up first.",
   );
   // Automatic backups off: the one question with three buttons, which claims no backup.
@@ -718,7 +732,7 @@ test("a backup of another build is restored like any other: the tab sends it, an
   const same = backups.find((x) => x.same_build);
   if (!same) throw new Error("the fixture has no backup of the installed build");
   assert.deepEqual(restoreStep(same, date), { kind: "restore", date, removes: [] });
-  assert.equal(restoreQuestion(same, date), "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nYour settings as they are now are saved as a new backup first.");
+  assert.equal(restoreQuestion(restoreStep(same, date)), "Put your settings back as they were on 10 Dec 2026 at 21:30?\n\nYour settings as they are now are saved as a new backup first.");
 });
 
 test("a step names the settings new in this build that got PG's values: a few, then how many more", () => {
@@ -760,8 +774,9 @@ const undoWire = read("undo.json") as {
   list_b: Ut99Backups;
   restore: {
     command: string;
-    requests: { name: string; args: { id: string; backup: boolean; undo: boolean } }[];
+    requests: { name: string; args: { id: string; backup: boolean; undo: boolean; removes: string[] } }[];
     step_changed: { name: string; value: Ut99RestoreRefusal };
+    removals_changed: { name: string; value: Ut99RestoreRefusal; list_while_asking: Ut99Backups };
     removed: { name: string; value: Ut99Restored };
   };
   install_failures: { name: string; value: unknown }[];
@@ -772,8 +787,11 @@ const [stepB] = undoWire.list_b.backups;
 test("undo.json has exactly the fields the tab reads", () => {
   checkList(undoWire.list_a, "list_a", []);
   checkList(undoWire.list_b, "list_b", []);
-  const refused = undoWire.restore.step_changed.value;
-  assert.deepEqual(keys(refused), keys({ message: 1, backup: 1, restored: 1, left: 1, step_changed: 1 } satisfies Record<keyof Ut99RestoreRefusal, 1>));
+  for (const refused of [undoWire.restore.step_changed.value, undoWire.restore.removals_changed.value]) {
+    assert.deepEqual(keys(refused), keys(REFUSAL_KEYS));
+    assert.deepEqual(restoreRefusal(refused), refused);
+  }
+  checkList(undoWire.restore.removals_changed.list_while_asking, "list_while_asking", []);
   assert.deepEqual(
     keys(undoWire.restore.removed.value),
     keys({ ...PRUNED_KEYS, backup: 1, restored: 1, removed: 1, already: 1, pg_added: 1, pg_not_added: 1, list: 1 } satisfies Record<keyof Ut99Restored, 1>),
@@ -784,26 +802,26 @@ test("the note's Undo sends the step it shows with `undo`; a Restore in the list
   const [undo, listed] = undoWire.restore.requests;
   // Two imports from the same folder: the line shown is B's, and Undo sends B.
   assert.equal(shownStep(undoWire.list_b, false)?.id, stepB.id);
-  assert.deepEqual(restoreRequest(stepB.id, true, true, undoWire.list_b, false), { command: undoWire.restore.command, args: undo.args }, undo.name);
+  assert.deepEqual(restoreRequest(stepB.id, true, true, undoWire.list_b, false, stepB.removes), { command: undoWire.restore.command, args: undo.args }, undo.name);
   // A Restore of A in the list is a choice of A, whatever the step is.
-  assert.deepEqual(restoreRequest(stepA.id, false, false, undoWire.list_b, false), { command: undoWire.restore.command, args: listed.args }, listed.name);
-  assert.deepEqual(restoreCall(stepA, false, false), { command: undoWire.restore.command, args: listed.args });
+  assert.deepEqual(restoreRequest(stepA.id, false, false, undoWire.list_b, false, stepA.removes), { command: undoWire.restore.command, args: listed.args }, listed.name);
+  assert.deepEqual(restoreCall(stepA, false, false, []), { command: undoWire.restore.command, args: listed.args });
   // A Restore of a backup the list no longer has sends nothing.
-  assert.equal(restoreRequest("20200101-000000", false, true, undoWire.list_b, false), null);
+  assert.equal(restoreRequest("20200101-000000", false, true, undoWire.list_b, false, []), null);
 });
 
 test("an Undo clicked for A restores nothing once B may be the step", () => {
   // The click was on A's line; B's list answered while the question was open.
-  assert.equal(restoreRequest(stepA.id, true, true, undoWire.list_a, false)?.args.id, stepA.id);
-  assert.equal(restoreRequest(stepA.id, true, true, undoWire.list_b, false), null);
-  assert.equal(restoreRequest(stepA.id, true, false, undoWire.list_b, false), null);
+  assert.equal(restoreRequest(stepA.id, true, true, undoWire.list_a, false, [])?.args.id, stepA.id);
+  assert.equal(restoreRequest(stepA.id, true, true, undoWire.list_b, false, []), null);
+  assert.equal(restoreRequest(stepA.id, true, false, undoWire.list_b, false, []), null);
   // B's import answered, its list didn't yet (or its read failed): A's line
   // is gone, and an Undo clicked on it sends nothing.
   assert.equal(shownStep(undoWire.list_a, true), null);
-  assert.equal(restoreRequest(stepA.id, true, true, undoWire.list_a, true), null);
+  assert.equal(restoreRequest(stepA.id, true, true, undoWire.list_a, true, []), null);
   // Without a step, nothing; the history Restore of A still goes.
-  assert.equal(restoreRequest(stepA.id, true, true, null, false), null);
-  assert.notEqual(restoreRequest(stepA.id, false, true, undoWire.list_a, true), null);
+  assert.equal(restoreRequest(stepA.id, true, true, null, false, []), null);
+  assert.notEqual(restoreRequest(stepA.id, false, true, undoWire.list_a, true, []), null);
 });
 
 test("an Undo the backend refuses because the step changed shows the step as it is now", () => {
@@ -813,6 +831,44 @@ test("an Undo the backend refuses because the step changed shows the step as it 
   assert.equal(shownStep(r.step_changed, false)?.id, stepB.id);
   // Every other refusal has none.
   for (const x of backupsWire.restore.refusals) assert.equal(restoreRefusal(x.value).step_changed, null, x.name);
+  const shown = refusalShown(r);
+  assert.deepEqual(shown, { message: r.message, top: true, list: undoWire.list_b, filesChanged: false, reread: false });
+});
+
+test("Restore sends the files its question named as deleted, even when the list changed while it was open", () => {
+  const date = "20 Dec 2026 at 10:15";
+  // The question for B named InstaGibPlus.ini.
+  const asked = restoreStep(stepB, date);
+  assert.deepEqual(asked.removes, ["InstaGibPlus.ini"]);
+  assert.equal(restoreQuestion(asked).includes("Restore deletes your InstaGibPlus.ini"), true);
+  // While it was open, a list came in where B would delete User.ini too.
+  const now = undoWire.restore.removals_changed.list_while_asking;
+  assert.deepEqual(now.backups.find((b) => b.id === stepB.id)?.removes, ["User.ini", "InstaGibPlus.ini"]);
+  const [undo] = undoWire.restore.requests;
+  assert.deepEqual(restoreRequest(stepB.id, true, true, now, false, asked.removes), { command: undoWire.restore.command, args: undo.args });
+  // A question that named none sends none, whatever the list says now.
+  assert.deepEqual(restoreRequest(stepB.id, false, true, now, false, [])?.args.removes, []);
+});
+
+test("a Restore refused because the files it would delete changed restores nothing and shows the list as it is now", () => {
+  const refused = restoreRefusal(undoWire.restore.removals_changed.value);
+  assert.equal(refused.removals_changed, true);
+  assert.deepEqual(refused.restored, []);
+  const shown = refusalShown(refused);
+  assert.deepEqual(shown, {
+    message: "Your settings files changed since the launcher asked, so nothing was restored. Click Restore again to see what it would delete now.",
+    top: false,
+    list: undoWire.restore.removals_changed.value.list,
+    filesChanged: false,
+    reread: false,
+  });
+  assert.equal(shown.message, REMOVALS_CHANGED);
+  // Without a list it is read again; still nothing was put back.
+  assert.deepEqual(refusalShown({ ...refused, list: null }), { ...shown, list: null, reread: true });
+  // Every other refusal is no such refusal.
+  for (const x of backupsWire.restore.refusals) assert.equal(restoreRefusal(x.value).removals_changed, false, x.name);
+  // A part-way refusal still says files were put back.
+  assert.equal(refusalShown(restoreRefusal(backupsWire.restore.refusals[0].value)).filesChanged, true);
 });
 
 test("rows made in the same minute read differently; others keep the minute", () => {
@@ -845,7 +901,7 @@ test("Restore names the settings files it deletes, before and after", () => {
   assert.equal(rowRemovesText(stepA), null);
   // Backed up first without asking.
   assert.equal(
-    restoreQuestion(one, date),
+    restoreQuestion(restoreStep(one, date)),
     "Put your settings back as they were on 20 Dec 2026 at 10:15?\n\nRestore deletes your InstaGibPlus.ini, because this backup doesn't have it.\n\nYour settings as they are now are saved as a new backup first.",
   );
   // Asked: without a backup the files are lost.
@@ -872,7 +928,7 @@ test("a backup of another build promises PG's values only when the backend says 
   // Offline: PG's list for this build isn't at hand.
   assert.equal(other.pg_values, "no_list");
   assert.equal(
-    restoreQuestion(other, date),
+    restoreQuestion(restoreStep(other, date)),
     `${head} Settings that are new in the build you have now don't get PG's values, because the launcher doesn't have PG's settings list for this build right now. They keep the game's own defaults. Your current settings are backed up first.`,
   );
   assert.equal(
@@ -880,9 +936,9 @@ test("a backup of another build promises PG's values only when the backend says 
     `${head} Settings that are new in the build you have now don't get PG's values, because the launcher doesn't have PG's settings list for this build right now. They keep the game's own defaults.\n\nBack up your current settings first?`,
   );
   // Recorded, but the backend can't add them: no promise either.
-  assert.equal(restoreQuestion({ ...other, keys_recorded: true, pg_values: "no_list" }, date).includes("you have now get PG's values"), false);
-  assert.equal(restoreQuestion({ ...other, pg_values: "added" }, date).includes("new in the build you have now get PG's values."), true);
-  assert.equal(restoreQuestion({ ...other, pg_values: "no_record" }, date).includes("new in the build you have now keep the game's own defaults."), true);
+  assert.equal(restoreQuestion(restoreStep({ ...other, keys_recorded: true, pg_values: "no_list" }, date)).includes("you have now get PG's values"), false);
+  assert.equal(restoreQuestion(restoreStep({ ...other, pg_values: "added" }, date)).includes("new in the build you have now get PG's values."), true);
+  assert.equal(restoreQuestion(restoreStep({ ...other, pg_values: "no_record" }, date)).includes("new in the build you have now keep the game's own defaults."), true);
 });
 
 test("Install, Update and Repair errors: a sentence or an object, the game switched and notes kept", () => {

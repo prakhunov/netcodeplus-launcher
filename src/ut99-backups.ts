@@ -31,6 +31,7 @@ import {
   newestMade,
   otherBuildText,
   restoreQuestion,
+  refusalShown,
   restoreRefusal,
   restoreRequest,
   restoreStep,
@@ -336,19 +337,21 @@ function notSent(undo: boolean): void {
 // `undo`: the Undo of the note at the top, for the step it showed (`id`);
 // the box, with the result, is brought into view. An Undo is sent only
 // while the step still names `id`, checked at the click and again once the
-// question is answered, and the backend checks it once more.
+// question is answered, and the backend checks it once more. The files the
+// question names as deleted are the ones sent: the backend restores
+// nothing when they are no longer the ones it would delete.
 async function restore(id: string, undo: boolean): Promise<void> {
   if (box.busy) return;
-  if (restoreRequest(id, undo, true, box.list, box.stepStale) === null) return notSent(undo);
+  if (restoreRequest(id, undo, true, box.list, box.stepStale, []) === null) return notSent(undo);
   const b = box.list?.backups.find((x) => x.id === id);
   if (!b) return notSent(undo);
-  const date = backupDate();
-  const backup = await askStep(backsUpAutomatically(hooks.backupsKept()), restoreStep(b, date(b.at)), () =>
-    confirm(restoreQuestion(b, date(b.at)), { title: "Restore settings", kind: "warning", okLabel: "Restore", cancelLabel: "Cancel" }),
+  const step = restoreStep(b, backupDate()(b.at));
+  const backup = await askStep(backsUpAutomatically(hooks.backupsKept()), step, () =>
+    confirm(restoreQuestion(step), { title: "Restore settings", kind: "warning", okLabel: "Restore", cancelLabel: "Cancel" }),
   );
   if (backup === null || box.busy) return;
   // A list or a change that answered while the question was open counts.
-  const call = restoreRequest(id, undo, backup, box.list, box.stepStale);
+  const call = restoreRequest(id, undo, backup, box.list, box.stepStale, step.removes);
   if (call === null) return notSent(undo);
   box.busy = true;
   startUt99Action();
@@ -369,17 +372,14 @@ async function restore(id: string, undo: boolean): Promise<void> {
     // Already as in the backup: no file changed.
     if (!r.already) hooks.filesChanged();
   } catch (err) {
-    const refused = restoreRefusal(err);
-    if (refused.step_changed !== null) {
-      // Nothing was touched: the line of the step as it is now is shown.
-      keep(refused.step_changed);
-      showResult("tab", `<span class="warn">${escape(refused.message)}</span>`);
-      inBox = false;
-    } else {
-      showResult("backups", `<span class="ut99-danger">${escape(refused.message)}</span>`);
-      box.busy = false;
-      // Part-way: files may have been put back, and the step moved.
-      if (refused.restored.length > 0) hooks.filesChanged();
+    const shown = refusalShown(restoreRefusal(err));
+    showResult(shown.top ? "tab" : "backups", `<span class="${shown.top ? "warn" : "ut99-danger"}">${escape(shown.message)}</span>`);
+    inBox = !shown.top;
+    // A refusal that touched nothing comes with the list as it is now.
+    if (shown.list !== null) keep(shown.list);
+    box.busy = false;
+    if (shown.filesChanged) hooks.filesChanged();
+    if (shown.reread) {
       stepMayChange();
       reread = true;
     }

@@ -296,13 +296,18 @@ export interface Ut99Restored extends Ut99Pruned {
 // A refused or part-way restore: part-way when `restored` names a file.
 // `step_changed`: an Undo refused because the step no longer names the
 // backup it was clicked for; nothing was touched, and this is the list as
-// it is now. null for every other refusal.
+// it is now. null for every other refusal. `removals_changed`: refused
+// because the files the restore would delete are no longer the ones the
+// question named; nothing was touched, and `list` is the list as it is now
+// (null when it couldn't be read).
 export interface Ut99RestoreRefusal {
   message: string;
   backup: string | null;
   restored: string[];
   left: string[];
   step_changed: Ut99Backups | null;
+  removals_changed: boolean;
+  list: Ut99Backups | null;
 }
 
 // What Restore PG settings answers (the tab's own fields aside).
@@ -322,31 +327,40 @@ export function dismissStepCall(id: string): { command: "ut99_backup_dismiss_ste
 
 // What Restore of `b` sends; `backup` from [`backupArg`]. `undo`: clicked
 // in the note's line about the step, so the backend restores it only while
-// the step still names it.
+// the step still names it. `removes`: the settings files the question named
+// as deleted, so the backend restores only while those are what it would
+// delete.
 export interface RestoreCall {
   command: "ut99_backup_restore";
-  args: { id: string; backup: boolean; undo: boolean };
+  args: { id: string; backup: boolean; undo: boolean; removes: string[] };
 }
 
-export function restoreCall(b: Ut99Backup, backup: boolean, undo: boolean): RestoreCall {
-  return { command: "ut99_backup_restore", args: { id: b.id, backup, undo } };
+export function restoreCall(b: Ut99Backup, backup: boolean, undo: boolean, removes: readonly string[]): RestoreCall {
+  return { command: "ut99_backup_restore", args: { id: b.id, backup, undo, removes: [...removes] } };
 }
 
 // What a Restore click on the backup `id` sends once its question is
 // answered (`backup`), from the list as the tab holds it now (`stale`: the
-// step may have changed since it was read). An Undo (`undo`) is sent only
-// while the step still names `id`; a restore from the list is sent while
-// the list has `id`. null: nothing is sent.
+// step may have changed since it was read), with `removes` exactly as the
+// question named them, whatever the list says now. An Undo (`undo`) is
+// sent only while the step still names `id`; a restore from the list is
+// sent while the list has `id`. null: nothing is sent.
 export function restoreRequest(
   id: string,
   undo: boolean,
   backup: boolean,
   list: Ut99Backups | null,
   stale: boolean,
+  removes: readonly string[],
 ): RestoreCall | null {
   const b = undo ? shownStep(list, stale) : (list?.backups.find((x) => x.id === id) ?? null);
-  return b && b.id === id ? restoreCall(b, backup, undo) : null;
+  return b && b.id === id ? restoreCall(b, backup, undo, removes) : null;
 }
+
+// What the tab says when the backend refused because the files a restore
+// would delete changed after the question.
+export const REMOVALS_CHANGED =
+  "Your settings files changed since the launcher asked, so nothing was restored. Click Restore again to see what it would delete now.";
 
 // What the tab says when an Undo is no longer for the last change.
 export const STEP_MOVED =
@@ -375,9 +389,31 @@ export function restoreRefusal(err: unknown): Ut99RestoreRefusal {
       restored: r.restored ?? [],
       left: r.left ?? [],
       step_changed: r.step_changed ?? null,
+      removals_changed: r.removals_changed === true,
+      list: r.list ?? null,
     };
   }
-  return { message: String(err), backup: null, restored: [], left: [], step_changed: null };
+  return { message: String(err), backup: null, restored: [], left: [], step_changed: null, removals_changed: false, list: null };
+}
+
+// What the tab does with a refusal `r`: the sentence it shows, whether at
+// the top (`top`) or in the backups box; the list to keep (null: none
+// came); whether files were put back (the settings are read again); and
+// whether the list is read again. A refusal that touched nothing never
+// says files were put back.
+export interface RefusalShown {
+  message: string;
+  top: boolean;
+  list: Ut99Backups | null;
+  filesChanged: boolean;
+  reread: boolean;
+}
+
+export function refusalShown(r: Ut99RestoreRefusal): RefusalShown {
+  if (r.step_changed !== null) return { message: r.message, top: true, list: r.step_changed, filesChanged: false, reread: false };
+  if (r.removals_changed) return { message: REMOVALS_CHANGED, top: false, list: r.list, filesChanged: false, reread: r.list === null };
+  // Part-way: files may have been put back, and the step moved.
+  return { message: r.message, top: false, list: null, filesChanged: r.restored.length > 0, reread: true };
 }
 
 // The backup the note's Undo puts back, from the list.
@@ -455,21 +491,23 @@ function removesText(files: readonly string[]): string {
 }
 
 // The restore step of `b` for [`backupPrompt`], `date` its date as shown.
-export function restoreStep(b: Ut99Backup, date: string): BackupStep {
+// Its `removes` are the names the question shows, and the ones the
+// restore request sends.
+export function restoreStep(b: Ut99Backup, date: string): RestoreStep {
   return b.same_build
-    ? { kind: "restore", date, removes: b.removes }
+    ? { kind: "restore", date, removes: [...b.removes] }
     : { kind: "restore", date, removes: [], other: { build: `${b.build.tag} (${archLabel(b.build.arch)})`, pg: b.pg_values } };
 }
 
-// What Restore of `b` asks when the launcher backs up without asking.
-export function restoreQuestion(b: Ut99Backup, date: string): string {
-  const ask = `Put your settings back as they were on ${date}?`;
-  if (b.same_build) {
-    const removes = removesText(b.removes);
+// What a restore `step` ([`restoreStep`]) asks when the launcher backs up
+// without asking.
+export function restoreQuestion(step: RestoreStep): string {
+  const ask = `Put your settings back as they were on ${step.date}?`;
+  if (!step.other) {
+    const removes = removesText(step.removes);
     return `${ask}\n\n${removes ? `${removes}\n\n` : ""}Your settings as they are now are saved as a new backup first.`;
   }
-  const build = `${b.build.tag} (${archLabel(b.build.arch)})`;
-  return `${ask}\n\n${otherBuildRestore(build, b.pg_values)} Your current settings are backed up first.`;
+  return `${ask}\n\n${otherBuildRestore(step.other.build, step.other.pg)} Your current settings are backed up first.`;
 }
 
 // What a step that added PG's values for settings new in the build in use
@@ -599,12 +637,19 @@ export interface BackupPrompt {
   cancel: string;
 }
 
+// `removes`: the settings files it deletes (a backup's `removes`).
+// `other`: the backup was made on another build (`build` named as a row
+// names it); `pg`: its `pg_values`.
+export interface RestoreStep {
+  kind: "restore";
+  date: string;
+  removes: string[];
+  other?: { build: string; pg: Ut99PgValues | null };
+}
+
 export type BackupStep =
   | { kind: "reset"; file: string }
-  // `removes`: the settings files it deletes (a backup's `removes`).
-  // `other`: the backup was made on another build (`build` named as a row
-  // names it); `pg`: its `pg_values`.
-  | { kind: "restore"; date: string; removes: string[]; other?: { build: string; pg: Ut99PgValues | null } }
+  | RestoreStep
   // `settings`: how many, as the Import button says it ("12 settings").
   | { kind: "import"; settings: string }
   | { kind: "use_pg_all" }
