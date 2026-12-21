@@ -676,7 +676,7 @@ pub(crate) fn capture_with(
     step: &mut Step<'_>,
 ) -> Result<Taken, BackupError> {
     let held = read_now(inside)?;
-    capture_held(inside, reason, plan, keep, held, None, step)
+    capture_held(inside, reason, plan, keep, &[], held, None, step)
 }
 
 /// [`capture_with`] of the files as `held` holds them, read by the caller:
@@ -685,12 +685,15 @@ pub(crate) fn capture_with(
 /// pinned backup it overwrites ([`overwrite`]) or a new named one
 /// ([`capture_profile`]); the new one gets them and is locked, in its one
 /// write of `backup.json`; `None`: a fresh line, revision 0, no name, not
-/// locked.
+/// locked. Its retention pass never deletes one of `keep` nor of
+/// `uncounted`, and leaves those of `uncounted` out of the count.
+#[allow(clippy::too_many_arguments)]
 fn capture_held(
     inside: &Closed<'_>,
     reason: Reason,
     plan: &Plan<'_>,
     keep: &[&str],
+    uncounted: &[&str],
     held: Held,
     profile: Option<(&str, Option<&str>, u32)>,
     step: &mut Step<'_>,
@@ -783,6 +786,7 @@ fn capture_held(
         inside.root(),
         plan.limit,
         &[&[id.as_str()], keep].concat(),
+        uncounted,
         step,
     );
     Ok(Taken {
@@ -950,8 +954,9 @@ fn write_retiring(base: &Path, entries: &[Retiring]) -> io::Result<()> {
 }
 
 /// Delete the backups of `root` beyond the `limit()` most recently used,
-/// oldest first, never one of `keep` nor a pinned one; pinned ones are not
-/// counted. The newest copy of a line ([`Backup::revision`]) is never deleted while
+/// oldest first, never one of `keep` or `uncounted` nor a pinned one;
+/// pinned ones and those of `uncounted` are not counted. The newest copy of
+/// a line ([`Backup::revision`]) is never deleted while
 /// an older copy of it is there: its oldest copy goes in its place, however
 /// recently used, so a line loses its newest copy only as its last one.
 /// `limit()` is asked again before
@@ -964,6 +969,7 @@ fn prune(
     root: &Path,
     limit: &dyn Fn() -> usize,
     keep: &[&str],
+    uncounted: &[&str],
     step: &mut Step<'_>,
 ) -> (Vec<String>, Vec<String>) {
     let base = backups_dir(root);
@@ -974,7 +980,12 @@ fn prune(
             return (Vec::new(), Vec::new());
         }
     };
-    let all: Vec<&Backup> = listed.iter().filter(|b| !b.is_pinned).collect();
+    let keep = [keep, uncounted].concat();
+    let keep = keep.as_slice();
+    let all: Vec<&Backup> = listed
+        .iter()
+        .filter(|b| !b.is_pinned && !uncounted.contains(&b.id.as_str()))
+        .collect();
     if !base.exists() {
         return (Vec::new(), Vec::new());
     }
@@ -992,10 +1003,11 @@ fn prune(
     };
     finish_recorded(root, &mut record, &mut notes, step);
     let mut pruned = Vec::new();
-    // Gone (or tried) this pass, and the newest copies spared for an older
-    // one: a slot that comes to a backup already gone takes a spared one.
+    // Gone (or tried) this pass, and each newest copy spared for an older
+    // one, with the id of that older one: the slot of that id, when it comes,
+    // takes that spared copy and no other.
     let mut done: Vec<&str> = Vec::new();
-    let mut spared: Vec<&Backup> = Vec::new();
+    let mut spared: Vec<(&str, &Backup)> = Vec::new();
     for (at, slot) in all.iter().enumerate().rev() {
         if at < limit() {
             break;
@@ -1004,8 +1016,8 @@ fn prune(
             continue;
         }
         let candidate = if done.contains(&slot.id.as_str()) {
-            match spared.pop() {
-                Some(spared) => spared,
+            match spared.iter().position(|(gone, _)| *gone == slot.id) {
+                Some(pair) => spared.swap_remove(pair).1,
                 None => continue,
             }
         } else {
@@ -1015,7 +1027,7 @@ fn prune(
             continue;
         };
         if old.id != candidate.id {
-            spared.push(candidate);
+            spared.push((&old.id, candidate));
         }
         done.push(&old.id);
         match delete(root, &old.id, &mut record, step) {
@@ -1585,6 +1597,7 @@ pub(crate) fn capture_profile_with(
         Reason::Manual,
         plan,
         &[],
+        &[],
         held,
         Some((&line, Some(&name), 0)),
         step,
@@ -1595,8 +1608,8 @@ pub(crate) fn capture_profile_with(
 /// settings files of the game in use: a backup of its line with its name,
 /// locked, all in the one write of its `backup.json`, so it is the pinned
 /// copy from then on; until then `id` is. The copy replaced is an ordinary
-/// backup from then on: kept by this backup's own retention pass, counted
-/// from the next one.
+/// backup from then on: kept by this backup's own retention pass and not
+/// counted there, counted from the next one.
 ///
 /// # Errors
 ///
@@ -1627,6 +1640,7 @@ pub(crate) fn overwrite_with(
         inside,
         Reason::Manual,
         plan,
+        &[],
         &[id],
         held,
         Some((old.line(), old.meta.name.as_deref(), rev)),
@@ -1937,6 +1951,7 @@ pub(crate) fn restore_onto_with(
                 },
                 &Plan { limit, ..*plan },
                 &[id],
+                &[],
                 now_held.clone(),
                 None,
                 step,
@@ -1962,7 +1977,7 @@ pub(crate) fn restore_onto_with(
         return result;
     }
     let (pruned, mut notes) = match (mark(inside, &source, now, step), &taken) {
-        (Ok(()), Some(taken)) => prune(inside.root(), limit, &[taken.id.as_str(), id], step),
+        (Ok(()), Some(taken)) => prune(inside.root(), limit, &[taken.id.as_str(), id], &[], step),
         (Ok(()), None) => (Vec::new(), Vec::new()),
         (Err(e), _) => (Vec::new(), vec![not_marked(id, &e)]),
     };
