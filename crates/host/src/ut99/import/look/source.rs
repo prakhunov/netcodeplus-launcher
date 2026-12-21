@@ -88,7 +88,8 @@ impl Section<'_> {
 
     /// Keys this formula doesn't use, each checked with `check`. A value
     /// that can't be read stops the unit when [`Self::strict`]; otherwise
-    /// the key is only noted in [`Self::skipped`].
+    /// the key is only noted in [`Self::skipped`], and the unit's reading
+    /// doesn't rest on it: it isn't one of the unit's inputs.
     fn unused<T>(
         &self,
         keys: &[&'static str],
@@ -97,8 +98,12 @@ impl Section<'_> {
         for key in keys {
             // A key read here is one the formula doesn't use.
             let mark = self.used.borrow().len();
+            let read = self.touched.borrow().len();
             let bad = check(self, key).is_err();
             self.used.borrow_mut().truncate(mark);
+            if !self.strict {
+                self.touched.borrow_mut().truncate(read);
+            }
             if bad {
                 if self.strict {
                     return Err(Bad);

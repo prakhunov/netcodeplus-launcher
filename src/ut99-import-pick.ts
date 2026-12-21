@@ -128,6 +128,23 @@ export function picksOf<E>(
     );
 }
 
+// The rows with a question that Import doesn't send, as it says so: each
+// with its question's key as shown. An unticked question row holds back
+// the rows that go with its question; the backend checks that it is still
+// the question shown.
+export function untickedOf<E>(groups: PickGroup<E>[], ticked: ReadonlySet<string>): Unticked[] {
+  return groups
+    .flatMap((g) => g.rows)
+    .filter((r) => !ticked.has(r.id))
+    .flatMap((r) => (r.question ? [{ id: r.id, question: r.question.key }] : []));
+}
+
+// A question row Import doesn't send: its id and its question's key.
+export interface Unticked {
+  id: string;
+  question: string;
+}
+
 // What the count before Import asks for (ut99_import_choose): the rows of
 // the list `list` as Import would send them.
 export function chooseRequest<E>(
@@ -135,8 +152,8 @@ export function chooseRequest<E>(
   groups: PickGroup<E>[],
   ticked: ReadonlySet<string>,
   answers: ReadonlyMap<string, boolean>,
-): { list: number; rows: Pick<E>[] } {
-  return { list, rows: picksOf(groups, ticked, answers) };
+): { list: number; rows: Pick<E>[]; unticked: Unticked[] } {
+  return { list, rows: picksOf(groups, ticked, answers), unticked: untickedOf(groups, ticked) };
 }
 
 // What Import sends (ut99_import_apply): the list shown, the digest of the
@@ -146,8 +163,49 @@ export function applyRequest<E>(
   preview: { digest: string; groups: PickGroup<E>[] },
   ticked: ReadonlySet<string>,
   answers: ReadonlyMap<string, boolean>,
-): { list: number; digest: string; rows: Pick<E>[] } {
-  return { list, digest: preview.digest, rows: picksOf(preview.groups, ticked, answers) };
+): { list: number; digest: string; rows: Pick<E>[]; unticked: Unticked[] } {
+  return { ...chooseRequest(list, preview.groups, ticked, answers), digest: preview.digest };
+}
+
+// ---- the ticks when the list is read again --------------------------------
+
+// A row as carryChoices sees it: its id, its group and whether the list
+// ticks it at first.
+export interface CarryRow {
+  id: string;
+  group: string;
+  ticked: boolean;
+}
+
+export interface Carried {
+  ticked: Set<string>;
+  answers: Map<string, boolean>;
+  // The rows that start as the new list ticks them and matter: ticked now,
+  // or ticked or answered before. Each may sit where the search, the filter
+  // or a closed group hides it, so the tab shows all rows and says so.
+  reset: string[];
+}
+
+// The ticks and answers after the list was read again because it changed:
+// a row that is the same as before (`same`) keeps the player's tick and
+// answer; any other row (changed or new) starts as the new list ticks it,
+// without an answer.
+export function carryChoices<R extends CarryRow>(
+  before: readonly R[],
+  after: readonly R[],
+  ticked: ReadonlySet<string>,
+  answers: ReadonlyMap<string, boolean>,
+  same: (a: R, b: R) => boolean,
+): Carried {
+  const carried = (r: R) => before.some((b) => b.id === r.id && same(b, r));
+  const nowTicked = new Set(after.filter((r) => (carried(r) ? ticked.has(r.id) : r.ticked)).map((r) => r.id));
+  const nowAnswers = new Map(
+    after.filter((r) => carried(r) && nowTicked.has(r.id) && answers.has(r.id)).map((r) => [r.id, answers.get(r.id) as boolean] as const),
+  );
+  const reset = after
+    .filter((r) => !carried(r) && (r.ticked || ticked.has(r.id) || answers.has(r.id)))
+    .map((r) => r.id);
+  return { ticked: nowTicked, answers: nowAnswers, reset };
 }
 
 // The number of settings the list offers with the answers given (the "of N

@@ -274,9 +274,11 @@ fn import(fx: &Fx, plan: &Plan, ids: &[&str]) -> Result<super::apply::Applied, I
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            progress: &|_| {},
         },
         &Context {
             index: &index,
@@ -1245,9 +1247,11 @@ fn import_logged(
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            progress: &|_| {},
         },
         &Context {
             index: &index,
@@ -1256,7 +1260,7 @@ fn import_logged(
         (STAMP, Utc::now()),
         &|| true,
         &mut super::apply::Steps {
-            place_pack: &mut |g, dir, target, bytes| {
+            place_pack: &mut |g, dir, target, bytes, accepted| {
                 let name = target.file_name().unwrap().to_string_lossy().into_owned();
                 packs.borrow_mut().push(format!("pack {name}"));
                 if fail_pack == Some(name.as_str()) {
@@ -1265,12 +1269,12 @@ fn import_logged(
                 if let Some(theirs) = race {
                     fs::write(target, theirs)?;
                 }
-                super::write_file(g, dir, target, bytes)
+                super::write_file(g, dir, target, bytes, accepted)
             },
-            write_ini: &mut |g, tmp, path, new| {
+            write_ini: &mut |g, tmp, path, new, accepted| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 inis.borrow_mut().push(format!("ini {name}"));
-                super::apply::commit_ini(g, tmp, path, new)
+                super::apply::commit_ini(g, tmp, path, new, accepted)
             },
         },
     )
@@ -1352,9 +1356,11 @@ fn import_shown(
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: shown,
             accepted,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            progress: &|_| {},
         },
         &Context {
             index: &index,
@@ -1363,15 +1369,15 @@ fn import_shown(
         (STAMP, Utc::now()),
         &|| true,
         &mut super::apply::Steps {
-            place_pack: &mut |g, dir, target, bytes| {
+            place_pack: &mut |g, dir, target, bytes, accepted| {
                 let name = target.file_name().unwrap().to_string_lossy().into_owned();
                 packs.borrow_mut().push(format!("pack {name}"));
-                super::write_file(g, dir, target, bytes)
+                super::write_file(g, dir, target, bytes, accepted)
             },
-            write_ini: &mut |g, tmp, path, new| {
+            write_ini: &mut |g, tmp, path, new, accepted| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 inis.borrow_mut().push(format!("ini {name}"));
-                super::apply::commit_ini(g, tmp, path, new)
+                super::apply::commit_ini(g, tmp, path, new, accepted)
             },
         },
     )
@@ -1426,12 +1432,21 @@ fn a_settings_list_withdrawn_while_the_import_runs_stops_it_before_the_settings_
     assert!(log.borrow().is_empty());
     assert_eq!(system_bytes(&fx), before);
 
-    // Withdrawn while the packs are copied: they stay, no settings file is
+    // Withdrawn while the packs are copied, right before the second one's
+    // move: the first stays, the second isn't copied, no settings file is
     // written and Undo isn't moved to this import.
     asked.set(0);
-    let err = import_shown(&fx, &plan, &plan.packs, &after(2), &log).unwrap_err();
-    assert_eq!(err, ImportError::Changed);
+    let err = import_shown(&fx, &plan, &plan.packs, &after(3), &log).unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "PG's settings list for this build changed while the import ran, so MySounds.uax wasn't copied. Your settings files weren't changed."
+                .into()
+        )
+    );
     assert_eq!(*log.borrow(), ["pack MyXHair.utx", "pack MySounds.uax"]);
+    assert!(fx.game().join("Textures/MyXHair.utx").is_file());
+    assert!(!fx.game().join("Sounds/MySounds.uax").exists());
     assert_eq!(system_bytes(&fx), before);
 
     // The same list all along: imported.
@@ -1616,9 +1631,11 @@ fn a_section_this_install_lacks_is_added_and_a_missing_file_is_created() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            progress: &|_| {},
         },
         &Context {
             index: &index,
@@ -1703,9 +1720,11 @@ fn a_stale_list_is_refused_and_nothing_is_written() {
                 picked: &fx.old,
                 digest: &plan.preview.digest,
                 picks,
+                unticked: &[],
                 packs: &plan.packs,
                 accepted: &|| true,
-                writing: &|_| {},
+                writing: &|_, _| Ok(()),
+                progress: &|_| {},
             },
             &ctx,
             STAMP,
@@ -1738,9 +1757,11 @@ fn the_game_running_refuses_and_nothing_is_written() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            progress: &|_| {},
         },
         &Context {
             index: &index,
@@ -1793,9 +1814,11 @@ fn an_install_root_that_is_a_link_is_refused() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            progress: &|_| {},
         },
         &Context {
             index: &index,
@@ -1824,9 +1847,11 @@ fn a_failure_on_the_second_file_keeps_the_backup_and_it_puts_all_back() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            progress: &|_| {},
         },
         &Context {
             index: &index,
@@ -1835,13 +1860,15 @@ fn a_failure_on_the_second_file_keeps_the_backup_and_it_puts_all_back() {
         (STAMP, Utc::now()),
         &|| true,
         &mut super::apply::Steps {
-            place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-            write_ini: &mut |g, tmp, path, new| {
+            place_pack: &mut |g, dir, target, bytes, accepted| {
+                super::write_file(g, dir, target, bytes, accepted)
+            },
+            write_ini: &mut |g, tmp, path, new, accepted| {
                 writes += 1;
                 if writes == 2 {
                     return Err(std::io::Error::other("disk full"));
                 }
-                super::apply::commit_ini(g, tmp, path, new)
+                super::apply::commit_ini(g, tmp, path, new, accepted)
             },
         },
     )
@@ -2660,9 +2687,11 @@ fn import_steps(
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            progress: &|_| {},
         },
         &Context {
             index: &index,
@@ -2671,10 +2700,12 @@ fn import_steps(
         (STAMP, Utc::now()),
         &|| true,
         &mut super::apply::Steps {
-            place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-            write_ini: &mut |g, tmp, path, new| {
+            place_pack: &mut |g, dir, target, bytes, accepted| {
+                super::write_file(g, dir, target, bytes, accepted)
+            },
+            write_ini: &mut |g, tmp, path, new, accepted| {
                 before(path)?;
-                super::apply::commit_ini(g, tmp, path, new)
+                super::apply::commit_ini(g, tmp, path, new, accepted)
             },
         },
     )
