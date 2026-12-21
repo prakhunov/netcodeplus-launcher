@@ -27,17 +27,23 @@ you can verify every claim here against the code.
   file next to `state.json`. It holds what the UT99 tab remembers: the UT99
   install folder, the testing and 32-bit choices, the installed build, the
   checksum of the PG settings written at the first install, the UT99 update
-  bookkeeping (manifest sequence floor), the mouse DPI you typed, and whether
-  the game starts at high priority. It is **local only**.
+  bookkeeping (manifest sequence floor), the mouse DPI you typed, whether
+  the game starts at high priority, how many settings backups to keep, which
+  settings backup the Undo line at the top of the tab is for, and which
+  notes there you dismissed. It is **local only**.
 - **Settings from another UT99** (only in builds with the UT99 tab) — when
   you pick another UT99 folder, the launcher reads its settings files on this
   computer only and uploads nothing. That folder is only read. Your renderer
   file is recognised by its checksum, worked out on this computer, and the
   packs your settings need are copied from that folder. The only download is
-  PG's public settings list. Before an
-  import, copies of the settings files it changes are kept in your UT99
-  install (`game/LauncherImport`), for Undo, with a note there
-  (`game/LauncherImport/latest.json`) saying which import Undo is for.
+  PG's public settings list.
+- **Settings backups** (only in builds with the UT99 tab) — before the
+  launcher changes your UT99 settings or swaps the game folder, and when you
+  click Back up now, it copies your three UT99 settings files into your UT99
+  install folder (`backups/<date>`), beside the game. They stay on this
+  computer and are uploaded nowhere. They hold everything those files hold,
+  saved passwords included. The launcher keeps as many as you set (20 unless
+  you change it) and deletes older ones when it makes a new one.
 - **Export settings and Import from export (.zip)** (only in builds with the
   UT99 tab) — Export settings writes one .zip file to the place you choose
   in the save dialog, on this computer, and uploads nothing. It holds your
