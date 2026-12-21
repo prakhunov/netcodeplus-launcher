@@ -15,7 +15,7 @@ use ncp_manifest::Sha256Digest;
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
-use super::backup::Keys;
+use super::backup::{Build, Keys};
 use crate::error::{Result, StateError};
 
 /// File name of the UT99 state, next to the launcher's `state.json`.
@@ -111,6 +111,43 @@ pub struct Ut99State {
         deserialize_with = "capped_backups_kept"
     )]
     pub backups_kept: u32,
+
+    /// PG's values owed to the settings files carried into another build by
+    /// an update or Restore previous build: written right before the switch,
+    /// cleared once added, or when they can never be (see [`OwedFill`]).
+    /// Boxed: the state stays small while none is owed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owed_fill: Option<Box<OwedFill>>,
+}
+
+/// The step that carried the settings files into another build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillStep {
+    /// An update, to another tag or architecture.
+    Update,
+    /// Restore previous build.
+    RestorePrevious,
+}
+
+/// PG's values owed to the settings files carried from the build `from`
+/// into the build `to` at `root`: each setting in PG's list for `to`, not
+/// among `from_keys` and absent from a file gets PG's value. Applied once
+/// `to` is the build in use; a root that went back to another build owes
+/// nothing. Without `from_keys` nothing can be added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwedFill {
+    /// The install root.
+    pub root: PathBuf,
+    /// What carried the files.
+    pub step: FillStep,
+    /// The build the files came from.
+    pub from: Build,
+    /// The build they were carried into.
+    pub to: Build,
+    /// The setting names recorded for `from` ([`KEY_SETS_FILE`]); `None`
+    /// when none were.
+    pub from_keys: Option<Keys>,
 }
 
 /// The latest settings step ([`Ut99State::last_settings_step`]): the install
@@ -180,6 +217,7 @@ impl Default for Ut99State {
             last_settings_step: None,
             dismissed: None,
             backups_kept: DEFAULT_BACKUPS_KEPT,
+            owed_fill: None,
         }
     }
 }
@@ -396,6 +434,7 @@ mod tests {
                 lines: [LINE_OLD_INI.to_string()].into(),
             })),
             backups_kept: 3,
+            owed_fill: None,
         }
     }
 

@@ -1591,3 +1591,39 @@ fn a_limit_raised_while_a_restore_runs_decides_its_retention() {
     assert!(done.pruned.is_empty());
     assert_eq!(ids_of(&root).len(), 5);
 }
+
+#[test]
+fn a_fill_after_a_switch_writes_each_file_once_and_stops_at_a_file_saved_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let old = Keys::of(&older_list());
+    let pg = newer_list();
+    let mut steps = Vec::new();
+    let added = guarded(&root, |g| {
+        fill_new_with(g, &pg, &old, &mut |step| {
+            steps.push(step.to_string());
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(steps, ["fill UnrealTournament.ini", "fill User.ini"]);
+    assert_eq!(added, ["NewKey", "Paths", "crosshair"]);
+    // Again: nothing to add, nothing written.
+    let again = guarded(&root, |g| fill_new(g, &pg, &old)).unwrap();
+    assert!(again.is_empty());
+    // A save between the composition and the commit refuses that file.
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let user = game_dir(&root).join("System/User.ini");
+    let err = guarded(&root, |g| {
+        fill_new_with(g, &pg, &old, &mut |step| {
+            if step == "fill User.ini" {
+                fs::write(&user, b"saved meanwhile")?;
+            }
+            Ok(())
+        })
+    })
+    .unwrap_err();
+    assert!(matches!(err, BackupError::Io(_)), "{err:?}");
+    assert_eq!(fs::read(&user).unwrap(), b"saved meanwhile");
+}

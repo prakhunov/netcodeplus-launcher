@@ -147,7 +147,9 @@ pub struct Build {
 }
 
 impl Build {
-    fn of(record: &BuildRecord) -> Self {
+    /// The build `record` names.
+    #[must_use]
+    pub fn of(record: &BuildRecord) -> Self {
         Self {
             tag: record.tag.clone(),
             arch: record.arch,
@@ -1456,6 +1458,56 @@ fn with_pg(
     } else {
         doc.to_bytes()
     }
+}
+
+/// Add PG's value for each setting new in the installed build to the
+/// settings files of the game in use: in `pg`, PG's verified list for it,
+/// and not in `old`, the setting names recorded for the build the files
+/// came from, and absent from the file ([`with_pg`]). Each file is read,
+/// composed in memory and committed once, only while it still holds the
+/// bytes read ([`commit::replace_if`]); a value it has is never changed. A
+/// second run adds nothing. Returns the keys added, one per setting.
+///
+/// # Errors
+///
+/// [`BackupError::Io`]: a file is a link, changed meanwhile, or a read or
+/// write failed; the files before it keep what was added to them.
+pub fn fill_new(inside: &Closed<'_>, pg: &Index, old: &Keys) -> Result<Vec<String>, BackupError> {
+    fill_new_with(inside, pg, old, &mut |_| Ok(()))
+}
+
+/// [`fill_new`] with `step` asked right before each write.
+pub(crate) fn fill_new_with(
+    inside: &Closed<'_>,
+    pg: &Index,
+    old: &Keys,
+    step: &mut Step<'_>,
+) -> Result<Vec<String>, BackupError> {
+    inside
+        .recheck()
+        .map_err(|e| BackupError::Io(e.to_string()))?;
+    let system = inside
+        .folder("System")
+        .map_err(|e| io_error(&e))?
+        .into_path();
+    let held = read_now(inside)?;
+    let mut added = Vec::new();
+    for (file, path, bytes) in &held.files {
+        let Some(bytes) = bytes else { continue };
+        let mut keys = Vec::new();
+        let filled = with_pg(*file, bytes, (pg, old), &mut keys);
+        if keys.is_empty() {
+            continue;
+        }
+        step(&format!("fill {}", file.name()))?;
+        let dest = inside.file_at(path)?;
+        let mut tmp = NamedTempFile::new_in(&system)?;
+        tmp.write_all(&filled)?;
+        let tmp = commit::finish(tmp)?;
+        commit::replace_if(inside, tmp, &dest, Some(bytes))?;
+        added.extend(keys);
+    }
+    Ok(added)
 }
 
 /// The writes of [`restore_onto_with`]: each file changed to what `wants`
