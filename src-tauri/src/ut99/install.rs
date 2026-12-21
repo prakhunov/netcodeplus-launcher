@@ -3489,17 +3489,89 @@ pub(super) enum RepairBegun {
     /// Nothing was done: the player has to answer these first.
     Ask(RepairQuestions),
     /// Every answer is in, the settings backed up when asked: the installed
-    /// game and its record.
+    /// game and its record, and the backup this Repair has.
     Go {
         root: PathBuf,
         record: Box<BuildRecord>,
+        taken: Option<RepairTaken>,
     },
+}
+
+/// The settings backup a Repair took, and the older backups deleted after
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RepairTaken {
+    /// The install root.
+    pub root: PathBuf,
+    /// The backup's folder name.
+    pub backup: String,
+    /// Older backups deleted after it.
+    pub pruned: Vec<String>,
+}
+
+/// The backup of a Repair that stopped to ask again: the renewed Repair of
+/// the same install uses it instead of taking another, while the settings
+/// files still hold what it holds.
+static REPAIR_TAKEN: std::sync::Mutex<Option<RepairTaken>> = std::sync::Mutex::new(None);
+
+/// What the Repair of `root` that stopped to ask again already did: the
+/// backup it took and the older backups deleted after it; `None` when it
+/// took none.
+pub(super) fn repair_taken(root: &Path) -> Option<RepairTaken> {
+    REPAIR_TAKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .filter(|t| t.root == root)
+}
+
+/// Note what the Repair that stops to ask again took (`None`: nothing).
+fn note_repair_taken(taken: Option<RepairTaken>) {
+    *REPAIR_TAKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = taken;
+}
+
+/// The settings files of the game at `root` hold exactly what the backup
+/// `id` holds: each file there with the same bytes, each one it lacks
+/// absent. Anything that can't be read: no.
+fn backup_holds_now(root: &Path, id: &str, game_running: fn(&Path) -> bool) -> bool {
+    let Some(kept) = ncp_host::ut99::backup::list(root)
+        .ok()
+        .and_then(|list| list.into_iter().find(|b| b.id == id))
+    else {
+        return false;
+    };
+    let copies = ncp_host::ut99::backup::backups_dir(root).join(id).join("System");
+    let now = boundary::with_closed_owned_game(
+        root,
+        &CallerHolds,
+        &game_running,
+        Ownership::Installed,
+        |inside| ncp_host::ut99::backup::read_now(inside),
+    );
+    let Ok(Ok(held)) = now else {
+        return false;
+    };
+    held.files.iter().all(|(file, _, bytes)| {
+        let entry = kept.meta.files.iter().find(|e| e.name == file.name());
+        match (bytes, entry) {
+            (None, None) => true,
+            (None, Some(e)) => !e.present,
+            (Some(bytes), Some(e)) if e.present => {
+                std::fs::read(copies.join(file.name())).is_ok_and(|copy| &copy == bytes)
+            }
+            (Some(_), _) => false,
+        }
+    })
 }
 
 /// The start of a Repair of the game's files ([`repair_start`]): with a
 /// question still open nothing is done; once every answer is in, the
 /// settings of the game in use are backed up when `backup`, before anything
-/// is downloaded or installed. `system` is the runtime as Windows has it.
+/// is downloaded or installed. A Repair renewed after it stopped to ask
+/// again uses the backup it took then while the settings files still hold
+/// what it holds. `system` is the runtime as Windows has it.
 fn repair_begin(
     state_file: &Path,
     agreed: Option<&PreviousBuild>,
@@ -3513,18 +3585,37 @@ fn repair_begin(
     if let Some(questions) = repair_questions(record.arch, system, runtime_agreed, unagreed) {
         return Ok(RepairBegun::Ask(questions));
     }
-    if backup {
-        switch_backup(
-            state_file,
-            &root,
-            ncp_host::ut99::backup::Reason::RepairGame,
-            free,
-            game_running,
-        )?;
-    }
+    let earlier = REPAIR_TAKEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .filter(|t| t.root == root);
+    let taken = if backup {
+        match earlier.filter(|t| backup_holds_now(&root, &t.backup, game_running)) {
+            Some(earlier) => {
+                tracing::info!(backup = %earlier.backup, "the repair uses the backup it took before it asked again");
+                Some(earlier)
+            }
+            None => switch_backup(
+                state_file,
+                &root,
+                ncp_host::ut99::backup::Reason::RepairGame,
+                free,
+                game_running,
+            )?
+            .map(|t| RepairTaken {
+                root: root.clone(),
+                backup: t.id,
+                pruned: t.pruned,
+            }),
+        }
+    } else {
+        None
+    };
     Ok(RepairBegun::Go {
         root,
         record: Box::new(record),
+        taken,
     })
 }
 
@@ -3565,7 +3656,7 @@ pub(super) async fn repair_game(
     if !image_approved(&manifest.base_game.sha256) {
         return Err(UNKNOWN_IMAGE.into());
     }
-    let (root, record) = match repair_begin(
+    let (root, record, taken) = match repair_begin(
         state_file,
         agreed,
         runtime_agreed,
@@ -3575,7 +3666,11 @@ pub(super) async fn repair_game(
         game_running_in,
     )? {
         RepairBegun::Ask(questions) => return Ok(GameRepair::Ask(questions)),
-        RepairBegun::Go { root, record } => (root, *record),
+        RepairBegun::Go {
+            root,
+            record,
+            taken,
+        } => (root, *record, taken),
     };
     let state = state::read(state_file)?;
     let kept_size = std::fs::metadata(root.join(DOWNLOADS).join(patch_file_name(
@@ -3629,7 +3724,8 @@ pub(super) async fn repair_game(
     match made {
         Ok(_) => Ok(GameRepair::Done(build_note)),
         // Something a question is about changed meanwhile, before anything
-        // outside the downloads folder did: the tab asks again.
+        // outside the downloads folder did: the tab asks again, and what
+        // this Repair already took is kept for the renewed one.
         Err(e) if e == PREVIOUS_CHANGED || e == RUNTIME_NOT_AGREED => {
             let questions = repair_questions(
                 record.arch,
@@ -3638,7 +3734,10 @@ pub(super) async fn repair_game(
                 unagreed_previous(&root, agreed)?,
             );
             match questions {
-                Some(q) => Ok(GameRepair::Ask(q)),
+                Some(q) => {
+                    note_repair_taken(taken);
+                    Ok(GameRepair::Ask(q))
+                }
                 None => Err(e),
             }
         }
@@ -9620,6 +9719,69 @@ mod switch_backup_tests {
         // Without a backup: none.
         repair_begin(&state_file, Some(&current), true, None, false, room, closed).unwrap();
         assert_eq!(backup::list(&root).unwrap()[0].id, listed[0].id);
+    }
+
+    fn ids(root: &Path) -> Vec<String> {
+        backup::list(root)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.id)
+            .collect()
+    }
+
+    /// A Repair that stopped to ask again (the previous build changed during
+    /// its download) keeps the backup it took: the answer can say so, and
+    /// the renewed Repair uses it instead of taking another, so it deletes
+    /// no second old backup. Once the settings files changed, it takes a new
+    /// one.
+    #[test]
+    fn a_renewed_repair_uses_the_backup_it_took_while_the_settings_match() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = at_the_limit(dir.path());
+        let current = previous_build(&root);
+        let originals = ids(&root);
+        let RepairBegun::Go { taken, .. } =
+            repair_begin(&state_file, Some(&current), true, None, true, room, closed).unwrap()
+        else {
+            panic!("every answer is in");
+        };
+        let taken = taken.expect("a backup");
+        assert_eq!(taken.pruned.len(), 1);
+        let after_first = ids(&root);
+        assert_eq!(after_first.len(), 3);
+        // It stops to ask again: what it took is kept and can be told.
+        note_repair_taken(Some(taken.clone()));
+        assert_eq!(repair_taken(&root), Some(taken.clone()));
+        assert_eq!(repair_taken(Path::new("/elsewhere")), None);
+
+        let RepairBegun::Go { taken: again, .. } =
+            repair_begin(&state_file, Some(&current), true, None, true, room, closed).unwrap()
+        else {
+            panic!("every answer is in");
+        };
+        assert_eq!(again.as_ref(), Some(&taken), "the same backup");
+        assert_eq!(ids(&root), after_first, "nothing taken or deleted");
+        assert_eq!(
+            originals.iter().filter(|id| after_first.contains(id)).count(),
+            2,
+            "two originals left"
+        );
+
+        // The settings changed meanwhile: a new backup.
+        note_repair_taken(again);
+        fs::write(game_dir(&root).join("System/User.ini"), b"[Edited]\r\n").unwrap();
+        let RepairBegun::Go { taken: third, .. } =
+            repair_begin(&state_file, Some(&current), true, None, true, room, closed).unwrap()
+        else {
+            panic!("every answer is in");
+        };
+        let third = third.expect("a backup");
+        assert_ne!(third.backup, taken.backup);
+        assert_eq!(ids(&root)[0], third.backup);
+        assert_eq!(repair_taken(&root), None, "used up");
     }
 
     #[test]

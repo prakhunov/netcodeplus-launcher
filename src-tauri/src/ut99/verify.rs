@@ -41,8 +41,8 @@ use tauri::AppHandle;
 use super::content::{self, FilesRepaired, TreeKey, REPAIR_WHILE_OPEN};
 use super::install::{
     cancel_requested, current_status, emit, fetch_tree_list, installed_root, place_runtime_files,
-    repair_game, repair_runtime, runtime_remedy, system_runtime, GameRepair, InstallSlot,
-    Installing, KeptBefore, RepairQuestions, Ut99Status,
+    repair_game, repair_runtime, repair_taken, runtime_remedy, system_runtime, GameRepair,
+    InstallSlot, Installing, KeptBefore, RepairQuestions, Ut99Status,
 };
 use super::process::game_running_in;
 use super::state;
@@ -447,6 +447,27 @@ pub struct Ut99Repair {
     /// Nothing was done: Repair has to install Microsoft's Visual C++
     /// runtime in Windows first, and asks the player before it does.
     pub confirm_runtime: bool,
+    /// What the Repair that stopped to ask again had already done to the
+    /// settings backups.
+    #[serde(flatten)]
+    pub taken: Ut99RepairTaken,
+}
+
+/// The settings backup a Repair took before it stopped to ask again, and the
+/// older backups deleted after it; both left out when there are none.
+#[derive(Debug, Clone, Default, Serialize)]
+#[cfg_attr(
+    test,
+    derive(serde::Deserialize, PartialEq, Eq),
+    serde(deny_unknown_fields)
+)]
+pub struct Ut99RepairTaken {
+    /// The backup's folder name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_taken: Option<String>,
+    /// Older backups deleted after it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned: Vec<String>,
 }
 
 /// What Repair says when it stopped after something in the game folder
@@ -739,10 +760,17 @@ pub async fn ut99_repair(
         Ended::Ask(questions) => {
             *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
             status.confirm_previous = questions.previous.map(|p| *p);
+            let taken = repair_taken(&root).map_or_else(Ut99RepairTaken::default, |t| {
+                Ut99RepairTaken {
+                    backup_taken: Some(t.backup),
+                    pruned: t.pruned,
+                }
+            });
             Ok(Ut99Repair {
                 status,
                 finished: false,
                 confirm_runtime: questions.runtime,
+                taken,
             })
         }
         Ended::Done {
@@ -759,6 +787,7 @@ pub async fn ut99_repair(
                 status,
                 finished,
                 confirm_runtime: false,
+                taken: Ut99RepairTaken::default(),
             })
         }
     }
