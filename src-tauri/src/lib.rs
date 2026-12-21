@@ -270,7 +270,13 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::import::ut99_import_apply,
             #[cfg(feature = "ut99")]
-            ut99::import::ut99_import_undo,
+            ut99::backup::ut99_backups_list,
+            #[cfg(feature = "ut99")]
+            ut99::backup::ut99_backup_now,
+            #[cfg(feature = "ut99")]
+            ut99::backup::ut99_backup_restore,
+            #[cfg(feature = "ut99")]
+            ut99::backup::ut99_backup_dismiss_step,
             #[cfg(feature = "ut99")]
             ut99::import::ut99_import_open_source,
             #[cfg(feature = "ut99")]

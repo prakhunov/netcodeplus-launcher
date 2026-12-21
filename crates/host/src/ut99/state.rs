@@ -86,6 +86,23 @@ pub struct Ut99State {
     /// On by default, and a state file from before the box loads as on.
     #[serde(default = "on")]
     pub high_priority: bool,
+
+    /// The latest step that changed the settings files (an import, Restore
+    /// PG settings, a restore) with the backup it took first. `None` when
+    /// that step took none, after Dismiss, and before any; a state file
+    /// from before backups loads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_settings_step: Option<SettingsStep>,
+}
+
+/// The latest settings step ([`Ut99State::last_settings_step`]): the install
+/// it ran on and the backup it took.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsStep {
+    /// The install root the step ran on.
+    pub root: PathBuf,
+    /// The backup's folder name.
+    pub backup: String,
 }
 
 /// Serde default of the boxes that start ticked.
@@ -104,11 +121,31 @@ impl Default for Ut99State {
             highest_manifest_sequence: 0,
             mouse_dpi: None,
             high_priority: true,
+            last_settings_step: None,
         }
     }
 }
 
 impl Ut99State {
+    /// The backup the latest settings step took on the install at `root`;
+    /// `None` when it took none, or the step was on another install.
+    #[must_use]
+    pub fn settings_step(&self, root: &Path) -> Option<&str> {
+        self.last_settings_step
+            .as_ref()
+            .filter(|s| s.root == root)
+            .map(|s| s.backup.as_str())
+    }
+
+    /// Note that a settings step ran on the install at `root`, with the
+    /// backup `backup` it took first, or none.
+    pub fn set_settings_step(&mut self, root: &Path, backup: Option<String>) {
+        self.last_settings_step = backup.map(|backup| SettingsStep {
+            root: root.to_path_buf(),
+            backup,
+        });
+    }
+
     /// Advance the UT99 manifest replay floor to `sequence` when it exceeds
     /// the highest previously accepted, returning `true` if the floor moved.
     pub fn record_manifest_sequence(&mut self, sequence: u64) -> bool {
@@ -182,6 +219,7 @@ mod tests {
             highest_manifest_sequence: 41,
             mouse_dpi: Some(1600),
             high_priority: false,
+            last_settings_step: None,
         }
     }
 

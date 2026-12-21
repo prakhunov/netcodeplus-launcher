@@ -61,7 +61,7 @@
 //!
 //! Two actions put PG's settings back on request. [`ut99_reset_settings`]
 //! replaces one settings file in the installed game with the preset's, after
-//! keeping a dated copy of it. [`ut99_reinstall`] builds a new tree with the
+//! a settings backup when the tab asks for one. [`ut99_reinstall`] builds a new tree with the
 //! preset as a first install does and switches it in clean: of the player's
 //! files only the demos and screenshots are carried in, the tree in use is
 //! kept with everything else as the previous build, and going back to it
@@ -383,9 +383,6 @@ pub struct Ut99Status {
     /// This call took over a folder an earlier install of the launcher made,
     /// instead of installing into it.
     pub adopted: bool,
-    /// The latest settings import into this install, for the "Settings
-    /// from another UT99" card; `None` before one.
-    pub last_import: Option<super::import::Ut99LastImport>,
     /// Our copy of the game runs now, from the recorded install root
     /// ([`game_running_in`]), started by the launcher or by hand. Looked for
     /// on every status; no network.
@@ -1088,7 +1085,6 @@ fn build_status(
         display: None,
         refused: None,
         adopted: false,
-        last_import: None,
         game_running: false,
         confirm_previous: None,
         offer_changed: None,
@@ -1474,7 +1470,6 @@ fn current_status_with(
                     None => super::weak_frame_limiter(&b.tag).then_some(FrameCapNote::Driver),
                 });
         status.display = pc::display();
-        status.last_import = super::import::last_import(root);
     }
     Ok(status)
 }
@@ -1946,7 +1941,7 @@ enum Settled {
     Work {
         root: PathBuf,
         first_install: bool,
-        state: Ut99State,
+        state: Box<Ut99State>,
     },
 }
 
@@ -2004,7 +1999,7 @@ fn settle_root(
             Ok(Settled::Work {
                 root,
                 first_install: false,
-                state,
+                state: Box::new(state),
             })
         }
         RootChoice::Fresh(_) | RootChoice::Adopt(_) if reinstall => {
@@ -2029,7 +2024,7 @@ fn settle_root(
             Ok(Settled::Work {
                 root,
                 first_install: true,
-                state,
+                state: Box::new(state),
             })
         }
     }
@@ -3851,9 +3846,12 @@ pub fn ut99_game_running(app: AppHandle) -> Result<bool, String> {
 pub struct Ut99Reset {
     /// The tab's status afterwards.
     pub status: Ut99Status,
-    /// File name of the dated copy of the file that was replaced, in the
-    /// game's `System` folder; `None` when there was no file to replace.
+    /// The settings backup taken first; `None` when the request said no.
     pub backup: Option<String>,
+    /// Older backups deleted to keep five.
+    pub pruned: Vec<String>,
+    /// Sentences about older backups that couldn't be deleted.
+    pub notes: Vec<String>,
     /// File names of PG's packages the game already has with other bytes:
     /// the player's own files were kept, PG's were not placed.
     pub kept: Vec<String>,
@@ -3862,11 +3860,15 @@ pub struct Ut99Reset {
 /// Put one settings file (`InstaGibPlus.ini`, `UnrealTournament.ini` or
 /// `User.ini`) of the installed game back to PG's settings: the preset the
 /// manifest names for the installed build, written as a first install writes
-/// it (this PC's values included), after a dated copy of the file is
-/// kept beside it ([`reset_installed`]). When the preset can't be downloaded
-/// or verified, nothing changes. Emits `ut99-progress` events.
+/// it (this PC's values included), after a settings backup when `backup`
+/// ([`reset_installed`]). When the preset can't be downloaded or verified,
+/// nothing changes. Emits `ut99-progress` events.
 #[tauri::command]
-pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Reset, String> {
+pub async fn ut99_reset_settings(
+    app: AppHandle,
+    file: String,
+    backup: bool,
+) -> Result<Ut99Reset, String> {
     let file = SettingsFile::from_name(&file)
         .ok_or_else(|| format!("{file} isn't a settings file the launcher can reset"))?;
     let state_file = state::path(&app)?;
@@ -3903,7 +3905,9 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
             .map_err(|e| format!("couldn't download PG's settings ({e}). Nothing was changed."))?;
     }
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let now = chrono::Utc::now();
     let archive = download.path.clone();
+    let step_root = root.clone();
     let sha256 = preset.sha256;
     let held = slot.share();
     emit(&app, "preset", 0, 0);
@@ -3921,7 +3925,9 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
             (&archive, &sha256),
             file,
             &pc,
-            &stamp,
+            backup
+                .then(|| ncp_host::ut99::backup::Plan::new(now, &stamp))
+                .as_ref(),
         )
     })
     .await;
@@ -3930,17 +3936,19 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
     let reset = reset.map_err(|e| format!("the reset step failed to run: {e}"))??;
     tracing::info!(
         file = file.name(),
-        backup = ?reset.backup.as_ref().and_then(|p| p.file_name()),
+        backup = ?reset.backup,
+        pruned = ?reset.pruned,
         kept = reset.kept.len(),
         "settings reset done"
     );
+    super::backup::note_step(&state_file, &step_root, reset.backup.clone())?;
     // Released first: the status reports a held slot as "busy".
     drop(slot);
     Ok(Ut99Reset {
         status: current_status(&state_file, None)?,
-        backup: reset
-            .backup
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        backup: reset.backup,
+        pruned: reset.pruned,
+        notes: reset.notes,
         kept: reset.kept,
     })
 }
@@ -3948,8 +3956,8 @@ pub async fn ut99_reset_settings(app: AppHandle, file: String) -> Result<Ut99Res
 /// What [`ut99_reset_settings`] does once the preset is downloaded and
 /// verified at `archive`: unpack it and make the file outside the game
 /// ([`prepare_reset`]), then, inside the boundary of `root` (the game closed
-/// by `probe`, the root the launcher's), keep the dated copy and replace the
-/// file ([`commit_reset`]). The game is looked for after the unpacking, not
+/// by `probe`, the root the launcher's), take the settings backup `backup`
+/// asks for and replace the file ([`commit_reset`]). The game is looked for after the unpacking, not
 /// before.
 pub(super) fn reset_installed(
     root: &Path,
@@ -3958,13 +3966,16 @@ pub(super) fn reset_installed(
     (archive, sha256): (&Path, &Sha256Digest),
     file: SettingsFile,
     pc: &PcSettings,
-    stamp: &str,
+    backup: Option<&ncp_host::ut99::backup::Plan<'_>>,
 ) -> Result<Reset, String> {
-    let failed =
-        |e: ncp_host::ut99::preset::PresetError| format!("couldn't reset {}: {e}", file.name());
+    let failed = |e: ncp_host::ut99::preset::PresetError| match e {
+        // Its sentence says what happened and that nothing changed.
+        ncp_host::ut99::preset::PresetError::Backup(m) => m,
+        e => format!("couldn't reset {}: {e}", file.name()),
+    };
     let prepared = prepare_reset(archive, sha256, &game_dir(root), file, pc).map_err(failed)?;
     boundary::with_closed_owned_game(root, slot, probe, Ownership::Installed, |inside| {
-        commit_reset(inside, &prepared, stamp)
+        commit_reset(inside, &prepared, backup)
     })
     .map_err(|e| refused_text(root, &e, GAME_RUNNING))?
     .map_err(failed)
@@ -4015,7 +4026,7 @@ pub(super) fn tune_text(root: &Path, e: tune::TuneError) -> String {
     match e {
         tune::TuneError::Refused(refused) => refused_text(root, &refused, GAME_RUNNING_CHANGE),
         // Its sentence already says what to do.
-        tune::TuneError::MissingFile { .. } => e.to_string(),
+        tune::TuneError::MissingFile { .. } | tune::TuneError::Changed { .. } => e.to_string(),
         other => format!("couldn't change the setting: {other}"),
     }
 }

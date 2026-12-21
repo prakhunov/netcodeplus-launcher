@@ -7,7 +7,6 @@ use chrono::{DateTime, Utc};
 
 use super::apply::{Applied, Request, Steps};
 use super::plan::Context;
-use super::undo::Undone;
 use super::ImportError;
 use crate::ut99::boundary::testing::Slot;
 use crate::ut99::boundary::{Door, Ownership};
@@ -27,7 +26,8 @@ pub(crate) fn apply(
     game_closed: &dyn Fn() -> bool,
 ) -> Result<Applied, ImportError> {
     with_door(root, game_closed, |d| {
-        super::apply::apply(d, request, ctx, stamp, now)
+        let plan = plan(stamp, now);
+        super::apply::apply(d, request, ctx, Some(&plan))
     })
 }
 
@@ -35,46 +35,71 @@ pub(crate) fn apply_with(
     root: &Path,
     request: Request<'_>,
     ctx: &Context<'_>,
-    when: (&str, DateTime<Utc>),
+    (stamp, now): (&str, DateTime<Utc>),
     game_closed: &dyn Fn() -> bool,
     steps: &mut Steps<'_>,
 ) -> Result<Applied, ImportError> {
     with_door(root, game_closed, |d| {
-        super::apply::apply_with(d, request, ctx, when, steps)
+        let plan = plan(stamp, now);
+        super::apply::apply_with(d, request, ctx, Some(&plan), steps)
     })
 }
 
-pub(crate) fn undo(
-    root: &Path,
-    folder: &str,
-    stamp: &str,
-    game_closed: &dyn Fn() -> bool,
-) -> Result<Undone, ImportError> {
-    with_door(root, game_closed, |d| super::undo::undo(d, folder, stamp))
+/// A backup at `now` named `stamp`, the free space not looked at.
+pub(crate) fn plan(stamp: &str, now: DateTime<Utc>) -> crate::ut99::backup::Plan<'_> {
+    crate::ut99::backup::Plan {
+        now,
+        stamp,
+        free: &unknown,
+    }
 }
 
-pub(crate) fn undo_latest(
+fn unknown(_: &Path) -> Option<u64> {
+    None
+}
+
+/// Put the backup `id` of `root` back, after a new backup named `stamp`
+/// when there is one, the game closed while `game_closed` says so.
+pub(crate) fn restore(
     root: &Path,
-    folder: &str,
-    basis: &str,
-    stamp: &str,
+    id: &str,
+    stamp: Option<&str>,
     game_closed: &dyn Fn() -> bool,
-) -> Result<Undone, ImportError> {
+) -> Result<crate::ut99::backup::Restored, crate::ut99::backup::BackupError> {
     with_door(root, game_closed, |d| {
-        super::undo::undo_latest(d, folder, basis, stamp)
+        d.enter(|inside| {
+            let plan = stamp.map(|s| plan(s, Utc::now()));
+            crate::ut99::backup::restore(inside, id, Utc::now(), plan.as_ref())
+        })
+        .map_err(|e| crate::ut99::backup::BackupError::Io(format!("{e:?}")))?
     })
 }
 
-/// Only the link tests (Unix symlinks) stop an Undo part-way.
-#[cfg(unix)]
-pub(crate) fn undo_with(
+/// [`restore`] without a new backup, `step` asked right before each write.
+pub(crate) fn restore_stepping(
     root: &Path,
-    which: (&str, Option<&str>),
-    stamp: &str,
-    game_closed: &dyn Fn() -> bool,
-    before_file: &mut dyn FnMut(&str),
-) -> Result<Undone, ImportError> {
-    with_door(root, game_closed, |d| {
-        super::undo::undo_with(d, which, stamp, before_file)
+    id: &str,
+    step: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> Result<crate::ut99::backup::Restored, crate::ut99::backup::BackupError> {
+    with_door(root, &|| true, |d| {
+        d.enter(|inside| crate::ut99::backup::restore_with(inside, id, Utc::now(), None, step))
+            .map_err(|e| crate::ut99::backup::BackupError::Io(format!("{e:?}")))?
+    })
+}
+
+/// [`apply`] with a backup asked for and too little free space for it.
+pub(crate) fn apply_short_of_space(
+    root: &Path,
+    request: Request<'_>,
+    ctx: &Context<'_>,
+) -> Result<Applied, ImportError> {
+    let tight = |_: &Path| Some(512 * 1024);
+    let plan = crate::ut99::backup::Plan {
+        now: Utc::now(),
+        stamp: "20261218-150000",
+        free: &tight,
+    };
+    with_door(root, &|| true, |d| {
+        super::apply::apply(d, request, ctx, Some(&plan))
     })
 }

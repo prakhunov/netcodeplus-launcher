@@ -261,6 +261,7 @@ fn an_export_imported_into_another_install_gives_the_list_of_the_folder() {
             picks: &picks,
             packs: &from_zip.packs,
             accepted: &|| true,
+            writing: &|_| {},
         },
         &Context {
             index: &index,
@@ -271,7 +272,14 @@ fn an_export_imported_into_another_install_gives_the_list_of_the_folder() {
         &|| true,
     )
     .unwrap();
-    assert_eq!(applied.record.source, "my settings.zip");
+    let taken = crate::ut99::backup::list(&target.root).unwrap();
+    assert_eq!(
+        taken[0].meta.reason,
+        crate::ut99::backup::Reason::Import {
+            source: "my settings.zip".into()
+        }
+    );
+    assert_eq!(Some(&taken[0].id), applied.backup.as_ref());
     assert_eq!(
         fs::read(target.game().join("Textures/MyXHair.utx")).unwrap(),
         pack(&["Cross"], &[])
@@ -1267,7 +1275,7 @@ fn a_setting_whose_value_can_t_be_told_refuses_the_export() {
     let err = refused_export(&source, gate());
     assert_eq!(
         err,
-        "Your settings can't be fully checked, so they can't be exported: 1 setting PG checks is missing from your files, and PG's settings list doesn't say what the game uses without it (Direct3D 11: UseVSync). Restore PG settings under Advanced options puts PG's file back with it, and your old file is kept as a dated copy. Then click Export settings again."
+        "Your settings can't be fully checked, so they can't be exported: 1 setting PG checks is missing from your files, and PG's settings list doesn't say what the game uses without it (Direct3D 11: UseVSync). Restore PG settings under Advanced options puts PG's file back with it; your settings are saved as a backup first. Then click Export settings again."
     );
     assert_eq!(
         export::ready(&source.root, gate()).unwrap_err().to_string(),

@@ -191,6 +191,14 @@ pub enum TuneError {
         /// The file's name.
         file: &'static str,
     },
+
+    /// The file changed after it was read: it is left as it is, with
+    /// nothing written over it.
+    #[error("{file} changed while the launcher was saving, so nothing was saved. Try again.")]
+    Changed {
+        /// The file's name.
+        file: &'static str,
+    },
 }
 
 /// Apply `edits` to the ini files of the game in use, inside the boundary
@@ -199,9 +207,11 @@ pub enum TuneError {
 /// are worked out before any file is written, so an error writes nothing (a
 /// failed write of a second file can still leave the first one written).
 /// The boundary's checks are asked again between the read and the first
-/// write ([`Closed::recheck`]). Each file is replaced in one rename
-/// ([`commit::replace_atomic`]), so it is never absent. A `System` folder
-/// that is a link or junction is refused.
+/// write ([`Closed::recheck`]). Each file is replaced in one rename, so it
+/// is never absent, and only while it still holds the bytes read, compared
+/// again right before every try ([`commit::replace_if`]): a file saved
+/// meanwhile is left as it is and refuses ([`TuneError::Changed`]). A
+/// `System` folder that is a link or junction is refused.
 ///
 /// # Errors
 ///
@@ -211,6 +221,16 @@ pub enum TuneError {
 /// or a file can't be read or written, [`TuneError::MissingSection`] and
 /// [`TuneError::Ini`] as [`edit_doc`].
 pub fn apply(inside: &Closed<'_>, edits: &[Edit]) -> Result<(), TuneError> {
+    apply_with(inside, edits, &mut |from, to| std::fs::rename(from, to))
+}
+
+/// [`apply`] with each try of a rename over a file made by `rename`. Tests
+/// fail a try here.
+pub(crate) fn apply_with(
+    inside: &Closed<'_>,
+    edits: &[Edit],
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> Result<(), TuneError> {
     let system = inside.folder(SYSTEM).map_err(|source| TuneError::Io {
         action: "use folder",
         path: inside.game().join(SYSTEM),
@@ -221,7 +241,7 @@ pub fn apply(inside: &Closed<'_>, edits: &[Edit]) -> Result<(), TuneError> {
         return Ok(());
     }
     inside.recheck().map_err(TuneError::Refused)?;
-    for (file, path, doc) in changed {
+    for (file, path, doc, read) in changed {
         let write = |source| TuneError::Io {
             action: "write",
             path: path.clone(),
@@ -231,7 +251,17 @@ pub fn apply(inside: &Closed<'_>, edits: &[Edit]) -> Result<(), TuneError> {
             .file(&format!("{SYSTEM}/{}", file.name()))
             .map_err(write)?;
         let tmp = doc.staged_beside(&path).map_err(write)?;
-        commit::replace_atomic(inside, tmp, &dest).map_err(write)?;
+        // Only over the bytes read above, compared again right before every
+        // try: a save made meanwhile is never written over.
+        commit::replace_if_with(inside, tmp, &dest, Some(read.as_slice()), &mut *rename).map_err(
+            |source| {
+                if commit::is_changed(&source) {
+                    TuneError::Changed { file: file.name() }
+                } else {
+                    write(source)
+                }
+            },
+        )?;
     }
     Ok(())
 }
@@ -247,7 +277,7 @@ const SYSTEM: &str = "System";
 ///
 /// As [`apply`], without [`TuneError::Refused`].
 pub(crate) fn apply_in_build(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
-    for (_, path, doc) in edited(system, edits)? {
+    for (_, path, doc, _) in edited(system, edits)? {
         doc.save(&path).map_err(|source| TuneError::Io {
             action: "write",
             path: path.clone(),
@@ -257,12 +287,13 @@ pub(crate) fn apply_in_build(system: &Path, edits: &[Edit]) -> Result<(), TuneEr
     Ok(())
 }
 
+/// A settings file [`edited`] changed: its path, new text and the bytes read.
+type Edited = (SettingsFile, PathBuf, IniDoc, Vec<u8>);
+
 /// Read every file `edits` are for from `system` and apply them; the files
-/// that changed, with their paths and new text. Writes nothing.
-fn edited(
-    system: &Path,
-    edits: &[Edit],
-) -> Result<Vec<(SettingsFile, PathBuf, IniDoc)>, TuneError> {
+/// that changed, with their paths, new text and the bytes read. Writes
+/// nothing.
+fn edited(system: &Path, edits: &[Edit]) -> Result<Vec<Edited>, TuneError> {
     super::links::plain_folder(system).map_err(|source| TuneError::Io {
         action: "use folder",
         path: system.to_path_buf(),
@@ -277,7 +308,7 @@ fn edited(
     let mut changed = Vec::with_capacity(files.len());
     for file in files {
         let path = system.join(file.name());
-        let mut doc = IniDoc::load(&path).map_err(|source| {
+        let bytes = super::ini::read_game_file(&path).map_err(|source| {
             if source.kind() == io::ErrorKind::NotFound {
                 TuneError::MissingFile { file: file.name() }
             } else {
@@ -288,10 +319,11 @@ fn edited(
                 }
             }
         })?;
+        let mut doc = IniDoc::parse(&bytes);
         let before = doc.clone();
         edit_doc(&mut doc, edits.iter().filter(|e| e.file == file))?;
         if doc != before {
-            changed.push((file, path, doc));
+            changed.push((file, path, doc, bytes));
         }
     }
     Ok(changed)
@@ -638,6 +670,56 @@ VkExclusiveFullscreen=True\r\n";
                 max_hz,
             }),
         }
+    }
+
+    /// The game folder of an install at `<dir>/root` with `game` as its
+    /// `UnrealTournament.ini`; returns the `System` folder.
+    fn live_with(dir: &Path, game: &str) -> PathBuf {
+        let system = dir.join("root/game/System");
+        fs::create_dir_all(&system).unwrap();
+        fs::write(system.join("UnrealTournament.ini"), game).unwrap();
+        system
+    }
+
+    /// [`apply_with`] on the game in use whose first try of the rename
+    /// finds the file locked; `meanwhile` runs then (an editor saving it).
+    fn apply_locked_once(system: &Path, meanwhile: &dyn Fn(&Path)) -> Result<(), TuneError> {
+        let mut tries = 0;
+        crate::ut99::boundary::testing::guarded_system(system, |inside| {
+            apply_with(inside, &pc_edits(&pc(2560, 1440, 165)), &mut |from, to| {
+                tries += 1;
+                if tries == 1 {
+                    meanwhile(to);
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            })
+        })
+    }
+
+    #[test]
+    fn a_save_while_a_locked_write_waits_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = live_with(dir.path(), GAME);
+        let err = apply_locked_once(&system, &|at| fs::write(at, "saved meanwhile").unwrap())
+            .unwrap_err();
+        assert!(matches!(err, TuneError::Changed { .. }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "UnrealTournament.ini changed while the launcher was saving, so nothing was saved. Try again."
+        );
+        assert_eq!(
+            fs::read_to_string(system.join("UnrealTournament.ini")).unwrap(),
+            "saved meanwhile"
+        );
+        // No staged file is left.
+        assert_eq!(fs::read_dir(&system).unwrap().count(), 1);
+        // Unchanged while locked: written on the retry.
+        let system = live_with(&dir.path().join("again"), GAME);
+        apply_locked_once(&system, &|_| {}).unwrap();
+        assert!(fs::read_to_string(system.join("UnrealTournament.ini"))
+            .unwrap()
+            .contains("FullscreenViewportX=2560"));
     }
 
     #[test]

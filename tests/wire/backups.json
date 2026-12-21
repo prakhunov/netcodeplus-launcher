@@ -1,0 +1,678 @@
+{
+  "list": {
+    "command": "ut99_backups_list",
+    "args": {},
+    "returns": [
+      {
+        "name": "none yet",
+        "value": {
+          "backups": [],
+          "step": null
+        }
+      },
+      {
+        "name": "a restore, an import, a manual one and one of another build",
+        "value": {
+          "backups": [
+            {
+              "id": "20261220-111500",
+              "at": "2026-12-20T10:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "restore",
+                "from": "2026-12-19T18:02:00Z"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            },
+            {
+              "id": "20261220-101500",
+              "at": "2026-12-20T09:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "C:\\UnrealTournament"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini"
+              ]
+            },
+            {
+              "id": "20261219-190200",
+              "at": "2026-12-19T18:02:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "manual"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            },
+            {
+              "id": "20261210-213000-2",
+              "at": "2026-12-10T20:30:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "D:\\Games\\UT99 export.zip"
+              },
+              "build": {
+                "tag": "v469e",
+                "arch": "windows-x86"
+              },
+              "restorable": false,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            }
+          ],
+          "step": "20261220-111500"
+        }
+      },
+      {
+        "name": "a manual backup after Restore PG settings: the step is still the Restore PG settings backup",
+        "value": {
+          "backups": [
+            {
+              "id": "20261220-120000",
+              "at": "2026-12-20T11:00:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "manual"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            },
+            {
+              "id": "20261220-093000",
+              "at": "2026-12-20T08:30:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "restore_pg",
+                "file": "User.ini"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            }
+          ],
+          "step": "20261220-093000"
+        }
+      },
+      {
+        "name": "the step's backup is of another build: no step",
+        "value": {
+          "backups": [
+            {
+              "id": "20261210-213000",
+              "at": "2026-12-10T20:30:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "restore_pg",
+                "file": "UnrealTournament.ini"
+              },
+              "build": {
+                "tag": "v469e",
+                "arch": "windows-x86"
+              },
+              "restorable": false,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini"
+              ]
+            }
+          ],
+          "step": null
+        }
+      },
+      {
+        "name": "the latest step ran without a backup: no step, although older step backups are listed",
+        "value": {
+          "backups": [
+            {
+              "id": "20261220-101500",
+              "at": "2026-12-20T09:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "C:\\UnrealTournament"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            }
+          ],
+          "step": null
+        }
+      }
+    ],
+    "note": "Reads only, no network, works while the game runs. backups: every complete backup, newest first, at most five. step: the backup taken by the latest settings-changing step (import, Restore PG settings, restore) for this install, while that backup is still listed and restorable; null when the latest such step ran without a backup, after Dismiss, when that backup was deleted or is of another build, and before any step. Never another backup in its place. Back up now leaves it as it was. Order: newest first by the later of at and restored_at (a backup that was put back counts as used then); on a tie the one put back comes first; restored_at is null for one never restored."
+  },
+  "dismiss": {
+    "command": "ut99_backup_dismiss_step",
+    "args": {},
+    "note": "Forgets the latest step, so nothing is offered until the next step; every backup stays listed. Allowed while the game runs.",
+    "returns": [
+      {
+        "name": "after Dismiss",
+        "value": {
+          "backups": [
+            {
+              "id": "20261220-111500",
+              "at": "2026-12-20T10:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "restore",
+                "from": "2026-12-19T18:02:00Z"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            },
+            {
+              "id": "20261220-101500",
+              "at": "2026-12-20T09:15:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "C:\\UnrealTournament"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini"
+              ]
+            },
+            {
+              "id": "20261219-190200",
+              "at": "2026-12-19T18:02:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "manual"
+              },
+              "build": {
+                "tag": "v469f-rc7",
+                "arch": "windows-amd64"
+              },
+              "restorable": true,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            },
+            {
+              "id": "20261210-213000-2",
+              "at": "2026-12-10T20:30:00Z",
+              "restored_at": null,
+              "reason": {
+                "kind": "import",
+                "source": "D:\\Games\\UT99 export.zip"
+              },
+              "build": {
+                "tag": "v469e",
+                "arch": "windows-x86"
+              },
+              "restorable": false,
+              "files": [
+                "UnrealTournament.ini",
+                "User.ini",
+                "InstaGibPlus.ini"
+              ]
+            }
+          ],
+          "step": null
+        }
+      }
+    ]
+  },
+  "back_up_now": {
+    "command": "ut99_backup_now",
+    "args": {},
+    "returns": [
+      {
+        "name": "the new backup is the newest",
+        "value": {
+          "id": "20261220-120000",
+          "pruned": [],
+          "notes": [],
+          "list": {
+            "backups": [
+              {
+                "id": "20261220-120000",
+                "at": "2026-12-20T11:00:00Z",
+                "restored_at": null,
+                "reason": {
+                  "kind": "manual"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "restorable": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini",
+                  "InstaGibPlus.ini"
+                ]
+              }
+            ],
+            "step": null
+          }
+        }
+      },
+      {
+        "name": "the sixth backup: the oldest is deleted, one older couldn't be",
+        "value": {
+          "id": "20261220-120000",
+          "pruned": [
+            "20261202-090000"
+          ],
+          "notes": [
+            "An old backup (20261201-080000) couldn't be deleted: access is denied. The launcher tries again after the next backup."
+          ],
+          "list": {
+            "backups": [
+              {
+                "id": "20261220-120000",
+                "at": "2026-12-20T11:00:00Z",
+                "restored_at": null,
+                "reason": {
+                  "kind": "manual"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "restorable": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini",
+                  "InstaGibPlus.ini"
+                ]
+              }
+            ],
+            "step": null
+          }
+        }
+      }
+    ],
+    "refusals": [
+      {
+        "name": "the game runs",
+        "value": "Close Unreal Tournament first. It saves its settings when it closes, so the backup would miss your latest changes."
+      },
+      {
+        "name": "too little disk space",
+        "value": "There isn't enough free disk space for a settings backup (1.1 MB needed, 512 KB free), so nothing was changed."
+      }
+    ]
+  },
+  "restore": {
+    "command": "ut99_backup_restore",
+    "args": {
+      "id": "20261220-101500",
+      "backup": true
+    },
+    "returns": [
+      {
+        "name": "two files put back, one the backup didn't have removed",
+        "value": {
+          "backup": "20261220-111500",
+          "restored": [
+            "UnrealTournament.ini",
+            "User.ini"
+          ],
+          "removed": [
+            "InstaGibPlus.ini"
+          ],
+          "pruned": [],
+          "notes": [],
+          "list": {
+            "backups": [
+              {
+                "id": "20261220-101500",
+                "at": "2026-12-20T09:15:00Z",
+                "restored_at": "2026-12-20T10:15:00Z",
+                "reason": {
+                  "kind": "import",
+                  "source": "C:\\UnrealTournament"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "restorable": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini"
+                ]
+              },
+              {
+                "id": "20261220-111500",
+                "at": "2026-12-20T10:15:00Z",
+                "restored_at": null,
+                "reason": {
+                  "kind": "restore",
+                  "from": "2026-12-20T09:15:00Z"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "restorable": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini",
+                  "InstaGibPlus.ini"
+                ]
+              }
+            ],
+            "step": "20261220-111500"
+          }
+        }
+      },
+      {
+        "name": "without a backup (the player said no)",
+        "value": {
+          "backup": null,
+          "restored": [
+            "User.ini"
+          ],
+          "removed": [],
+          "pruned": [],
+          "notes": [],
+          "list": {
+            "backups": [
+              {
+                "id": "20261220-101500",
+                "at": "2026-12-20T09:15:00Z",
+                "restored_at": "2026-12-20T10:15:00Z",
+                "reason": {
+                  "kind": "import",
+                  "source": "C:\\UnrealTournament"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "restorable": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini"
+                ]
+              }
+            ],
+            "step": null
+          }
+        }
+      }
+    ],
+    "refusals": [
+      {
+        "name": "a file changed after one was put back",
+        "value": {
+          "message": "User.ini changed while the launcher was putting your settings back, so it was left as it is. UnrealTournament.ini is back as it was. Click Restore again.",
+          "backup": "20261220-111500",
+          "restored": [
+            "UnrealTournament.ini"
+          ],
+          "left": [
+            "User.ini",
+            "InstaGibPlus.ini"
+          ]
+        }
+      },
+      {
+        "name": "the first file changed",
+        "value": {
+          "message": "UnrealTournament.ini changed while the launcher was putting your settings back, so it was left as it is. Click Restore again.",
+          "backup": "20261220-111500",
+          "restored": [],
+          "left": [
+            "UnrealTournament.ini",
+            "User.ini"
+          ]
+        }
+      },
+      {
+        "name": "a backup of another build",
+        "value": {
+          "message": "This backup was made on v469e (32-bit). It can't be put back on this build.",
+          "backup": null,
+          "restored": [],
+          "left": []
+        }
+      },
+      {
+        "name": "the game runs",
+        "value": {
+          "message": "Close Unreal Tournament first. It saves its settings when it closes and would undo the restore.",
+          "backup": null,
+          "restored": [],
+          "left": []
+        }
+      },
+      {
+        "name": "too little disk space",
+        "value": {
+          "message": "There isn't enough free disk space for a settings backup (1.1 MB needed, 512 KB free), so nothing was changed.",
+          "backup": null,
+          "restored": [],
+          "left": []
+        }
+      },
+      {
+        "name": "a file changed, no backup taken",
+        "value": {
+          "message": "User.ini changed while the launcher was putting your settings back, so it was left as it is. Click Restore again.",
+          "backup": null,
+          "restored": [],
+          "left": [
+            "User.ini"
+          ]
+        }
+      }
+    ],
+    "requests": [
+      {
+        "name": "with a backup first",
+        "args": {
+          "id": "20261220-101500",
+          "backup": true
+        }
+      },
+      {
+        "name": "without a backup (automatic backups off, the player said no)",
+        "args": {
+          "id": "20261220-101500",
+          "backup": false
+        }
+      }
+    ],
+    "note_requests": "backup is required: a request without it is refused. Each request case pairs with the return of the same backup choice (backup null when false)."
+  },
+  "restore_pg": {
+    "command": "ut99_reset_settings",
+    "args": {
+      "file": "User.ini",
+      "backup": true
+    },
+    "note": "The result as before (status, kept) with backup now the id of the backup taken first (null when the request said backup: false), plus pruned and notes. A refusal stays a plain string.",
+    "returns": [
+      {
+        "name": "with a backup",
+        "value": {
+          "backup": "20261220-093000",
+          "pruned": [
+            "20261201-080000"
+          ],
+          "notes": [],
+          "kept": []
+        }
+      },
+      {
+        "name": "without a backup",
+        "value": {
+          "backup": null,
+          "pruned": [],
+          "notes": [],
+          "kept": [
+            "PGCross.utx"
+          ]
+        }
+      }
+    ],
+    "refusals": [
+      {
+        "name": "too little disk space",
+        "value": "There isn't enough free disk space for a settings backup (1.1 MB needed, 512 KB free), so nothing was changed."
+      }
+    ],
+    "requests": [
+      {
+        "name": "with a backup first",
+        "args": {
+          "file": "User.ini",
+          "backup": true
+        }
+      },
+      {
+        "name": "without a backup",
+        "args": {
+          "file": "User.ini",
+          "backup": false
+        }
+      }
+    ],
+    "note_requests": "backup is required: a request without it is refused. Each request case pairs with the return of the same backup choice (backup null when false)."
+  },
+  "import_done": {
+    "command": "ut99_import_apply",
+    "note": "The result as before (status, settings, lines) plus the backup taken before the import (null when the request said backup: false), the backups deleted to keep five, and notes about any that couldn't be. The snapshot folder is gone. A refusal is as before ({kind, message}); kind other carries the disk-space sentence.",
+    "returns": [
+      {
+        "name": "imported with a backup",
+        "value": {
+          "backup": "20261220-101500",
+          "pruned": [],
+          "notes": [],
+          "settings": 12,
+          "lines": [
+            "Your crosshair list and pick wasn't imported, because you chose PG's crosshair."
+          ]
+        }
+      },
+      {
+        "name": "imported without a backup",
+        "value": {
+          "backup": null,
+          "pruned": [],
+          "notes": [],
+          "settings": 3,
+          "lines": []
+        }
+      }
+    ],
+    "args": {
+      "list": 7,
+      "digest": "c0ffee",
+      "rows": "(the rows, as before)",
+      "backup": true
+    },
+    "refusals": [
+      {
+        "name": "too little disk space",
+        "value": {
+          "kind": "other",
+          "message": "There isn't enough free disk space for a settings backup (1.1 MB needed, 512 KB free), so nothing was changed."
+        }
+      }
+    ],
+    "requests": [
+      {
+        "name": "with a backup first",
+        "args": {
+          "list": 7,
+          "digest": "c0ffee",
+          "rows": "(the rows, as before)",
+          "backup": true
+        }
+      },
+      {
+        "name": "without a backup",
+        "args": {
+          "list": 7,
+          "digest": "c0ffee",
+          "rows": "(the rows, as before)",
+          "backup": false
+        }
+      }
+    ],
+    "note_requests": "backup is required: a request without it is refused. Each request case pairs with the return of the same backup choice (backup null when false)."
+  },
+  "removed": {
+    "commands": [
+      "ut99_import_undo"
+    ],
+    "status_fields": [
+      "last_import"
+    ]
+  }
+}

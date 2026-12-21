@@ -1,0 +1,225 @@
+//! The "Settings backups" box as the commands answer it: the list, its
+//! order, `restored_at`, and the latest settings step it offers to undo.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Duration, Utc};
+use ncp_host::ut99::backup::{self, BackupError, PartWay, Plan, Reason, Restored};
+use ncp_host::ut99::boundary::{Door, Ownership};
+use ncp_host::ut99::switch::game_dir;
+
+use super::super::boundary_tests::{installed, record, Slot};
+use super::{finish_restore, list_at, note_step, Ut99Backups};
+
+fn at(minutes: i64) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc)
+        + Duration::minutes(minutes)
+}
+
+fn unknown(_: &Path) -> Option<u64> {
+    None
+}
+
+fn plan(minutes: i64, stamp: &str) -> Plan<'_> {
+    Plan {
+        now: at(minutes),
+        stamp,
+        free: &unknown,
+    }
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    state: PathBuf,
+}
+
+fn fixture() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let root = installed(dir.path());
+    let state = dir.path().join("ut99-state.json");
+    Fx {
+        _dir: dir,
+        root,
+        state,
+    }
+}
+
+impl Fx {
+    fn door<T>(&self, work: impl FnOnce(&ncp_host::ut99::boundary::Closed<'_>) -> T) -> T {
+        let probe = |_: &Path| false;
+        Door::new(&self.root, &Slot, &probe, Ownership::Installed)
+            .enter(work)
+            .unwrap()
+    }
+
+    /// A manual backup at minute `minutes`.
+    fn take(&self, minutes: i64) -> String {
+        let stamp = format!("20261220-{minutes:06}");
+        let plan = plan(minutes, &stamp);
+        self.door(|inside| backup::capture(inside, Reason::Manual, &plan, &[]))
+            .unwrap()
+            .id
+    }
+
+    /// Put `id` back at minute `minutes`, after a backup when `backed_up`,
+    /// and note it as the tab's command does.
+    fn restore(&self, id: &str, minutes: i64, backed_up: bool) -> Result<Restored, BackupError> {
+        let stamp = format!("20261220-{minutes:06}");
+        let plan = plan(minutes, &stamp);
+        let done = self
+            .door(|inside| backup::restore(inside, id, at(minutes), backed_up.then_some(&plan)));
+        let answer = done.clone();
+        let _ = finish_restore(&self.state, &self.root, id, done);
+        answer
+    }
+
+    fn list(&self) -> Ut99Backups {
+        list_at(&self.state, &self.root).unwrap()
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.list().backups.into_iter().map(|b| b.id).collect()
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) {
+        fs::write(game_dir(&self.root).join("System").join(name), bytes).unwrap();
+    }
+}
+
+#[test]
+fn a_restored_backup_carries_restored_at_and_is_listed_first() {
+    let fx = fixture();
+    let ids: Vec<String> = (0..5).map(|m| fx.take(m)).collect();
+    fx.write("User.ini", b"changed");
+    assert!(fx.list().backups.iter().all(|b| b.restored_at.is_none()));
+    fx.restore(&ids[0], 10, false).unwrap();
+    let list = fx.list();
+    assert_eq!(list.backups.len(), 5);
+    assert_eq!(list.backups[0].id, ids[0]);
+    assert_eq!(list.backups[0].at, "2026-12-20T10:00:00Z");
+    assert_eq!(
+        list.backups[0].restored_at.as_deref(),
+        Some("2026-12-20T10:10:00Z")
+    );
+    let json = serde_json::to_value(&list.backups[0]).unwrap();
+    assert_eq!(json["restored_at"], "2026-12-20T10:10:00Z");
+    let json = serde_json::to_value(&list.backups[1]).unwrap();
+    assert!(json["restored_at"].is_null());
+}
+
+#[test]
+fn a_restore_with_a_backup_is_the_step_and_one_without_clears_it() {
+    let fx = fixture();
+    let first = fx.take(0);
+    fx.write("User.ini", b"changed");
+    let done = fx.restore(&first, 1, true).unwrap();
+    let taken = done.backup.unwrap();
+    assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
+    fx.write("User.ini", b"changed again");
+    let done = fx.restore(&first, 2, false).unwrap();
+    assert_eq!(done.backup, None);
+    assert_eq!(fx.list().step, None);
+}
+
+#[test]
+fn a_restore_refused_before_writing_leaves_the_step() {
+    let fx = fixture();
+    let first = fx.take(0);
+    note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
+    fx.write("User.ini", b"changed");
+    // Another build: refused.
+    let mut other = record();
+    other.tag = "v469e".into();
+    other.save(&game_dir(&fx.root)).unwrap();
+    let err = fx.restore(&first, 2, true).unwrap_err();
+    assert!(matches!(err, BackupError::OtherBuild { .. }), "{err:?}");
+    record().save(&game_dir(&fx.root)).unwrap();
+    assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
+}
+
+#[test]
+fn a_restore_that_stops_after_a_file_is_the_step() {
+    let fx = fixture();
+    let first = fx.take(0);
+    let taken = fx.take(1);
+    let part_way = |restored: Vec<String>| {
+        Err(BackupError::PartWay(Box::new(PartWay {
+            file: "User.ini".into(),
+            backup: Some(taken.clone()),
+            restored,
+            left: vec!["User.ini".into()],
+            pruned: Vec::new(),
+            notes: Vec::new(),
+        })))
+    };
+    // Nothing put back yet: not a step.
+    let _ = finish_restore(&fx.state, &fx.root, &first, part_way(Vec::new()));
+    assert_eq!(fx.list().step, None);
+    let _ = finish_restore(
+        &fx.state,
+        &fx.root,
+        &first,
+        part_way(vec!["UnrealTournament.ini".into()]),
+    );
+    assert_eq!(fx.list().step.as_deref(), Some(taken.as_str()));
+}
+
+#[test]
+fn back_up_now_never_changes_the_step_and_a_pruned_step_is_not_offered() {
+    let fx = fixture();
+    let first = fx.take(0);
+    note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
+    for m in 1..5 {
+        fx.take(m);
+        assert_eq!(fx.list().step.as_deref(), Some(first.as_str()), "{m}");
+    }
+    // The sixth prunes the step's backup: no step, never another one.
+    fx.take(5);
+    assert!(!fx.ids().contains(&first));
+    assert_eq!(fx.list().step, None);
+}
+
+#[test]
+fn a_step_of_another_build_or_a_deleted_backup_is_not_offered() {
+    let fx = fixture();
+    let first = fx.take(0);
+    note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
+    let mut other = record();
+    other.tag = "v469e".into();
+    other.save(&game_dir(&fx.root)).unwrap();
+    assert_eq!(fx.list().step, None);
+    assert!(!fx.list().backups[0].restorable);
+    record().save(&game_dir(&fx.root)).unwrap();
+    assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
+    // Its folder no longer a complete backup.
+    fs::remove_file(
+        backup::backups_dir(&fx.root)
+            .join(&first)
+            .join("backup.json"),
+    )
+    .unwrap();
+    assert_eq!(fx.list().step, None);
+}
+
+#[test]
+fn dismiss_clears_the_step_and_keeps_every_backup() {
+    let fx = fixture();
+    let first = fx.take(0);
+    note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
+    note_step(&fx.state, &fx.root, None).unwrap();
+    let list = fx.list();
+    assert_eq!(list.step, None);
+    assert_eq!(list.backups.len(), 1);
+}
+
+#[test]
+fn a_state_file_without_the_step_reads_as_none() {
+    let fx = fixture();
+    fx.take(0);
+    fs::write(&fx.state, br#"{"install_path":null}"#).unwrap();
+    assert_eq!(fx.list().step, None);
+}

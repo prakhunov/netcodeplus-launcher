@@ -17,6 +17,8 @@
 //!   read (or only where nothing is), looked at again right before every
 //!   try of the rename: a file saved meanwhile is never written over, not
 //!   even by a retry.
+//! - [`remove_if`]: a deletion of a file the caller has a copy of, made
+//!   only while it still holds those bytes, looked at again the same way.
 //! - [`replace_keeping`]: the old file is moved away first by the caller's
 //!   `keep` (the player's file into the kept folder), the new one placed
 //!   with a move that never replaces, and the old one put back when that
@@ -241,27 +243,66 @@ pub(crate) fn replace_if_with<'a>(
     let Some(expected) = expected else {
         return persist_new(tmp, target);
     };
-    let changed = || {
-        io::Error::other(Changed {
-            path: target.to_path_buf(),
-        })
-    };
     let moved = retrying(|| {
-        match fs::symlink_metadata(target) {
-            Ok(meta) if meta.file_type().is_file() => {}
-            Ok(_) => return Err(not_a_file(target)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed()),
-            Err(e) => return Err(e),
-        }
-        if fs::read(target)? != expected {
-            return Err(changed());
-        }
+        still_holds(target, expected)?;
         rename(&tmp, target)
     });
     // Once moved the temporary file is gone from its name; only a failed
     // one is deleted.
     moved.map(|()| {
         let _ = tmp.keep();
+    })
+}
+
+/// `Ok` when the regular file at `target` holds exactly `expected`;
+/// [`Changed`] when it holds other bytes or is gone, the not-a-file error
+/// for anything but a regular file, or the read's error (a transient lock
+/// among them, which [`retrying`] tries again).
+fn still_holds(target: &Path, expected: &[u8]) -> io::Result<()> {
+    let changed = || {
+        io::Error::other(Changed {
+            path: target.to_path_buf(),
+        })
+    };
+    match fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(not_a_file(target)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed()),
+        Err(e) => return Err(e),
+    }
+    if fs::read(target)? != expected {
+        return Err(changed());
+    }
+    Ok(())
+}
+
+/// Delete the file at `dest` only while it holds exactly `expected`: the
+/// file is read and compared again right before every try of the deletion,
+/// the first and each one after a transient lock ([`retrying`]), so bytes
+/// saved meanwhile are never deleted. For a file whose bytes the caller
+/// has a copy of.
+///
+/// # Errors
+///
+/// [`Changed`] (see [`is_changed`]) when the file holds other bytes or is
+/// gone; anything but a regular file there, or the deletion's error. The
+/// thing at `dest` is as it was.
+pub fn remove_if<'a>(inside: &Closed<'a>, dest: &Dest<'a>, expected: &[u8]) -> io::Result<()> {
+    remove_if_with(inside, dest, expected, &mut |path| fs::remove_file(path))
+}
+
+/// [`remove_if`] with each try of the deletion made by `remove`. Tests fail
+/// a try here.
+pub(crate) fn remove_if_with<'a>(
+    _inside: &Closed<'a>,
+    dest: &Dest<'a>,
+    expected: &[u8],
+    remove: &mut dyn FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let target = dest.path();
+    retrying(|| {
+        still_holds(target, expected)?;
+        remove(target)
     })
 }
 

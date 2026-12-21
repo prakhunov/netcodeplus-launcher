@@ -7,28 +7,24 @@
 //!   index of the installed build known (downloaded once per session).
 //! - [`ut99_import_apply`]: write exactly the rows the player saw, with the
 //!   install slot held, the game checked closed before the checks, right
-//!   before the first write and right before the first settings file. The
-//!   import Undo is for is named in the game folder itself
-//!   ([`ncp_host::ut99::import::latest`]) before the first settings file is
-//!   written, so the status finds it after a failure, a crash or a lost
-//!   state file, and it goes with its game folder through a switch.
-//! - [`ut99_import_undo`]: put the files back from that snapshot, under the
-//!   same rules, only when the latest import and its files are still what
-//!   the player was asked about. Needs no network.
+//!   before the first write and right before the first settings file; first
+//!   a settings backup ([`ncp_host::ut99::backup`]) when the tab asks for
+//!   one. An import that changed the settings files is the latest settings
+//!   step ([`super::backup`]).
 //!
-//! The log gets one line per list, import and undo: counts, file names and
+//! The log gets one line per list and import: counts, file names and
 //! folders, never a value (binds hold chat lines).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use chrono::{Local, Utc};
-use ncp_host::ut99::boundary::{Door, GameProbe, Ownership, SlotHeld};
+use ncp_host::ut99::backup::Plan as BackupPlan;
+use ncp_host::ut99::boundary::{Door, Ownership};
 use ncp_host::ut99::check::{Client, Index};
 use ncp_host::ut99::import::apply::{self, Applied, ChoiceView, Pick, Request};
 use ncp_host::ut99::import::plan::{self, Context, Plan, Preview, Reserved, Target};
-use ncp_host::ut99::import::undo::{self, Undone};
-use ncp_host::ut99::import::{export, latest, read, unpack, ImportError, State, SNAPSHOTS};
+use ncp_host::ut99::import::{export, read, unpack, ImportError};
 use ncp_host::ut99::owner;
 use ncp_host::ut99::switch::game_dir;
 use ncp_manifest::Sha256Digest;
@@ -49,8 +45,13 @@ const NOT_PUBLISHED: &str =
     "PG's settings list for your game version isn't out yet, so settings can't be brought over.";
 
 /// Added to the error of an import that stopped once it may have changed a
-/// settings file. The host's error names the files already written.
-const PART_WAY: &str = "To put your settings files back as they were, click Undo the import.";
+/// settings file, when it took a backup first. The host's error names the
+/// files already written.
+const PART_WAY: &str = "Your settings from before the import are saved as a backup: click Restore on it under Settings backups to put them back.";
+
+/// [`PART_WAY`] for an import that took no backup.
+const PART_WAY_UNSAVED: &str =
+    "There is no backup of your settings from before this import, so it can't be undone.";
 
 /// What kind of refusal Import's error is, for the tab to act on without
 /// reading the sentence.
@@ -220,60 +221,21 @@ fn lists() -> std::sync::MutexGuard<'static, Lists> {
 /// What the card says when it acts on a list it no longer shows.
 const NOT_SHOWN: &str = "That list was closed. Choose the folder or file again.";
 
-/// The import Undo can take back now, as the card shows it. Only what is
-/// true while it can be undone: nothing that reports a past click (how many
-/// settings it wrote, that it was undone) comes back from its record.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct Ut99LastImport {
-    /// Its snapshot folder, sent back with Undo.
-    pub folder: String,
-    /// The files and the import as they were when this was made, sent back
-    /// with Undo: it refuses when they differ by then.
-    pub basis: String,
-    /// The folder the settings came from.
-    pub source: String,
-    /// When, as RFC 3339 in UTC.
-    pub at: String,
-    /// It stopped part-way; Undo puts the files back.
-    pub unfinished: bool,
-    /// A file it wrote changed since (the game saves its settings when it
-    /// closes).
-    pub changed_since: bool,
-}
-
 /// What Import did.
 #[derive(Debug, Clone, Serialize)]
 pub struct Ut99ImportDone {
     /// The tab's status afterwards.
     pub status: Ut99Status,
+    /// The settings backup taken first; `None` when the tab asked for none.
+    pub backup: Option<String>,
+    /// Older backups deleted to keep five.
+    pub pruned: Vec<String>,
+    /// Sentences about older backups that couldn't be deleted.
+    pub notes: Vec<String>,
     /// How many settings it wrote.
     pub settings: usize,
     /// Sentences about what an answer did and what was left out.
     pub lines: Vec<String>,
-}
-
-/// What Undo did.
-#[derive(Debug, Clone, Serialize)]
-pub struct Ut99ImportUndone {
-    /// The tab's status afterwards.
-    pub status: Ut99Status,
-    /// The dated copies of the files it replaced.
-    pub backups: Vec<String>,
-}
-
-/// The latest import into the install at `root`, read from its game folder,
-/// when Undo can take it back now; `None` when there is none, it was undone,
-/// or the build in use is another one.
-pub(super) fn last_import(root: &Path) -> Option<Ut99LastImport> {
-    let shown = undo::latest(root).filter(|shown| shown.can_undo)?;
-    Some(Ut99LastImport {
-        source: shown.record.source.clone(),
-        at: shown.record.at.to_rfc3339(),
-        unfinished: shown.record.state == State::Writing,
-        changed_since: shown.changed_since,
-        folder: shown.folder,
-        basis: shown.basis,
-    })
 }
 
 /// The installed root and build tag, proved the launcher's. Reads only.
@@ -464,7 +426,12 @@ fn apply_held(
     let accepted = || index_for(&record.tag).is_some_and(|(d, _)| d == shown.index);
     let game = game_dir(&root);
     let reserved = reserved_for(&game);
-    let before = latest::folder(&game);
+    // Set right before the first settings file is written: the backup the
+    // import took, or `None` for none.
+    let writing: std::cell::RefCell<Option<Option<String>>> = std::cell::RefCell::new(None);
+    let note_writing = |backup: Option<&str>| {
+        *writing.borrow_mut() = Some(backup.map(str::to_string));
+    };
     let applied = write(
         &root,
         Request {
@@ -473,54 +440,59 @@ fn apply_held(
             picks,
             packs: &shown.plan.packs,
             accepted: &accepted,
+            writing: &note_writing,
         },
         &Context {
             index: &index,
             reserved: reserved.as_ref(),
         },
-    )
-    .map_err(|e| {
-        // The import is named the latest right before its first settings
-        // file is written: a new name means files may have changed.
-        match latest::folder(&game).filter(|now| Some(now) != before.as_ref()) {
-            Some(folder) => {
-                tracing::warn!(
-                    error = %e,
-                    snapshot = %game.join(SNAPSHOTS).join(&folder).display(),
-                    "settings import: stopped while writing the settings files, Undo is offered"
-                );
-                Ut99ImportRefusal::from(format!(
-                    "{}. {PART_WAY}",
-                    e.to_string().trim_end_matches('.')
-                ))
-            }
-            None => {
+    );
+    let applied = match applied {
+        Ok(applied) => applied,
+        Err(e) => {
+            let Some(backup) = writing.into_inner() else {
                 tracing::warn!(error = %e, "settings import: no settings file changed");
-                Ut99ImportRefusal::from(e)
-            }
+                return Err(Ut99ImportRefusal::from(e));
+            };
+            // Settings files may have changed: this import is the latest
+            // settings step.
+            tracing::warn!(error = %e, backup = ?backup, "settings import: stopped while writing the settings files");
+            super::backup::note_step(state_file, &root, backup.clone())?;
+            let then = if backup.is_some() {
+                PART_WAY
+            } else {
+                PART_WAY_UNSAVED
+            };
+            return Err(Ut99ImportRefusal::from(format!(
+                "{}. {then}",
+                e.to_string().trim_end_matches('.')
+            )));
         }
-    })?;
+    };
+    super::backup::note_step(state_file, &root, applied.backup.clone())?;
     tracing::info!(
-        source = %applied.record.source,
-        settings = applied.record.settings,
+        source = %shown.picked.display(),
+        settings = applied.settings,
         groups = %group_counts(applied.groups.iter().map(|(g, rows, _)| (g.label(), *rows))),
-        files = ?applied.record.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
-        packs = ?applied.record.packs,
-        snapshot = %game.join(SNAPSHOTS).join(&applied.folder).display(),
+        files = ?applied.files,
+        packs = ?applied.packs,
+        backup = ?applied.backup,
+        pruned = ?applied.pruned,
         "settings import: done"
     );
     Ok(applied)
 }
 
 /// Write the rows `rows` the player saw in the list `list`, whose files had
-/// the digest `digest`. Refused when the card doesn't show that list any
-/// more or anything changed since.
+/// the digest `digest`, after a settings backup when `backup`. Refused when
+/// the card doesn't show that list any more or anything changed since.
 #[tauri::command]
 pub async fn ut99_import_apply(
     app: AppHandle,
     list: u64,
     digest: String,
     rows: Vec<Pick>,
+    backup: bool,
 ) -> Result<Ut99ImportDone, Ut99ImportRefusal> {
     let shown = lists().shown(list).ok_or(ImportError::Changed)?;
     let state_file = state::path(&app)?;
@@ -537,7 +509,8 @@ pub async fn ut99_import_apply(
             reserved_for,
             |root, request, ctx| {
                 let door = Door::new(root, &held, &game_running_in, Ownership::Installed);
-                apply::apply(&door, request, ctx, &stamp, Utc::now())
+                let plan = BackupPlan::new(Utc::now(), &stamp);
+                apply::apply(&door, request, ctx, backup.then_some(&plan))
             },
         )
     })
@@ -548,7 +521,10 @@ pub async fn ut99_import_apply(
     let applied = applied?;
     Ok(Ut99ImportDone {
         status: current_status(&state_file, None)?,
-        settings: applied.record.settings,
+        backup: applied.backup,
+        pruned: applied.pruned,
+        notes: applied.notes,
+        settings: applied.settings,
         lines: applied.lines,
     })
 }
@@ -562,58 +538,6 @@ pub async fn ut99_import_apply(
 pub fn ut99_import_choose(list: u64, rows: Vec<Pick>) -> Result<ChoiceView, Ut99ImportRefusal> {
     let shown = lists().shown(list).ok_or(ImportError::Changed)?;
     Ok(apply::choose(&shown.plan.preview, &rows)?.view())
-}
-
-/// Undo with the slot held: the latest import, when it is still `folder`
-/// and its files are as `basis` says.
-fn undo_held(
-    state_file: &Path,
-    folder: &str,
-    basis: &str,
-    (slot, probe): (&dyn SlotHeld, &dyn GameProbe),
-    stamp: &str,
-) -> Result<Undone, String> {
-    let (root, _) = installed_root(state_file)?;
-    let door = Door::new(&root, slot, probe, Ownership::Installed);
-    let undone = undo::undo_latest(&door, folder, basis, stamp).map_err(|e| {
-        tracing::warn!(error = %e, "settings import undo: refused or stopped");
-        e.to_string()
-    })?;
-    tracing::info!(
-        restored = ?undone.restored,
-        backups = ?undone.backups,
-        snapshot = %game_dir(&root).join(SNAPSHOTS).join(folder).display(),
-        "settings import undone"
-    );
-    Ok(undone)
-}
-
-/// Put the settings files back as they were before the latest import,
-/// keeping the files it replaces as dated copies. `folder` and `basis` are
-/// those of the status the player was asked from; anything changed since
-/// refuses.
-#[tauri::command]
-pub async fn ut99_import_undo(
-    app: AppHandle,
-    folder: String,
-    basis: String,
-) -> Result<Ut99ImportUndone, String> {
-    let state_file = state::path(&app)?;
-    let slot = claim(|| game_running_at(&state_file))?;
-    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let file = state_file.clone();
-    let held = slot.share();
-    let undone = tauri::async_runtime::spawn_blocking(move || {
-        undo_held(&file, &folder, &basis, (&held, &game_running_in), &stamp)
-    })
-    .await
-    .map_err(|e| format!("the undo failed to run: {e}"))?;
-    drop(slot);
-    let undone = undone?;
-    Ok(Ut99ImportUndone {
-        status: current_status(&state_file, None)?,
-        backups: undone.backups,
-    })
 }
 
 /// Open the folder the list `list` was read from in the file manager (where
@@ -866,7 +790,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ncp_host::ut99::check::Known;
-    use ncp_host::ut99::import::undo::MOVED;
     use ncp_host::ut99::preset::SettingsFile;
     use ncp_host::ut99::record::{BuildRecord, RECORD_FILE};
     use ncp_host::ut99::state::STATE_FILE;
@@ -1028,7 +951,7 @@ mod tests {
         }
     }
 
-    /// The host's import as the app runs it, with the snapshot named
+    /// The host's import as the app runs it, with a settings backup named
     /// `stamp`.
     fn plain<'a>(
         stamp: &'a str,
@@ -1037,15 +960,18 @@ mod tests {
         move |root, request, ctx| {
             let probe = |_: &Path| game_running();
             let door = Door::new(root, &Slot, &probe, Ownership::Installed);
-            apply::apply(&door, request, ctx, stamp, Utc::now())
+            let plan = BackupPlan::new(Utc::now(), stamp);
+            apply::apply(&door, request, ctx, Some(&plan))
         }
     }
 
     /// The host's import with the settings file write number `fail_at`
-    /// failing, and `after_writes` run after the last one succeeded.
+    /// failing, and `after_writes` run after the last one succeeded; with a
+    /// backup first when `backup`.
     fn failing<'a>(
         fail_at: usize,
         after_writes: &'a dyn Fn(),
+        backup: bool,
     ) -> impl FnOnce(&Path, Request<'_>, &Context<'_>) -> Result<Applied, ImportError> + 'a {
         move |root, request, ctx| {
             let mut n = 0;
@@ -1063,11 +989,12 @@ mod tests {
                 Ok(())
             };
             let closed = |_: &Path| false;
+            let plan = BackupPlan::new(Utc::now(), STAMP);
             apply::apply_with(
                 &Door::new(root, &Slot, &closed, Ownership::Installed),
                 request,
                 ctx,
-                (STAMP, Utc::now()),
+                backup.then_some(&plan),
                 &mut apply::Steps {
                     place_pack: &mut place,
                     write_ini: &mut write,
@@ -1110,22 +1037,6 @@ mod tests {
         game_running: &dyn Fn() -> bool,
     ) -> Result<Applied, String> {
         import_with(fx, preview, plain(STAMP, game_running))
-    }
-
-    /// The import the status shows, read from the game folder.
-    fn status(fx: &Fx) -> Option<Ut99LastImport> {
-        last_import(&fx.root)
-    }
-
-    /// Undo what `shown` shows, as the tab sends it.
-    fn undo_shown(fx: &Fx, shown: &Ut99LastImport, stamp: &str) -> Result<Undone, String> {
-        undo_held(
-            &fx.state,
-            &shown.folder,
-            &shown.basis,
-            (&Slot, &|_: &Path| false),
-            stamp,
-        )
     }
 
     fn system(fx: &Fx) -> PathBuf {
@@ -1302,74 +1213,57 @@ mod tests {
             (&preview.digest, &picks),
             session,
             |_| Some(Reserved::new([])),
-            failing(1, &|| {}),
+            failing(1, &|| {}, true),
         )
         .unwrap_err();
         assert_eq!(err.kind, Ut99ImportRefusalKind::Other);
         assert!(err.message.ends_with(PART_WAY), "{err:?}");
     }
 
-    #[test]
-    fn the_status_shows_the_import_and_hides_undo_after_a_build_change() {
-        let fx = fixture();
-        assert_eq!(status(&fx), None);
-        import(&fx, &list(&fx), &|| false).unwrap();
-        let shown = status(&fx).unwrap();
-        assert!(!shown.unfinished && !shown.changed_since);
-        assert_eq!(shown.source, fx.old.display().to_string());
-        // Another root: not this install's import.
-        assert_eq!(last_import(&fx.old), None);
-        // After an update the files belong to another build.
-        let game = game_dir(&fx.root);
-        let mut record = BuildRecord::load(&game).unwrap();
-        record.tag = "v469f-rc8".into();
-        record.save(&game).unwrap();
-        assert_eq!(status(&fx), None);
+    /// The latest settings step the state notes for the install of `fx`.
+    fn step(fx: &Fx) -> Option<String> {
+        state::read(&fx.state)
+            .unwrap()
+            .settings_step(&fx.root)
+            .map(str::to_string)
+    }
+
+    /// The host's import as the app runs it, without a backup.
+    fn unsaved<'a>(
+        game_running: &'a dyn Fn() -> bool,
+    ) -> impl FnOnce(&Path, Request<'_>, &Context<'_>) -> Result<Applied, ImportError> + 'a {
+        move |root, request, ctx| {
+            let probe = |_: &Path| game_running();
+            let door = Door::new(root, &Slot, &probe, Ownership::Installed);
+            apply::apply(&door, request, ctx, None)
+        }
     }
 
     #[test]
-    fn undo_puts_the_file_back_and_is_refused_while_the_game_runs() {
+    fn an_import_takes_a_backup_first_and_is_the_latest_step() {
         let fx = fixture();
-        import(&fx, &list(&fx), &|| false).unwrap();
-        let imported = user(&fx);
-        let shown = status(&fx).unwrap();
-        let err = undo_held(
-            &fx.state,
-            &shown.folder,
-            &shown.basis,
-            (&Slot, &|_: &Path| true),
-            "20261218-150000",
-        )
-        .unwrap_err();
-        assert!(err.starts_with("Close Unreal Tournament"), "{err}");
-        assert_eq!(user(&fx), imported);
-        let undone = undo_shown(&fx, &shown, "20261218-150000").unwrap();
-        assert_eq!(undone.restored, ["User.ini"]);
-        // The file as imported is kept as a dated copy too.
-        assert_eq!(undone.backups, ["User.backup-20261218-150000.ini"]);
-        assert_eq!(user(&fx), USER);
-        // The tab offers no Undo now; one sent anyway for the record as it
-        // is now is refused.
-        assert_eq!(status(&fx), None);
-        let now = undo::latest(&fx.root).unwrap();
-        let err = undo_held(
-            &fx.state,
-            &now.folder,
-            &now.basis,
-            (&Slot, &|_: &Path| false),
-            "20261218-150001",
-        )
-        .unwrap_err();
-        assert_eq!(err, ImportError::NoImport.to_string());
+        assert_eq!(step(&fx), None);
+        let applied = import(&fx, &list(&fx), &|| false).unwrap();
+        let id = applied.backup.clone().unwrap();
+        assert_eq!(step(&fx), Some(id.clone()));
+        // The backup holds the file as it was before the import.
+        let listed = ncp_host::ut99::backup::list(&fx.root).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+        assert_eq!(listed[0].files(), ["User.ini"]);
+        assert_eq!(
+            fs::read(fx.root.join("backups").join(&id).join("System/User.ini")).unwrap(),
+            USER.as_bytes()
+        );
+        assert!(!game_dir(&fx.root).join("LauncherImport").exists());
     }
 
     #[test]
-    fn an_import_that_stops_on_the_second_file_is_found_and_undone_through_the_status() {
+    fn an_import_that_stops_after_a_file_is_the_latest_step_and_says_how_to_go_back() {
         let fx = fixture3();
         let before = settings(&fx);
-        assert_eq!(before[0], None, "this install has no InstaGibPlus.ini");
         let preview = list(&fx);
-        let err = import_with(&fx, &preview, failing(2, &|| {})).unwrap_err();
+        let err = import_with(&fx, &preview, failing(2, &|| {}, true)).unwrap_err();
         assert!(err.ends_with(PART_WAY), "{err}");
         assert!(
             err.contains(
@@ -1377,178 +1271,45 @@ mod tests {
             ),
             "{err}"
         );
-        // InstaGibPlus.ini comes first and was made; the second file failed.
-        let now = settings(&fx);
-        assert!(now[0].is_some());
-        assert_eq!(now[1..], before[1..]);
-        // The launcher's state is made anew: the import is found from the
-        // game folder alone.
-        new_state(&fx.state, &fx.root);
-        let shown = status(&fx).unwrap();
-        assert!(shown.unfinished, "{shown:?}");
-        assert_eq!(shown.folder, STAMP);
-        undo_shown(&fx, &shown, "20261218-150000").unwrap();
-        // The original bytes, and the file that wasn't there is gone again
-        // (kept as a dated copy).
+        let id = step(&fx).unwrap();
+        // The backup puts every file back as it was, InstaGibPlus.ini (which
+        // this install didn't have) taken away.
+        let probe = |_: &Path| false;
+        let door = Door::new(&fx.root, &Slot, &probe, Ownership::Installed);
+        door.enter(|inside| ncp_host::ut99::backup::restore(inside, &id, chrono::Utc::now(), None))
+            .unwrap()
+            .unwrap();
         assert_eq!(settings(&fx), before);
-        assert!(system(&fx)
-            .join("InstaGibPlus.backup-20261218-150000.ini")
-            .is_file());
-        // Undone: nothing is offered, and nothing reports the Undo.
-        assert_eq!(status(&fx), None);
+
+        // Without a backup: it says the import can't be undone, and nothing
+        // is offered.
+        let fx = fixture3();
+        let preview = list(&fx);
+        let err = import_with(&fx, &preview, failing(2, &|| {}, false)).unwrap_err();
+        assert!(err.ends_with(PART_WAY_UNSAVED), "{err}");
+        assert_eq!(step(&fx), None);
     }
 
     #[test]
-    fn an_import_that_stops_after_a_finished_one_is_the_one_undone() {
-        let fx = fixture3();
-        // A: the User.ini rows only, finished.
-        let preview = list(&fx);
-        let user_rows: Vec<Pick> = picks(&preview)
-            .into_iter()
-            .filter(|p| p.id.starts_with("User.ini"))
-            .collect();
-        apply_held(
-            &fx.state,
-            &shown_of(&fx, &preview),
-            (&preview.digest, &user_rows),
-            session,
-            |_| Some(Reserved::new([])),
-            plain("20261218-130000", &|| false),
-        )
-        .unwrap();
-        let after_a = settings(&fx);
-        assert_eq!(status(&fx).unwrap().folder, "20261218-130000");
-        // B: everything, stopping on the second file.
-        let preview = list(&fx);
-        let err = import_with(&fx, &preview, failing(2, &|| {})).unwrap_err();
-        assert!(err.ends_with(PART_WAY), "{err}");
-        new_state(&fx.state, &fx.root);
-        let shown = status(&fx).unwrap();
-        assert_eq!(shown.folder, STAMP, "B, not A");
-        assert!(shown.unfinished);
-        undo_shown(&fx, &shown, "20261218-150000").unwrap();
-        // Back to the files as A left them, not as they were before A.
-        assert_eq!(settings(&fx), after_a);
-        // A is not offered again after B was undone, and B is not either.
-        assert_eq!(status(&fx), None);
-    }
-
-    #[test]
-    fn an_import_that_stops_in_its_packs_or_checks_keeps_undo_on_the_one_before() {
-        let fx = fixture3();
-        import(&fx, &list(&fx), &|| false).unwrap();
-        let shown = status(&fx).unwrap();
-        // The next import is refused after its snapshot, before its packs
-        // and settings files (the game started): no settings file changed,
-        // and Undo stays with the finished one.
+    fn an_import_refused_before_writing_leaves_the_latest_step_and_one_without_a_backup_clears_it()
+    {
+        let fx = fixture();
+        let applied = import(&fx, &list(&fx), &|| false).unwrap();
+        let first = applied.backup.unwrap();
+        // Refused: the game started. The step stays.
         fs::write(
             fx.old.join("System/User.ini"),
-            "[Engine.HUD]\r\nHudMode=3\r\n",
+            "[Engine.HUD]\r\nHudMode=1\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=10\r\n",
         )
         .unwrap();
-        let asked = AtomicUsize::new(0);
-        let running = || asked.fetch_add(1, Ordering::SeqCst) > 0;
-        let before = settings(&fx);
-        let err = import_with(&fx, &list(&fx), plain("20261218-150000", &running)).unwrap_err();
-        assert_eq!(err, ImportError::GameRunning.to_string());
-        assert_eq!(settings(&fx), before);
-        assert_eq!(status(&fx), Some(shown));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn an_import_whose_record_cant_be_saved_at_the_end_is_still_undone() {
-        use std::os::unix::fs::PermissionsExt;
-        let fx = fixture3();
-        let before = settings(&fx);
-        let snapshot = game_dir(&fx.root).join(SNAPSHOTS).join(STAMP);
-        let lock = |mode| fs::set_permissions(&snapshot, fs::Permissions::from_mode(mode)).unwrap();
-        // All three files are written, then the snapshot folder refuses the
-        // record's last save.
-        let err = import_with(&fx, &list(&fx), failing(0, &|| lock(0o555))).unwrap_err();
-        lock(0o755);
-        assert!(err.ends_with(PART_WAY), "{err}");
-        assert_ne!(settings(&fx), before);
-        new_state(&fx.state, &fx.root);
-        let shown = status(&fx).unwrap();
-        assert!(shown.unfinished, "{shown:?}");
-        undo_shown(&fx, &shown, "20261218-150000").unwrap();
-        assert_eq!(settings(&fx), before);
-    }
-
-    #[test]
-    fn each_game_folder_keeps_its_own_import_through_a_reinstall_and_going_back() {
-        let fx = fixture();
-        let game = game_dir(&fx.root);
-        let original = user(&fx);
-        // Import A into the first game folder.
-        import_with(&fx, &list(&fx), plain("20261218-130000", &|| false)).unwrap();
-        let after_a = user(&fx);
-        // A clean Reinstall: a new game folder without A's snapshots.
-        let parked_a = fx.dir.path().join("parked-a");
-        fs::rename(&game, &parked_a).unwrap();
-        tree(&game);
-        assert_eq!(status(&fx), None);
-        // Import B there.
-        import_with(&fx, &list(&fx), plain("20261218-140000", &|| false)).unwrap();
-        assert_eq!(status(&fx).unwrap().folder, "20261218-140000");
-        // Going back brings the first folder, and A with it.
-        fs::rename(&game, fx.dir.path().join("parked-b")).unwrap();
-        fs::rename(&parked_a, &game).unwrap();
-        assert_eq!(user(&fx), after_a);
-        let shown = status(&fx).unwrap();
-        assert_eq!(shown.folder, "20261218-130000");
-        assert_eq!(shown.source, fx.old.display().to_string());
-        undo_shown(&fx, &shown, "20261218-150000").unwrap();
-        assert_eq!(user(&fx), original);
-    }
-
-    #[test]
-    fn undo_refuses_when_the_files_changed_after_the_question() {
-        let fx = fixture();
-        import(&fx, &list(&fx), &|| false).unwrap();
-        let asked = status(&fx).unwrap();
-        assert!(!asked.changed_since);
-        // The player changes the mouse in the same view, after being asked.
-        let edited = format!(
-            "{}\r\n[Engine.PlayerPawn]\r\nMouseSensitivity=2.5\r\n",
-            user(&fx)
-        );
-        fs::write(system(&fx).join("User.ini"), &edited).unwrap();
-        let err = undo_shown(&fx, &asked, "20261218-150000").unwrap_err();
-        assert_eq!(err, MOVED);
-        assert_eq!(user(&fx), edited);
-        // Asked again: the question now says the change goes too.
-        let again = status(&fx).unwrap();
-        assert!(again.changed_since);
-        assert_ne!(again.basis, asked.basis);
-        let undone = undo_shown(&fx, &again, "20261218-150000").unwrap();
-        assert_eq!(user(&fx), USER);
-        assert_eq!(undone.backups, ["User.backup-20261218-150000.ini"]);
-        assert_eq!(
-            fs::read_to_string(system(&fx).join("User.backup-20261218-150000.ini")).unwrap(),
-            edited
-        );
-    }
-
-    #[test]
-    fn undo_refuses_when_another_import_came_after_the_question() {
-        let fx = fixture();
-        import_with(&fx, &list(&fx), plain("20261218-130000", &|| false)).unwrap();
-        let asked = status(&fx).unwrap();
-        // Still a UT99 folder: its User.ini keeps a Botpack section.
-        fs::write(
-            fx.old.join("System/User.ini"),
-            "[Engine.HUD]\r\nHudMode=3\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=10\r\n",
-        )
-        .unwrap();
-        import_with(&fx, &list(&fx), plain("20261218-140000", &|| false)).unwrap();
-        let after = user(&fx);
-        assert_eq!(
-            undo_shown(&fx, &asked, "20261218-150000").unwrap_err(),
-            MOVED
-        );
-        assert_eq!(user(&fx), after);
+        let preview = list(&fx);
+        import_with(&fx, &preview, unsaved(&|| true)).unwrap_err();
+        assert_eq!(step(&fx), Some(first.clone()));
+        // Without a backup: nothing to offer, although the first is listed.
+        let applied = import_with(&fx, &preview, unsaved(&|| false)).unwrap();
+        assert_eq!(applied.backup, None);
+        assert_eq!(step(&fx), None);
+        assert_eq!(ncp_host::ut99::backup::list(&fx.root).unwrap().len(), 1);
     }
 
     #[test]

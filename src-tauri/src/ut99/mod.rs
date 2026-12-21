@@ -46,6 +46,7 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 pub mod aimtrainer;
+pub mod backup;
 pub mod check;
 pub mod content;
 pub mod help;

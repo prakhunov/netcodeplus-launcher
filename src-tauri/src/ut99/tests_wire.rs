@@ -121,3 +121,210 @@ fn the_mouse_apply_the_tab_sends_is_read_by_the_command() {
         );
     }
 }
+
+// ---- settings backups (`backups.json`) --------------------------------------------
+
+/// Every case value under `section.key` of `backups.json`, with its name.
+fn cases(section: &str, key: &str) -> Vec<(String, Value)> {
+    let all = read("backups.json");
+    all[section][key]
+        .as_array()
+        .unwrap_or_else(|| panic!("{section}.{key}"))
+        .iter()
+        .map(|c| {
+            let name = c["name"].as_str().expect("a name").to_string();
+            let value = c.get("value").or_else(|| c.get("args")).expect("a value");
+            (name, value.clone())
+        })
+        .collect()
+}
+
+/// `value` read as `T` (no field the type doesn't have) and written back
+/// is `value`: the backend sends exactly this shape.
+fn round_trips<T: serde::de::DeserializeOwned + serde::Serialize>(name: &str, value: &Value) -> T {
+    let read: T = serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(&serde_json::to_value(&read).expect("JSON"), value, "{name}");
+    read
+}
+
+/// The order the backend lists: the later of `at` and `restored_at` first,
+/// a backup put back first on a tie.
+fn listed_in_order(name: &str, list: &super::backup::Ut99Backups) {
+    let used = |b: &super::backup::Ut99Backup| {
+        let at = chrono::DateTime::parse_from_rfc3339(&b.at).expect("at");
+        let restored = b
+            .restored_at
+            .as_deref()
+            .map(|r| chrono::DateTime::parse_from_rfc3339(r).expect("restored_at"));
+        (restored.map_or(at, |r| r.max(at)), restored.is_some())
+    };
+    for pair in list.backups.windows(2) {
+        assert!(used(&pair[0]) >= used(&pair[1]), "{name}: {pair:?}");
+    }
+    assert!(list.backups.len() <= 5, "{name}");
+    if let Some(step) = &list.step {
+        assert!(
+            list.backups.iter().any(|b| &b.id == step && b.restorable),
+            "{name}: the step is a listed, restorable backup"
+        );
+    }
+}
+
+#[test]
+fn the_backups_list_the_tab_reads_is_what_the_backend_sends() {
+    for section in ["list", "dismiss"] {
+        for (name, value) in cases(section, "returns") {
+            let list: super::backup::Ut99Backups = round_trips(&name, &value);
+            listed_in_order(&name, &list);
+        }
+    }
+    for (name, value) in cases("back_up_now", "returns") {
+        let done: super::backup::Ut99BackedUp = round_trips(&name, &value);
+        listed_in_order(&name, &done.list);
+    }
+    for (name, value) in cases("restore", "returns") {
+        let done: super::backup::Ut99Restored = round_trips(&name, &value);
+        listed_in_order(&name, &done.list);
+    }
+}
+
+/// The sentences the tab shows for a refused or stopped step are the ones
+/// the backend makes.
+#[test]
+fn the_backup_refusals_the_tab_shows_are_the_backends_sentences() {
+    use ncp_host::ut99::backup::BackupError;
+    let space = BackupError::Space {
+        need: 1_153_434,
+        free: 524_288,
+    }
+    .to_string();
+    let now: Vec<String> = cases("back_up_now", "refusals")
+        .into_iter()
+        .map(|(_, v)| v.as_str().expect("a sentence").to_string())
+        .collect();
+    assert_eq!(
+        now,
+        [super::backup::NOW_GAME_RUNNING.to_string(), space.clone()]
+    );
+    for (name, value) in cases("restore", "refusals") {
+        let refusal: super::backup::Ut99RestoreRefusal = round_trips(&name, &value);
+        let made = match name.as_str() {
+            "a backup of another build" => BackupError::OtherBuild {
+                tag: "v469e".into(),
+                bits: "32-bit",
+            }
+            .into(),
+            "the game runs" => super::backup::Ut99RestoreRefusal::from(
+                super::backup::RESTORE_GAME_RUNNING.to_string(),
+            ),
+            "too little disk space" => BackupError::Space {
+                need: 1_153_434,
+                free: 524_288,
+            }
+            .into(),
+            _ => BackupError::PartWay(Box::new(ncp_host::ut99::backup::PartWay {
+                file: refusal
+                    .left
+                    .first()
+                    .cloned()
+                    .expect("the file that changed"),
+                backup: refusal.backup.clone(),
+                restored: refusal.restored.clone(),
+                left: refusal.left.clone(),
+                pruned: Vec::new(),
+                notes: Vec::new(),
+            }))
+            .into(),
+        };
+        assert_eq!(made, refusal, "{name}");
+    }
+    for section in ["restore_pg", "import_done"] {
+        for (name, value) in cases(section, "refusals") {
+            let text = value.get("message").unwrap_or(&value);
+            assert_eq!(text.as_str(), Some(space.as_str()), "{section} {name}");
+        }
+    }
+}
+
+/// What Restore sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreArgs {
+    #[allow(dead_code)]
+    id: String,
+    backup: bool,
+}
+
+/// What Restore PG settings sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetArgs {
+    file: String,
+    backup: bool,
+}
+
+/// What Import sends, the rows aside.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportArgs {
+    #[allow(dead_code)]
+    list: u64,
+    #[allow(dead_code)]
+    digest: String,
+    #[allow(dead_code)]
+    rows: Value,
+    backup: bool,
+}
+
+/// Every request the tab sends carries the required `backup`, and each
+/// one pairs with a return of the same choice.
+#[test]
+fn every_backup_request_says_whether_to_back_up_first() {
+    let backup_of = |section: &str, args: &Value| -> bool {
+        match section {
+            "restore" => {
+                serde_json::from_value::<RestoreArgs>(args.clone())
+                    .expect("args")
+                    .backup
+            }
+            "restore_pg" => {
+                let a: ResetArgs = serde_json::from_value(args.clone()).expect("args");
+                assert!(ncp_host::ut99::preset::SettingsFile::from_name(&a.file).is_some());
+                a.backup
+            }
+            _ => {
+                serde_json::from_value::<ImportArgs>(args.clone())
+                    .expect("args")
+                    .backup
+            }
+        }
+    };
+    for section in ["restore", "restore_pg", "import_done"] {
+        let all = read("backups.json");
+        assert!(backup_of(section, &all[section]["args"]));
+        let asked: Vec<bool> = cases(section, "requests")
+            .iter()
+            .map(|(_, args)| backup_of(section, args))
+            .collect();
+        assert_eq!(asked, [true, false], "{section}");
+        // Without `backup` the request is refused.
+        let mut lacking = all[section]["args"].clone();
+        lacking.as_object_mut().expect("args").remove("backup");
+        let refused = match section {
+            "restore" => serde_json::from_value::<RestoreArgs>(lacking).is_err(),
+            "restore_pg" => serde_json::from_value::<ResetArgs>(lacking).is_err(),
+            _ => serde_json::from_value::<ImportArgs>(lacking).is_err(),
+        };
+        assert!(refused, "{section}");
+        let returned: Vec<bool> = cases(section, "returns")
+            .iter()
+            .map(|(_, v)| !v["backup"].is_null())
+            .collect();
+        for choice in [true, false] {
+            assert!(
+                returned.contains(&choice),
+                "{section}: a return with backup {choice}"
+            );
+        }
+    }
+}
