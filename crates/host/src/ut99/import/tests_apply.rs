@@ -101,6 +101,18 @@ impl Fx {
         game_closed: &dyn Fn() -> bool,
         steps: &mut Steps<'_>,
     ) -> Result<Applied, ImportError> {
+        self.import_accepting(plan, game_closed, &|| true, steps)
+    }
+
+    /// [`Self::import_with`] with the settings list accepted while
+    /// `accepted` says so.
+    fn import_accepting(
+        &self,
+        plan: &Plan,
+        game_closed: &dyn Fn() -> bool,
+        accepted: &dyn Fn() -> bool,
+        steps: &mut Steps<'_>,
+    ) -> Result<Applied, ImportError> {
         let picks: Vec<Pick> = plan
             .preview
             .rows()
@@ -118,7 +130,7 @@ impl Fx {
                 digest: &plan.preview.digest,
                 picks: &picks,
                 packs: &plan.packs,
-                accepted: &|| true,
+                accepted,
             },
             &Context {
                 index: &self.index,
@@ -666,7 +678,7 @@ fn a_missing_settings_file_that_can_t_be_placed_is_not_left_empty() {
                     super::write_file(g, dir, target, bytes, false)
                 },
                 write_ini: &mut |g, tmp, path, new| {
-                    if new {
+                    if new.is_none() {
                         return Err(io::Error::other("disk full"));
                     }
                     super::apply::commit_ini(g, tmp, path, new)
@@ -758,6 +770,184 @@ fn a_pack_that_fails_leaves_undo_with_the_import_before() {
     let shown = latest(&fx.root).unwrap();
     assert_eq!(shown.folder, first.folder);
     assert!(shown.can_undo && shown.record.state == State::Done);
+}
+
+// ---- a retry and the settings list while the files are written ----------------
+
+/// Import every row of `fx`'s list; the first try of writing
+/// `UnrealTournament.ini` (the second file) finds it locked, and `meanwhile`
+/// runs while it is (an editor saving it, or not).
+fn import_with_locked_game_ini(fx: &Fx, meanwhile: &dyn Fn(&Path)) -> Result<Applied, ImportError> {
+    let plan = fx.plan();
+    let mut tries = 0;
+    fx.import_with(
+        &plan,
+        &|| true,
+        &mut Steps {
+            place_pack: &mut |g, dir, target, bytes| {
+                super::write_file(g, dir, target, bytes, false)
+            },
+            write_ini: &mut |g, tmp, path, expected| {
+                if !path.ends_with("UnrealTournament.ini") {
+                    return super::apply::commit_ini(g, tmp, path, expected);
+                }
+                let dest = g.file_at(path)?;
+                crate::ut99::commit::replace_if_with(g, tmp, &dest, expected, &mut |from, to| {
+                    tries += 1;
+                    if tries == 1 {
+                        meanwhile(to);
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    fs::rename(from, to)
+                })
+            },
+        },
+    )
+}
+
+#[test]
+fn an_edit_saved_while_a_locked_settings_file_waits_is_never_written_over() {
+    let fx = fixture();
+    let err = import_with_locked_game_ini(&fx, &|path| fs::write(path, THEIRS).unwrap())
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "UnrealTournament.ini changed while the import ran, so the import left it as it is. The import stopped at UnrealTournament.ini; InstaGibPlus.ini was already written."
+                .into()
+        )
+    );
+    // The save is there, the file after it untouched, the first written,
+    // and no staged file is left.
+    assert_eq!(fx.read("UnrealTournament.ini").unwrap(), THEIRS);
+    assert_eq!(fx.read("User.ini").unwrap(), TARGET_USER.as_bytes());
+    assert_ne!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    let names: Vec<String> = fx.system_bytes().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names,
+        ["Botpack.u", "InstaGibPlus.ini", "UnrealTournament.ini", "User.ini"]
+    );
+    // Undo is for this import: it puts the first file back and keeps the
+    // save as a dated copy.
+    let shown = latest(&fx.root).unwrap();
+    assert_eq!(shown.record.state, State::Writing);
+    let undone = fx.undo_latest("20261218-150000").unwrap();
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert_eq!(
+        fx.read("UnrealTournament.backup-20261218-150000.ini")
+            .unwrap(),
+        THEIRS
+    );
+    assert!(undone
+        .backups
+        .contains(&"UnrealTournament.backup-20261218-150000.ini".to_string()));
+}
+
+#[test]
+fn a_locked_settings_file_that_did_not_change_is_written_on_a_retry() {
+    let fx = fixture();
+    let applied = import_with_locked_game_ini(&fx, &|_| {}).unwrap();
+    assert_eq!(applied.record.state, State::Done);
+    let game = String::from_utf8(fx.read("UnrealTournament.ini").unwrap()).unwrap();
+    assert!(game.contains("SoundVolume=200"), "{game}");
+}
+
+/// [`fixture`] with one finished import, and the other folder changed
+/// since so a second one has something to write.
+fn imported_once() -> (Fx, Applied) {
+    let fx = fixture();
+    let first = fx.import(&fx.plan()).unwrap();
+    fs::write(
+        fx.old.join("System/User.ini"),
+        "[Engine.HUD]\r\nHudMode=1\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=10\r\n",
+    )
+    .unwrap();
+    (fx, first)
+}
+
+#[test]
+fn a_settings_list_withdrawn_once_the_files_are_staged_writes_nothing() {
+    let (fx, first) = imported_once();
+    let before = fx.system_bytes();
+    let plan = fx.plan();
+    // Accepted at the start, before the packs and at the last check of the
+    // files; withdrawn from the next question on, once everything is staged.
+    let asked = std::cell::Cell::new(0);
+    let err = fx
+        .import_accepting(
+            &plan,
+            &|| true,
+            &|| {
+                asked.set(asked.get() + 1);
+                asked.get() <= 3
+            },
+            &mut Steps {
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |_, _, path, _| panic!("{} written", path.display()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, ImportError::Changed);
+    assert_eq!(asked.get(), 4);
+    // Nothing written, no staged file left, and Undo is still for the
+    // import before.
+    assert_eq!(fx.system_bytes(), before);
+    let shown = latest(&fx.root).unwrap();
+    assert_eq!(shown.folder, first.folder);
+    assert!(shown.can_undo && shown.record.state == State::Done);
+}
+
+#[test]
+fn a_settings_list_withdrawn_after_the_first_file_stops_the_import_there() {
+    let (fx, _) = imported_once();
+    // Two files for the second import: the other folder's game file
+    // changes too.
+    fs::write(
+        fx.old.join("System/UnrealTournament.ini"),
+        "[ALAudio.ALAudioSubsystem]\r\nSoundVolume=100\r\nMusicVolume=10\r\n",
+    )
+    .unwrap();
+    let plan = fx.plan();
+    let before = fx.system_bytes();
+    let written = std::cell::Cell::new(0);
+    let err = fx
+        .import_accepting(
+            &plan,
+            &|| true,
+            &|| written.get() == 0,
+            &mut Steps {
+                place_pack: &mut |g, dir, target, bytes| {
+                    super::write_file(g, dir, target, bytes, false)
+                },
+                write_ini: &mut |g, tmp, path, expected| {
+                    super::apply::commit_ini(g, tmp, path, expected)?;
+                    written.set(written.get() + 1);
+                    Ok(())
+                },
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "PG's settings list for this build changed while the import ran. The import stopped at User.ini; UnrealTournament.ini was already written."
+                .into()
+        )
+    );
+    assert_eq!(written.get(), 1);
+    // The partial result is what Undo finds, and it puts it back.
+    let shown = latest(&fx.root).unwrap();
+    assert_eq!(shown.record.state, State::Writing);
+    assert_ne!(fx.system_bytes(), before);
+    fx.undo_latest("20261218-150000").unwrap();
+    let after: Vec<(String, Vec<u8>)> = fx
+        .system_bytes()
+        .into_iter()
+        .filter(|(n, _)| !n.contains(".backup-"))
+        .collect();
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -1345,6 +1535,62 @@ fn crosshair_fx_with_bind() -> Fx {
 }
 
 const BIND_ROW: &str = "User.ini|Engine.Input|F";
+
+/// [`crosshair_fx`] whose other folder has its own F key and a crosshair
+/// list naming a pack of its own.
+fn crosshair_fx_with_own_pack() -> Fx {
+    let fx = crosshair_fx();
+    fs::write(fx.old.join("Textures/MyXhair.utx"), texture_pack(&["Ring"])).unwrap();
+    fs::write(
+        fx.old.join("System/User.ini"),
+        "[Engine.Input]\r\nF=Jump\r\n\r\n[Engine.HUD]\r\nCrosshair=1\r\n\r\n\
+         [Botpack.ChallengeHUD]\r\nCrosshairCount=15\r\nCrossHairs[1]=MyXhair.Ring\r\n",
+    )
+    .unwrap();
+    fx
+}
+
+#[test]
+fn the_crosshair_list_without_its_question_row_is_not_imported_nor_its_pack() {
+    let fx = crosshair_fx_with_own_pack();
+    let plan = fx.plan();
+    let crosshairs = row_of(&plan, CROSSHAIR_ROW);
+    assert!(
+        crosshairs.packs.iter().any(|p| p.name == "MyXhair.utx"),
+        "{:?}",
+        crosshairs.packs
+    );
+    let own_pack = fx.game().join("Textures/MyXhair.utx");
+    let before = fx.system_bytes();
+    // The InstaGibPlus crosshair row isn't sent: its question counts as not
+    // answered, so the crosshair list and pick stays this install's.
+    assert_eq!(
+        import_picks(&fx, &plan, &[answered(crosshairs, None)]).unwrap_err(),
+        ImportError::Unanswered
+    );
+    assert_eq!(fx.system_bytes(), before);
+    assert!(!own_pack.exists());
+    // With another row, only that row comes over.
+    let picks = [
+        answered(crosshairs, None),
+        answered(row_of(&plan, BIND_ROW), None),
+    ];
+    let view = super::apply::choose(&plan.preview, &picks).unwrap().view();
+    let ids: Vec<&str> = view.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, [BIND_ROW]);
+    let igplus = fx.read("InstaGibPlus.ini").unwrap();
+    let applied = import_picks(&fx, &plan, &picks).unwrap();
+    assert_eq!(
+        applied.lines,
+        ["Your crosshair list and pick wasn't imported either, because it goes with the crosshair question."]
+    );
+    assert_eq!(
+        String::from_utf8(fx.read("User.ini").unwrap()).unwrap(),
+        OWN_USER.replace("F=Feign", "F=Jump")
+    );
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), igplus);
+    assert!(!own_pack.exists());
+}
 
 #[test]
 fn the_count_the_rows_and_the_import_follow_one_choice_for_each_answer() {

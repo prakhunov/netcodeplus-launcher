@@ -13,6 +13,10 @@
 //! - [`replace_atomic`]: one rename over the file, so the file is never
 //!   absent, not even for an instant. For the settings ini files: a crash
 //!   leaves the old file or the new one, never none.
+//! - [`replace_if`]: [`replace_atomic`] only over the exact bytes the caller
+//!   read (or only where nothing is), looked at again right before every
+//!   try of the rename: a file saved meanwhile is never written over, not
+//!   even by a retry.
 //! - [`replace_keeping`]: the old file is moved away first by the caller's
 //!   `keep` (the player's file into the kept folder), the new one placed
 //!   with a move that never replaces, and the old one put back when that
@@ -173,6 +177,94 @@ pub fn replace_atomic<'a>(_inside: &Closed<'a>, tmp: TempPath, dest: &Dest<'a>) 
     persist_over(tmp, dest.path())
 }
 
+/// The error [`replace_if`] stops with when the file at its place no longer
+/// holds the bytes it was to replace: it is left as it is.
+#[derive(Debug)]
+pub struct Changed {
+    path: PathBuf,
+}
+
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} changed while the launcher was writing it, so it was left as it is",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for Changed {}
+
+/// Whether `e` is the error of [`replace_if`] for a file that changed.
+#[must_use]
+pub fn is_changed(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<Changed>())
+}
+
+/// Policy "only over what was read": put the staged `tmp` at `dest` only
+/// while the file there holds exactly `expected`, in one rename over it
+/// ([`replace_atomic`]). Right before every try of the rename, the first
+/// and each one after a transient lock ([`retrying`]), the file is read and
+/// compared again, so bytes saved while a try waited are never replaced.
+/// With `expected` `None` the file must still be absent: the new one is
+/// placed with a move that never replaces ([`place_new`]).
+///
+/// # Errors
+///
+/// [`Changed`] (see [`is_changed`]) when the file there holds other bytes
+/// or is gone; of kind [`io::ErrorKind::AlreadyExists`] when `expected` is
+/// `None` and something is there; anything but a regular file there, or
+/// the move's error. The thing at `dest` is as it was and the temporary
+/// file is deleted.
+pub fn replace_if<'a>(
+    inside: &Closed<'a>,
+    tmp: TempPath,
+    dest: &Dest<'a>,
+    expected: Option<&[u8]>,
+) -> io::Result<()> {
+    replace_if_with(inside, tmp, dest, expected, &mut |from, to| {
+        fs::rename(from, to)
+    })
+}
+
+/// [`replace_if`] with each try of the rename made by `rename`. Tests fail
+/// a try here.
+pub(crate) fn replace_if_with<'a>(
+    _inside: &Closed<'a>,
+    tmp: TempPath,
+    dest: &Dest<'a>,
+    expected: Option<&[u8]>,
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let target = dest.path();
+    let Some(expected) = expected else {
+        return persist_new(tmp, target);
+    };
+    let changed = || {
+        io::Error::other(Changed {
+            path: target.to_path_buf(),
+        })
+    };
+    let moved = retrying(|| {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Ok(_) => return Err(not_a_file(target)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed()),
+            Err(e) => return Err(e),
+        }
+        if fs::read(target)? != expected {
+            return Err(changed());
+        }
+        rename(&tmp, target)
+    });
+    // Once moved the temporary file is gone from its name; only a failed
+    // one is deleted.
+    moved.map(|()| {
+        let _ = tmp.keep();
+    })
+}
+
 /// What [`replace_keeping`] did when it did not replace the file.
 #[derive(Debug)]
 pub(crate) enum NotReplaced {
@@ -227,15 +319,18 @@ pub struct SetFile<'a> {
     pub dest: Dest<'a>,
 }
 
-/// Why [`replace_set`] did not put the set in. `left` names every file that
-/// could not be put back as it was, with where it is; empty when the old
-/// set is whole again.
+/// Why [`replace_set`] did not put the set in. `left` names every old file
+/// that could not be put back under its name, with where it is, and
+/// `new_left` every new file still at its name; both empty when the old set
+/// is whole again.
 #[derive(Debug)]
 pub struct SetNotPlaced {
     /// The move that failed.
     pub error: io::Error,
-    /// Files not back under their own name after the undo: (name, where).
+    /// Old files not back under their own name after the undo: (name, where).
     pub left: Vec<(PathBuf, PathBuf)>,
+    /// New files that could not be taken out again: still at these names.
+    pub new_left: Vec<PathBuf>,
 }
 
 /// Policy "aside until the set is in": put every file of `set` in, or none.
@@ -249,7 +344,8 @@ pub struct SetNotPlaced {
 /// file is placed with a move that never replaces. When a move fails, every
 /// file already placed is taken out again and its old file moved back, last
 /// first, so the old set is whole; only then is the error returned. Once the
-/// last new file is in, the old files are deleted.
+/// last new file is in, the old files are deleted. Every move, the undo's
+/// included, is retried briefly while Windows holds the file ([`retrying`]).
 ///
 /// # Errors
 ///
@@ -266,8 +362,16 @@ pub fn replace_set<'a>(_inside: &Closed<'a>, set: Vec<SetFile<'a>>) -> Result<()
 /// is taken. Tests fail a step here.
 pub(crate) type SetMove<'a> = dyn FnMut(usize, &Path, &Path) -> io::Result<bool> + 'a;
 
-/// [`replace_set`] with every move made by `step`.
+/// [`replace_set`] with every move made by `step`, each one [`retrying`].
 pub(crate) fn replace_set_with(
+    set: Vec<(TempPath, PathBuf)>,
+    step: &mut SetMove<'_>,
+) -> Result<(), SetNotPlaced> {
+    let step = &mut |k: usize, from: &Path, to: &Path| retrying(|| step(k, from, to));
+    replace_set_moves(set, step)
+}
+
+fn replace_set_moves(
     set: Vec<(TempPath, PathBuf)>,
     step: &mut SetMove<'_>,
 ) -> Result<(), SetNotPlaced> {
@@ -278,6 +382,7 @@ pub(crate) fn replace_set_with(
         return Err(SetNotPlaced {
             error,
             left: Vec::new(),
+            new_left: Vec::new(),
         });
     }
     let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(set.len());
@@ -397,6 +502,7 @@ fn undo_set(
     k: &mut usize,
 ) -> SetNotPlaced {
     let mut left = Vec::new();
+    let mut new_left = Vec::new();
     for (target, aside) in done.into_iter().rev() {
         // The new file goes out under a name of ours first, so the old one
         // has a free name to go back to; it is ours, and deleted after.
@@ -405,8 +511,9 @@ fn undo_set(
             Err(e) => {
                 tracing::warn!(path = %target.display(), error = %e, "a new file can't be taken out again");
                 if let Some(aside) = aside {
-                    left.push((target, aside));
+                    left.push((target.clone(), aside));
                 }
+                new_left.push(target);
                 continue;
             }
         };
@@ -417,7 +524,11 @@ fn undo_set(
             }
         }
     }
-    SetNotPlaced { error, left }
+    SetNotPlaced {
+        error,
+        left,
+        new_left,
+    }
 }
 
 #[cfg(test)]
@@ -566,9 +677,10 @@ mod tests {
                 fs::write(dir.path().join(n), format!("old {n}")).unwrap();
             }
             let set = runtime(dir.path());
+            // A lasting failure, not a lock that clears.
             let mut step = |k: usize, from: &Path, to: &Path| {
                 if k == fail_at {
-                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                    Err(io::Error::other("held"))
                 } else {
                     move_to_free_name(from, to)
                 }
@@ -588,6 +700,164 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The three runtime DLLs into `dir`, `b.dll` there before only when
+    /// `b_before`; placing `c.dll` fails for good, and taking the new
+    /// `b.dll` out again in the undo fails with a lock `b_locks` times
+    /// (`usize::MAX`: always). Returns the error.
+    fn rollback_with_b_locked(dir: &Path, b_before: bool, b_locks: usize) -> SetNotPlaced {
+        for n in ["a.dll", "c.dll"] {
+            fs::write(dir.join(n), format!("old {n}")).unwrap();
+        }
+        if b_before {
+            fs::write(dir.join("b.dll"), b"old b.dll").unwrap();
+        }
+        let set = runtime(dir);
+        let (b, c) = (dir.join("b.dll"), dir.join("c.dll"));
+        let mut b_out = 0;
+        let mut locked = 0;
+        let mut step = |_: usize, from: &Path, to: &Path| {
+            let aside = |p: &Path| p.to_string_lossy().contains(SET_ASIDE_MARK);
+            if to == c && !aside(from) {
+                return Err(io::Error::other("disk full"));
+            }
+            if from == b && aside(to) {
+                b_out += 1;
+                // With an old b.dll the first such move is its own, forward.
+                let undo = !b_before || b_out > 1;
+                if undo && locked < b_locks {
+                    locked += 1;
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+            }
+            move_to_free_name(from, to)
+        };
+        replace_set_with(set, &mut step).unwrap_err()
+    }
+
+    #[test]
+    fn a_lock_that_clears_during_the_undo_still_leaves_the_old_set_whole() {
+        for b_before in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let err = rollback_with_b_locked(dir.path(), b_before, 1);
+            assert!(err.left.is_empty(), "{b_before}: {:?}", err.left);
+            assert!(err.new_left.is_empty(), "{b_before}: {:?}", err.new_left);
+            let expected: &[&str] = if b_before {
+                &["a.dll", "b.dll", "c.dll"]
+            } else {
+                &["a.dll", "c.dll"]
+            };
+            assert_eq!(names(dir.path()), expected, "{b_before}");
+            for n in expected {
+                assert_eq!(
+                    fs::read(dir.path().join(n)).unwrap(),
+                    format!("old {n}").as_bytes(),
+                    "{b_before} {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_file_the_undo_cannot_take_out_is_reported_with_or_without_an_old_one() {
+        for b_before in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let b = dir.path().join("b.dll");
+            let err = rollback_with_b_locked(dir.path(), b_before, usize::MAX);
+            assert_eq!(err.new_left, [b.clone()], "{b_before}");
+            assert_eq!(fs::read(&b).unwrap(), b"new b.dll", "{b_before}");
+            if b_before {
+                // The old one stays aside, named.
+                assert_eq!(err.left.len(), 1, "{:?}", err.left);
+                assert_eq!(err.left[0].0, b);
+                assert_eq!(fs::read(&err.left[0].1).unwrap(), b"old b.dll");
+            } else {
+                assert!(err.left.is_empty(), "{:?}", err.left);
+            }
+            // The others are back as they were.
+            for n in ["a.dll", "c.dll"] {
+                assert_eq!(
+                    fs::read(dir.path().join(n)).unwrap(),
+                    format!("old {n}").as_bytes()
+                );
+            }
+        }
+    }
+
+    /// `User.ini` in `system` holding `old`, and the new text staged beside
+    /// it.
+    fn conditional(system: &Path, old: &[u8]) -> (PathBuf, TempPath) {
+        let target = system.join("User.ini");
+        fs::write(&target, old).unwrap();
+        (target, staged(system, b"new"))
+    }
+
+    #[test]
+    fn a_file_saved_while_a_locked_rename_waits_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = system(&dir);
+        let (target, tmp) = conditional(&system, b"old");
+        let mut tries = 0;
+        let err = guarded(dir.path(), |g| {
+            let dest = g.file("System/User.ini").unwrap();
+            replace_if_with(g, tmp, &dest, Some(b"old"), &mut |from, to| {
+                tries += 1;
+                if tries == 1 {
+                    // An editor holds the file, and saves it meanwhile.
+                    fs::write(to, b"saved meanwhile")?;
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            })
+        })
+        .unwrap_err();
+        assert!(is_changed(&err), "{err}");
+        assert!(err.to_string().contains("User.ini"), "{err}");
+        assert_eq!(tries, 1);
+        assert_eq!(fs::read(&target).unwrap(), b"saved meanwhile");
+        assert_eq!(names(&system), ["User.ini"]);
+    }
+
+    #[test]
+    fn a_locked_rename_over_unchanged_bytes_goes_in_on_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = system(&dir);
+        let (target, tmp) = conditional(&system, b"old");
+        let mut tries = 0;
+        guarded(dir.path(), |g| {
+            let dest = g.file("System/User.ini").unwrap();
+            replace_if_with(g, tmp, &dest, Some(b"old"), &mut |from, to| {
+                tries += 1;
+                if tries == 1 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            })
+        })
+        .unwrap();
+        assert_eq!(tries, 2);
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(names(&system), ["User.ini"]);
+        // Other bytes before the first try: nothing is tried.
+        let (_, tmp) = conditional(&system, b"theirs");
+        let err = guarded(dir.path(), |g| {
+            let dest = g.file("System/User.ini").unwrap();
+            replace_if(g, tmp, &dest, Some(b"old"))
+        })
+        .unwrap_err();
+        assert!(is_changed(&err), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        // A file expected absent that is there is never replaced.
+        let tmp = staged(&system, b"new");
+        let err = guarded(dir.path(), |g| {
+            let dest = g.file("System/User.ini").unwrap();
+            replace_if(g, tmp, &dest, None)
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert_eq!(names(&system), ["User.ini"]);
     }
 
     /// The three runtime DLLs of a set into `system`, the second name held

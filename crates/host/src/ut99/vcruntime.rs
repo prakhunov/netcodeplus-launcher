@@ -270,7 +270,8 @@ pub fn system_dir() -> Option<PathBuf> {
 }
 
 /// Why the runtime files could not be put next to the game. Nothing is
-/// written for any error but [`Self::Io`] while moving the files into place.
+/// written for any error but [`Self::Io`] and [`Self::NotUndone`] while
+/// moving the files into place.
 #[derive(Debug, Error)]
 pub enum RuntimeFilesError {
     /// The zip's digest is not one of [`APPROVED_RUNTIME_FILES`]; it was not
@@ -320,6 +321,26 @@ pub enum RuntimeFilesError {
         #[source]
         source: io::Error,
     },
+
+    /// A move failed and the undo could not put every file back: `new_left`
+    /// new copies are still at their names, and `left` old copies are not
+    /// back (name, where it is).
+    #[error(
+        "place file {}: {source}. These runtime files could not be put back as they were: {}",
+        system.display(),
+        not_undone(left, new_left)
+    )]
+    NotUndone {
+        /// The game's `System` folder.
+        system: PathBuf,
+        /// The move that failed.
+        #[source]
+        source: io::Error,
+        /// Old copies not back under their own name: (name, where).
+        left: Vec<(PathBuf, PathBuf)>,
+        /// New copies still at these names.
+        new_left: Vec<PathBuf>,
+    },
 }
 
 /// Microsoft's runtime DLLs unpacked and checked into temporary files of the
@@ -365,7 +386,8 @@ pub fn stage_files(
 /// # Errors
 ///
 /// [`RuntimeFilesError::Io`]: `System` became a link, or a move failed and
-/// the old set is back.
+/// the old set is back. [`RuntimeFilesError::NotUndone`]: a move failed and
+/// the undo could not put every file back; it names each one.
 pub fn commit_files(inside: &Closed<'_>, staged: StagedRuntime) -> Result<(), RuntimeFilesError> {
     // The names as they go in, for the game's record afterwards.
     let names: Vec<String> = staged
@@ -386,20 +408,66 @@ pub fn commit_files(inside: &Closed<'_>, staged: StagedRuntime) -> Result<(), Ru
                 .map_err(io_error("use folder", &staged.system))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    commit::replace_set(inside, set).map_err(|e| {
-        for (name, at) in &e.left {
-            tracing::warn!(file = %name.display(), at = %at.display(), "a runtime file could not go back");
-        }
-        RuntimeFilesError::Io {
-            action: "place file",
-            path: staged.system.clone(),
-            source: e.error,
-        }
-    })?;
+    commit::replace_set(inside, set).map_err(|e| set_error(&staged.system, e))?;
     // Noted by the bytes that went in: a copy still exactly so is the
     // launcher's, not something the player made.
     super::record::BuildRecord::note_placed_now(inside, &names);
     Ok(())
+}
+
+/// The error of a set of runtime files that did not go in: every file the
+/// undo could not put back is named in it.
+fn set_error(system: &Path, e: commit::SetNotPlaced) -> RuntimeFilesError {
+    if e.left.is_empty() && e.new_left.is_empty() {
+        return RuntimeFilesError::Io {
+            action: "place file",
+            path: system.to_path_buf(),
+            source: e.error,
+        };
+    }
+    for (name, at) in &e.left {
+        tracing::warn!(file = %name.display(), at = %at.display(), "a runtime file could not go back");
+    }
+    for name in &e.new_left {
+        tracing::warn!(file = %name.display(), "a new runtime file could not be taken out again");
+    }
+    RuntimeFilesError::NotUndone {
+        system: system.to_path_buf(),
+        source: e.error,
+        left: e.left,
+        new_left: e.new_left,
+    }
+}
+
+/// Each file [`RuntimeFilesError::NotUndone`] names, in one sentence part:
+/// whether its new copy is still in place and where its old copy is.
+fn not_undone(left: &[(PathBuf, PathBuf)], new_left: &[PathBuf]) -> String {
+    let name = |p: &Path| {
+        p.file_name()
+            .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+    };
+    let mut parts: Vec<String> = new_left
+        .iter()
+        .map(|new| {
+            match left.iter().find(|(n, _)| n == new) {
+                Some((_, old)) => format!(
+                    "{} is the new copy, and the old one is at {}",
+                    name(new),
+                    old.display()
+                ),
+                None => format!(
+                    "{} is the new copy, and there was no copy before",
+                    name(new)
+                ),
+            }
+        })
+        .collect();
+    parts.extend(
+        left.iter()
+            .filter(|(n, _)| !new_left.contains(n))
+            .map(|(n, old)| format!("{} is missing, and the old one is at {}", name(n), old.display())),
+    );
+    parts.join("; ")
 }
 
 fn stage_files_with(
@@ -936,6 +1004,59 @@ mod tests {
         for dll in DLLS {
             assert_eq!(fs::read(system.join(dll)).unwrap(), wine(), "{dll}");
         }
+    }
+
+    /// New files the undo can't take out again are named in the error the
+    /// tab shows, whether the game had a copy before or not, and so is
+    /// where each old copy is.
+    #[test]
+    fn runtime_files_the_undo_cannot_put_back_are_named_in_the_error() {
+        let dir = TempDir::new().unwrap();
+        let system = dir.path().join("game").join("System");
+        fs::create_dir_all(&system).unwrap();
+        // No msvcp140.dll before; the other two are there.
+        for dll in &DLLS[1..] {
+            fs::write(system.join(dll), wine()).unwrap();
+        }
+        let (zip, sha) = runtime_zip(dir.path(), &standard(&good()));
+        let hex = sha.to_string();
+        let staged = stage_files_with(&zip, &sha, &system, &[hex.as_str()]).unwrap();
+        let [first, second, third] = DLLS.map(|d| system.join(d));
+        let mut second_out = 0;
+        let mut step = |_: usize, from: &Path, to: &Path| {
+            let aside = |p: &Path| p.to_string_lossy().contains(commit::SET_ASIDE_MARK);
+            if to == third && !aside(from) {
+                return Err(io::Error::other("disk full"));
+            }
+            if from == first && aside(to) {
+                return Err(io::Error::other("held"));
+            }
+            if from == second && aside(to) {
+                second_out += 1;
+                // The first such move sets the old copy aside.
+                if second_out > 1 {
+                    return Err(io::Error::other("held"));
+                }
+            }
+            crate::ut99::no_replace::move_to_free_name(from, to)
+        };
+        let err = commit::replace_set_with(staged.files, &mut step).unwrap_err();
+        let old_second = err.left[0].1.clone();
+        let message = set_error(&system, err).to_string();
+        assert!(
+            message.contains("msvcp140.dll is the new copy, and there was no copy before"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "vcruntime140.dll is the new copy, and the old one is at {}",
+                old_second.display()
+            )),
+            "{message}"
+        );
+        assert_eq!(fs::read(&old_second).unwrap(), wine());
+        assert_eq!(fs::read(&first).unwrap(), good());
+        assert_eq!(fs::read(&third).unwrap(), wine());
     }
 
     fn names_in(dir: &Path) -> Vec<String> {
