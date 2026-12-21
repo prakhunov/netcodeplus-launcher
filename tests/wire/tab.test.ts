@@ -10,7 +10,22 @@ import { test } from "node:test";
 
 import { errorText } from "../../src/ut99-format.js";
 import { applyCall, mouseRequest, type MouseBoxes, type Ut99MouseBasis } from "../../src/ut99-sens-wire.js";
-import { FIRST_REPAIR, installRequest, offerOf, repairAgain, type OfferSource, type Ut99PreviousBuild } from "../../src/ut99-wire.js";
+import {
+  FIRST_REPAIR,
+  GAME_KNOWN,
+  gameHeading,
+  gameLine,
+  installRequest,
+  lookFailed,
+  offerOf,
+  reinstallAfterQuestion,
+  reinstallOffer,
+  reinstallQuestion,
+  repairAgain,
+  type GameLook,
+  type OfferSource,
+  type Ut99PreviousBuild,
+} from "../../src/ut99-wire.js";
 
 const read = (name: string): unknown => JSON.parse(readFileSync(`tests/wire/${name}`, "utf8"));
 
@@ -65,4 +80,72 @@ test("Apply sensitivity sends the distance and shared boxes only when typed, the
 test("a refusal sent as an object is logged by its sentence", () => {
   assert.equal(errorText({ kind: "other", message: "The list changed." }), "The list changed.");
   assert.equal(errorText("That folder isn't there to open."), "That folder isn't there to open.");
+});
+
+test("Clean reinstall names the build in its question and sends that build, only while it is still on offer", () => {
+  const before = reinstallOffer({ selected, up_to_date: false }, null);
+  assert.ok(before);
+  assert.deepEqual(before, offers.build);
+  const question = reinstallQuestion(before);
+  assert.ok(question.startsWith(`Make a clean install of ${selected.tag} (`), question);
+  assert.ok(question.includes(selected.arch === "windows-amd64" ? "(64-bit)" : "(32-bit)"), question);
+  // Nothing changed while the question was open: the build asked about.
+  assert.deepEqual(reinstallAfterQuestion(before, reinstallOffer({ selected, up_to_date: false }, null)), before);
+  // A check that ended meanwhile with another build, another archive or
+  // another architecture, or that is still running or failed: nothing.
+  const other = { ...selected, tag: `${selected.tag}-next` };
+  assert.equal(reinstallAfterQuestion(before, reinstallOffer({ selected: other, up_to_date: false }, null)), null);
+  const rebuilt = { ...selected, sha256: "0".repeat(64) };
+  assert.equal(reinstallAfterQuestion(before, reinstallOffer({ selected: rebuilt, up_to_date: false }, null)), null);
+  const arch = selected.arch === "windows-amd64" ? "windows-x86" : "windows-amd64";
+  assert.equal(reinstallAfterQuestion(before, reinstallOffer({ selected: { ...selected, arch }, up_to_date: false }, null)), null);
+  assert.equal(reinstallAfterQuestion(before, reinstallOffer(null, null)), null);
+  assert.equal(reinstallAfterQuestion(before, reinstallOffer({ selected, up_to_date: false }, "offline")), null);
+  // No build to name: no Clean reinstall.
+  assert.equal(reinstallOffer(null, null), null);
+  assert.equal(reinstallOffer({ selected: null, up_to_date: false }, null), null);
+  assert.equal(reinstallOffer({ selected, up_to_date: true }, "offline"), null);
+});
+
+// What the heading and the line under it say, for a game that runs or not.
+function shown(look: GameLook, running: boolean): [string | null, string | null] {
+  return [gameHeading(look, false, running), gameLine(look, false, running)];
+}
+
+const UNKNOWN_LINE =
+  "The launcher can't tell whether Unreal Tournament is running. Click Check for updates to look again.";
+
+test("after three looks without an answer the tab says it can't tell, until a poll or Check for updates answers", () => {
+  // Each answer that ends it: the game poll, or the status a Check for
+  // updates reads; both hand the tab the same known state.
+  for (const answeredBy of ["poll", "Check for updates"]) {
+    let look: GameLook = GAME_KNOWN;
+    look = lookFailed(look, false);
+    look = lookFailed(look, false);
+    assert.equal(look.unknown, false, answeredBy);
+    // Known as stopped so far: the heading says nothing about the game.
+    assert.deepEqual(shown(look, false), [null, null], answeredBy);
+    look = lookFailed(look, false);
+    assert.equal(look.unknown, true, answeredBy);
+    // Never "Game running" while it can't tell, whatever was known before.
+    for (const running of [false, true]) {
+      assert.deepEqual(shown(look, running), ["Can't tell if the game is running", UNKNOWN_LINE], answeredBy);
+    }
+    // More failures change nothing.
+    assert.deepEqual(lookFailed(look, false), { failures: 4, unknown: true });
+    // Answered: running. The warning is gone with the state that made it.
+    look = GAME_KNOWN;
+    assert.deepEqual(shown(look, true), [
+      "Game running",
+      "Close UT99 to change settings, import files or install updates.",
+    ], answeredBy);
+    // Then stopped: nothing about the game.
+    assert.deepEqual(shown(look, false), [null, null], answeredBy);
+  }
+});
+
+test("a launch whose wait is over without an answer can't tell at once; Launching is said while it waits", () => {
+  assert.equal(lookFailed(GAME_KNOWN, true).unknown, true);
+  assert.equal(gameHeading(GAME_KNOWN, true, false), "Launching…");
+  assert.equal(gameLine(GAME_KNOWN, true, false), "Close UT99 to change settings, import files or install updates.");
 });
