@@ -327,13 +327,64 @@ export function stepLine(b: Ut99Backup, date: (at: string) => string): { text: s
 
 // ---- UT99 tab: whether a step backs the settings up first -------------------
 
-// What a step that changes the settings files (an import, a Restore PG
-// settings, a restore) sends as `backup`: true with automatic backups on,
-// without asking; otherwise the player's answer to the question (true:
-// back up and continue, false: continue without a backup). null: the
-// question wasn't answered (Cancel), and no request is sent.
-export function backupArg(auto: boolean, answer: boolean | null): boolean | null {
-  return auto ? true : answer;
+// With automatic backups off, a step that changes the settings files asks
+// ONE question that both confirms it and asks about the backup: a dialog
+// with three buttons. `yes` does the step with a backup, `no` without one,
+// `cancel` nothing.
+export interface BackupPrompt {
+  title: string;
+  text: string;
+  yes: string;
+  no: string;
+  cancel: string;
+}
+
+export type BackupStep =
+  | { kind: "reset"; file: string }
+  | { kind: "restore"; date: string }
+  // `settings`: how many, as the Import button says it ("12 settings").
+  | { kind: "import"; settings: string };
+
+const ASK = "Back up your current settings first?";
+
+// The question a step asks with automatic backups off.
+export function backupPrompt(step: BackupStep): BackupPrompt {
+  switch (step.kind) {
+    case "reset":
+      return {
+        title: `Restore PG's ${step.file}`,
+        text: `Replace ${step.file} with PG's settings?\n\nYour other settings files are not changed.\n\n${ASK}`,
+        yes: "Back up and replace",
+        no: "Replace without a backup",
+        cancel: "Cancel",
+      };
+    case "restore":
+      return {
+        title: "Restore settings",
+        text: `Put your settings back as they were on ${step.date}?\n\n${ASK}`,
+        yes: "Back up and restore",
+        no: "Restore without a backup",
+        cancel: "Cancel",
+      };
+    case "import":
+      return {
+        title: "Import settings",
+        text: `Import ${step.settings}?\n\n${ASK}`,
+        yes: "Back up and import",
+        no: "Import without a backup",
+        cancel: "Cancel",
+      };
+  }
+}
+
+// What a step sends as `backup`: true with automatic backups on (no
+// question is asked then); otherwise the button pressed in `prompt`: its
+// `yes` true, its `no` false. Anything else (Cancel, or the dialog closed,
+// which the dialog reports as no button or as Cancel) is null: no request
+// is sent.
+export function backupArg(auto: boolean, answer: string | null, prompt: BackupPrompt): boolean | null {
+  if (auto) return true;
+  return answer === prompt.yes ? true : answer === prompt.no ? false : null;
 }
 
 // Added to the result of a step that ran without a backup.

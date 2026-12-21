@@ -10,7 +10,7 @@
 
 import { confirm } from "@tauri-apps/plugin-dialog";
 
-import { backupQuestionHtml, decideBackup } from "./ut99-ask";
+import { askStep } from "./ut99-ask";
 import { errorText, escape, when } from "./ut99-format";
 import { invoke } from "./ut99-log";
 import { resultHtml, showResult, startUt99Action } from "./ut99-result";
@@ -141,7 +141,8 @@ export function backupsHtml(locked: boolean): string {
       Back up my settings before the launcher changes them</label>
     <div class="src">The launcher keeps your 5 newest backups.</div>
     <div class="src">The launcher saves your settings files here before it changes them. Restore puts them back as they were at that time.</div>
-    ${backupQuestionHtml("backups")}${body}${resultHtml("backups")}</div>`;
+    <div class="src">These are your settings files only. To go back to the game build you had before an update, use Restore previous build under Advanced options.</div>
+    ${body}${resultHtml("backups")}</div>`;
 }
 
 async function setAutoBackup(on: boolean): Promise<void> {
@@ -176,13 +177,12 @@ async function backUpNow(): Promise<void> {
 async function restore(id: string, fromNote: boolean): Promise<void> {
   const b = box.list?.backups.find((x) => x.id === id);
   if (!b || box.busy) return;
-  const ok = await confirm(
-    `Put your settings back as they were on ${when(b.at)}?\n\nYour settings as they are now are saved as a new backup first.`,
-    { title: "Restore settings", kind: "warning", okLabel: "Restore", cancelLabel: "Cancel" },
+  const backup = await askStep(hooks.autoBackup(), { kind: "restore", date: when(b.at) }, () =>
+    confirm(
+      `Put your settings back as they were on ${when(b.at)}?\n\nYour settings as they are now are saved as a new backup first.`,
+      { title: "Restore settings", kind: "warning", okLabel: "Restore", cancelLabel: "Cancel" },
+    ),
   );
-  if (!ok) return;
-  if (fromNote) document.getElementById("ut99-backups")?.scrollIntoView({ block: "nearest" });
-  const backup = await decideBackup(hooks.autoBackup(), "backups", hooks.redraw);
   if (backup === null) return;
   box.busy = true;
   startUt99Action();

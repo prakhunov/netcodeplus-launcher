@@ -26,6 +26,8 @@ import {
   type GameLook,
   type NoteFacts,
   backupArg,
+  backupPrompt,
+  type BackupStep,
   backupNowCall,
   dismissStepCall,
   resetSettingsCall,
@@ -334,14 +336,6 @@ test("Undo in the note puts back the step backup, and says what made it", () => 
   assert.equal(otherBuildText(other), "Made on v469e (32-bit). It can't be put back on this build.");
 });
 
-test("a step backs up without asking when automatic backups are on, else as the player answers", () => {
-  assert.equal(backupArg(true, null), true);
-  assert.equal(backupArg(true, false), true);
-  assert.equal(backupArg(false, true), true);
-  assert.equal(backupArg(false, false), false);
-  // Cancel or no answer: nothing is sent.
-  assert.equal(backupArg(false, null), null);
-});
 
 test("restore, Restore PG settings and import send `backup` as decided, true and false alike", () => {
   const backups = backupsWire.list.returns[1].value.backups;
@@ -401,4 +395,50 @@ test("a restore says what it did: put back, put back without a backup, or alread
   const already = backupsWire.restore.returns[2].value;
   assert.equal(already.already, true);
   assert.equal(already.backup, null);
+});
+
+test("with automatic backups off a step asks once, and its button decides `backup`", () => {
+  const steps: BackupStep[] = [
+    { kind: "reset", file: "User.ini" },
+    { kind: "restore", date: "20 Dec 2026 at 10:15" },
+    { kind: "import", settings: "12 settings" },
+  ];
+  const prompts = steps.map(backupPrompt);
+  assert.deepEqual(prompts, [
+    {
+      title: "Restore PG's User.ini",
+      text: "Replace User.ini with PG's settings?\n\nYour other settings files are not changed.\n\nBack up your current settings first?",
+      yes: "Back up and replace",
+      no: "Replace without a backup",
+      cancel: "Cancel",
+    },
+    {
+      title: "Restore settings",
+      text: "Put your settings back as they were on 20 Dec 2026 at 10:15?\n\nBack up your current settings first?",
+      yes: "Back up and restore",
+      no: "Restore without a backup",
+      cancel: "Cancel",
+    },
+    {
+      title: "Import settings",
+      text: "Import 12 settings?\n\nBack up your current settings first?",
+      yes: "Back up and import",
+      no: "Import without a backup",
+      cancel: "Cancel",
+    },
+  ]);
+  for (const p of prompts) {
+    // Off: the first button backs up, the second doesn't, Cancel or closing sends nothing.
+    assert.equal(backupArg(false, p.yes, p), true, p.title);
+    assert.equal(backupArg(false, p.no, p), false, p.title);
+    assert.equal(backupArg(false, p.cancel, p), null, p.title);
+    assert.equal(backupArg(false, null, p), null, p.title);
+    // The dialog's own answer for a window closed without a button.
+    assert.equal(backupArg(false, "Cancel", p), null, p.title);
+    // Another step's button never counts.
+    for (const other of prompts.filter((o) => o !== p)) assert.equal(backupArg(false, other.yes, p), null, p.title);
+    // On: always a backup, whatever was (not) asked.
+    assert.equal(backupArg(true, null, p), true, p.title);
+    assert.equal(backupArg(true, p.no, p), true, p.title);
+  }
 });
