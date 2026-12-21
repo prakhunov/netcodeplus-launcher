@@ -205,6 +205,25 @@ pub struct PendingStep {
     /// stays hidden. The record itself stays for its settling.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dismissed: bool,
+    /// It edits some settings in its files and keeps every other line
+    /// (an import, Use PG's value for all): PG's values still owed to
+    /// settings new in the build stay owed to those files. `false`: it puts
+    /// whole files in place or removes them, and what is owed to them is
+    /// dropped; a record written before this field reads so, which never
+    /// adds a value to a file a restore put back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edit: bool,
+}
+
+/// How a settings step changes the files it names ([`Ut99State::begin_step`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    /// It puts whole files in place or removes them.
+    Replaces,
+    /// It edits some settings and keeps every other line.
+    Edits,
+    /// It swaps the game folder ([`PendingStep::switch`]).
+    Swaps,
 }
 
 impl PendingStep {
@@ -216,6 +235,7 @@ impl PendingStep {
             && self.files == other.files
             && self.switch == other.switch
             && self.tree == other.tree
+            && self.edit == other.edit
     }
 
     /// The step as the latest one, unless it took no backup or was
@@ -340,16 +360,16 @@ impl Ut99State {
 
     /// Record a settings step about to change the settings files `files`
     /// of the install at `root`, with the backup `backup` it took first
-    /// (`None`: none), before it changes any; `switch` with `tree` for one
-    /// that swaps the game folder ([`PendingStep::tree`]). A step still
-    /// recorded as under way counts as done. Returns the record, for
-    /// [`Ut99State::settle_step`].
+    /// (`None`: none), before it changes any, changing them as `kind`
+    /// says; [`StepKind::Swaps`] with `tree` for one that swaps the game
+    /// folder ([`PendingStep::tree`]). A step still recorded as under way
+    /// counts as done. Returns the record, for [`Ut99State::settle_step`].
     pub fn begin_step(
         &mut self,
         root: &Path,
         backup: Option<String>,
         files: BTreeSet<String>,
-        switch: bool,
+        kind: StepKind,
         tree: Option<String>,
     ) -> PendingStep {
         let pending = PendingStep {
@@ -357,9 +377,10 @@ impl Ut99State {
             backup,
             before: self.step_in_effect(),
             files,
-            switch,
+            switch: kind == StepKind::Swaps,
             tree,
             dismissed: false,
+            edit: kind == StepKind::Edits,
         };
         self.pending_step = Some(Box::new(pending.clone()));
         pending
@@ -613,7 +634,13 @@ mod tests {
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
 
-        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false, None);
+        let b = s.begin_step(
+            root,
+            Some("B".into()),
+            files(&["User.ini"]),
+            StepKind::Replaces,
+            None,
+        );
         assert_eq!(s.settings_step(root), Some("B"));
         let unchanged = s.clone();
         assert!(s.settle_step(&b, false));
@@ -626,7 +653,7 @@ mod tests {
         assert_eq!(s.settings_step(root), Some("B"));
 
         // Without a backup: nothing is offered while under way, nor after.
-        let none = s.begin_step(root, None, files(&["User.ini"]), false, None);
+        let none = s.begin_step(root, None, files(&["User.ini"]), StepKind::Replaces, None);
         assert_eq!(s.settings_step(root), None);
         let mut kept = s.clone();
         assert!(kept.settle_step(&none, false));
@@ -642,15 +669,33 @@ mod tests {
         let root = Path::new("D:/Games/PG-UT99");
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
-        let _left = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false, None);
-        let c = s.begin_step(root, Some("C".into()), files(&["User.ini"]), false, None);
+        let _left = s.begin_step(
+            root,
+            Some("B".into()),
+            files(&["User.ini"]),
+            StepKind::Replaces,
+            None,
+        );
+        let c = s.begin_step(
+            root,
+            Some("C".into()),
+            files(&["User.ini"]),
+            StepKind::Replaces,
+            None,
+        );
         assert!(s.settle_step(&c, false));
         assert_eq!(s.settings_step(root), Some("B"));
 
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
-        let _left = s.begin_step(root, None, BTreeSet::new(), true, None);
-        let c = s.begin_step(root, Some("C".into()), files(&["User.ini"]), false, None);
+        let _left = s.begin_step(root, None, BTreeSet::new(), StepKind::Swaps, None);
+        let c = s.begin_step(
+            root,
+            Some("C".into()),
+            files(&["User.ini"]),
+            StepKind::Replaces,
+            None,
+        );
         assert!(s.settle_step(&c, false));
         assert_eq!(s.settings_step(root), None, "never A");
     }
@@ -663,7 +708,13 @@ mod tests {
         let root = Path::new("D:/Games/PG-UT99");
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
-        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false, None);
+        let b = s.begin_step(
+            root,
+            Some("B".into()),
+            files(&["User.ini"]),
+            StepKind::Replaces,
+            None,
+        );
         assert!(!s.forget_step(root, "A"), "not the latest");
         assert!(s.forget_step(root, "B"));
         assert_eq!(s.settings_step(root), None);
@@ -680,7 +731,13 @@ mod tests {
         let mut s = Ut99State::default();
         s.set_settings_step(root, Some("A".into()));
         assert!(s.forget_step(root, "A"));
-        let b = s.begin_step(root, Some("B".into()), files(&["User.ini"]), false, None);
+        let b = s.begin_step(
+            root,
+            Some("B".into()),
+            files(&["User.ini"]),
+            StepKind::Replaces,
+            None,
+        );
         assert_eq!(s.settings_step(root), Some("B"));
         assert!(s.settle_step(&b, true));
         assert_eq!(s.settings_step(root), Some("B"));
@@ -696,11 +753,42 @@ mod tests {
             Path::new("D:/Games/PG-UT99"),
             Some("B".into()),
             files(&["User.ini"]),
-            true,
+            StepKind::Swaps,
             Some("0123456789abcdef0123456789abcdef".into()),
         );
         write(&path, &s).unwrap();
         assert_eq!(read(&path).unwrap(), s);
+        // An edit step reads back as one.
+        let mut s = sample();
+        let edit = s.begin_step(
+            Path::new("D:/Games/PG-UT99"),
+            None,
+            files(&["User.ini"]),
+            StepKind::Edits,
+            None,
+        );
+        assert!(edit.edit && !edit.switch);
+        write(&path, &s).unwrap();
+        assert_eq!(read(&path).unwrap(), s);
+    }
+
+    /// A record written before steps said how they change their files
+    /// reads as one that puts whole files in place.
+    #[test]
+    fn a_step_recorded_without_its_kind_reads_as_whole_files() {
+        let old = r#"{"root":"D:/Games/PG-UT99","backup":"B","before":null,"files":["User.ini"]}"#;
+        let step: PendingStep = serde_json::from_str(old).unwrap();
+        assert!(!step.edit && !step.switch);
+        let mut s = Ut99State::default();
+        let replaced = s.begin_step(
+            Path::new("D:/Games/PG-UT99"),
+            Some("B".into()),
+            files(&["User.ini"]),
+            StepKind::Replaces,
+            None,
+        );
+        assert_eq!(replaced, step);
+        assert!(!serde_json::to_string(&replaced).unwrap().contains("edit"));
     }
 
     #[test]

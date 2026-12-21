@@ -579,10 +579,12 @@ async function refreshUt99(): Promise<void> {
   ut99.manifest = manifest;
   ut99.manifestError = error;
   ut99.manifestLoading = false;
-  // The trainer's files are named by PG's index, which this request may
-  // have just loaded: the answer asked above may predate it. Asked again
-  // from disk, after a failed request too.
+  // The trainer's files are named by PG's index, and what a restore of a
+  // backup of another build does depends on PG's settings list: this request
+  // may have just loaded either, and the answers asked above may predate it.
+  // Both are asked again from disk, after a failed request too.
   void refreshUt99AimTrainer();
+  void readUt99Backups();
   // The settings were checked against this same manifest; when that could
   // not be done, from the list this session holds.
   if (ut99.status?.installed)

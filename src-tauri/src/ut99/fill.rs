@@ -13,11 +13,13 @@
 //! right after the switch and every time the required settings are kept
 //! (the tab's status and settings checks). Only the files still owed it
 //! are written: an exact Restore that replaced or removed a file takes that
-//! file out ([`retire`]). It is cleared once applied, or when it can never
-//! apply: the install is on another build (a switch rolled back), no file
-//! is still owed it (none was carried: a clean tree's files stay its own),
-//! no setting names were recorded for the build left, or PG publishes no
-//! list for the build in use. A fill that could not be written stays owed.
+//! file out ([`retire`]); a step that edits only some settings in a file
+//! (an import, Use PG's value for all) leaves it owed. It is cleared once
+//! applied, or when it can never apply: the install is on another build (a
+//! switch rolled back), no file is still owed it (none was carried: a clean
+//! tree's files stay its own), no setting names were recorded for the build
+//! left, or PG publishes no list for the build in use. A fill that could not
+//! be written stays owed.
 //! The switch itself never waits for or depends on it.
 //!
 //! The tab is told once what was added, or why nothing was

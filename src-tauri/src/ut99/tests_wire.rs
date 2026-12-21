@@ -260,12 +260,13 @@ fn the_backup_refusals_the_tab_shows_are_the_backends_sentences() {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestoreArgs {
-    #[allow(dead_code)]
     id: String,
     backup: bool,
-    #[allow(dead_code)]
     undo: bool,
     removes: Vec<String>,
+    /// The command's `pg_values`, as the tab names it.
+    #[serde(rename = "pgValues", default)]
+    pg_values: Option<super::backup::PgValues>,
 }
 
 /// What Restore PG settings sends.
@@ -583,23 +584,110 @@ fn the_steps_that_swap_the_game_folder_say_whether_to_back_up_first() {
     );
 }
 
-/// Restore of a backup made on another build sends what any restore sends:
-/// the backend takes it, and the backup is listed as one of another build.
+/// Restore of a backup made on another build sends what any restore sends,
+/// and what its question said about PG's values: the backend takes it, and
+/// the backup is listed as one of another build with that answer.
 #[test]
 fn a_restore_of_another_build_is_sent_as_any_restore() {
     let all = read("backups.json");
     let other = &all["restore"]["other_build"];
     let args: RestoreArgs = serde_json::from_value(other["args"].clone()).expect("args");
     assert!(args.backup);
-    let id = other["args"]["id"].as_str().expect("id");
     let listed: super::backup::Ut99Backups =
         round_trips("list", &all["list"]["returns"][1]["value"]);
     let b = listed
         .backups
         .iter()
-        .find(|b| b.id == id)
+        .find(|b| b.id == args.id)
         .expect("the backup is listed");
     assert!(!b.same_build);
+    assert_eq!(args.pg_values, b.pg_values);
+}
+
+// ---- Restore of another build, asked from a cold list (`restore.json`) -------------
+
+/// The lists before and after PG's settings list was read, the refusal the
+/// backend sends when the question said otherwise, and what the tab sends
+/// for a Restore and an Undo asked from each list are what the backend sends
+/// and reads.
+#[test]
+fn a_restore_asked_from_a_cold_list_is_what_the_backend_reads_and_refuses() {
+    use super::backup::{PgValues, Ut99Backups, Ut99RestoreRefusal, PG_VALUES_CHANGED};
+    let all = read("restore.json");
+    let cold: Ut99Backups = round_trips("cold", &all["cold"]);
+    let loaded: Ut99Backups = round_trips("loaded", &all["loaded"]);
+    listed_in_order("cold", &cold);
+    listed_in_order("loaded", &loaded);
+    let refusal: Ut99RestoreRefusal = round_trips("refusal", &all["refusal"]);
+    assert_eq!(
+        refusal,
+        Ut99RestoreRefusal {
+            pg_values_changed: true,
+            list: Some(Box::new(loaded.clone())),
+            ..Ut99RestoreRefusal::from(PG_VALUES_CHANGED.to_string())
+        }
+    );
+    let id = cold.step.clone().expect("the step");
+    let pg = |list: &Ut99Backups| {
+        list.backups
+            .iter()
+            .find(|b| b.id == id)
+            .expect("listed")
+            .pg_values
+    };
+    assert_eq!(pg(&cold), Some(PgValues::NoList));
+    assert_eq!(pg(&loaded), Some(PgValues::Added));
+    let requests = &all["requests"];
+    for (name, list, undo) in [
+        ("cold_restore", &cold, false),
+        ("cold_undo", &cold, true),
+        ("loaded_restore", &loaded, false),
+        ("loaded_undo", &loaded, true),
+    ] {
+        let args: RestoreArgs = serde_json::from_value(requests[name].clone())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(args.id, id, "{name}");
+        assert_eq!(args.undo, undo, "{name}");
+        assert_eq!(args.pg_values, pg(list), "{name}");
+    }
+    let same: RestoreArgs = serde_json::from_value(requests["same_build"].clone()).expect("args");
+    assert_eq!(same.pg_values, None);
+    assert!(cold.backups.iter().any(|b| b.id == same.id && b.same_build));
+}
+
+/// An import whose status couldn't be read after it is answered as done,
+/// with the warning the backend makes; the list read on the retry is one
+/// the backend sends.
+#[test]
+fn an_import_done_without_its_status_is_what_the_backend_sends() {
+    let all = read("restore.json");
+    let sent = &all["import"]["done"];
+    let text = |k: &str| sent[k].as_str().map(str::to_string);
+    let made = super::import::Ut99ImportDone {
+        status: None,
+        status_warning: Some(super::import::status_unread(
+            "the launcher's state couldn't be read.",
+        )),
+        backup: text("backup"),
+        backup_at: text("backup_at"),
+        pruned: Vec::new(),
+        notes: Vec::new(),
+        settings: 12,
+        lines: Vec::new(),
+    };
+    assert_eq!(&serde_json::to_value(&made).expect("JSON"), sent);
+    let later: super::backup::Ut99Backups = round_trips("later", &all["import"]["later"]);
+    listed_in_order("later", &later);
+    let at = |id: &str| {
+        later
+            .backups
+            .iter()
+            .find(|b| b.id == id)
+            .map(|b| b.at.clone())
+    };
+    let id = made.backup.expect("the import's backup");
+    assert_eq!(at(&id), made.backup_at);
+    assert_ne!(later.backups[0].id, id, "a later backup is newer");
 }
 
 // ---- Repair (`repair.json`) ---------------------------------------------------------

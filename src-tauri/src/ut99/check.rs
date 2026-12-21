@@ -2578,7 +2578,8 @@ mod tests {
     /// The files are written but the step can't be settled (a state file
     /// that can't be written, or the launcher stopping right then): the
     /// answer keeps the files and the backup and adds a note; Undo offers
-    /// this step's backup, never the earlier one, also after a restart.
+    /// this step's backup, never the earlier one, also after a restart. It
+    /// edits settings in its files, so PG's values owed to them stay owed.
     #[test]
     fn use_pg_for_all_whose_step_cant_be_settled_still_offers_its_own_backup() {
         let _serial = crate::ut99::content::tests::GLOBALS
@@ -2614,10 +2615,10 @@ mod tests {
         let s = state::read(&state_file).unwrap();
         assert!(s.pending_step.is_none());
         assert_eq!(s.settings_step(&root), Some(id.as_str()));
-        assert!(super::super::backup::RETIRED
+        assert!(!super::super::backup::RETIRED
             .lock()
             .unwrap()
             .iter()
-            .any(|(f, files)| f == &state_file && files == &["User.ini".to_string()]));
+            .any(|(f, _)| f == &state_file));
     }
 }
