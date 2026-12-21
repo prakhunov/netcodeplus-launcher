@@ -872,6 +872,10 @@ pub enum SwitchError {
         /// The journal it left.
         journal: PathBuf,
     },
+    /// The list of PG's files the switch was approved against is no longer
+    /// the one PG offers. Nothing was changed.
+    #[error("PG's list of files changed, so nothing was moved")]
+    ListChanged,
     /// Deleting a tree failed. What is left of it is at [`retired_dir`],
     /// where the launcher never takes a game from, and the next operation
     /// deletes it. The game in use was not changed.
@@ -1022,7 +1026,33 @@ pub fn switch_replacing(
     inside: &Closed<'_>,
     may: MayReplace<'_>,
 ) -> Result<SwitchSummary, SwitchError> {
-    let still = || recheck(inside);
+    switch_listed(inside, may, &|| true)
+}
+
+/// [`switch_replacing`] for a switch that also needs PG's list of files it
+/// was approved against to still be the one offered: `listed` is asked
+/// together with the boundary's checks, right before anything changes (an
+/// earlier tree's demos and screenshots carried, its leftovers deleted)
+/// and right before the journal is saved. Once the trees moved, a no only
+/// leaves an earlier tree's leftovers for the next operation to delete.
+///
+/// # Errors
+///
+/// As [`switch_replacing`]; [`SwitchError::ListChanged`] when `listed`
+/// says no before anything changed.
+pub fn switch_listed(
+    inside: &Closed<'_>,
+    may: MayReplace<'_>,
+    listed: &dyn Fn() -> bool,
+) -> Result<SwitchSummary, SwitchError> {
+    let still = || {
+        recheck(inside)?;
+        if listed() {
+            Ok(())
+        } else {
+            Err(SwitchError::ListChanged)
+        }
+    };
     replace_with(
         inside.root(),
         Operation::Switch,
@@ -4019,6 +4049,50 @@ mod tests {
         };
         assert!(!unreadable.is_the_one(&unreadable));
         assert!(!unreadable.is_the_one(&shown));
+    }
+
+    /// PG's list a Repair was approved against is withdrawn before the
+    /// switch, or while it walks the trees: refused before the journal is
+    /// saved, so the previous build is not retired, nothing is journaled
+    /// and the trees stay where they were. A list that stays offered
+    /// switches as before.
+    #[test]
+    fn a_list_withdrawn_before_the_journal_refuses_the_switch_and_retires_nothing() {
+        for still_offered in [0, 1] {
+            let root = tempfile::tempdir().unwrap();
+            let root = root.path();
+            previous_and_staged(root);
+            let shown = previous_build_now(root).unwrap().unwrap();
+            let before = snapshot(root);
+            let asked = std::cell::Cell::new(0);
+            let listed = || {
+                asked.set(asked.get() + 1);
+                asked.get() <= still_offered
+            };
+            let err = crate::ut99::boundary::testing::guarded(root, |inside| {
+                switch_listed(inside, MayReplace::Only(Some(&shown)), &listed)
+            })
+            .unwrap_err();
+            assert!(matches!(err, SwitchError::ListChanged), "{err}");
+            assert!(asked.get() > still_offered, "asked {}", asked.get());
+            assert!(!journal_path(root).exists());
+            assert!(!retired_dir(root).exists());
+            assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469f");
+            assert_eq!(BuildRecord::load(&old_dir(root)).unwrap().tag, "v469e");
+            assert_eq!(BuildRecord::load(&staging_dir(root)).unwrap().tag, "v469g");
+            if still_offered == 0 {
+                assert_eq!(snapshot(root), before);
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        previous_and_staged(root);
+        let shown = previous_build_now(root).unwrap().unwrap();
+        crate::ut99::boundary::testing::guarded(root, |inside| {
+            switch_listed(inside, MayReplace::Only(Some(&shown)), &|| true)
+        })
+        .unwrap();
+        assert_eq!(BuildRecord::load(&game_dir(root)).unwrap().tag, "v469g");
     }
 
     /// A previous build whose folder can't be identified is refused, not
