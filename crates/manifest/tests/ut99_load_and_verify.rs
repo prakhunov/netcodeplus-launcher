@@ -298,7 +298,8 @@ fn one_tag_under_both_channels_with_the_same_files_is_accepted() {
     // The same archive from another mirror is the same archive.
     let mut mirrored = same_tag_as_stable(now);
     let testing = mirrored.testing.as_mut().unwrap();
-    testing.windows_amd64.as_mut().unwrap().url = "https://mirror.example.test/469f-amd64.zip".into();
+    testing.windows_amd64.as_mut().unwrap().url =
+        "https://mirror.example.test/469f-amd64.zip".into();
     assert_eq!(verify(&mirrored, now).unwrap(), mirrored);
 }
 
@@ -323,7 +324,14 @@ fn one_tag_under_both_channels_with_another_archive_is_refused() {
     manifest.testing.as_mut().unwrap().windows_x86 = None;
     assert_ambiguous(&manifest, now, "no 32-bit archive in testing");
     let mut manifest = same_tag_as_stable(now);
-    manifest.testing.as_mut().unwrap().windows_x86.as_mut().unwrap().size_bytes += 1;
+    manifest
+        .testing
+        .as_mut()
+        .unwrap()
+        .windows_x86
+        .as_mut()
+        .unwrap()
+        .size_bytes += 1;
     assert_ambiguous(&manifest, now, "another size");
 }
 
@@ -337,8 +345,14 @@ fn one_tag_under_both_channels_with_another_file_list_is_refused() {
     manifest.testing.as_mut().unwrap().windows_x86_tree = Some(artifact("tree-x86.json", 21));
     assert_ambiguous(&manifest, now, "another file list digest");
     let mut manifest = same_tag_as_stable(now);
-    manifest.testing.as_mut().unwrap().windows_x86_tree.as_mut().unwrap().url =
-        "https://example.test/elsewhere.json".into();
+    manifest
+        .testing
+        .as_mut()
+        .unwrap()
+        .windows_x86_tree
+        .as_mut()
+        .unwrap()
+        .url = "https://example.test/elsewhere.json".into();
     assert_ambiguous(&manifest, now, "the file list elsewhere");
 }
 

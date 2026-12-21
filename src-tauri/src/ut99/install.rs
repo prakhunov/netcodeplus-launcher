@@ -2542,9 +2542,18 @@ async fn install(
     } else {
         "Update"
     };
-    let files_note = files_step(&app, &state_file, &root, &slot, manifest.content.as_ref(), step)
-        .await
-        .unwrap_or_else(Some);
+    let files_note = after_build_files_note(
+        step,
+        files_step(
+            &app,
+            &state_file,
+            &root,
+            &slot,
+            manifest.content.as_ref(),
+            step,
+        )
+        .await,
+    );
     // Released first: the status reports a running install as "busy".
     drop(installing);
     drop(slot);
@@ -2583,6 +2592,19 @@ async fn files_step(
     )
     .await;
     files_step_text(step, done, &moved)
+}
+
+/// The PG files sentence of `step` once its build is in (`done` from
+/// [`files_step`]): the game stands either way, so a stop is a note, and a
+/// cancel that put nothing in is a sentence naming the button.
+fn after_build_files_note(step: &str, done: Result<Option<String>, String>) -> Option<String> {
+    match done {
+        Ok(note) => note,
+        Err(e) if e == "cancelled" => Some(format!(
+            "{step} was cancelled. None of PG's maps and files were put into the game."
+        )),
+        Err(e) => Some(e),
+    }
 }
 
 /// The tab's sentence for how the PG files part of `step` ended (`done`),
@@ -5332,6 +5354,28 @@ mod tests {
         );
     }
 
+    /// An Install whose PG files step was cancelled before anything went in
+    /// says so in a sentence naming the button, never the bare word; one
+    /// that moved files keeps naming them.
+    #[test]
+    fn a_cancelled_install_that_put_nothing_in_says_so() {
+        let nothing = files_step_text("Install", Err("cancelled".into()), &moved_in(&[], &[]));
+        assert_eq!(
+            after_build_files_note("Install", nothing).as_deref(),
+            Some("Install was cancelled. None of PG's maps and files were put into the game.")
+        );
+        let some = files_step_text(
+            "Install",
+            Err("cancelled".into()),
+            &moved_in(&["Maps/CTF-A.unr"], &[]),
+        );
+        assert_eq!(
+            after_build_files_note("Install", some).as_deref(),
+            Some("Install was cancelled. Before it stopped, Install put PG's copy of Maps\\CTF-A.unr into the game.")
+        );
+        assert_eq!(after_build_files_note("Install", Ok(None)), None);
+    }
+
     /// A going back from a clean reinstall finished by the recovery names
     /// only the places it put files: the kept folder it used, the game for
     /// demos and screenshots, and nothing when no file of the player's was
@@ -5351,10 +5395,16 @@ mod tests {
         let both = went_back(1, Some(&folder));
         let shown = Path::new("kept").join("v469f-clean-reinstall-1");
         assert!(both.contains(&shown.display().to_string()), "{both}");
-        assert!(both.contains("demos and screenshots are in the game"), "{both}");
+        assert!(
+            both.contains("demos and screenshots are in the game"),
+            "{both}"
+        );
         assert!(both.contains("Open folder"), "{both}");
         let kept_only = went_back(0, Some(&folder));
-        assert!(kept_only.contains(&shown.display().to_string()), "{kept_only}");
+        assert!(
+            kept_only.contains(&shown.display().to_string()),
+            "{kept_only}"
+        );
         assert!(!kept_only.contains("demos"), "{kept_only}");
         let carried_only = went_back(2, None);
         assert!(!carried_only.contains("kept"), "{carried_only}");
