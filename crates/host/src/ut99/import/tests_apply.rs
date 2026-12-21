@@ -955,6 +955,164 @@ fn a_settings_list_withdrawn_after_the_first_file_stops_the_import_there() {
     assert_eq!(after, before);
 }
 
+// ---- Undo over a file saved while it waits ------------------------------------------
+
+/// What an editor saves meanwhile.
+const SAVED: &[u8] = b"[ClientSettings]\r\nbShowFPS=False\r\nSavedMeanwhile=1\r\n";
+
+/// Undo of `folder` in `fx` whose first try of changing `name` finds it
+/// locked, `meanwhile` running then (an editor saving it, or not).
+fn undo_with_locked(
+    fx: &Fx,
+    folder: &str,
+    name: &str,
+    meanwhile: &dyn Fn(&Path),
+) -> Result<super::undo::Undone, ImportError> {
+    let (mut renames, mut removes) = (0, 0);
+    let mut rename = |from: &Path, to: &Path| {
+        if to.ends_with(name) {
+            renames += 1;
+            if renames == 1 {
+                meanwhile(to);
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        fs::rename(from, to)
+    };
+    let mut remove = |path: &Path| {
+        if path.ends_with(name) {
+            removes += 1;
+            if removes == 1 {
+                meanwhile(path);
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        fs::remove_file(path)
+    };
+    super::shim::undo_trying(
+        &fx.root,
+        folder,
+        "20261218-150000",
+        &mut |_| {},
+        &mut super::undo::Tries {
+            rename: &mut rename,
+            remove: &mut remove,
+        },
+    )
+}
+
+#[test]
+fn a_save_while_a_locked_undo_waits_is_never_written_over() {
+    let fx = fixture();
+    let imported = fx.import(&fx.plan()).unwrap();
+    let written = fx.read("InstaGibPlus.ini").unwrap();
+    let err = undo_with_locked(&fx, &imported.folder, "InstaGibPlus.ini", &|path| {
+        fs::write(path, SAVED).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "InstaGibPlus.ini changed while Undo ran, so Undo left it as it is. Your settings files weren't changed."
+                .into()
+        )
+    );
+    // The save is there; the dated copy holds what was there before it.
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), SAVED);
+    assert_eq!(
+        fx.read("InstaGibPlus.backup-20261218-150000.ini").unwrap(),
+        written
+    );
+    // Undo can be clicked again: the save is then kept as a dated copy.
+    let shown = latest(&fx.root).unwrap();
+    assert!(shown.can_undo);
+    let undone = fx.undo_latest("20261218-160000").unwrap();
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert_eq!(
+        fx.read("InstaGibPlus.backup-20261218-160000.ini").unwrap(),
+        SAVED
+    );
+    assert!(undone
+        .backups
+        .contains(&"InstaGibPlus.backup-20261218-160000.ini".to_string()));
+}
+
+#[test]
+fn a_locked_undo_over_an_unchanged_file_goes_in_on_a_retry() {
+    let fx = fixture();
+    let imported = fx.import(&fx.plan()).unwrap();
+    let undone = undo_with_locked(&fx, &imported.folder, "InstaGibPlus.ini", &|_| {}).unwrap();
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert_eq!(fx.read("User.ini").unwrap(), TARGET_USER.as_bytes());
+    assert_eq!(undone.restored.len(), 3);
+}
+
+#[test]
+fn a_file_the_import_made_and_saved_before_its_removal_stays() {
+    let fx = fixture();
+    fs::remove_file(fx.system().join("UnrealTournament.ini")).unwrap();
+    let imported = fx.import(&fx.plan()).unwrap();
+    let made = fx.read("UnrealTournament.ini").unwrap();
+    let err = undo_with_locked(&fx, &imported.folder, "UnrealTournament.ini", &|path| {
+        fs::write(path, THEIRS).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "UnrealTournament.ini changed while Undo ran, so Undo left it as it is. Undo stopped part-way: InstaGibPlus.ini is back as it was before the import, UnrealTournament.ini and User.ini weren't changed."
+                .into()
+        )
+    );
+    assert_eq!(fx.read("UnrealTournament.ini").unwrap(), THEIRS);
+    assert_eq!(
+        fx.read("UnrealTournament.backup-20261218-150000.ini")
+            .unwrap(),
+        made
+    );
+    // Without a save, the file the import made is taken away.
+    let fx = fixture();
+    fs::remove_file(fx.system().join("UnrealTournament.ini")).unwrap();
+    let imported = fx.import(&fx.plan()).unwrap();
+    undo_with_locked(&fx, &imported.folder, "UnrealTournament.ini", &|_| {}).unwrap();
+    assert!(fx.read("UnrealTournament.ini").is_none());
+}
+
+#[test]
+fn a_save_to_the_second_file_stops_undo_there_and_it_can_run_again() {
+    let fx = fixture();
+    let before = fx.system_bytes();
+    let imported = fx.import(&fx.plan()).unwrap();
+    let err = undo_with_locked(&fx, &imported.folder, "UnrealTournament.ini", &|path| {
+        fs::write(path, THEIRS).unwrap();
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "UnrealTournament.ini changed while Undo ran, so Undo left it as it is. Undo stopped part-way: InstaGibPlus.ini is back as it was before the import, UnrealTournament.ini and User.ini weren't changed."
+                .into()
+        )
+    );
+    assert_eq!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert_eq!(fx.read("UnrealTournament.ini").unwrap(), THEIRS);
+    assert_ne!(fx.read("User.ini").unwrap(), TARGET_USER.as_bytes());
+    // Clicked again, Undo finishes; the save is kept as a dated copy.
+    assert!(latest(&fx.root).unwrap().can_undo);
+    fx.undo_latest("20261218-160000").unwrap();
+    assert_eq!(
+        fx.read("UnrealTournament.backup-20261218-160000.ini")
+            .unwrap(),
+        THEIRS
+    );
+    let after: Vec<(String, Vec<u8>)> = fx
+        .system_bytes()
+        .into_iter()
+        .filter(|(n, _)| !n.contains(".backup-"))
+        .collect();
+    assert_eq!(after, before);
+}
+
 #[test]
 fn an_undone_import_is_not_followed_by_the_one_before() {
     let fx = fixture();

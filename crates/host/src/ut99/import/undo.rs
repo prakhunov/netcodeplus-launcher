@@ -3,12 +3,19 @@
 //! For each file the import's record names:
 //!
 //! - its current bytes equal the copy: nothing to do;
-//! - otherwise the current file is copied beside itself as
-//!   `<name>.backup-<stamp>.ini` (`-2` and up when taken, never over a
-//!   file), the name a settings reset uses, then the copy replaces it in one
-//!   step;
-//! - a file the import created is kept under that backup name and taken out
-//!   of the way. Nothing is deleted without a copy.
+//! - otherwise the current file is read once, right before it is changed,
+//!   and those bytes are written beside it as `<name>.backup-<stamp>.ini`
+//!   (`-2` and up when taken, never over a file), the name a settings reset
+//!   uses; then the copy replaces it in one step, only while it still
+//!   holds exactly those bytes, compared again right before every try
+//!   ([`commit::replace_if`]);
+//! - a file the import created is backed up the same way and then deleted,
+//!   only while it still holds the bytes backed up ([`commit::remove_if`]);
+//! - a file the install had that is missing now is put back only where
+//!   nothing is.
+//!
+//! A file that changed, showed up or went while Undo ran stops it there,
+//! written over by nothing. Nothing is deleted without a copy.
 //!
 //! Copied packs stay: once their settings are gone they are unused, and the
 //! player may use them by now. Undo needs no network. It is offered for the
@@ -24,16 +31,18 @@
 //! the files it already put back and those it left as they were.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
 use super::read::{self, find_in};
 use super::{dest, latest};
-use super::{write_file, Fingerprint, ImportError, Record, State};
+use super::{staged_in, write_file, Fingerprint, ImportError, Record, State};
 use crate::ut99::boundary::Door;
+use crate::ut99::commit;
 use crate::ut99::ini::read_game_file;
-use crate::ut99::preset::{write_backup, SettingsFile};
+use crate::ut99::preset::{write_backup_of, SettingsFile};
 use crate::ut99::switch::game_dir;
 use crate::ut99::{links, owner};
 
@@ -158,7 +167,26 @@ pub fn latest(root: &Path) -> Option<Last> {
 /// them. [`ImportError::Io`] while writing, or for a folder swapped for a
 /// link after an earlier file, naming the files already put back.
 pub fn undo(door: &Door<'_>, folder: &str, stamp: &str) -> Result<Undone, ImportError> {
-    undo_with(door, (folder, None), stamp, &mut |_| {})
+    real_tries(|tries| undo_with(door, (folder, None), stamp, &mut |_| {}, tries))
+}
+
+/// The changes Undo makes to a settings file, one try each, given so a
+/// test can fail a try: a rename over the file, and a deletion.
+pub(crate) struct Tries<'a> {
+    /// One try of moving the staged copy over the file.
+    pub rename: &'a mut dyn FnMut(&Path, &Path) -> io::Result<()>,
+    /// One try of deleting a file the import created.
+    pub remove: &'a mut dyn FnMut(&Path) -> io::Result<()>,
+}
+
+/// `f` with the file system's own rename and deletion.
+pub(crate) fn real_tries<T>(f: impl FnOnce(&mut Tries<'_>) -> T) -> T {
+    let mut rename = |from: &Path, to: &Path| fs::rename(from, to);
+    let mut remove = |path: &Path| fs::remove_file(path);
+    f(&mut Tries {
+        rename: &mut rename,
+        remove: &mut remove,
+    })
 }
 
 /// [`undo`] for the latest import, only when it is still the snapshot
@@ -181,7 +209,7 @@ pub fn undo_latest(
     if latest::folder(&game_dir(door.root())).as_deref() != Some(folder) {
         return Err(ImportError::Io(MOVED.into()));
     }
-    undo_with(door, (folder, Some(basis)), stamp, &mut |_| {})
+    real_tries(|tries| undo_with(door, (folder, Some(basis)), stamp, &mut |_| {}, tries))
 }
 
 /// The refusal for Undo stopped by `error` after the files `restored` were
@@ -206,12 +234,14 @@ fn part_way(error: &str, restored: &[&str], left: &[&str]) -> ImportError {
 
 /// [`undo`] for the snapshot folder and basis `(folder, basis)` ([`None`]:
 /// any), with `before_file` called with each file's name right before that
-/// file is changed, so a test can change the folders in between.
+/// file is changed, so a test can change the folders in between, and each
+/// try of a change made by `tries`.
 pub(crate) fn undo_with(
     door: &Door<'_>,
     (folder, basis): (&str, Option<&str>),
     stamp: &str,
     before_file: &mut dyn FnMut(&str),
+    tries: &mut Tries<'_>,
 ) -> Result<Undone, ImportError> {
     let root = door.root();
     let build = owner::installed(root)
@@ -281,36 +311,65 @@ pub(crate) fn undo_with(
                     .map_err(|e| stop(e.to_string()))
             };
             before_file(kind.name());
-            if let Some((path, _)) = &now {
-                plain()?;
-                // The file itself is looked at again right before it is
-                // copied: a link is refused, nothing read through it.
-                not_linked(path, kind.name()).map_err(|e| stop(e.to_string()))?;
-                let backup = write_backup(inside, path, &system, kind, stamp)
-                    .map_err(|e| stop(e.to_string()))?;
-                done.backups.push(
-                    backup
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                );
-            }
             plain()?;
-            match (copy, now) {
-                (Some(bytes), Some((path, _))) => {
-                    write_file(inside, &system, &path, &bytes, true)
+            let changed = || {
+                stop(format!(
+                    "{} changed while Undo ran, so Undo left it as it is",
+                    kind.name()
+                ))
+            };
+            // The file is read once, right before its change: the dated
+            // backup holds exactly these bytes, and the change below is made
+            // only while the file still holds them.
+            let held = match &now {
+                Some((path, was)) => {
+                    // A link is refused, nothing read through it.
+                    not_linked(path, kind.name()).map_err(|e| stop(e.to_string()))?;
+                    let held = match fs::symlink_metadata(path) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed()),
+                        _ => read_game_file(path).map_err(|e| stop(e.to_string()))?,
+                    };
+                    if held != *was {
+                        return Err(changed());
+                    }
+                    let backup = write_backup_of(inside, &held, &system, kind, stamp)
                         .map_err(|e| stop(e.to_string()))?;
+                    done.backups.push(
+                        backup
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    );
+                    Some((path.clone(), held))
+                }
+                None => None,
+            };
+            plain()?;
+            // A file that changed, showed up or went meanwhile is left as
+            // it is.
+            let failed = |e: io::Error| {
+                if commit::is_changed(&e) || e.kind() == io::ErrorKind::AlreadyExists {
+                    changed()
+                } else {
+                    stop(e.to_string())
+                }
+            };
+            match (copy, held) {
+                (Some(bytes), Some((path, held))) => {
+                    let dest = inside.file_at(&path).map_err(|e| stop(e.to_string()))?;
+                    let tmp = staged_in(&system, &bytes).map_err(|e| stop(e.to_string()))?;
+                    commit::replace_if_with(inside, tmp, &dest, Some(held.as_slice()), &mut *tries.rename)
+                        .map_err(failed)?;
                 }
                 (Some(bytes), None) => {
                     let path = system.join(kind.name());
-                    write_file(inside, &system, &path, &bytes, false)
-                        .map_err(|e| stop(e.to_string()))?;
+                    write_file(inside, &system, &path, &bytes, false).map_err(failed)?;
                 }
                 // Created by the import: its bytes are in the backup just made.
-                (None, Some((path, _))) => {
-                    not_linked(&path, kind.name()).map_err(|e| stop(e.to_string()))?;
+                (None, Some((path, held))) => {
                     let made = inside.file_at(&path).map_err(|e| stop(e.to_string()))?;
-                    fs::remove_file(made.path()).map_err(|e| stop(e.to_string()))?;
+                    commit::remove_if_with(inside, &made, &held, &mut *tries.remove)
+                        .map_err(failed)?;
                 }
                 (None, None) => {}
             }

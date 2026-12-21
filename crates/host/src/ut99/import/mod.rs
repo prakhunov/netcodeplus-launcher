@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 use thiserror::Error;
 
 use crate::fs_util::annotate;
@@ -236,17 +236,22 @@ pub(crate) fn write_file(
     let dest = inside
         .file_at(target)
         .map_err(|e| annotate(e, "place file", target))?;
-    let mut tmp =
-        NamedTempFile::new_in(dir).map_err(|e| annotate(e, "create temporary file", dir))?;
-    tmp.write_all(bytes)
-        .map_err(|e| annotate(e, "write temporary file", tmp.path()))?;
-    let path = tmp.path().to_path_buf();
-    let tmp =
-        crate::ut99::commit::finish(tmp).map_err(|e| annotate(e, "sync temporary file", &path))?;
+    let tmp = staged_in(dir, bytes)?;
     let placed = if replace {
         crate::ut99::commit::replace_atomic(inside, tmp, &dest)
     } else {
         crate::ut99::commit::place_new(inside, tmp, &dest)
     };
     placed.map_err(|e| annotate(e, "place file", target))
+}
+
+/// `bytes` in a temporary file in `dir`, flushed to disk and closed, ready
+/// to be moved into place; deleted when dropped.
+pub(crate) fn staged_in(dir: &Path, bytes: &[u8]) -> io::Result<TempPath> {
+    let mut tmp =
+        NamedTempFile::new_in(dir).map_err(|e| annotate(e, "create temporary file", dir))?;
+    tmp.write_all(bytes)
+        .map_err(|e| annotate(e, "write temporary file", tmp.path()))?;
+    let path = tmp.path().to_path_buf();
+    crate::ut99::commit::finish(tmp).map_err(|e| annotate(e, "sync temporary file", &path))
 }

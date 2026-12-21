@@ -703,12 +703,36 @@ pub(super) fn write_backup(
     file: SettingsFile,
     stamp: &str,
 ) -> Result<PathBuf, PresetError> {
-    let stem = file.name().trim_end_matches(".ini");
     // Looked at again right before it is opened: never read through a link.
     if is_link(current)? {
         return Err(io_error("read", current)(io::Error::other(LINKED)));
     }
     let mut from = File::open(current).map_err(io_error("open", current))?;
+    backup_from(inside, &mut from, dir, file, stamp)
+}
+
+/// `bytes` as a new file `<stem>.backup-<stamp>[-n].ini` in `dir`, never
+/// over an existing one, flushed to disk: the copy holds exactly the bytes
+/// the caller read. Returns its path.
+pub(super) fn write_backup_of(
+    inside: &Closed<'_>,
+    bytes: &[u8],
+    dir: &Path,
+    file: SettingsFile,
+    stamp: &str,
+) -> Result<PathBuf, PresetError> {
+    backup_from(inside, &mut &bytes[..], dir, file, stamp)
+}
+
+/// What `from` holds as a new dated backup of `file` in `dir`.
+fn backup_from(
+    inside: &Closed<'_>,
+    from: &mut dyn Read,
+    dir: &Path,
+    file: SettingsFile,
+    stamp: &str,
+) -> Result<PathBuf, PresetError> {
+    let stem = file.name().trim_end_matches(".ini");
     for n in 1u32.. {
         let name = if n == 1 {
             format!("{stem}.backup-{stamp}.ini")
@@ -728,7 +752,7 @@ pub(super) fn write_backup(
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(io_error("create backup", &path)(e)),
         };
-        let copied = io::copy(&mut from, &mut out).and_then(|_| out.sync_all());
+        let copied = io::copy(from, &mut out).and_then(|_| out.sync_all());
         if let Err(e) = copied {
             drop(out);
             let _ = fs::remove_file(&path);

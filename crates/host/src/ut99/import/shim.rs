@@ -75,6 +75,20 @@ pub(crate) fn undo_with(
     before_file: &mut dyn FnMut(&str),
 ) -> Result<Undone, ImportError> {
     with_door(root, game_closed, |d| {
-        super::undo::undo_with(d, which, stamp, before_file)
+        super::undo::real_tries(|tries| super::undo::undo_with(d, which, stamp, before_file, tries))
+    })
+}
+
+/// Undo of the import in `folder` with each try of a change made by
+/// `tries`, and `before_file` called right before each file is changed.
+pub(crate) fn undo_trying(
+    root: &Path,
+    folder: &str,
+    stamp: &str,
+    before_file: &mut dyn FnMut(&str),
+    tries: &mut super::undo::Tries<'_>,
+) -> Result<Undone, ImportError> {
+    with_door(root, &|| true, |d| {
+        super::undo::undo_with(d, (folder, None), stamp, before_file, tries)
     })
 }
