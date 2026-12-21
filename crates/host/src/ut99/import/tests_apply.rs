@@ -11,7 +11,7 @@ use chrono::Utc;
 use ncp_manifest::ut99::Arch;
 use ncp_manifest::Sha256Digest;
 
-use super::apply::{Answer, Applied, Pick, Request, Steps};
+use super::apply::{Answer, Applied, Pick, Request, Steps, Unticked, Writing};
 use super::package::tests::sound_pack;
 use super::plan::{self, Context, Plan, Reserved, Target};
 use super::read::read_folder;
@@ -109,6 +109,24 @@ impl Fx {
         accepted: &dyn Fn() -> bool,
         steps: &mut Steps<'_>,
     ) -> Result<Applied, ImportError> {
+        self.import_telling(
+            plan,
+            (game_closed, accepted),
+            (&|_, _| Ok(()), &|_| {}),
+            steps,
+        )
+    }
+
+    /// [`Self::import_accepting`] telling `writing` before the first
+    /// settings file and `wrote` after each ([`Request::writing`],
+    /// [`Request::wrote`]).
+    fn import_telling(
+        &self,
+        plan: &Plan,
+        (game_closed, accepted): (&dyn Fn() -> bool, &dyn Fn() -> bool),
+        (writing, wrote): (&Writing<'_>, &dyn Fn(&str)),
+        steps: &mut Steps<'_>,
+    ) -> Result<Applied, ImportError> {
         let picks: Vec<Pick> = plan
             .preview
             .rows()
@@ -125,9 +143,11 @@ impl Fx {
                 picked: &self.old,
                 digest: &plan.preview.digest,
                 picks: &picks,
+                unticked: &[],
                 packs: &plan.packs,
                 accepted,
-                writing: &|_| {},
+                writing,
+                wrote,
             },
             &Context {
                 index: &self.index,
@@ -589,11 +609,11 @@ fn a_missing_settings_file_is_made_without_replacing_one_that_showed_up() {
             &|| true,
             &mut Steps {
                 place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-                write_ini: &mut |g, tmp, path, new| {
+                write_ini: &mut |g, tmp, path, new, accepted| {
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
                     }
-                    super::apply::commit_ini(g, tmp, path, new)
+                    super::apply::commit_ini(g, tmp, path, new, accepted)
                 },
             },
         )
@@ -627,11 +647,11 @@ fn a_settings_file_edited_while_another_is_written_stops_the_import_there() {
             &|| true,
             &mut Steps {
                 place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-                write_ini: &mut |g, tmp, path, new| {
+                write_ini: &mut |g, tmp, path, new, accepted| {
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::write(system.join("UnrealTournament.ini"), THEIRS)?;
                     }
-                    super::apply::commit_ini(g, tmp, path, new)
+                    super::apply::commit_ini(g, tmp, path, new, accepted)
                 },
             },
         )
@@ -673,11 +693,11 @@ fn a_missing_settings_file_that_can_t_be_placed_is_not_left_empty() {
             &|| true,
             &mut Steps {
                 place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-                write_ini: &mut |g, tmp, path, new| {
+                write_ini: &mut |g, tmp, path, new, accepted| {
                     if new.is_none() {
                         return Err(io::Error::other("disk full"));
                     }
-                    super::apply::commit_ini(g, tmp, path, new)
+                    super::apply::commit_ini(g, tmp, path, new, accepted)
                 },
             },
         )
@@ -706,12 +726,12 @@ fn a_failure_on_the_second_file_is_put_back_by_the_import_s_backup() {
             &|| true,
             &mut Steps {
                 place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-                write_ini: &mut |g, tmp, path, new| {
+                write_ini: &mut |g, tmp, path, new, accepted| {
                     writes += 1;
                     if writes == 2 {
                         return Err(io::Error::other("disk full"));
                     }
-                    super::apply::commit_ini(g, tmp, path, new)
+                    super::apply::commit_ini(g, tmp, path, new, accepted)
                 },
             },
         )
@@ -769,29 +789,182 @@ fn a_pack_that_fails_changes_no_settings_file_and_keeps_both_backups() {
 /// `UnrealTournament.ini` (the second file) finds it locked, and `meanwhile`
 /// runs while it is (an editor saving it, or not).
 fn import_with_locked_game_ini(fx: &Fx, meanwhile: &dyn Fn(&Path)) -> Result<Applied, ImportError> {
+    import_with_locked_game_ini_accepting(fx, &|| true, meanwhile)
+}
+
+/// [`import_with_locked_game_ini`] with the settings list accepted while
+/// `accepted` says so.
+fn import_with_locked_game_ini_accepting(
+    fx: &Fx,
+    accepted: &dyn Fn() -> bool,
+    meanwhile: &dyn Fn(&Path),
+) -> Result<Applied, ImportError> {
     let plan = fx.plan();
     let mut tries = 0;
-    fx.import_with(
+    fx.import_accepting(
         &plan,
         &|| true,
+        accepted,
         &mut Steps {
             place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-            write_ini: &mut |g, tmp, path, expected| {
+            write_ini: &mut |g, tmp, path, expected, accepted| {
                 if !path.ends_with("UnrealTournament.ini") {
-                    return super::apply::commit_ini(g, tmp, path, expected);
+                    return super::apply::commit_ini(g, tmp, path, expected, accepted);
                 }
-                let dest = g.file_at(path)?;
-                crate::ut99::commit::replace_if_with(g, tmp, &dest, expected, &mut |from, to| {
+                super::apply::commit_ini_with(g, tmp, path, expected, accepted, &mut |to| {
                     tries += 1;
                     if tries == 1 {
                         meanwhile(to);
                         return Err(io::ErrorKind::PermissionDenied.into());
                     }
-                    fs::rename(from, to)
+                    Ok(())
                 })
             },
         },
     )
+}
+
+#[test]
+fn a_settings_list_withdrawn_while_a_locked_settings_file_waits_writes_it_not() {
+    let fx = fixture();
+    let withdrawn = std::cell::Cell::new(false);
+    let err = import_with_locked_game_ini_accepting(&fx, &|| !withdrawn.get(), &|_| {
+        withdrawn.set(true);
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "PG's settings list for this build changed while the import ran. The import stopped at UnrealTournament.ini; InstaGibPlus.ini was already written."
+                .into()
+        )
+    );
+    // The locked file and the one after it as they were; no staged file left.
+    assert_eq!(
+        fx.read("UnrealTournament.ini").unwrap(),
+        TARGET_GAME.as_bytes()
+    );
+    assert_eq!(fx.read("User.ini").unwrap(), TARGET_USER.as_bytes());
+    assert_ne!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    let names: Vec<String> = fx.system_bytes().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names,
+        [
+            "Botpack.u",
+            "InstaGibPlus.ini",
+            "UnrealTournament.ini",
+            "User.ini"
+        ]
+    );
+}
+
+#[test]
+fn a_settings_list_withdrawn_while_a_new_settings_file_waits_places_it_not() {
+    let fx = fixture();
+    fs::remove_file(fx.system().join("UnrealTournament.ini")).unwrap();
+    let withdrawn = std::cell::Cell::new(false);
+    let err = import_with_locked_game_ini_accepting(&fx, &|| !withdrawn.get(), &|_| {
+        withdrawn.set(true);
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "PG's settings list for this build changed while the import ran. The import stopped at UnrealTournament.ini; InstaGibPlus.ini was already written."
+                .into()
+        )
+    );
+    assert!(fx.read("UnrealTournament.ini").is_none());
+    assert_eq!(fx.read("User.ini").unwrap(), TARGET_USER.as_bytes());
+    let names: Vec<String> = fx.system_bytes().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["Botpack.u", "InstaGibPlus.ini", "User.ini"]);
+}
+
+#[test]
+fn a_new_settings_file_whose_place_is_locked_once_is_placed_on_a_retry() {
+    let fx = fixture();
+    fs::remove_file(fx.system().join("UnrealTournament.ini")).unwrap();
+    let applied = import_with_locked_game_ini(&fx, &|_| {}).unwrap();
+    assert_eq!(applied.files.len(), 3);
+    let game = String::from_utf8(fx.read("UnrealTournament.ini").unwrap()).unwrap();
+    assert!(game.contains("SoundVolume=200"), "{game}");
+}
+
+#[test]
+fn a_refusal_before_the_first_settings_file_writes_none() {
+    let fx = fixture();
+    let plan = fx.plan();
+    let before = fx.system_bytes();
+    let told: std::cell::RefCell<Vec<(Option<String>, Vec<String>)>> = Default::default();
+    let err = fx
+        .import_telling(
+            &plan,
+            (&|| true, &|| true),
+            (
+                &|backup, files| {
+                    told.borrow_mut().push((
+                        backup.map(str::to_string),
+                        files.iter().map(|f| (*f).to_string()).collect(),
+                    ));
+                    Err("The launcher couldn't save which settings step comes next.".into())
+                },
+                &|name| panic!("{name} written"),
+            ),
+            &mut Steps {
+                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                write_ini: &mut |_, _, path, _, _| panic!("{} written", path.display()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ImportError::Io(
+            "The launcher couldn't save which settings step comes next. Your settings files weren't changed."
+                .into()
+        )
+    );
+    // Told once, with the backup taken and every file the import writes.
+    let told = told.into_inner();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].0, fx.import_backup());
+    assert_eq!(
+        told[0].1,
+        ["InstaGibPlus.ini", "UnrealTournament.ini", "User.ini"]
+    );
+    // Every settings file byte for byte as it was, no staged file left.
+    assert_eq!(fx.system_bytes(), before);
+}
+
+#[test]
+fn an_import_stopped_part_way_names_exactly_the_files_written() {
+    let fx = fixture();
+    let plan = fx.plan();
+    let wrote: std::cell::RefCell<Vec<String>> = Default::default();
+    let mut n = 0;
+    let err = fx
+        .import_telling(
+            &plan,
+            (&|| true, &|| true),
+            (&|_, _| Ok(()), &|name| wrote.borrow_mut().push(name.into())),
+            &mut Steps {
+                place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
+                write_ini: &mut |g, tmp, path, expected, accepted| {
+                    n += 1;
+                    if n == 2 {
+                        return Err(io::Error::other("disk full"));
+                    }
+                    super::apply::commit_ini(g, tmp, path, expected, accepted)
+                },
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, ImportError::Io(_)), "{err:?}");
+    assert_eq!(wrote.into_inner(), ["InstaGibPlus.ini"]);
+    assert_ne!(fx.read("InstaGibPlus.ini").unwrap(), TARGET_IGP.as_bytes());
+    assert_eq!(
+        fx.read("UnrealTournament.ini").unwrap(),
+        TARGET_GAME.as_bytes()
+    );
 }
 
 #[test]
@@ -872,7 +1045,7 @@ fn a_settings_list_withdrawn_once_the_files_are_staged_writes_nothing() {
             },
             &mut Steps {
                 place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-                write_ini: &mut |_, _, path, _| panic!("{} written", path.display()),
+                write_ini: &mut |_, _, path, _, _| panic!("{} written", path.display()),
             },
         )
         .unwrap_err();
@@ -907,8 +1080,8 @@ fn a_settings_list_withdrawn_after_the_first_file_stops_the_import_there() {
             &|| written.get() == 0,
             &mut Steps {
                 place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-                write_ini: &mut |g, tmp, path, expected| {
-                    super::apply::commit_ini(g, tmp, path, expected)?;
+                write_ini: &mut |g, tmp, path, expected, accepted| {
+                    super::apply::commit_ini(g, tmp, path, expected, accepted)?;
                     written.set(written.get() + 1);
                     Ok(())
                 },
@@ -1110,8 +1283,8 @@ fn an_import_stops_when_system_turns_into_a_link_after_the_first_file() {
             &|| true,
             &mut Steps {
                 place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-                write_ini: &mut |g, tmp, path, new| {
-                    super::apply::commit_ini(g, tmp, path, new)?;
+                write_ini: &mut |g, tmp, path, new, accepted| {
+                    super::apply::commit_ini(g, tmp, path, new, accepted)?;
                     // Right after the first file, System becomes a link.
                     if path.ends_with("InstaGibPlus.ini") {
                         fs::rename(fx.system(), &other)?;
@@ -1326,7 +1499,25 @@ fn answered(row: &plan::Row, yes: Option<bool>) -> Pick {
     }
 }
 
+/// The question rows of `plan` not among `picks`, as the tab sends them:
+/// each with its question's key as shown.
+fn unticked_of(plan: &Plan, picks: &[Pick]) -> Vec<Unticked> {
+    plan.preview
+        .rows()
+        .filter(|r| !picks.iter().any(|p| p.id == r.id))
+        .filter_map(|r| {
+            r.question.as_ref().map(|q| Unticked {
+                id: r.id.clone(),
+                question: q.key.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Import `picks` from the list `plan` the tab showed, with its unticked
+/// question rows ([`unticked_of`]).
 fn import_picks(fx: &Fx, plan: &Plan, picks: &[Pick]) -> Result<Applied, ImportError> {
+    let unticked = unticked_of(plan, picks);
     let reserved = Reserved::new([]);
     apply_with(
         &fx.root,
@@ -1334,9 +1525,11 @@ fn import_picks(fx: &Fx, plan: &Plan, picks: &[Pick]) -> Result<Applied, ImportE
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks,
+            unticked: &unticked,
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &fx.index,
@@ -1585,7 +1778,9 @@ fn the_crosshair_list_without_its_question_row_is_not_imported_nor_its_pack() {
         answered(crosshairs, None),
         answered(row_of(&plan, BIND_ROW), None),
     ];
-    let view = super::apply::choose(&plan.preview, &picks).unwrap().view();
+    let view = super::apply::choose(&plan.preview, &picks, &unticked_of(&plan, &picks))
+        .unwrap()
+        .view();
     let ids: Vec<&str> = view.rows.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, [BIND_ROW]);
     let igplus = fx.read("InstaGibPlus.ini").unwrap();
@@ -1626,7 +1821,8 @@ fn the_count_the_rows_and_the_import_follow_one_choice_for_each_answer() {
         if bind {
             picks.push(answered(row_of(&plan, BIND_ROW), None));
         }
-        let choice = super::apply::choose(&plan.preview, &picks).unwrap();
+        let choice =
+            super::apply::choose(&plan.preview, &picks, &unticked_of(&plan, &picks)).unwrap();
         let view = choice.view();
         let ids: Vec<&str> = view.rows.iter().map(|r| r.id.as_str()).collect();
         let mut expected: Vec<&str> = match yes {
@@ -1727,6 +1923,107 @@ fn an_answer_counts_only_for_the_question_it_was_given_to() {
     assert_eq!(fx.system_bytes(), before);
 }
 
+#[test]
+fn an_unticked_crosshair_question_gone_before_import_refuses_it_before_any_write() {
+    // The InstaGibPlus picture is missing: its row has a question. The row
+    // is unticked; the crosshair list (with its own pack) and a bind stay
+    // ticked. The preview leaves both crosshairs out.
+    let fx = crosshair_fx_with_own_pack();
+    let plan = fx.plan();
+    assert!(row_of(&plan, IGPLUS_ROW).question.is_some());
+    let picks = [
+        answered(row_of(&plan, CROSSHAIR_ROW), None),
+        answered(row_of(&plan, BIND_ROW), None),
+    ];
+    let view = super::apply::choose(&plan.preview, &picks, &unticked_of(&plan, &picks))
+        .unwrap()
+        .view();
+    let ids: Vec<&str> = view.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, [BIND_ROW]);
+    // The missing picture shows up in the other folder before Import; its
+    // settings files are as they were. The list has no question any more.
+    fs::write(fx.old.join("Textures/Gone.utx"), texture_pack(&["Ring"])).unwrap();
+    assert_eq!(row_of(&fx.plan(), IGPLUS_ROW).question, None);
+    let before = tree_of(&fx.root);
+    assert_eq!(
+        import_picks(&fx, &plan, &picks).unwrap_err(),
+        ImportError::Changed
+    );
+    // Nothing written: no pack, no settings file, no backup.
+    assert_eq!(tree_of(&fx.root), before);
+}
+
+#[test]
+fn an_unticked_crosshair_question_whose_choices_changed_is_refused() {
+    // PG's crosshair pack is missing while the list is made: the question
+    // has only Yes. It is back before Import: the question now has a No.
+    let fx = crosshair_fx_with_bind();
+    let pg = fx.game().join("Textures/ZaxXHair.utx");
+    let bytes = fs::read(&pg).unwrap();
+    fs::remove_file(&pg).unwrap();
+    let plan = fx.plan();
+    let picks = [
+        answered(row_of(&plan, CROSSHAIR_ROW), None),
+        answered(row_of(&plan, BIND_ROW), None),
+    ];
+    fs::write(&pg, bytes).unwrap();
+    let before = fx.system_bytes();
+    assert_eq!(
+        import_picks(&fx, &plan, &picks).unwrap_err(),
+        ImportError::Changed
+    );
+    assert_eq!(fx.system_bytes(), before);
+}
+
+#[test]
+fn every_question_row_is_sent_ticked_or_unticked_once() {
+    let fx = crosshair_fx_with_bind();
+    let plan = fx.plan();
+    let igplus = row_of(&plan, IGPLUS_ROW);
+    let key = igplus.question.as_ref().unwrap().key.clone();
+    let bind = [answered(row_of(&plan, BIND_ROW), None)];
+    let unticked = |question: &str| Unticked {
+        id: IGPLUS_ROW.into(),
+        question: question.into(),
+    };
+    let choose = |picks: &[Pick], unticked: &[Unticked]| {
+        super::apply::choose(&plan.preview, picks, unticked).map(|c| c.view())
+    };
+    // Neither ticked nor unticked: a question that wasn't shown.
+    assert_eq!(choose(&bind, &[]).unwrap_err(), ImportError::Changed);
+    // Unticked with another question, twice, or ticked as well.
+    assert_eq!(
+        choose(&bind, &[unticked("another")]).unwrap_err(),
+        ImportError::Changed
+    );
+    assert_eq!(
+        choose(&bind, &[unticked(&key), unticked(&key)]).unwrap_err(),
+        ImportError::Changed
+    );
+    assert_eq!(
+        choose(&[answered(igplus, Some(true))], &[unticked(&key)]).unwrap_err(),
+        ImportError::Changed
+    );
+    // A row without a question can't be sent unticked.
+    assert_eq!(
+        choose(
+            &bind,
+            &[
+                unticked(&key),
+                Unticked {
+                    id: BIND_ROW.into(),
+                    question: key.clone(),
+                }
+            ]
+        )
+        .unwrap_err(),
+        ImportError::Changed
+    );
+    let view = choose(&bind, &[unticked(&key)]).unwrap();
+    let ids: Vec<&str> = view.rows.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, [BIND_ROW]);
+}
+
 /// Every reader of the files the import and its backups rely on stops at a
 /// file that is a link, before reading what it points to: this install's
 /// settings file (the plan), a backup's copy and its `backup.json`. A
@@ -1799,9 +2096,11 @@ fn too_little_space_for_the_backup_refuses_the_import_before_anything_is_written
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| panic!("no settings file may be written"),
+            writing: &|_, _| panic!("no settings file may be written"),
+            wrote: &|_| panic!("no settings file may be written"),
         },
         &Context {
             index: &fx.index,

@@ -12,7 +12,7 @@ use ncp_manifest::Sha256Digest;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::apply::{choose, Pick};
+use super::apply::{choose, Pick, Unticked};
 use super::plan::{Entry, GroupView, PackCopy, Preview, Question, Row};
 use super::policy::Group;
 use crate::ut99::switch::PreviousBuild;
@@ -162,11 +162,13 @@ fn the_list_the_tab_reads_is_what_the_backend_sends() {
 }
 
 /// One case of `import-picks.json`: the rows the tab sends for its ticks
-/// and answers (`ticked`, `answers`, `clicks`: read by the tab's test only).
+/// and answers, and its question rows left unticked (`ticked`, `answers`,
+/// `clicks`: read by the tab's test only).
 #[derive(Deserialize)]
 struct PickCase {
     name: String,
     picks: Vec<Pick>,
+    unticked: Vec<Unticked>,
 }
 
 /// What Import writes for each case of `import-picks.json`, by its name:
@@ -183,8 +185,24 @@ fn the_rows_the_tab_sends_are_taken_by_import() {
     assert_eq!(cases.len(), 6);
     let mut choices = serde_json::Map::new();
     for case in &cases {
-        let choice =
-            choose(&p, &case.picks).unwrap_or_else(|e| panic!("{}: refused: {e:?}", case.name));
+        // The question row goes back ticked or unticked, with its key.
+        let sent = case.picks.iter().any(|p| p.id == IGPLUS_ROW);
+        let held: Vec<&Unticked> = case.unticked.iter().collect();
+        if sent {
+            assert!(held.is_empty(), "{}", case.name);
+        } else {
+            assert_eq!(
+                held,
+                [&Unticked {
+                    id: IGPLUS_ROW.into(),
+                    question: question.key.clone(),
+                }],
+                "{}",
+                case.name
+            );
+        }
+        let choice = choose(&p, &case.picks, &case.unticked)
+            .unwrap_or_else(|e| panic!("{}: refused: {e:?}", case.name));
         let ids: Vec<&str> = choice.rows.iter().map(|c| c.row.id.as_str()).collect();
         let written = |id: &str| {
             choice

@@ -259,9 +259,11 @@ fn an_export_imported_into_another_install_gives_the_list_of_the_folder() {
             picked: &folder,
             digest: &from_zip.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &from_zip.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &index,

@@ -274,9 +274,11 @@ fn import(fx: &Fx, plan: &Plan, ids: &[&str]) -> Result<super::apply::Applied, I
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &index,
@@ -1245,9 +1247,11 @@ fn import_logged(
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &index,
@@ -1267,10 +1271,10 @@ fn import_logged(
                 }
                 super::write_file(g, dir, target, bytes)
             },
-            write_ini: &mut |g, tmp, path, new| {
+            write_ini: &mut |g, tmp, path, new, accepted| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 inis.borrow_mut().push(format!("ini {name}"));
-                super::apply::commit_ini(g, tmp, path, new)
+                super::apply::commit_ini(g, tmp, path, new, accepted)
             },
         },
     )
@@ -1352,9 +1356,11 @@ fn import_shown(
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: shown,
             accepted,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &index,
@@ -1368,10 +1374,10 @@ fn import_shown(
                 packs.borrow_mut().push(format!("pack {name}"));
                 super::write_file(g, dir, target, bytes)
             },
-            write_ini: &mut |g, tmp, path, new| {
+            write_ini: &mut |g, tmp, path, new, accepted| {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 inis.borrow_mut().push(format!("ini {name}"));
-                super::apply::commit_ini(g, tmp, path, new)
+                super::apply::commit_ini(g, tmp, path, new, accepted)
             },
         },
     )
@@ -1616,9 +1622,11 @@ fn a_section_this_install_lacks_is_added_and_a_missing_file_is_created() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &index,
@@ -1703,9 +1711,11 @@ fn a_stale_list_is_refused_and_nothing_is_written() {
                 picked: &fx.old,
                 digest: &plan.preview.digest,
                 picks,
+                unticked: &[],
                 packs: &plan.packs,
                 accepted: &|| true,
-                writing: &|_| {},
+                writing: &|_, _| Ok(()),
+                wrote: &|_| {},
             },
             &ctx,
             STAMP,
@@ -1738,9 +1748,11 @@ fn the_game_running_refuses_and_nothing_is_written() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &index,
@@ -1793,9 +1805,11 @@ fn an_install_root_that_is_a_link_is_refused() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &index,
@@ -1824,9 +1838,11 @@ fn a_failure_on_the_second_file_keeps_the_backup_and_it_puts_all_back() {
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &index,
@@ -1836,12 +1852,12 @@ fn a_failure_on_the_second_file_keeps_the_backup_and_it_puts_all_back() {
         &|| true,
         &mut super::apply::Steps {
             place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-            write_ini: &mut |g, tmp, path, new| {
+            write_ini: &mut |g, tmp, path, new, accepted| {
                 writes += 1;
                 if writes == 2 {
                     return Err(std::io::Error::other("disk full"));
                 }
-                super::apply::commit_ini(g, tmp, path, new)
+                super::apply::commit_ini(g, tmp, path, new, accepted)
             },
         },
     )
@@ -2660,9 +2676,11 @@ fn import_steps(
             picked: &fx.old,
             digest: &plan.preview.digest,
             picks: &picks,
+            unticked: &[],
             packs: &plan.packs,
             accepted: &|| true,
-            writing: &|_| {},
+            writing: &|_, _| Ok(()),
+            wrote: &|_| {},
         },
         &Context {
             index: &index,
@@ -2672,9 +2690,9 @@ fn import_steps(
         &|| true,
         &mut super::apply::Steps {
             place_pack: &mut |g, dir, target, bytes| super::write_file(g, dir, target, bytes),
-            write_ini: &mut |g, tmp, path, new| {
+            write_ini: &mut |g, tmp, path, new, accepted| {
                 before(path)?;
-                super::apply::commit_ini(g, tmp, path, new)
+                super::apply::commit_ini(g, tmp, path, new, accepted)
             },
         },
     )

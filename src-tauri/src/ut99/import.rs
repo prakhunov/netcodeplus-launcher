@@ -22,7 +22,7 @@ use chrono::{Local, Utc};
 use ncp_host::ut99::backup::Plan as BackupPlan;
 use ncp_host::ut99::boundary::{Door, Ownership};
 use ncp_host::ut99::check::{Client, Index};
-use ncp_host::ut99::import::apply::{self, Applied, ChoiceView, Pick, Request};
+use ncp_host::ut99::import::apply::{self, Applied, ChoiceView, Pick, Request, Unticked};
 use ncp_host::ut99::import::plan::{self, Context, Plan, Preview, Reserved, Target};
 use ncp_host::ut99::import::{export, read, unpack, ImportError};
 use ncp_host::ut99::owner;
@@ -407,13 +407,20 @@ async fn scan_list(
 /// Import the list `shown` with the slot held: prove and put the install in
 /// order, take this session's index for its build, which must still be the
 /// one the list was made with (asked again inside the import, before
-/// anything is written, before the packs and before the settings files), and
-/// write through `write` (the host's import, given so a test can fail one
-/// of its writes). `digest` and `picks` are what the card sent.
+/// anything is written, before the packs, before the settings files and
+/// before every try of writing one), and write through `write` (the host's
+/// import, given so a test can fail one of its writes). `digest`, `picks`
+/// and `unticked` are what the card sent.
+///
+/// The settings step is recorded right before the first settings file is
+/// written (a failure to record it stops the import with nothing written)
+/// and settled after with the files actually written. A failure to settle
+/// it is added to the result as a sentence; it never hides what was
+/// written.
 fn apply_held(
     state_file: &Path,
     shown: &Shown,
-    (digest, picks): (&str, &[Pick]),
+    (digest, picks, unticked): (&str, &[Pick], &[Unticked]),
     index_for: impl Fn(&str) -> Option<(Sha256Digest, Arc<Index>)>,
     reserved_for: impl FnOnce(&Path) -> Option<Reserved>,
     write: impl FnOnce(&Path, Request<'_>, &Context<'_>) -> Result<Applied, ImportError>,
@@ -426,50 +433,73 @@ fn apply_held(
     let accepted = || index_for(&record.tag).is_some_and(|(d, _)| d == shown.index);
     let game = game_dir(&root);
     let reserved = reserved_for(&game);
-    // Set right before the first settings file is written: the backup the
-    // import took, or `None` for none.
-    let writing: std::cell::RefCell<Option<Option<String>>> = std::cell::RefCell::new(None);
-    let note_writing = |backup: Option<&str>| {
-        *writing.borrow_mut() = Some(backup.map(str::to_string));
+    // The step begun right before the first settings file: the backup the
+    // import took, or `None` for none. Not recorded: nothing is written.
+    let step: std::cell::RefCell<Option<super::backup::StepUnderWay>> =
+        std::cell::RefCell::new(None);
+    let begin = |backup: Option<&str>, files: &[&str]| -> Result<(), String> {
+        let begun = super::backup::begin_step(state_file, &root, backup, files)
+            .map_err(|e| super::backup::unrecorded(&e, None))?;
+        *step.borrow_mut() = Some(begun);
+        Ok(())
     };
+    // The settings files written, in order.
+    let written: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+    let wrote = |name: &str| written.borrow_mut().push(name.to_string());
     let applied = write(
         &root,
         Request {
             picked: &shown.picked,
             digest,
             picks,
+            unticked,
             packs: &shown.plan.packs,
             accepted: &accepted,
-            writing: &note_writing,
+            writing: &begin,
+            wrote: &wrote,
         },
         &Context {
             index: &index,
             reserved: reserved.as_ref(),
         },
     );
-    let applied = match applied {
+    // The step settled with the files written; a sentence when that failed.
+    let written = written.into_inner();
+    let step = step.into_inner();
+    let backup = step.as_ref().and_then(|s| s.backup().map(str::to_string));
+    let settled = step.and_then(|s| {
+        let changed: Vec<&str> = written.iter().map(String::as_str).collect();
+        s.settle(&changed).err()
+    });
+    if let Some(line) = &settled {
+        tracing::warn!(error = %line, written = ?written, "settings import: the settings step wasn't recorded");
+    }
+    let mut applied = match applied {
         Ok(applied) => applied,
         Err(e) => {
-            let Some(backup) = writing.into_inner() else {
+            let settled = settled.map_or(String::new(), |line| format!(" {line}"));
+            if written.is_empty() {
                 tracing::warn!(error = %e, "settings import: no settings file changed");
-                return Err(Ut99ImportRefusal::from(e));
-            };
-            // Settings files may have changed: this import is the latest
-            // settings step.
-            tracing::warn!(error = %e, backup = ?backup, "settings import: stopped while writing the settings files");
-            super::backup::note_step(state_file, &root, backup.clone())?;
+                let mut refusal = Ut99ImportRefusal::from(e);
+                refusal.message.push_str(&settled);
+                return Err(refusal);
+            }
+            // Settings files changed: this import is the latest settings step.
+            tracing::warn!(error = %e, written = ?written, "settings import: stopped while writing the settings files");
             let then = if backup.is_some() {
                 PART_WAY
             } else {
                 PART_WAY_UNSAVED
             };
             return Err(Ut99ImportRefusal::from(format!(
-                "{}. {then}",
+                "{}. {then}{settled}",
                 e.to_string().trim_end_matches('.')
             )));
         }
     };
-    super::backup::note_step(state_file, &root, applied.backup.clone())?;
+    if let Some(line) = settled {
+        applied.lines.push(line);
+    }
     tracing::info!(
         source = %shown.picked.display(),
         settings = applied.settings,
@@ -484,14 +514,17 @@ fn apply_held(
 }
 
 /// Write the rows `rows` the player saw in the list `list`, whose files had
-/// the digest `digest`, after a settings backup when `backup`. Refused when
-/// the card doesn't show that list any more or anything changed since.
+/// the digest `digest`, after a settings backup when `backup`; `unticked`
+/// are the rows with a question shown unticked, with the question as shown.
+/// Refused when the card doesn't show that list any more or anything
+/// changed since.
 #[tauri::command]
 pub async fn ut99_import_apply(
     app: AppHandle,
     list: u64,
     digest: String,
     rows: Vec<Pick>,
+    unticked: Vec<Unticked>,
     backup: bool,
 ) -> Result<Ut99ImportDone, Ut99ImportRefusal> {
     let shown = lists().shown(list).ok_or(ImportError::Changed)?;
@@ -504,7 +537,7 @@ pub async fn ut99_import_apply(
         apply_held(
             &file,
             &shown,
-            (&digest, &rows),
+            (&digest, &rows, &unticked),
             check::session_index,
             reserved_for,
             |root, request, ctx| {
@@ -532,14 +565,18 @@ pub async fn ut99_import_apply(
 }
 
 /// What the ticked rows `rows` with their answers would write in the list
-/// `list` ([`apply::choose`], the rule Import follows): the rows, what each
-/// writes, the packs copied with it, and how many settings in all. Reads
-/// nothing; refused when the card doesn't show that list any more or a row
-/// differs from it.
+/// `list`, with the question rows `unticked` unticked ([`apply::choose`],
+/// the rule Import follows): the rows, what each writes, the packs copied
+/// with it, and how many settings in all. Reads nothing; refused when the
+/// card doesn't show that list any more or a row differs from it.
 #[tauri::command]
-pub fn ut99_import_choose(list: u64, rows: Vec<Pick>) -> Result<ChoiceView, Ut99ImportRefusal> {
+pub fn ut99_import_choose(
+    list: u64,
+    rows: Vec<Pick>,
+    unticked: Vec<Unticked>,
+) -> Result<ChoiceView, Ut99ImportRefusal> {
     let shown = lists().shown(list).ok_or(ImportError::Changed)?;
-    Ok(apply::choose(&shown.plan.preview, &rows)?.view())
+    Ok(apply::choose(&shown.plan.preview, &rows, &unticked)?.view())
 }
 
 /// Open the folder the list `list` was read from in the file manager (where
@@ -983,12 +1020,16 @@ mod tests {
             let mut n = 0;
             let mut place =
                 |_: &Closed<'_>, _: &Path, target: &Path, bytes: &[u8]| fs::write(target, bytes);
-            let mut write = |g: &Closed<'_>, tmp, path: &Path, new: Option<&[u8]>| {
+            let mut write = |g: &Closed<'_>,
+                             tmp,
+                             path: &Path,
+                             new: Option<&[u8]>,
+                             accepted: &dyn Fn() -> bool| {
                 n += 1;
                 if n == fail_at {
                     return Err(io::Error::other("disk full"));
                 }
-                apply::commit_ini(g, tmp, path, new)?;
+                apply::commit_ini(g, tmp, path, new, accepted)?;
                 if n == 3 {
                     after_writes();
                 }
@@ -1029,7 +1070,7 @@ mod tests {
         apply_held(
             &fx.state,
             &shown_of(fx, preview),
-            (&preview.digest, &picks),
+            (&preview.digest, &picks, &[]),
             session,
             |_| Some(Reserved::new([])),
             write,
@@ -1089,15 +1130,16 @@ mod tests {
         assert_eq!(user(&fx), USER);
         assert!(!game_dir(&fx.root).join("LauncherImport").exists());
         // The game is looked for after the list was compared, right before
-        // the snapshot, again right before the packs and again right before
-        // the first settings file.
+        // the snapshot, again right before the packs, again right before the
+        // settings files are staged and once more after the step is
+        // recorded, right before the first settings file.
         let asked = AtomicUsize::new(0);
         import(&fx, &preview, &|| {
             asked.fetch_add(1, Ordering::SeqCst);
             false
         })
         .unwrap();
-        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
         assert!(user(&fx).contains("HudMode=2"));
     }
 
@@ -1126,7 +1168,7 @@ mod tests {
         apply_held(
             &fx.state,
             &shown_of(&fx, &preview),
-            (&preview.digest, &picked),
+            (&preview.digest, &picked, &[]),
             session,
             |_| Some(Reserved::new([])),
             plain(STAMP, &|| false),
@@ -1180,7 +1222,7 @@ mod tests {
         let err = apply_held(
             &fx.state,
             &shown_of(&fx, &preview),
-            (&preview.digest, &picks),
+            (&preview.digest, &picks, &[]),
             |_| None,
             |_| None,
             plain(STAMP, &|| false),
@@ -1202,7 +1244,7 @@ mod tests {
             apply_held(
                 &fx.state,
                 &shown_of(&fx, &preview),
-                (&preview.digest, &picks),
+                (&preview.digest, &picks, &[]),
                 session,
                 |_| Some(Reserved::new([])),
                 move |_: &Path, _: Request<'_>, _: &Context<'_>| Err(e),
@@ -1235,7 +1277,7 @@ mod tests {
         let err = apply_held(
             &fx.state,
             &shown_of(&fx, &preview),
-            (&preview.digest, &picks),
+            (&preview.digest, &picks, &[]),
             session,
             |_| Some(Reserved::new([])),
             failing(1, &|| {}, true),
@@ -1347,6 +1389,98 @@ mod tests {
         assert_eq!(applied.backup, None);
         assert_eq!(step(&fx), None);
         assert_eq!(ncp_host::ut99::backup::list(&fx.root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_import_whose_step_cannot_be_recorded_writes_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fx = fixture3();
+        let first = import(&fx, &list(&fx), &|| false).unwrap().backup.unwrap();
+        fs::write(
+            fx.old.join("System/User.ini"),
+            "[Engine.HUD]\r\nHudMode=1\r\n\r\n[Botpack.ChallengeHUD]\r\nOpacity=10\r\n",
+        )
+        .unwrap();
+        let before = settings(&fx);
+        let preview = list(&fx);
+        // The write that records the step as under way fails.
+        state::refuse_writes(
+            &fx.state,
+            Some(|before, after| before.pending_step.is_none() && after.pending_step.is_some()),
+        );
+        let err = import_with(&fx, &preview, plain("20261218-140300", &|| false));
+        state::refuse_writes(&fx.state, None);
+        let err = err.unwrap_err();
+        assert!(
+            err.starts_with("The launcher couldn't note this change ("),
+            "{err}"
+        );
+        assert!(
+            err.ends_with(". Your settings files weren't changed."),
+            "{err}"
+        );
+        // Every settings file byte for byte as it was; the earlier import is
+        // still the one Undo offers.
+        assert_eq!(settings(&fx), before);
+        assert_eq!(step(&fx), Some(first));
+        assert!(state::read(&fx.state).unwrap().pending_step.is_none());
+    }
+
+    #[test]
+    fn an_import_whose_step_cannot_be_settled_still_reports_its_files_and_backup() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fx = fixture3();
+        let before = settings(&fx);
+        // The write that settles the step fails.
+        state::refuse_writes(
+            &fx.state,
+            Some(|before, after| before.pending_step.is_some() && after.pending_step.is_none()),
+        );
+        let applied = import(&fx, &list(&fx), &|| false);
+        state::refuse_writes(&fx.state, None);
+        let applied = applied.unwrap();
+        let id = applied.backup.clone().unwrap();
+        assert_eq!(
+            applied.files,
+            ["InstaGibPlus.ini", "UnrealTournament.ini", "User.ini"]
+        );
+        assert_ne!(settings(&fx), before);
+        assert!(
+            applied.lines.iter().any(
+                |l| l.starts_with("The launcher couldn't note this change (")
+                    && l.ends_with("The backup taken before it is still in Show backups.")
+            ),
+            "{:?}",
+            applied.lines
+        );
+        // Still under way with this import's backup: Undo offers it, never an
+        // older one.
+        let pending = state::read(&fx.state).unwrap().pending_step.unwrap();
+        assert_eq!(pending.backup.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn an_import_stopped_part_way_settles_with_the_files_written() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fx = fixture3();
+        let preview = list(&fx);
+        import_with(&fx, &preview, failing(2, &|| {}, true)).unwrap_err();
+        let state = state::read(&fx.state).unwrap();
+        assert!(state.pending_step.is_none());
+        assert!(state.settings_step(&fx.root).is_some());
+        // Stopped at the first file: settled with none, nothing offered.
+        let fx = fixture3();
+        let preview = list(&fx);
+        import_with(&fx, &preview, failing(1, &|| {}, true)).unwrap_err();
+        let state = state::read(&fx.state).unwrap();
+        assert!(state.pending_step.is_none());
+        assert_eq!(state.settings_step(&fx.root), None);
     }
 
     #[test]
@@ -1486,7 +1620,7 @@ mod tests {
         let err = apply_held(
             &fx.state,
             &shown_of(&fx, &preview),
-            (&preview.digest, &picks),
+            (&preview.digest, &picks, &[]),
             with([8; 32]),
             |_| Some(Reserved::new([])),
             plain(STAMP, &|| false),
@@ -1498,7 +1632,7 @@ mod tests {
         let err = apply_held(
             &fx.state,
             &shown_of(&fx, &preview),
-            (&preview.digest, &picks),
+            (&preview.digest, &picks, &[]),
             |_: &str| None,
             |_| Some(Reserved::new([])),
             plain(STAMP, &|| false),
@@ -1511,7 +1645,7 @@ mod tests {
         apply_held(
             &fx.state,
             &shown_of(&fx, &preview),
-            (&preview.digest, &picks),
+            (&preview.digest, &picks, &[]),
             with([7; 32]),
             |_| Some(Reserved::new([])),
             plain(STAMP, &|| false),

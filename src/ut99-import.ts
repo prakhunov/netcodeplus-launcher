@@ -29,6 +29,7 @@ import {
   answersFor,
   applyRequest,
   chooseRequest,
+  carryChoices,
   filtering,
   groupBox,
   groupView,
@@ -41,7 +42,7 @@ import {
   type Show,
 } from "./ut99-import-pick";
 import { askStep } from "./ut99-ask";
-import { notesHtml } from "./ut99-backups";
+import { notesHtml, stepUt99Backup } from "./ut99-backups";
 import { invoke } from "./ut99-log";
 import { NO_BACKUP, backsUpAutomatically, withBackup, type Ut99Pruned } from "./ut99-wire";
 import { clearResult, resultHtml, resultOf, showResult, startUt99Action } from "./ut99-result";
@@ -161,6 +162,18 @@ function refusal(err: unknown): Refusal {
   return { kind: "other", message: String(err) };
 }
 
+// Under the reason when the list was read again and some ticks went back
+// to how the list starts them.
+const RESET_LINE = "Some items changed, so their ticks were reset. Check the list before you click Import again.";
+
+// After an import with a backup, when the list read again shows it as the
+// step Undo puts back.
+const UNDO_IMPORT = "To go back to your settings from before, click <strong>Undo the import</strong> at the top of the tab.";
+
+// After an import with a backup, when the list couldn't be read again or
+// doesn't show it as the step.
+const RESTORE_IMPORT =
+  "Your settings from before are saved as a backup. To go back to them, click <strong>Show backups</strong>, then <strong>Restore</strong> on the newest backup.";
 
 const imp = {
   // A list is being read.
@@ -887,22 +900,41 @@ function dropList(): void {
   }
 }
 
+// The player's choices on a list shown, carried to the same folder read
+// again (carryChoices).
+interface Carry {
+  rows: Row[];
+  ticked: ReadonlySet<string>;
+  answers: ReadonlyMap<string, boolean>;
+  open: ReadonlySet<string>;
+}
+
 // Read the folder (`zip`: the name of the export file it was unpacked
 // from, `reading`: what the player picked, `unpacked`: its id). A list
 // already shown stays, with the folder it was read from, when the new one
-// can't be read.
-async function scan(dir: string, zip: string | null = null, reading: string = dir, unpacked: number | null = null): Promise<void> {
+// can't be read. With `carry` (the same folder read again because it
+// changed), rows that didn't change keep the player's ticks and answers;
+// when any other row matters, the search and the filter are cleared and
+// its group opens, and the answer is true.
+async function scan(
+  dir: string,
+  zip: string | null = null,
+  reading: string = dir,
+  unpacked: number | null = null,
+  carry: Carry | null = null,
+): Promise<boolean> {
   const seq = ++readSeq;
   imp.scanning = true;
   imp.reading = reading;
   startUt99Action();
   redraw();
+  let reset = false;
   try {
     const r = await invoke<ImportList>("ut99_import_scan", { path: dir, unpacked });
     if (seq !== readSeq) {
       // Not shown here: the backend lets it go.
       if (r.id !== imp.list) void invoke("ut99_import_discard", { id: r.id }).catch(() => {});
-      return;
+      return false;
     }
     imp.path = dir;
     imp.zip = zip;
@@ -911,23 +943,41 @@ async function scan(dir: string, zip: string | null = null, reading: string = di
     imp.preview = r.preview;
     imp.choice = null;
     const p = r.preview;
-    imp.ticked = new Set(rows(p).filter((r) => r.ticked).map((r) => r.id));
-    imp.answers = new Map();
     // A group with a question starts open, so the question is seen.
-    imp.open = new Set(p.groups.filter((g) => g.rows.some((r) => r.question)).map((g) => g.group));
+    const asked = p.groups.filter((g) => g.rows.some((r) => r.question)).map((g) => g.group);
+    if (carry) {
+      const c = carryChoices(carry.rows, rows(p), carry.ticked, carry.answers, (a, b) => JSON.stringify(a) === JSON.stringify(b));
+      imp.ticked = c.ticked;
+      imp.answers = c.answers;
+      const resetGroups = rows(p)
+        .filter((r) => c.reset.includes(r.id))
+        .map((r) => r.group);
+      imp.open = new Set([...carry.open, ...asked, ...resetGroups]);
+      reset = c.reset.length > 0;
+      if (reset) {
+        imp.query = "";
+        imp.show = "all";
+      }
+    } else {
+      imp.ticked = new Set(rows(p).filter((r) => r.ticked).map((r) => r.id));
+      imp.answers = new Map();
+      imp.open = new Set(asked);
+    }
     imp.keptOpen = false;
     // A list read again (Change folder, or a list that changed before
-    // Import) keeps the search and the filter, applied to the new rows.
+    // Import) keeps the search and the filter, applied to the new rows,
+    // unless ticks the player didn't make could hide behind them.
     applyView();
     void refreshChoice();
   } catch (err) {
-    if (seq !== readSeq) return;
+    if (seq !== readSeq) return false;
     showResult("import", `<span class="warn">${escape(String(err))}</span>`);
   } finally {
     if (unpacked !== null && imp.pending === unpacked) imp.pending = null;
     if (seq === readSeq) imp.scanning = false;
   }
   redraw();
+  return reset;
 }
 
 // Back to UT99, Cancel and Escape: the list is dropped, a read still
@@ -1028,15 +1078,25 @@ async function apply(): Promise<void> {
   try {
     const done = await invoke<Done<ImportStatus>>("ut99_import_apply", withBackup(req, backup));
     dropList();
-    showResult(
-      "import",
-      `<span class="ok">✓ Imported ${settings(done.settings)}. Start the game to try them.${
-        done.backup === null ? ` ${NO_BACKUP}` : " To go back to your settings from before, click <strong>Undo the import</strong> at the top of the tab."
-      }</span>${done.lines.map((l) => `<div class="src">${escape(l)}</div>`).join("")}${notesHtml(done.notes)}`,
-    );
     imp.busy = false;
     hooks.changed(done.status);
-    void hooks.readBackups();
+    // Undo the import is promised only once the list read again shows this
+    // import as the step it undoes; otherwise the backup is named in the
+    // list.
+    const read = await hooks.readBackups();
+    const back =
+      done.backup === null
+        ? NO_BACKUP
+        : read !== undefined && stepUt99Backup()?.id === done.backup
+          ? UNDO_IMPORT
+          : RESTORE_IMPORT;
+    showResult(
+      "import",
+      `<span class="ok">✓ Imported ${settings(done.settings)}. Start the game to try them. ${back}</span>${done.lines
+        .map((l) => `<div class="src">${escape(l)}</div>`)
+        .join("")}${notesHtml(done.notes)}`,
+    );
+    redraw();
   } catch (err) {
     const refused = refusal(err);
     showResult("import", `<span class="warn">${escape(refused.message)}</span>`);
@@ -1059,11 +1119,14 @@ async function apply(): Promise<void> {
     imp.busy = false;
   }
   // The list changed since it was shown (a question may be new or gone):
-  // it is read again, with the reason kept above it.
-  if (relist && (imp.path !== null || imp.unpacked !== null)) {
+  // it is read again, with the reason kept above it. The player's choices
+  // on rows that didn't change stay; when other ticks were reset, every
+  // row is shown and the line says so, before another Import.
+  if (relist && imp.preview && (imp.path !== null || imp.unpacked !== null)) {
     const message = resultOf("import");
-    await scan(imp.path ?? "", imp.zip, imp.zip ?? imp.path ?? "", imp.unpacked);
-    if (!resultOf("import")) showResult("import", message);
+    const carry: Carry = { rows: rows(imp.preview), ticked: imp.ticked, answers: imp.answers, open: imp.open };
+    const reset = await scan(imp.path ?? "", imp.zip, imp.zip ?? imp.path ?? "", imp.unpacked, carry);
+    if (!resultOf("import")) showResult("import", `${message}${reset ? `<div class="src">${RESET_LINE}</div>` : ""}`);
   }
   redraw();
 }
