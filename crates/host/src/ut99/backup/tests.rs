@@ -890,3 +890,58 @@ fn a_linked_backups_folder_with_a_backup_behind_it_is_not_read() {
     assert_eq!(read(&root, "User.ini").unwrap(), b"changed");
     assert_eq!(files_under(&elsewhere), outside);
 }
+
+#[test]
+fn a_restore_to_what_the_files_already_hold_takes_no_backup_and_marks_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+    let system = files_under(&game_dir(&root).join("System"));
+    let plan = Plan {
+        now: at(10),
+        stamp: "20261220-000010",
+        free: &room,
+    };
+    let done = guarded(&root, |g| restore(g, &ids[0], at(10), Some(&plan))).unwrap();
+    assert!(done.already);
+    assert_eq!(done.backup, None);
+    assert!(done.restored.is_empty() && done.removed.is_empty() && done.pruned.is_empty());
+    assert_eq!(files_under(&game_dir(&root).join("System")), system);
+    let listed = list(&root).unwrap();
+    assert_eq!(listed.len(), 5);
+    assert_eq!(listed[0].id, ids[0]);
+    assert_eq!(listed[0].meta.restored_at, Some(at(10)));
+}
+
+#[test]
+fn a_restore_refused_at_its_first_write_after_its_backup_still_keeps_five() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+    let user = game_dir(&root).join("System/User.ini");
+    fs::write(&user, b"changed").unwrap();
+    let plan = Plan {
+        now: at(10),
+        stamp: "20261220-000010",
+        free: &room,
+    };
+    let err = guarded(&root, |g| {
+        restore_with(g, &ids[0], at(10), Some(&plan), &mut |step| {
+            if step == "put back User.ini" {
+                fs::write(&user, b"saved meanwhile")?;
+            }
+            Ok(())
+        })
+    })
+    .unwrap_err();
+    let BackupError::PartWay(stop) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(stop.restored.is_empty());
+    assert_eq!(stop.pruned, [ids[1].clone()]);
+    assert_eq!(fs::read(&user).unwrap(), b"saved meanwhile");
+    let listed = ids_of(&root);
+    assert_eq!(listed.len(), 5);
+    assert_eq!(listed[0], ids[0]);
+    assert!(!listed.contains(&ids[1]));
+}

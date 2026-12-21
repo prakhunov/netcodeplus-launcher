@@ -95,6 +95,10 @@ pub struct Ut99Restored {
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
+    /// The settings already were as the backup holds them: nothing was
+    /// taken or written (the tab says "Your settings already are as they
+    /// were on {date}.").
+    pub already: bool,
     /// The list afterwards.
     pub list: Ut99Backups,
 }
@@ -338,15 +342,20 @@ fn finish_restore(
                 restored = ?done.restored,
                 removed = ?done.removed,
                 pruned = ?done.pruned,
+                already = done.already,
                 "settings backup restored"
             );
-            note_step(state_file, root, done.backup.clone())?;
+            // Already as in the backup: nothing changed, the step stays.
+            if !done.already {
+                note_step(state_file, root, done.backup.clone())?;
+            }
             Ok(Ut99Restored {
                 backup: done.backup,
                 restored: done.restored,
                 removed: done.removed,
                 pruned: done.pruned,
                 notes: done.notes,
+                already: done.already,
                 list: list_at(state_file, root)?,
             })
         }

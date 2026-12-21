@@ -275,3 +275,14 @@ fn dismiss_clears_only_the_step_the_tab_showed() {
     assert_eq!(list.step, None);
     assert_eq!(list.backups.len(), 2);
 }
+
+#[test]
+fn a_restore_to_what_the_files_already_hold_leaves_the_step() {
+    let fx = fixture();
+    let first = fx.take(0);
+    note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
+    let done = fx.restore(&first, 1, true).unwrap();
+    assert!(done.already);
+    assert_eq!(fx.list().step.as_deref(), Some(first.as_str()));
+    assert_eq!(fx.list().backups.len(), 1);
+}

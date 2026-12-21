@@ -291,6 +291,9 @@ pub struct Restored {
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
+    /// The settings files already were as the backup holds them: nothing
+    /// was taken or written, the backup is only marked as used.
+    pub already: bool,
 }
 
 /// Why a backup was not taken, listed or put back. Each message is the
@@ -1030,6 +1033,27 @@ pub(crate) fn restore_with(
             bits: source.meta.build.bits(),
         });
     }
+    // Already as the backup holds them: no new backup, nothing written; the
+    // backup is still marked as used.
+    let now_held = read_now(inside)?;
+    if source
+        .copies
+        .iter()
+        .all(|(file, want)| want.as_deref() == now_held.bytes(*file))
+    {
+        let notes = match mark(inside, &source, now, step) {
+            Ok(()) => Vec::new(),
+            Err(e) => vec![not_marked(id, &e)],
+        };
+        return Ok(Restored {
+            backup: None,
+            restored: Vec::new(),
+            removed: Vec::new(),
+            pruned: Vec::new(),
+            notes,
+            already: true,
+        });
+    }
     let taken = match plan {
         Some(plan) => Some(capture_with(
             inside,
@@ -1048,26 +1072,19 @@ pub(crate) fn restore_with(
         Err(BackupError::PartWay(stop)) => !stop.restored.is_empty(),
         Err(_) => false,
     };
-    if !changed {
+    // Without a new backup and nothing put back, nothing changed. Otherwise
+    // the backup is marked as used (the most recently used, so the prune
+    // keeps it) and the retention pass runs, whatever the restore reached.
+    if !changed && taken.is_none() {
         return result;
     }
-    // Marked as put back, it is now the most recently used, so a prune
-    // keeps it. Unmarked, it stays protected only by the step above.
     let (pruned, mut notes) = match mark(inside, &source, now, step) {
         Ok(()) => prune(
             inside.root(),
             &[taken.as_ref().map_or(id, |t| t.id.as_str())],
             step,
         ),
-        Err(e) => {
-            tracing::warn!(backup = %id, error = %e, "a restored backup couldn't be marked");
-            (
-                Vec::new(),
-                vec![format!(
-                    "The backup you put back couldn't be marked as used ({e}), so it may be deleted when the launcher keeps your 5 newest backups."
-                )],
-            )
-        }
+        Err(e) => (Vec::new(), vec![not_marked(id, &e)]),
     };
     match &mut result {
         Ok(done) => {
@@ -1081,6 +1098,14 @@ pub(crate) fn restore_with(
         Err(_) => {}
     }
     result
+}
+
+/// The note for a backup that couldn't be marked as used.
+fn not_marked(id: &str, e: &BackupError) -> String {
+    tracing::warn!(backup = %id, error = %e, "a restored backup couldn't be marked");
+    format!(
+        "The backup you put back couldn't be marked as used ({e}), so it may be deleted when the launcher keeps your 5 newest backups."
+    )
 }
 
 /// Rewrite `backup.json` of `source` with `restored_at` set to `now`: the
@@ -1142,6 +1167,7 @@ fn put_back(
         removed: Vec::new(),
         pruned: taken.as_ref().map(|t| t.pruned.clone()).unwrap_or_default(),
         notes: taken.as_ref().map(|t| t.notes.clone()).unwrap_or_default(),
+        already: false,
     };
     let mut back: Vec<String> = Vec::new();
     for (i, (file, want)) in source.copies.iter().enumerate() {

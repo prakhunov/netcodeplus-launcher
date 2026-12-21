@@ -483,6 +483,7 @@
           ],
           "pruned": [],
           "notes": [],
+          "already": false,
           "list": {
             "backups": [
               {
@@ -537,6 +538,41 @@
           "removed": [],
           "pruned": [],
           "notes": [],
+          "already": false,
+          "list": {
+            "backups": [
+              {
+                "id": "20261220-101500",
+                "at": "2026-12-20T09:15:00Z",
+                "restored_at": "2026-12-20T10:15:00Z",
+                "reason": {
+                  "kind": "import",
+                  "source": "C:\\UnrealTournament"
+                },
+                "build": {
+                  "tag": "v469f-rc7",
+                  "arch": "windows-amd64"
+                },
+                "restorable": true,
+                "files": [
+                  "UnrealTournament.ini",
+                  "User.ini"
+                ]
+              }
+            ],
+            "step": null
+          }
+        }
+      },
+      {
+        "name": "already as in that backup: nothing taken or written, the backup marked as used",
+        "value": {
+          "backup": null,
+          "restored": [],
+          "removed": [],
+          "pruned": [],
+          "notes": [],
+          "already": true,
           "list": {
             "backups": [
               {
@@ -645,7 +681,8 @@
         }
       }
     ],
-    "note_requests": "backup is required: a request without it is refused. Each request case pairs with the return of the same backup choice (backup null when false)."
+    "note_requests": "backup is required: a request without it is refused. Each request case pairs with the return of the same backup choice (backup null when false).",
+    "note_already": "already: the settings files already were as the backup holds them; no backup was taken, nothing was written, the backup is still marked as used (restored_at) and the latest step is unchanged. The tab says: Your settings already are as they were on {date}."
   },
   "restore_pg": {
     "command": "ut99_reset_settings",
