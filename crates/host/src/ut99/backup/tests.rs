@@ -356,33 +356,117 @@ fn a_deletion_that_fails_part_way_is_a_note_and_the_next_backup_finishes_it() {
     assert_eq!(list(&root).unwrap().len(), 5);
 }
 
+/// A folder named `<id>.removing` that the record doesn't name: an empty
+/// one and one holding a valid-looking `backup.json` and copy.
+fn lookalikes(root: &Path, id: &str) -> [PathBuf; 2] {
+    let base = backups_dir(root);
+    let empty = base.join("x.removing");
+    fs::create_dir_all(&empty).unwrap();
+    let full = base.join(format!("{id}9.removing"));
+    fs::create_dir_all(full.join("System")).unwrap();
+    fs::copy(base.join(id).join("backup.json"), full.join("backup.json")).unwrap();
+    fs::copy(
+        base.join(id).join("System/User.ini"),
+        full.join("System/User.ini"),
+    )
+    .unwrap();
+    [empty, full]
+}
+
 #[test]
-fn a_folder_named_removing_without_the_proof_is_never_touched() {
+fn a_folder_named_removing_the_record_does_not_name_is_never_touched() {
     let dir = tempfile::tempdir().unwrap();
     let root = install(dir.path());
     let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
-    let base = backups_dir(&root);
-    fs::create_dir_all(base.join("x.removing/System")).unwrap();
-    fs::write(base.join("x.removing/System/User.ini"), b"mine").unwrap();
-    fs::write(base.join("x.removing/backup.json"), b"{}").unwrap();
-    // One of ours in its name, but a copy that doesn't match its record.
-    let copied = format!("{}.removing", ids[4]);
-    fs::create_dir_all(base.join(&copied).join("System")).unwrap();
-    fs::copy(
-        base.join(&ids[4]).join("backup.json"),
-        base.join(&copied).join("backup.json"),
-    )
-    .unwrap();
-    fs::write(base.join(&copied).join("System/User.ini"), b"edited").unwrap();
-    let before = [
-        files_under(&base.join("x.removing")),
-        files_under(&base.join(&copied)),
-    ];
+    let [empty, full] = lookalikes(&root, &ids[4]);
+    let before = files_under(&full);
     let sixth = take(&root, 5);
     assert!(sixth.notes.is_empty(), "{:?}", sixth.notes);
-    assert_eq!(files_under(&base.join("x.removing")), before[0]);
-    assert_eq!(files_under(&base.join(&copied)), before[1]);
+    assert!(empty.is_dir());
+    assert_eq!(files_under(&full), before);
     assert_eq!(list(&root).unwrap().len(), 5);
+    // The record is gone once its deletions are done.
+    assert!(!backups_dir(&root).join(RETIRING_FILE).exists());
+}
+
+#[test]
+fn a_recorded_leftover_swapped_for_another_folder_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+    let locked = format!("delete {} User.ini", ids[0]);
+    take_with(&root, 5, &mut |step| {
+        if step == locked {
+            return Err(io::Error::other("the file is in use"));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let base = backups_dir(&root);
+    let leftover = base.join(format!("{}.removing", ids[0]));
+    assert!(base.join(RETIRING_FILE).is_file());
+    // Another folder with the same contents put in its place.
+    let moved = dir.path().join("moved");
+    fs::rename(&leftover, &moved).unwrap();
+    fs::create_dir_all(leftover.join("System")).unwrap();
+    for (path, bytes) in files_under(&moved) {
+        fs::write(leftover.join(path.strip_prefix(&moved).unwrap()), bytes).unwrap();
+    }
+    let before = files_under(&leftover);
+    let seventh = take(&root, 6);
+    assert_eq!(
+        seventh.notes,
+        [format!(
+            "{} isn't the folder the launcher started deleting, so it was left as it is.",
+            leftover.display()
+        )]
+    );
+    assert_eq!(files_under(&leftover), before);
+    assert_eq!(list(&root).unwrap().len(), 5);
+}
+
+#[test]
+fn a_stop_between_the_record_and_the_rename_clears_the_entry_and_retires_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+    let retire = format!("retire {}", ids[0]);
+    let sixth = take_with(&root, 5, &mut |step| {
+        if step == retire {
+            return Err(io::Error::other("stopped"));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sixth.notes.len(), 1);
+    // Still a complete backup at its own name, and recorded.
+    assert_eq!(list(&root).unwrap().len(), 6);
+    assert!(backups_dir(&root).join(RETIRING_FILE).is_file());
+    let seventh = take(&root, 6);
+    assert!(seventh.notes.is_empty(), "{:?}", seventh.notes);
+    assert_eq!(seventh.pruned, [ids[0].clone(), ids[1].clone()]);
+    assert_eq!(list(&root).unwrap().len(), 5);
+    assert!(!backups_dir(&root).join(RETIRING_FILE).exists());
+}
+
+#[test]
+fn an_unreadable_record_deletes_nothing_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    (0..5).for_each(|m| {
+        take(&root, m);
+    });
+    let record = backups_dir(&root).join(RETIRING_FILE);
+    fs::write(&record, b"not json").unwrap();
+    let sixth = take(&root, 5);
+    assert_eq!(sixth.notes.len(), 1, "{:?}", sixth.notes);
+    assert!(sixth.notes[0].starts_with(&format!(
+        "The launcher's list of old backups it is deleting ({}) can't be read",
+        record.display()
+    )));
+    assert!(sixth.notes[0].ends_with("so no old backup was deleted."));
+    assert_eq!(list(&root).unwrap().len(), 6);
+    assert_eq!(fs::read(&record).unwrap(), b"not json");
 }
 
 #[test]
@@ -391,10 +475,14 @@ fn a_stop_before_any_step_of_a_prune_leaves_whole_backups_and_the_next_one_finis
         let dir = tempfile::tempdir().unwrap();
         let root = install(dir.path());
         let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+        let [empty, full] = lookalikes(&root, &ids[4]);
+        let foreign = files_under(&full);
         let mut n = 0;
         let mut pruning = false;
         let _ = take_with(&root, 5, &mut |step| {
-            pruning |= step.starts_with("retire") || step.starts_with("delete");
+            pruning |= ["record", "retire", "delete", "unrecord"]
+                .iter()
+                .any(|s| step.starts_with(s));
             if pruning {
                 n += 1;
                 if n == stop_at {
@@ -404,18 +492,19 @@ fn a_stop_before_any_step_of_a_prune_leaves_whole_backups_and_the_next_one_finis
             Ok(())
         });
         let context = format!("stop {stop_at}");
-        // Every listed backup verifies (list only lists those), none is a
-        // half one, and five or six are left.
+        // Every listed backup verifies (list only lists those), and five
+        // or six are left.
         let listed = ids_of(&root);
         assert!((5..=6).contains(&listed.len()), "{context}: {listed:?}");
         for id in &ids[1..] {
             assert!(listed.contains(id), "{context}");
         }
         take(&root, 6);
-        let left = ids_of(&root);
-        assert_eq!(left.len(), 5, "{context}");
+        assert_eq!(ids_of(&root).len(), 5, "{context}");
         let names = entries(&backups_dir(&root)).unwrap();
-        assert_eq!(names.len(), 5, "{context}: {names:?}");
+        assert_eq!(names.len(), 7, "{context}: {names:?}");
+        assert!(empty.is_dir(), "{context}");
+        assert_eq!(files_under(&full), foreign, "{context}");
     }
 }
 
@@ -800,4 +889,59 @@ fn a_linked_backups_folder_with_a_backup_behind_it_is_not_read() {
     assert_eq!(err, BackupError::NotABackup);
     assert_eq!(read(&root, "User.ini").unwrap(), b"changed");
     assert_eq!(files_under(&elsewhere), outside);
+}
+
+#[test]
+fn a_restore_to_what_the_files_already_hold_takes_no_backup_and_marks_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+    let system = files_under(&game_dir(&root).join("System"));
+    let plan = Plan {
+        now: at(10),
+        stamp: "20261220-000010",
+        free: &room,
+    };
+    let done = guarded(&root, |g| restore(g, &ids[0], at(10), Some(&plan))).unwrap();
+    assert!(done.already);
+    assert_eq!(done.backup, None);
+    assert!(done.restored.is_empty() && done.removed.is_empty() && done.pruned.is_empty());
+    assert_eq!(files_under(&game_dir(&root).join("System")), system);
+    let listed = list(&root).unwrap();
+    assert_eq!(listed.len(), 5);
+    assert_eq!(listed[0].id, ids[0]);
+    assert_eq!(listed[0].meta.restored_at, Some(at(10)));
+}
+
+#[test]
+fn a_restore_refused_at_its_first_write_after_its_backup_still_keeps_five() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+    let user = game_dir(&root).join("System/User.ini");
+    fs::write(&user, b"changed").unwrap();
+    let plan = Plan {
+        now: at(10),
+        stamp: "20261220-000010",
+        free: &room,
+    };
+    let err = guarded(&root, |g| {
+        restore_with(g, &ids[0], at(10), Some(&plan), &mut |step| {
+            if step == "put back User.ini" {
+                fs::write(&user, b"saved meanwhile")?;
+            }
+            Ok(())
+        })
+    })
+    .unwrap_err();
+    let BackupError::PartWay(stop) = &err else {
+        panic!("{err:?}")
+    };
+    assert!(stop.restored.is_empty());
+    assert_eq!(stop.pruned, [ids[1].clone()]);
+    assert_eq!(fs::read(&user).unwrap(), b"saved meanwhile");
+    let listed = ids_of(&root);
+    assert_eq!(listed.len(), 5);
+    assert_eq!(listed[0], ids[0]);
+    assert!(!listed.contains(&ids[1]));
 }

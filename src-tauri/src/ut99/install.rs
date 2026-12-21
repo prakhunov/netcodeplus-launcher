@@ -167,6 +167,12 @@ impl SlotHeld for InstallSlot {}
 /// claim it, here and in the other files of the tab, take turns through
 /// this, so each finds the slot free and any contention is the scenario's
 /// own.
+/// Tests: whether the install slot is claimed now.
+#[cfg(test)]
+pub(super) fn slot_held() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
 #[cfg(test)]
 pub(super) fn slot_turn() -> std::sync::MutexGuard<'static, ()> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());

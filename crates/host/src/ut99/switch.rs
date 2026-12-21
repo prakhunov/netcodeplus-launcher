@@ -506,7 +506,7 @@ thread_local! {
 }
 
 /// [`tree_identity`], which tests can make unreadable.
-fn readable_identity(path: &Path) -> Option<String> {
+pub(crate) fn readable_identity(path: &Path) -> Option<String> {
     #[cfg(test)]
     if UNREADABLE_IDENTITY.with(std::cell::Cell::get) {
         return None;

@@ -328,3 +328,32 @@ fn every_backup_request_says_whether_to_back_up_first() {
         }
     }
 }
+
+/// What Dismiss sends.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DismissArgs {
+    id: String,
+}
+
+/// Dismiss names the line it was clicked on; the stale case answers with
+/// the newer step, not with none.
+#[test]
+fn dismiss_names_the_line_the_tab_showed() {
+    let all = read("backups.json");
+    let shown: DismissArgs = serde_json::from_value(all["dismiss"]["args"].clone()).expect("args");
+    let asked: Vec<String> = cases("dismiss", "requests")
+        .into_iter()
+        .map(|(name, a)| {
+            serde_json::from_value::<DismissArgs>(a)
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .id
+        })
+        .collect();
+    assert_eq!(asked[0], shown.id);
+    assert_ne!(asked[1], shown.id);
+    assert!(serde_json::from_value::<DismissArgs>(serde_json::json!({})).is_err());
+    let returns = cases("dismiss", "returns");
+    assert!(returns[0].1["step"].is_null());
+    assert_eq!(returns[1].1["step"].as_str(), Some(shown.id.as_str()));
+}

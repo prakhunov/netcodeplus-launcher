@@ -291,6 +291,9 @@ pub struct Restored {
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
+    /// The settings files already were as the backup holds them: nothing
+    /// was taken or written, the backup is only marked as used.
+    pub already: bool,
 }
 
 /// Why a backup was not taken, listed or put back. Each message is the
@@ -619,43 +622,112 @@ fn hex_digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The name a backup's folder gets once its deletion starts. Only a folder
-/// that [`load`] verified as complete right before is renamed to it, and its
-/// contents are deleted copies first and `backup.json` last, so a folder of
-/// that name is the launcher's only while [`leftover`] finds it consistent:
-/// the same proof a backup needs before it is deleted at all. A nonce file
-/// would add a second write that can itself be interrupted, leaving a
-/// folder without its proof.
+/// The name a backup's folder gets once its deletion starts.
 const REMOVING: &str = ".removing";
+
+/// The launcher's record of the backups whose deletion started, directly
+/// under `backups`: each one's id and the identity of its folder
+/// ([`crate::ut99::switch::readable_identity`]), written before the folder
+/// is renamed to `<id>.removing`. Only a folder of that name the record
+/// names, with that identity, is ever emptied and deleted: a folder that
+/// merely has the name, or another folder put in its place, is not. Its
+/// name is not a backup's, so it is never listed or counted.
+pub const RETIRING_FILE: &str = "removing.json";
+
+/// One backup whose deletion started ([`RETIRING_FILE`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Retiring {
+    /// Its id.
+    id: String,
+    /// The identity of its folder, kept by the rename.
+    identity: String,
+}
+
+/// [`RETIRING_FILE`].
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RetiringRecord {
+    /// The backups whose deletion started.
+    entries: Vec<Retiring>,
+}
+
+/// The entries of [`RETIRING_FILE`] in `base`: none when there is no such
+/// file.
+///
+/// # Errors
+///
+/// A link or anything but a file there, or a file that can't be read or
+/// isn't the launcher's.
+fn read_retiring(base: &Path) -> io::Result<Vec<Retiring>> {
+    let path = base.join(RETIRING_FILE);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::other("it is not a plain file"))
+        }
+        Ok(_) => {}
+    }
+    let bytes = read_here(&path)?.ok_or_else(|| io::Error::other("it went"))?;
+    let record: RetiringRecord = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    Ok(record.entries)
+}
+
+/// Write `entries` as [`RETIRING_FILE`] in `base`: whole to a temporary
+/// file beside it, synced, and moved over the old one in one step; with no
+/// entry, the file is deleted.
+fn write_retiring(base: &Path, entries: &[Retiring]) -> io::Result<()> {
+    let path = base.join(RETIRING_FILE);
+    if entries.is_empty() {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            done => done,
+        };
+    }
+    let json = serde_json::to_vec_pretty(&RetiringRecord {
+        entries: entries.to_vec(),
+    })
+    .map_err(io::Error::other)?;
+    let mut tmp = NamedTempFile::new_in(base)?;
+    tmp.write_all(&json)?;
+    commit::persist_over(commit::finish(tmp)?, &path)
+}
 
 /// Delete the backups of `root` beyond the [`KEEP`] most recently used,
 /// oldest first, never one of `keep`; deletions an earlier prune started
-/// are finished first. Returns the ones deleted and a sentence for each one
-/// that couldn't be. `step` is asked before each change.
+/// are finished first ([`finish_recorded`]). Returns the ones deleted and a
+/// sentence for each one that couldn't be. `step` is asked before each
+/// change.
 fn prune(root: &Path, keep: &[&str], step: &mut Step<'_>) -> (Vec<String>, Vec<String>) {
-    let mut notes = Vec::new();
-    for id in leftovers(root)
-        .into_iter()
-        .filter(|id| leftover(root, id).is_some())
-    {
-        if let Err(e) = finish_removal(root, &id, step) {
-            tracing::warn!(backup = %id, error = %e, "an old backup couldn't be deleted");
-            notes.push(not_deleted(&id, &e));
-        }
-    }
+    let base = backups_dir(root);
     let all = match list(root) {
         Ok(all) => all,
         Err(e) => {
             tracing::warn!(error = %e, "old backups not looked at");
+            return (Vec::new(), Vec::new());
+        }
+    };
+    if !base.exists() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut notes = Vec::new();
+    let mut record = match read_retiring(&base) {
+        Ok(record) => record,
+        Err(e) => {
+            tracing::warn!(error = %e, "the record of old backups being deleted can't be read");
+            notes.push(format!(
+                "The launcher's list of old backups it is deleting ({}) can't be read ({e}), so no old backup was deleted.",
+                base.join(RETIRING_FILE).display()
+            ));
             return (Vec::new(), notes);
         }
     };
+    finish_recorded(root, &mut record, &mut notes, step);
     let mut pruned = Vec::new();
     for old in all.iter().skip(KEEP).rev() {
         if keep.contains(&old.id.as_str()) {
             continue;
         }
-        match delete(root, &old.id, step) {
+        match delete(root, &old.id, &mut record, step) {
             Ok(()) => pruned.push(old.id.clone()),
             Err(e) => {
                 tracing::warn!(backup = %old.id, error = %e, "an old backup couldn't be deleted");
@@ -666,32 +738,61 @@ fn prune(root: &Path, keep: &[&str], step: &mut Step<'_>) -> (Vec<String>, Vec<S
     (pruned, notes)
 }
 
+/// Finish each deletion `record` names: its `<id>.removing` folder is
+/// emptied and deleted only while its identity is the one recorded. An
+/// entry whose folder is gone, or was never renamed (stopped between the
+/// record and the rename: the backup is still complete at its own name, and
+/// a later prune retires it again if it is still beyond [`KEEP`]), is
+/// cleared. A folder of that name with another identity is left as it is,
+/// with a note, and its entry cleared.
+fn finish_recorded(
+    root: &Path,
+    record: &mut Vec<Retiring>,
+    notes: &mut Vec<String>,
+    step: &mut Step<'_>,
+) {
+    let base = backups_dir(root);
+    let before = record.clone();
+    record.retain(|entry| {
+        let dir = base.join(format!("{}{REMOVING}", entry.id));
+        if fs::symlink_metadata(&dir).is_err() {
+            return false;
+        }
+        if crate::ut99::switch::readable_identity(&dir).as_deref() != Some(entry.identity.as_str()) {
+            tracing::warn!(path = %dir.display(), "a folder named as an old backup being deleted is another one");
+            notes.push(format!(
+                "{} isn't the folder the launcher started deleting, so it was left as it is.",
+                dir.display()
+            ));
+            return false;
+        }
+        match finish_removal(root, &entry.id, step) {
+            Ok(()) => false,
+            Err(e) => {
+                tracing::warn!(backup = %entry.id, error = %e, "an old backup couldn't be deleted");
+                notes.push(not_deleted(&entry.id, &e));
+                true
+            }
+        }
+    });
+    if *record != before {
+        if let Err(e) = step("unrecord").and_then(|()| write_retiring(&base, record)) {
+            tracing::warn!(error = %e, "the record of old backups being deleted couldn't be written");
+        }
+    }
+}
+
 /// The note for a backup whose deletion failed: it stays listed, or its
 /// rest is deleted by the next prune.
 fn not_deleted(id: &str, e: &io::Error) -> String {
     format!("An old backup ({id}) couldn't be deleted: {e}. The launcher tries again after the next backup.")
 }
 
-/// The ids of the folders `<id>.removing` under `backups`.
-fn leftovers(root: &Path) -> Vec<String> {
-    let base = backups_dir(root);
-    if !matches!(links::plain_folder(&base), Ok(true)) {
-        return Vec::new();
-    }
-    let mut ids: Vec<String> = entries(&base)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|name| name.strip_suffix(REMOVING).map(str::to_string))
-        .filter(|id| plain_id(id))
-        .collect();
-    ids.sort();
-    ids
-}
-
 /// What is left of the backup `id` whose deletion started: the copies still
 /// there, each matching the `backup.json` still there, in a plain folder
 /// with nothing else; an empty folder is what the last step leaves. `None`
-/// for anything else, which is then never touched.
+/// for anything else, which is then never touched. Asked only for a folder
+/// [`RETIRING_FILE`] names with its identity.
 fn leftover(root: &Path, id: &str) -> Option<Vec<&'static str>> {
     let dir = backups_dir(root).join(format!("{id}{REMOVING}"));
     if !links::plain_folder(&dir).ok()? {
@@ -734,11 +835,19 @@ fn leftover(root: &Path, id: &str) -> Option<Vec<&'static str>> {
 }
 
 /// Delete the backup `id` of `root`, looked at again right before: only a
-/// complete backup ([`load`]) is renamed to `<id>.removing` (never over
-/// anything there), then emptied ([`finish_removal`]).
-fn delete(root: &Path, id: &str, step: &mut Step<'_>) -> io::Result<()> {
+/// complete backup ([`load`]) whose folder's identity can be read is
+/// recorded in `record` ([`RETIRING_FILE`], written first), renamed to
+/// `<id>.removing` (never over anything there) and emptied
+/// ([`finish_removal`]); its entry is cleared once the folder is gone.
+fn delete(
+    root: &Path,
+    id: &str,
+    record: &mut Vec<Retiring>,
+    step: &mut Step<'_>,
+) -> io::Result<()> {
     load(root, id).ok_or_else(|| io::Error::other("it changed"))?;
     let base = backups_dir(root);
+    let from = base.join(id);
     let to = base.join(format!("{id}{REMOVING}"));
     if fs::symlink_metadata(&to).is_ok() {
         return Err(io::Error::new(
@@ -746,9 +855,21 @@ fn delete(root: &Path, id: &str, step: &mut Step<'_>) -> io::Result<()> {
             format!("{} is in the way", to.display()),
         ));
     }
+    let identity = crate::ut99::switch::readable_identity(&from)
+        .ok_or_else(|| io::Error::other("its folder can't be identified"))?;
+    record.retain(|e| e.id != id);
+    record.push(Retiring {
+        id: id.to_string(),
+        identity,
+    });
+    step(&format!("record {id}"))?;
+    write_retiring(&base, record)?;
     step(&format!("retire {id}"))?;
-    fs::rename(base.join(id), &to)?;
-    finish_removal(root, id, step)
+    fs::rename(&from, &to)?;
+    finish_removal(root, id, step)?;
+    record.retain(|e| e.id != id);
+    step(&format!("unrecord {id}"))?;
+    write_retiring(&base, record)
 }
 
 /// Delete what is left of the backup `id` ([`leftover`]): its copies, then
@@ -771,7 +892,6 @@ fn finish_removal(root: &Path, id: &str, step: &mut Step<'_>) -> io::Result<()> 
     step(&format!("delete {id}"))?;
     fs::remove_dir(&dir)
 }
-
 /// Every complete backup of the install at `root`, newest first. Reads
 /// only; a folder that is not a complete backup is passed over.
 ///
@@ -913,6 +1033,27 @@ pub(crate) fn restore_with(
             bits: source.meta.build.bits(),
         });
     }
+    // Already as the backup holds them: no new backup, nothing written; the
+    // backup is still marked as used.
+    let now_held = read_now(inside)?;
+    if source
+        .copies
+        .iter()
+        .all(|(file, want)| want.as_deref() == now_held.bytes(*file))
+    {
+        let notes = match mark(inside, &source, now, step) {
+            Ok(()) => Vec::new(),
+            Err(e) => vec![not_marked(id, &e)],
+        };
+        return Ok(Restored {
+            backup: None,
+            restored: Vec::new(),
+            removed: Vec::new(),
+            pruned: Vec::new(),
+            notes,
+            already: true,
+        });
+    }
     let taken = match plan {
         Some(plan) => Some(capture_with(
             inside,
@@ -931,26 +1072,19 @@ pub(crate) fn restore_with(
         Err(BackupError::PartWay(stop)) => !stop.restored.is_empty(),
         Err(_) => false,
     };
-    if !changed {
+    // Without a new backup and nothing put back, nothing changed. Otherwise
+    // the backup is marked as used (the most recently used, so the prune
+    // keeps it) and the retention pass runs, whatever the restore reached.
+    if !changed && taken.is_none() {
         return result;
     }
-    // Marked as put back, it is now the most recently used, so a prune
-    // keeps it. Unmarked, it stays protected only by the step above.
     let (pruned, mut notes) = match mark(inside, &source, now, step) {
         Ok(()) => prune(
             inside.root(),
             &[taken.as_ref().map_or(id, |t| t.id.as_str())],
             step,
         ),
-        Err(e) => {
-            tracing::warn!(backup = %id, error = %e, "a restored backup couldn't be marked");
-            (
-                Vec::new(),
-                vec![format!(
-                    "The backup you put back couldn't be marked as used ({e}), so it may be deleted when the launcher keeps your 5 newest backups."
-                )],
-            )
-        }
+        Err(e) => (Vec::new(), vec![not_marked(id, &e)]),
     };
     match &mut result {
         Ok(done) => {
@@ -964,6 +1098,14 @@ pub(crate) fn restore_with(
         Err(_) => {}
     }
     result
+}
+
+/// The note for a backup that couldn't be marked as used.
+fn not_marked(id: &str, e: &BackupError) -> String {
+    tracing::warn!(backup = %id, error = %e, "a restored backup couldn't be marked");
+    format!(
+        "The backup you put back couldn't be marked as used ({e}), so it may be deleted when the launcher keeps your 5 newest backups."
+    )
 }
 
 /// Rewrite `backup.json` of `source` with `restored_at` set to `now`: the
@@ -1025,6 +1167,7 @@ fn put_back(
         removed: Vec::new(),
         pruned: taken.as_ref().map(|t| t.pruned.clone()).unwrap_or_default(),
         notes: taken.as_ref().map(|t| t.notes.clone()).unwrap_or_default(),
+        already: false,
     };
     let mut back: Vec<String> = Vec::new();
     for (i, (file, want)) in source.copies.iter().enumerate() {

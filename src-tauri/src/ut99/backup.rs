@@ -7,8 +7,8 @@
 //!   closed.
 //! - [`ut99_backup_restore`]: put one back, under the same rules, after a
 //!   new backup when the tab asks for one.
-//! - [`ut99_backup_dismiss_step`]: forget the latest step, so the tab offers
-//!   no Undo until the next one.
+//! - [`ut99_backup_dismiss_step`]: forget the latest step the tab showed, so
+//!   it offers no Undo until the next one; a newer step stays.
 //!
 //! The log gets one line per backup and restore: ids and file names, never
 //! a value.
@@ -95,6 +95,10 @@ pub struct Ut99Restored {
     pub pruned: Vec<String>,
     /// Sentences about older backups that couldn't be deleted.
     pub notes: Vec<String>,
+    /// The settings already were as the backup holds them: nothing was
+    /// taken or written (the tab says "Your settings already are as they
+    /// were on {date}.").
+    pub already: bool,
     /// The list afterwards.
     pub list: Ut99Backups,
 }
@@ -181,6 +185,11 @@ fn list_at(state_file: &Path, root: &Path) -> Result<Ut99Backups, String> {
     Ok(Ut99Backups { backups, step })
 }
 
+/// Tests: for each step noted, whether the install slot was held then.
+#[cfg(test)]
+pub(super) static NOTED_WHILE_HELD: std::sync::Mutex<Vec<(std::path::PathBuf, bool)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Note in the UT99 state that a settings step ran on the install at
 /// `root`, with the backup `backup` it took (`None`: none).
 pub(super) fn note_step(
@@ -188,6 +197,11 @@ pub(super) fn note_step(
     root: &Path,
     backup: Option<String>,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    NOTED_WHILE_HELD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((state_file.to_path_buf(), super::install::slot_held()));
     state::update(state_file, |s| s.set_settings_step(root, backup)).map(drop)
 }
 
@@ -203,14 +217,25 @@ pub fn ut99_backups_list(app: AppHandle) -> Result<Ut99Backups, String> {
     list_at(&state_file, &recorded_root(&state_file)?)
 }
 
-/// Forget the latest settings step: nothing is offered to undo until the
-/// next one. Every backup stays.
+/// Forget the latest settings step the tab showed, the one that took the
+/// backup `id`: nothing is offered to undo until the next one. When the
+/// record names another step by now, nothing changes and the list shows
+/// that one. Every backup stays.
 #[tauri::command]
-pub fn ut99_backup_dismiss_step(app: AppHandle) -> Result<Ut99Backups, String> {
+pub fn ut99_backup_dismiss_step(app: AppHandle, id: String) -> Result<Ut99Backups, String> {
     let state_file = state::path(&app)?;
     let root = recorded_root(&state_file)?;
-    note_step(&state_file, &root, None)?;
-    list_at(&state_file, &root)
+    dismiss_at(&state_file, &root, &id)
+}
+
+/// [`ut99_backup_dismiss_step`] for the install at `root`.
+fn dismiss_at(state_file: &Path, root: &Path, id: &str) -> Result<Ut99Backups, String> {
+    state::update(state_file, |s| {
+        if s.settings_step(root) == Some(id) {
+            s.set_settings_step(root, None);
+        }
+    })?;
+    list_at(state_file, root)
 }
 
 /// Claim the install slot, then make sure the game is closed.
@@ -269,6 +294,17 @@ pub async fn ut99_backup_restore(
     backup: bool,
 ) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let state_file = state::path(&app)?;
+    restore_claimed(state_file, id, backup).await
+}
+
+/// [`ut99_backup_restore`] with the state file `state_file`. The install
+/// slot is held until the step is noted: no later settings step can run
+/// before this one is recorded.
+async fn restore_claimed(
+    state_file: std::path::PathBuf,
+    id: String,
+    backup: bool,
+) -> Result<Ut99Restored, Ut99RestoreRefusal> {
     let slot = claim(|| game_running_at(&state_file), RESTORE_GAME_RUNNING)?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
     let file = state_file.clone();
@@ -284,9 +320,10 @@ pub async fn ut99_backup_restore(
     })
     .await
     .map_err(|e| Ut99RestoreRefusal::from(format!("the restore failed to run: {e}")))?;
-    drop(slot);
     let (root, id, done) = done?;
-    finish_restore(&state_file, &root, &id, done)
+    let answer = finish_restore(&state_file, &root, &id, done);
+    drop(slot);
+    answer
 }
 
 /// Note the step and answer the tab: a restore that put anything back, all
@@ -305,15 +342,20 @@ fn finish_restore(
                 restored = ?done.restored,
                 removed = ?done.removed,
                 pruned = ?done.pruned,
+                already = done.already,
                 "settings backup restored"
             );
-            note_step(state_file, root, done.backup.clone())?;
+            // Already as in the backup: nothing changed, the step stays.
+            if !done.already {
+                note_step(state_file, root, done.backup.clone())?;
+            }
             Ok(Ut99Restored {
                 backup: done.backup,
                 restored: done.restored,
                 removed: done.removed,
                 pruned: done.pruned,
                 notes: done.notes,
+                already: done.already,
                 list: list_at(state_file, root)?,
             })
         }
