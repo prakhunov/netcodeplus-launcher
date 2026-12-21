@@ -10,7 +10,9 @@ use ncp_host::ut99::boundary::{Door, Ownership};
 use ncp_host::ut99::switch::game_dir;
 
 use super::super::boundary_tests::{installed, record, Slot};
-use super::{finish_restore, list_at, note_step, Ut99Backups};
+use super::{
+    dismiss_at, finish_restore, list_at, note_step, restore_claimed, Ut99Backups, NOTED_WHILE_HELD,
+};
 
 fn at(minutes: i64) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
@@ -210,8 +212,7 @@ fn dismiss_clears_the_step_and_keeps_every_backup() {
     let fx = fixture();
     let first = fx.take(0);
     note_step(&fx.state, &fx.root, Some(first.clone())).unwrap();
-    note_step(&fx.state, &fx.root, None).unwrap();
-    let list = fx.list();
+    let list = dismiss_at(&fx.state, &fx.root, &first).unwrap();
     assert_eq!(list.step, None);
     assert_eq!(list.backups.len(), 1);
 }
@@ -222,4 +223,55 @@ fn a_state_file_without_the_step_reads_as_none() {
     fx.take(0);
     fs::write(&fx.state, br#"{"install_path":null}"#).unwrap();
     assert_eq!(fx.list().step, None);
+}
+
+/// The install slot is still held when Restore notes its step: no later
+/// settings step can run in between and then be overwritten by it.
+#[test]
+fn restore_notes_its_step_while_it_holds_the_install_slot() {
+    let _turn = super::super::install::slot_turn();
+    let fx = fixture();
+    ncp_host::ut99::state::write(
+        &fx.state,
+        &ncp_host::Ut99State {
+            install_path: Some(fx.root.clone()),
+            installed_build: Some(ncp_host::InstalledBuild {
+                tag: "v469f-rc7".into(),
+                arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+                sha256: ncp_manifest::Sha256Digest::from_bytes([1; 32]),
+            }),
+            ..ncp_host::Ut99State::default()
+        },
+    )
+    .unwrap();
+    let first = fx.take(0);
+    fx.write("User.ini", b"changed");
+    let done =
+        tauri::async_runtime::block_on(restore_claimed(fx.state.clone(), first, true)).unwrap();
+    let noted: Vec<bool> = NOTED_WHILE_HELD
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(state, _)| *state == fx.state)
+        .map(|(_, held)| *held)
+        .collect();
+    assert_eq!(noted, [true]);
+    assert!(!super::super::install::slot_held(), "released afterwards");
+    assert_eq!(fx.list().step, done.backup);
+}
+
+#[test]
+fn dismiss_clears_only_the_step_the_tab_showed() {
+    let fx = fixture();
+    let shown = fx.take(0);
+    let newer = fx.take(1);
+    note_step(&fx.state, &fx.root, Some(shown.clone())).unwrap();
+    // A newer step since: Dismiss of the old line changes nothing.
+    note_step(&fx.state, &fx.root, Some(newer.clone())).unwrap();
+    let list = dismiss_at(&fx.state, &fx.root, &shown).unwrap();
+    assert_eq!(list.step.as_deref(), Some(newer.as_str()));
+    // Dismiss of the line shown now clears it.
+    let list = dismiss_at(&fx.state, &fx.root, &newer).unwrap();
+    assert_eq!(list.step, None);
+    assert_eq!(list.backups.len(), 2);
 }
