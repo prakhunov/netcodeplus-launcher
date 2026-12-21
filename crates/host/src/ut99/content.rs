@@ -46,7 +46,7 @@ use super::boundary::{Closed, Dest};
 use super::commit::{self, NotReplaced};
 use super::links;
 use super::preset::is_device_name;
-use super::record::{BuildRecord, FileHash};
+use super::record::{FileHash, PlacedBatch};
 
 /// Schema version of [`ContentIndex`] this launcher understands.
 pub const INDEX_SCHEMA_VERSION: u32 = 1;
@@ -1280,8 +1280,13 @@ pub struct Downloaded {
     pub fetched: Vec<String>,
     /// Files whose download failed or was refused (another digest), with why.
     pub failed: Vec<(String, String)>,
-    /// Files put into the game during the round (the game was closed).
+    /// Files the launcher moved into the game during the round under a name
+    /// that was free (the game was closed). A file that got there first, put
+    /// there by someone else, is not one of them.
     pub placed: Vec<String>,
+    /// Files of a mod's release whose earlier copy of PG's the launcher
+    /// replaced with the new one during the round.
+    pub updated: Vec<String>,
     /// Files that failed their checks when placed, with why.
     pub place_failed: Vec<(String, String)>,
 }
@@ -1348,6 +1353,51 @@ pub fn download_into(
     enter: &Enter<'_>,
     done: &mut Downloaded,
 ) -> Result<(), ContentError> {
+    let mut c = Committed {
+        done,
+        notes: PlacedBatch::default(),
+    };
+    let end = download_noting(index, layout, fetch, cancel, on_progress, enter, &mut c);
+    write_notes(&mut c.notes, enter);
+    end
+}
+
+/// What a round committed so far: the report, and the notes of the files
+/// it moved in that are not written yet ([`PlacedBatch`]).
+struct Committed<'d> {
+    done: &'d mut Downloaded,
+    notes: PlacedBatch,
+}
+
+/// Write the notes `notes` still holds, inside the boundary. When the game
+/// can't be entered now they are not written: their files are then the
+/// player's to a later switch, set aside, never lost.
+fn write_notes(notes: &mut PlacedBatch, enter: &Enter<'_>) {
+    if notes.is_empty() {
+        return;
+    }
+    match enter(&mut |inside| {
+        notes.write(inside);
+        Ok(())
+    }) {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::warn!("PG content: the game started, the files just placed are not noted");
+        }
+        Err(e) => tracing::warn!(error = %e, "PG content: the files just placed are not noted"),
+    }
+}
+
+/// [`download_into`], holding the notes of what it moves in in `c`.
+fn download_noting(
+    index: &ContentIndex,
+    layout: Layout<'_>,
+    fetch: &mut dyn Fetch,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+    enter: &Enter<'_>,
+    c: &mut Committed<'_>,
+) -> Result<(), ContentError> {
     // The cache and its parent are the launcher's own folders: never a link.
     links::plain_below(layout.cache.parent().unwrap_or(layout.cache), layout.cache)
         .map_err(io_error("use folder", layout.cache))?;
@@ -1360,7 +1410,7 @@ pub fn download_into(
     // Each file and each set enters the boundary on its own.
     let mut interleave = enter(&mut |inside| remove_stale_temps(inside, index, layout.game))?;
     if interleave {
-        interleave = place_sets(index, &sets, &mut standings, layout, enter, cancel, done)?;
+        interleave = place_sets(index, &sets, &mut standings, layout, enter, cancel, c)?;
         for (i, file) in index.files.iter().enumerate() {
             if !interleave {
                 break;
@@ -1375,7 +1425,7 @@ pub fn download_into(
                 return Err(ContentError::Cancelled);
             }
             check_space(layout, layout.game, file.size_bytes)?;
-            interleave = place_at(file, &source, i, &mut standings, layout, enter, done)?;
+            interleave = place_at(file, &source, i, &mut standings, layout, enter, c)?;
         }
     }
 
@@ -1448,12 +1498,12 @@ pub fn download_into(
         };
         if let Err(why) = fetch_checked(fetch, file, &part, &mut report)? {
             tracing::warn!(file = %file.path, reason = %why, "PG content: download failed");
-            done.failed.push((file.path.clone(), why));
+            c.done.failed.push((file.path.clone(), why));
             continue;
         }
         in_cache(&zip)?;
         fs::rename(&part, &zip).map_err(io_error("keep download", &zip))?;
-        done.fetched.push(file.path.clone());
+        c.done.fetched.push(file.path.clone());
         standings[i] = Standing::Ready(Source::Zip(zip.clone()));
         if interleave && !in_set.contains(&i) {
             // A game started meanwhile: the rest piles up for later.
@@ -1464,7 +1514,7 @@ pub fn download_into(
                 &mut standings,
                 layout,
                 enter,
-                done,
+                c,
             )?;
         }
         progress.files_done += 1;
@@ -1473,7 +1523,7 @@ pub fn download_into(
     }
     // A mod's set goes in once all of it is here.
     if interleave {
-        place_sets(index, &sets, &mut standings, layout, enter, cancel, done)?;
+        place_sets(index, &sets, &mut standings, layout, enter, cancel, c)?;
     }
     Ok(())
 }
@@ -1488,10 +1538,10 @@ fn place_sets(
     layout: Layout<'_>,
     enter: &Enter<'_>,
     cancel: &AtomicBool,
-    done: &mut Downloaded,
+    c: &mut Committed<'_>,
 ) -> Result<bool, ContentError> {
     for set in sets {
-        if !place_set(index, set, standings, layout, enter, cancel, done)? {
+        if !place_set(index, set, standings, layout, enter, cancel, c)? {
             return Ok(false);
         }
     }
@@ -1507,9 +1557,9 @@ fn place_at(
     standings: &mut [Standing],
     layout: Layout<'_>,
     enter: &Enter<'_>,
-    done: &mut Downloaded,
+    c: &mut Committed<'_>,
 ) -> Result<bool, ContentError> {
-    Ok(match place_ready(file, source, layout, enter, done)? {
+    Ok(match place_ready(file, source, layout, enter, c)? {
         Some(standing) => {
             standings[i] = standing;
             true
@@ -1558,35 +1608,39 @@ fn check_piled(
     check_budget(layout, fetch_left, game)
 }
 
-/// Place one file that is here, delete its zip once it is settled, and
-/// record it. Returns where it stands afterwards, or `None` when the game
+/// Place one file that is here, record it, then delete its zip once it is
+/// settled. Returns where it stands afterwards, or `None` when the game
 /// was found running right before the move: nothing changed and the zip
-/// stays.
+/// stays. Only a file the launcher moved in counts as placed, and it is
+/// recorded before its zip is deleted, so a zip that can't be deleted
+/// never hides a file that went in.
 fn place_ready(
     file: &ContentFile,
     source: &Source,
     layout: Layout<'_>,
     enter: &Enter<'_>,
-    done: &mut Downloaded,
+    c: &mut Committed<'_>,
 ) -> Result<Option<Standing>, ContentError> {
-    let Some(result) = place_one(file, source, layout, enter)? else {
+    let Some(result) = place_one(file, source, layout, enter, &mut c.notes)? else {
         return Ok(None);
+    };
+    let standing = match result {
+        Ok(Placement::Committed) => {
+            c.done.placed.push(file.path.clone());
+            Standing::InGame
+        }
+        Ok(Placement::Skipped) => Standing::InGame,
+        Err(why) => {
+            tracing::warn!(file = %file.path, reason = %why, "PG content: file refused");
+            c.done.place_failed.push((file.path.clone(), why));
+            Standing::Missing
+        }
     };
     if let Source::Zip(zip) = source {
         in_cache(zip)?;
         fs::remove_file(zip).map_err(io_error("delete", zip))?;
     }
-    Ok(Some(match result {
-        Ok(()) => {
-            done.placed.push(file.path.clone());
-            Standing::InGame
-        }
-        Err(why) => {
-            tracing::warn!(file = %file.path, reason = %why, "PG content: file refused");
-            done.place_failed.push((file.path.clone(), why));
-            Standing::Missing
-        }
-    }))
+    Ok(Some(standing))
 }
 
 /// How often one file is tried within a round before it waits for the next.
@@ -1782,22 +1836,39 @@ pub fn place(
         plain
     };
     check_space(layout, layout.game, place_left)?;
-    let mut out = Placed::default();
     let mut done = Downloaded::default();
+    let mut c = Committed {
+        done: &mut done,
+        notes: PlacedBatch::default(),
+    };
+    let end = place_here(index, &sets, &mut standings, layout, enter, cancel, &mut c);
+    write_notes(&mut c.notes, enter);
+    end?;
+    Ok(Placed {
+        placed: done.placed.into_iter().chain(done.updated).collect(),
+        failed: done.place_failed,
+        totals: totals(index, layout)?,
+    })
+}
+
+/// The placing of [`place`]: each set of `sets`, then each other file that
+/// is here, until the game is found running.
+fn place_here(
+    index: &ContentIndex,
+    sets: &[UpdateSet],
+    standings: &mut [Standing],
+    layout: Layout<'_>,
+    enter: &Enter<'_>,
+    cancel: &AtomicBool,
+    c: &mut Committed<'_>,
+) -> Result<(), ContentError> {
     // A game started meanwhile stops the placing; the rest waits.
-    let mut go_on = true;
-    for set in &sets {
-        go_on = place_set(index, set, &mut standings, layout, enter, cancel, &mut done)?;
-        if !go_on {
-            break;
-        }
+    if !place_sets(index, sets, standings, layout, enter, cancel, c)? {
+        return Ok(());
     }
     let in_set: HashSet<usize> = sets.iter().flatten().copied().collect();
-    for (i, (file, standing)) in index.files.iter().zip(&standings).enumerate() {
-        if !go_on {
-            break;
-        }
-        let Standing::Ready(source) = standing else {
+    for (i, file) in index.files.iter().enumerate() {
+        let Standing::Ready(source) = standings[i].clone() else {
             continue;
         };
         if in_set.contains(&i) {
@@ -1807,12 +1878,11 @@ pub fn place(
             return Err(ContentError::Cancelled);
         }
         check_space(layout, layout.game, file.size_bytes)?;
-        go_on = place_ready(file, source, layout, enter, &mut done)?.is_some();
+        if place_ready(file, &source, layout, enter, c)?.is_none() {
+            break;
+        }
     }
-    out.placed = done.placed;
-    out.failed = done.place_failed;
-    out.totals = totals(index, layout)?;
-    Ok(out)
+    Ok(())
 }
 
 /// Which file of ours a name in an index file's folder is.
@@ -2050,25 +2120,38 @@ fn dest_in<'a>(inside: &Closed<'a>, target: &Path) -> Result<Dest<'a>, ContentEr
         .map_err(io_error("use folder", target.parent().unwrap_or(target)))
 }
 
+/// What became of a file that reached its move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    /// The launcher moved it in.
+    Committed,
+    /// Another file got to its name first: that file stays and the launcher
+    /// placed nothing.
+    Skipped,
+}
+
 /// Place one file from `source` with a move that refuses to replace
 /// ([`commit::place_new`]): a file there already (under any spelling)
 /// stays. The file is unpacked and checked first; the move happens through
-/// `enter`. The outer error stops the round ([`ContentError::ListChanged`]
-/// when the index is no longer approved right before the move); the inner
-/// one is this file failing its checks. `None` when the game runs right
-/// before the move: nothing is moved.
+/// `enter`, and a file moved in is noted in `notes`. The outer error stops
+/// the round ([`ContentError::ListChanged`] when the index is no longer
+/// approved right before the move); the inner one is this file failing its
+/// checks. `None` when the game runs right before the move: nothing is
+/// moved.
 fn place_one(
     file: &ContentFile,
     source: &Source,
     layout: Layout<'_>,
     enter: &Enter<'_>,
-) -> Result<Option<Result<(), String>>, ContentError> {
+    notes: &mut PlacedBatch,
+) -> Result<Option<Result<Placement, String>>, ContentError> {
     let staged = match stage_one(file, source, layout.game, enter)? {
         None => return Ok(None),
         Some(Ok(staged)) => staged,
         Some(Err(why)) => return Ok(Some(Err(why))),
     };
     let mut staged = Some(staged);
+    let mut placement = Placement::Skipped;
     let entered = enter(&mut |inside| {
         if !(layout.list_current)() {
             return Err(ContentError::ListChanged);
@@ -2079,7 +2162,8 @@ fn place_one(
         let dest = dest_in(inside, &target)?;
         match commit::place_new(inside, tmp, &dest) {
             Ok(()) => {
-                BuildRecord::note_placed(inside, &[placed_as(file)]);
+                notes.add(inside, placed_as(file));
+                placement = Placement::Committed;
                 Ok(())
             }
             // Something got there first (under this spelling): it stays.
@@ -2087,11 +2171,11 @@ fn place_one(
             Err(e) => Err(io_error("place file", &target)(e)),
         }
     })?;
-    Ok(entered.then_some(Ok(())))
+    Ok(entered.then_some(Ok(placement)))
 }
 
 /// `file` as the launcher places it, for the game's record
-/// ([`BuildRecord::note_placed`]): its index path, size and digest, which
+/// ([`PlacedBatch`]): its index path, size and digest, which
 /// the file was checked against right before it went in.
 fn placed_as(file: &ContentFile) -> (String, FileHash) {
     (
@@ -2356,6 +2440,8 @@ pub fn replace_differing(
         },
     };
     (fetching.on_progress)(&fetching.progress);
+    let mut notes = PlacedBatch::default();
+    let mut end = Ok(());
     for (k, job) in jobs.iter().enumerate() {
         let done = if cancel.load(Ordering::Relaxed) {
             Err(ContentError::Cancelled)
@@ -2368,9 +2454,19 @@ pub fn replace_differing(
                 &mut fetching,
                 keep,
                 &mut out,
+                &mut notes,
             )
         } else {
-            repair_mod(index, job, layout, enter, &mut fetching, keep, &mut out)
+            repair_mod(
+                index,
+                job,
+                layout,
+                enter,
+                &mut fetching,
+                keep,
+                &mut out,
+                &mut notes,
+            )
         };
         if let Err(e) = done {
             out.untouched = jobs[k..]
@@ -2379,10 +2475,12 @@ pub fn replace_differing(
                 .map(|&i| index.files[i].path.clone())
                 .filter(|p| !out.settled(p))
                 .collect();
-            return (out, Err(e));
+            end = Err(e);
+            break;
         }
     }
-    (out, Ok(()))
+    write_notes(&mut notes, enter);
+    (out, end)
 }
 
 /// Put PG's copy of file `i` in place of the player's: PG's zip here and
@@ -2392,7 +2490,9 @@ pub fn replace_differing(
 /// spelled on disk) into the kept folder and PG's copy is moved to its
 /// name with a move that never replaces ([`commit::replace_keeping`]). When
 /// that move fails, the player's file is moved back; when that fails too,
-/// it stays in the kept folder and [`Replaced::stranded`] says where.
+/// it stays in the kept folder and [`Replaced::stranded`] says where. PG's
+/// copy, once in, is noted in `notes`.
+#[allow(clippy::too_many_arguments)]
 fn repair_one(
     index: &ContentIndex,
     i: usize,
@@ -2401,6 +2501,7 @@ fn repair_one(
     fetching: &mut Fetching<'_>,
     keep: &mut dyn FnMut(&Closed<'_>, &str) -> Result<PathBuf, String>,
     out: &mut Replaced,
+    notes: &mut PlacedBatch,
 ) -> Result<(), ContentError> {
     let file = &index.files[i];
     let zip = match fetching.zip(layout, file)? {
@@ -2443,7 +2544,7 @@ fn repair_one(
             // Gone meanwhile: nothing of the player's to keep.
             match commit::place_new(inside, tmp, &dest) {
                 Ok(()) => {
-                    BuildRecord::note_placed(inside, &[placed_as(file)]);
+                    notes.add(inside, placed_as(file));
                     remove_zip(&zip);
                     out.replaced.push(file.path.clone());
                 }
@@ -2474,7 +2575,7 @@ fn repair_one(
         );
         match placed {
             Ok(()) => {
-                BuildRecord::note_placed(inside, &[placed_as(file)]);
+                notes.add(inside, placed_as(file));
                 remove_zip(&zip);
                 out.replaced.push(file.path.clone());
                 out.kept
@@ -2530,7 +2631,10 @@ fn put_back(
 /// (`keep`), then the release goes in back to back as a mod's update does
 /// ([`move_in`]: PG's earlier copies aside until the last file is in). When
 /// a move fails, the moves done are undone ([`undo`]) and the player's
-/// files go back to their names, so the old release is as it was.
+/// files go back to their names, so the old release is as it was. Every
+/// file of the release moved in is noted in `notes`; the player's files in
+/// the kept folder and names that already held PG's bytes are not.
+#[allow(clippy::too_many_arguments)]
 fn repair_mod(
     index: &ContentIndex,
     job: &RepairJob,
@@ -2539,6 +2643,7 @@ fn repair_mod(
     fetching: &mut Fetching<'_>,
     keep: &mut dyn FnMut(&Closed<'_>, &str) -> Result<PathBuf, String>,
     out: &mut Replaced,
+    notes: &mut PlacedBatch,
 ) -> Result<(), ContentError> {
     if let Some(why) = job.blocked {
         out.fail(index, &job.personal, why);
@@ -2676,6 +2781,9 @@ fn repair_mod(
         }
         for aside in moved.iter().filter_map(|m| m.aside.as_deref()) {
             remove_own(aside);
+        }
+        for m in &moved {
+            notes.add(inside, placed_as(m.file));
         }
         for &i in &job.personal {
             out.replaced.push(index.files[i].path.clone());
@@ -3012,10 +3120,11 @@ fn undo_one(m: &Moved<'_>) {
     }
 }
 
-/// A file of the set is the player's now (found before the moves, or while
-/// they ran): as the survey does, the whole old release stays. Each file of
-/// the set whose name is taken counts as the player's from now on; the zips
-/// stay until the next round's survey drops them.
+/// A file of the release is the player's now or no longer PG's (found
+/// before the moves, or while they ran): as the survey does, the whole old
+/// release stays. Each file of the set whose name is taken counts as the
+/// player's from now on; the zips stay until the next round's survey drops
+/// them.
 fn keep_old_release(
     index: &ContentIndex,
     set: &[usize],
@@ -3040,19 +3149,23 @@ fn keep_old_release(
 /// and checked (with room for all of them at once). Then every destination
 /// is looked at again: a file there that is neither PG's earlier copy nor
 /// the new one (the player's) keeps the whole old release
-/// ([`keep_old_release`]). Then the files go in back to back
-/// ([`move_in`]): an earlier copy is moved aside and checked again before
-/// the new file takes its name; a free name only takes the new file while
-/// it is still free. The earlier copies stay aside until every file is in.
+/// ([`keep_old_release`]). So does a file of the release outside the set
+/// (one that held PG's bytes when the round began, so it is not fetched)
+/// that no longer holds them: changed, gone or a link. Then the files go
+/// in back to back ([`move_in`]): an earlier copy is moved aside and
+/// checked again before the new file takes its name; a free name only
+/// takes the new file while it is still free. The earlier copies stay
+/// aside until every file is in.
 ///
 /// On disk when it stops:
 ///
 /// - a file missing, failing its checks or cancelled before the moves: the
 ///   old release as it was; a file that failed its checks loses its zip and
 ///   is fetched again, the other zips stay;
-/// - a destination taken by the player's file, before or during the moves:
-///   the moves done are undone ([`undo`]), so the old release as it was
-///   plus the player's file; the zips stay until the next survey;
+/// - a destination taken by the player's file, or a file of the release
+///   outside the set changed, before or during the moves: the moves done
+///   are undone ([`undo`]), so the old release as it was plus the player's
+///   file; the zips stay until the next survey;
 /// - a move failing (a locked file): the moves done are undone, so the old
 ///   release as it was, with every zip kept for the next round; the error
 ///   stops the round;
@@ -3060,8 +3173,10 @@ fn keep_old_release(
 ///   under names of ours), which the next round settles
 ///   ([`remove_stale_temps`]) and finishes first.
 ///
-/// Only when every file is in are the earlier copies and the zips deleted
-/// and the files recorded as placed.
+/// Only when every file is in are the files moved in noted and recorded in
+/// `c` (a free name as placed, an earlier copy replaced as updated, a name
+/// that already held the new bytes as neither), and then the earlier
+/// copies and the zips deleted.
 ///
 /// The files are unpacked and checked first; then, through `enter` (the
 /// game looked for and the root proved right before), every destination is
@@ -3077,7 +3192,7 @@ fn place_set(
     layout: Layout<'_>,
     enter: &Enter<'_>,
     cancel: &AtomicBool,
-    done: &mut Downloaded,
+    c: &mut Committed<'_>,
 ) -> Result<bool, ContentError> {
     let sources: Option<Vec<Source>> = set
         .iter()
@@ -3109,16 +3224,30 @@ fn place_set(
                     in_cache(zip)?;
                     fs::remove_file(zip).map_err(io_error("delete", zip))?;
                 }
-                done.place_failed.push((file.path.clone(), why));
+                c.done.place_failed.push((file.path.clone(), why));
                 standings[i] = Standing::Missing;
                 return Ok(true);
             }
         }
     }
+    // The files of the release outside the set: PG's new bytes when the
+    // round began, so not fetched; looked at again before the moves.
+    let peers: Vec<usize> = set
+        .first()
+        .and_then(|&i| own_mod(index, &index.files[i]))
+        .map(|g| {
+            (0..index.files.len())
+                .filter(|k| !set.contains(k) && own_mod(index, &index.files[*k]) == Some(g))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut staged = Some(staged);
     // `Some(true)`: the set is in; `Some(false)`: a file of it is the
     // player's, the old release stays.
     let mut outcome = None;
+    // The files moved in, each with whether it replaced an earlier copy.
+    let mut committed: Vec<(&ContentFile, bool)> = Vec::new();
+    let notes = &mut c.notes;
     let entered = enter(&mut |inside| {
         let Some(staged) = staged.take() else {
             return Ok(());
@@ -3132,6 +3261,17 @@ fn place_set(
                     outcome = Some(false);
                     return Ok(());
                 }
+            }
+        }
+        for &k in &peers {
+            let file = &index.files[k];
+            let still = match find_file(layout.game, &file.path)? {
+                Some(path) => !is_link(&path)? && holds(&path, file)?,
+                None => false,
+            };
+            if !still {
+                outcome = Some(false);
+                return Ok(());
             }
         }
         // Checked before the first move, never between two: a set goes in
@@ -3160,12 +3300,15 @@ fn place_set(
                 }
             }
         }
+        // Noted as placed by the index's digests, before anything else
+        // that can fail.
+        for m in &moved {
+            notes.add(inside, placed_as(m.file));
+        }
+        committed = moved.iter().map(|m| (m.file, m.aside.is_some())).collect();
         for aside in moved.iter().filter_map(|m| m.aside.as_deref()) {
             remove_own(aside);
         }
-        // Noted in the record as placed, by the index's digests.
-        let noted: Vec<_> = set.iter().map(|&i| placed_as(&index.files[i])).collect();
-        BuildRecord::note_placed(inside, &noted);
         outcome = Some(true);
         Ok(())
     })?;
@@ -3174,13 +3317,22 @@ fn place_set(
     }
     match outcome {
         Some(true) => {
-            for (&i, source) in set.iter().zip(&sources) {
+            for (file, updated) in committed {
+                let list = if updated {
+                    &mut c.done.updated
+                } else {
+                    &mut c.done.placed
+                };
+                list.push(file.path.clone());
+            }
+            for &i in set {
+                standings[i] = Standing::InGame;
+            }
+            for source in &sources {
                 if let Source::Zip(zip) = source {
                     in_cache(zip)?;
                     fs::remove_file(zip).map_err(io_error("delete", zip))?;
                 }
-                done.placed.push(index.files[i].path.clone());
-                standings[i] = Standing::InGame;
             }
             Ok(true)
         }
@@ -5209,7 +5361,7 @@ mod tests {
             fs::read(s.game().join(crate::ut99::record::RECORD_FILE)).unwrap(),
             record_bytes
         );
-        let record = BuildRecord::load(&s.game()).unwrap();
+        let record = crate::ut99::record::BuildRecord::load(&s.game()).unwrap();
         assert_eq!(
             crate::ut99::record::noted_in(&s.game()).len(),
             index.files.len()
@@ -6020,8 +6172,10 @@ mod tests {
         let d = round_while(&s, &index, &mut FakeHost::serving(&refs), &never, &running).unwrap();
         assert_eq!(d.fetched.len(), 3);
         assert_eq!(d.placed, vec!["Maps/CTF-A.unr".to_string()]);
-        // Looked at once more, then the rest piled up without asking again.
-        assert_eq!(asked.get(), 4);
+        // Looked at once more, then the rest piled up without asking again;
+        // the end of the round asks once more to write the note of CTF-A,
+        // which is not written while the game runs.
+        assert_eq!(asked.get(), 5);
         assert!(s.game().join("Maps/CTF-A.unr").is_file());
         assert!(!s.game().join("Maps/CTF-B.unr").exists());
         assert!(!s.game().join("Maps/CTF-C.unr").exists());
@@ -6120,7 +6274,7 @@ mod tests {
             .borrow()
             .iter()
             .all(|u| *u == new[1].entry.download.url));
-        assert_eq!(d.placed.len(), new.len());
+        assert_eq!((d.placed.len(), d.updated.len()), (0, new.len()));
         assert_release(&s, &new);
         assert_eq!(trainer(&index, &s), Trainer::Ready);
     }
@@ -6195,7 +6349,7 @@ mod tests {
         let mut host = FakeHost::serving(&refs);
         let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
         assert!(host.requests.borrow().is_empty());
-        assert_eq!(d.placed.len(), new.len() - 1);
+        assert_eq!((d.placed.len(), d.updated.len()), (0, new.len() - 1));
         assert_release(&s, &new);
         assert_eq!(trainer(&index, &s), Trainer::Ready);
     }
@@ -6257,7 +6411,7 @@ mod tests {
         let mut host = FakeHost::serving(&refs);
         let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
         assert!(host.requests.borrow().is_empty());
-        assert_eq!(d.placed.len(), new.len());
+        assert_eq!((d.placed.len(), d.updated.len()), (0, new.len()));
         assert_release(&s, &new);
         assert_eq!(trainer(&index, &s), Trainer::Ready);
         assert!(tree(&s.cache()).is_empty());
@@ -6428,7 +6582,7 @@ mod tests {
         let mut host = FakeHost::serving(&refs);
         let d = round(&s, &index, &mut host, &AtomicBool::new(false)).unwrap();
         assert!(host.requests.borrow().is_empty());
-        assert_eq!(d.placed.len(), new.len());
+        assert_eq!((d.placed.len(), d.updated.len()), (0, new.len()));
         assert_release(&s, &new);
         assert_eq!(trainer(&index, &s), Trainer::Ready);
     }
@@ -6545,7 +6699,7 @@ mod tests {
             )
         })
         .unwrap();
-        assert_eq!(d.placed.len(), new.len());
+        assert_eq!((d.placed.len(), d.updated.len()), (0, new.len()));
         for i in &new {
             assert_eq!(
                 fs::read(s.game().join(&i.entry.path)).unwrap(),
@@ -7660,5 +7814,319 @@ mod tests {
         assert_eq!(t.files_in_game, 0);
         assert!(t.absent.is_empty() && t.other.is_empty(), "{t:?}");
         assert_eq!(fs::read(&outside).unwrap(), map.plain);
+    }
+
+    // ---- the release on every path, what a round reports, its notes ----
+
+    /// A download that does `act` to the game first, as the player or
+    /// another program would while it runs.
+    struct During<F: FnMut(&str)> {
+        inner: FakeHost,
+        act: F,
+    }
+
+    impl<F: FnMut(&str)> Fetch for During<F> {
+        fn fetch(
+            &mut self,
+            url: &str,
+            size: u64,
+            part: &Path,
+            on_bytes: &mut dyn FnMut(u64),
+        ) -> Result<(), FetchError> {
+            (self.act)(url);
+            self.inner.fetch(url, size, part, on_bytes)
+        }
+    }
+
+    /// One round of [`download_into`] with the game closed: what it
+    /// reported, also when it stopped, and how it ended.
+    fn into_game(
+        s: &Setup,
+        index: &ContentIndex,
+        fetch: &mut dyn Fetch,
+        cancel: &AtomicBool,
+    ) -> (Downloaded, Result<(), ContentError>) {
+        let (game, _, cache) = s.layout();
+        let plenty = |_: &Path| Some(u64::MAX);
+        let layout = Layout {
+            game: &game,
+            previous: None,
+            cache: &cache,
+            free_space: &plenty,
+            shared_drive: false,
+            list_current: &listed,
+        };
+        let mut done = Downloaded::default();
+        let end = download_into(
+            index,
+            layout,
+            fetch,
+            cancel,
+            &mut |_| {},
+            &|w: &mut Work<'_>| open(&game, w),
+            &mut done,
+        );
+        (done, end)
+    }
+
+    /// The game as a tree the launcher built: a record at its root.
+    fn built(s: &Setup) {
+        crate::ut99::record::BuildRecord {
+            tag: "v469f".into(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([1; 32]),
+            files: Default::default(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: true,
+            settings_from: None,
+            placed: Default::default(),
+        }
+        .save(&s.game())
+        .unwrap();
+    }
+
+    /// The paths noted as placed in the game.
+    fn noted(s: &Setup) -> Vec<String> {
+        crate::ut99::record::noted_in(&s.game())
+            .into_keys()
+            .collect()
+    }
+
+    /// The trainer installed whole but for its map, which a Repair of the
+    /// missing file (or an Update) downloads.
+    fn trainer_without_map(s: &Setup) -> (Vec<Item>, ContentIndex) {
+        let new = trainer_release("v1.4.0", 60);
+        let index = trainer_index(&new);
+        install(s, &new);
+        fs::remove_file(s.game().join("Maps/DM-AimRange.unr")).unwrap();
+        let t = totals_of_game(s, &index);
+        assert_eq!(t.absent, ["Maps/DM-AimRange.unr"]);
+        (new, index)
+    }
+
+    /// The map's file is missing and the trainer's moves file matches; the
+    /// player edits that file while the map downloads: the map does not go
+    /// in around the edit, and the map is not in the game afterwards.
+    #[test]
+    fn a_trainer_file_edited_while_its_missing_map_downloads_keeps_the_map_out() {
+        let s = Setup::new();
+        let (new, index) = trainer_without_map(&s);
+        let moves = s.game().join("System/AimTrainerMoves.ini");
+        let refs: Vec<&Item> = new.iter().collect();
+        let mut fetch = During {
+            inner: FakeHost::serving(&refs),
+            act: |_: &str| fs::write(&moves, b"my new moves").unwrap(),
+        };
+        let (done, end) = into_game(&s, &index, &mut fetch, &AtomicBool::new(false));
+        end.unwrap();
+        assert!(done.placed.is_empty() && done.updated.is_empty(), "{done:?}");
+        assert!(!s.game().join("Maps/DM-AimRange.unr").exists());
+        assert_eq!(fs::read(&moves).unwrap(), b"my new moves");
+        let t = totals_of_game(&s, &index);
+        assert_eq!(t.other, ["System/AimTrainerMoves.ini"]);
+        assert_eq!(t.absent, ["Maps/DM-AimRange.unr"]);
+        assert!(none_of_ours(&s.game()));
+    }
+
+    /// A file of the trainer that matched when the round began is removed
+    /// while the map downloads: the map does not go in either.
+    #[test]
+    fn a_matching_trainer_file_removed_while_its_map_downloads_keeps_the_map_out() {
+        let s = Setup::new();
+        let (new, index) = trainer_without_map(&s);
+        let int = s.game().join("System/AimTrainer.int");
+        let refs: Vec<&Item> = new.iter().collect();
+        let mut fetch = During {
+            inner: FakeHost::serving(&refs),
+            act: |_: &str| {
+                let _ = fs::remove_file(&int);
+            },
+        };
+        let (done, end) = into_game(&s, &index, &mut fetch, &AtomicBool::new(false));
+        end.unwrap();
+        assert!(done.placed.is_empty() && done.updated.is_empty(), "{done:?}");
+        assert!(!s.game().join("Maps/DM-AimRange.unr").exists());
+        assert!(!int.exists());
+        assert!(none_of_ours(&s.game()));
+    }
+
+    /// An Update of the trainer whose moves file already holds the new
+    /// release's bytes: edited while the other files download, none of the
+    /// release goes in and the old one stays as it was.
+    #[test]
+    fn an_update_does_not_go_in_around_a_trainer_file_edited_during_the_download() {
+        let (old, new) = (trainer_release("v1.3.0", 40), trainer_release("v1.4.0", 60));
+        let index = update_index(&old, "v1.3.0", &new, "v1.4.0");
+        let s = Setup::new();
+        install(&s, &old);
+        let moves = s.game().join("System/AimTrainerMoves.ini");
+        let new_moves = &new
+            .iter()
+            .find(|i| i.entry.path == "System/AimTrainerMoves.ini")
+            .unwrap()
+            .plain;
+        fs::write(&moves, new_moves).unwrap();
+        let refs: Vec<&Item> = new.iter().collect();
+        let mut fetch = During {
+            inner: FakeHost::serving(&refs),
+            act: |_: &str| fs::write(&moves, b"my new moves").unwrap(),
+        };
+        let d = round(&s, &index, &mut fetch, &AtomicBool::new(false)).unwrap();
+        assert!(d.placed.is_empty() && d.updated.is_empty(), "{d:?}");
+        for i in old
+            .iter()
+            .filter(|i| i.entry.path != "System/AimTrainerMoves.ini")
+        {
+            assert_eq!(
+                fs::read(s.game().join(&i.entry.path)).unwrap(),
+                i.plain,
+                "{}",
+                i.entry.path
+            );
+        }
+        assert_eq!(fs::read(&moves).unwrap(), b"my new moves");
+        assert!(none_of_ours(&s.game()));
+    }
+
+    /// The player puts map A in while it downloads, then the round is
+    /// cancelled during B: the launcher placed nothing, and A is neither
+    /// reported nor noted as the launcher's.
+    #[test]
+    fn a_map_the_player_puts_in_during_its_download_is_not_reported_as_placed() {
+        struct PlayerThenCancel {
+            inner: FakeHost,
+            a: String,
+            maps: PathBuf,
+        }
+        impl Fetch for PlayerThenCancel {
+            fn fetch(
+                &mut self,
+                url: &str,
+                size: u64,
+                part: &Path,
+                on_bytes: &mut dyn FnMut(u64),
+            ) -> Result<(), FetchError> {
+                if url != self.a {
+                    return Err(FetchError::Cancelled);
+                }
+                fs::create_dir_all(&self.maps).unwrap();
+                fs::write(self.maps.join("CTF-A.unr"), b"the player's map").unwrap();
+                self.inner.fetch(url, size, part, on_bytes)
+            }
+        }
+        let s = Setup::new();
+        built(&s);
+        let (a, b) = (item("Maps/CTF-A.unr", 70), item("Maps/CTF-B.unr", 71));
+        let index = index_of(&[&a, &b]);
+        let mut fetch = PlayerThenCancel {
+            inner: FakeHost::serving(&[&a, &b]),
+            a: a.entry.download.url.clone(),
+            maps: s.game().join("Maps"),
+        };
+        let (done, end) = into_game(&s, &index, &mut fetch, &AtomicBool::new(false));
+        assert!(matches!(end, Err(ContentError::Cancelled)), "{end:?}");
+        assert!(done.placed.is_empty(), "{done:?}");
+        assert_eq!(done.fetched, ["Maps/CTF-A.unr"]);
+        assert_eq!(
+            fs::read(s.game().join("Maps/CTF-A.unr")).unwrap(),
+            b"the player's map"
+        );
+        assert!(!s.game().join("Maps/CTF-B.unr").exists());
+        assert!(noted(&s).is_empty());
+    }
+
+    /// A map goes in but its zip can't be deleted from the cache: the round
+    /// stops on that, and the map is still reported and noted.
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_that_cant_be_deleted_never_hides_the_map_that_went_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = Setup::new();
+        built(&s);
+        let a = item("Maps/CTF-A.unr", 72);
+        let index = index_of(&[&a]);
+        let cache = s.cache();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join(a.entry.zip_name()), &a.zip).unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+        let (done, end) = into_game(
+            &s,
+            &index,
+            &mut FakeHost::default(),
+            &AtomicBool::new(false),
+        );
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(end.is_err(), "{end:?}");
+        assert_eq!(done.placed, ["Maps/CTF-A.unr"]);
+        assert_eq!(fs::read(s.game().join("Maps/CTF-A.unr")).unwrap(), a.plain);
+        assert_eq!(noted(&s), ["Maps/CTF-A.unr"]);
+    }
+
+    /// A round that places many maps writes its notes once per batch, not
+    /// once per map, and notes every one of them.
+    #[test]
+    fn a_round_of_many_maps_writes_its_notes_once_per_batch() {
+        let s = Setup::new();
+        built(&s);
+        let n = PlacedBatch::SIZE + 6;
+        let maps: Vec<Item> = (0..n)
+            .map(|k| item(&format!("Maps/CTF-Batch{k}.unr"), 200 + k as u32))
+            .collect();
+        let refs: Vec<&Item> = maps.iter().collect();
+        let index = index_of(&refs);
+        let before = crate::ut99::record::note_writes();
+        let d = round(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(d.placed.len(), n);
+        assert_eq!(crate::ut99::record::note_writes() - before, 2);
+        assert_eq!(noted(&s).len(), n);
+    }
+
+    /// A Repair of a customised trainer notes the release it moved in: a
+    /// file left as it went in stays with its build, one edited afterwards
+    /// or covered by notes that can't be read is the player's. The player's
+    /// file in the kept folder is never noted.
+    #[test]
+    fn a_repaired_trainer_is_noted_and_only_its_untouched_files_stay_with_the_build() {
+        let s = Setup::new();
+        built(&s);
+        let (_, new, index) = customised_trainer(&s);
+        let refs: Vec<&Item> = new.iter().collect();
+        let (_, end, _) = repair_with(
+            &s,
+            &index,
+            &mut FakeHost::serving(&refs),
+            &["System/AimTrainerMoves.ini"],
+            &AtomicBool::new(false),
+        );
+        end.unwrap();
+        let mut paths: Vec<String> = new.iter().map(|i| i.entry.path.clone()).collect();
+        paths.sort();
+        let mut seen = noted(&s);
+        seen.sort();
+        assert_eq!(seen, paths);
+        let record = crate::ut99::record::BuildRecord::load(&s.game()).unwrap();
+        for p in &paths {
+            assert!(record.placed_as_is(&s.game(), p).unwrap(), "{p}");
+        }
+        fs::write(s.game().join("System/AimTrainer.int"), b"edited").unwrap();
+        assert!(!record
+            .placed_as_is(&s.game(), "System/AimTrainer.int")
+            .unwrap());
+        fs::write(
+            s.game().join(crate::ut99::record::PLACED_FILE),
+            b"not notes",
+        )
+        .unwrap();
+        assert!(!record
+            .placed_as_is(&s.game(), "System/AimTrainerMoves.ini")
+            .unwrap());
     }
 }
