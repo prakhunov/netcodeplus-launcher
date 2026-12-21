@@ -2281,3 +2281,181 @@ fn removals_are_agreed_backed_up_and_written_against_one_read() {
     assert_eq!(safety.files(), ["UnrealTournament.ini", "User.ini"]);
     assert_eq!(read(&root, "UnrealTournament.ini").unwrap(), UT);
 }
+
+fn locked_of(root: &Path, id: &str) -> bool {
+    load(root, id).unwrap().meta.locked
+}
+
+#[test]
+fn locked_backups_are_never_pruned_and_not_counted_toward_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let twenty = || 20;
+    let ids: Vec<String> = (0..20)
+        .map(|m| take_keeping(&root, m, &twenty, &mut |_| Ok(())).id)
+        .collect();
+    // The oldest one and two of the newest are locked.
+    let locked = [ids[0].clone(), ids[18].clone(), ids[19].clone()];
+    for id in &locked {
+        set_locked(&root, id, true).unwrap();
+    }
+    for m in 20..23 {
+        let taken = take_keeping(&root, m, &twenty, &mut |_| Ok(()));
+        assert!(taken.pruned.is_empty(), "{:?}", taken.pruned);
+    }
+    assert_eq!(ids_of(&root).len(), 23);
+    let next = take_keeping(&root, 23, &twenty, &mut |_| Ok(()));
+    assert_eq!(next.pruned, [ids[1].clone()]);
+    let left = ids_of(&root);
+    assert_eq!(left.len(), 23);
+    for id in &locked {
+        assert!(left.contains(id) && locked_of(&root, id), "{id}");
+    }
+}
+
+#[test]
+fn a_lock_taken_after_the_candidates_were_chosen_keeps_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, ids, notes) = prune_with(dir.path(), &|id| format!("record {id}"), &|base, id| {
+        set_locked(base.parent().unwrap(), id, true).unwrap();
+    });
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(ids_of(&root).len(), 6);
+    assert!(locked_of(&root, &ids[0]));
+    let base = backups_dir(&root);
+    assert!(!base.join(RETIRING_FILE).exists());
+    assert!(!base.join(format!("{}.removing", ids[0])).exists());
+}
+
+/// Five backups, then a sixth whose prune stops at the step `name` of the
+/// oldest; returns the root and the five ids.
+fn stopped_at(dir: &Path, name: &dyn Fn(&str) -> String) -> (PathBuf, Vec<String>) {
+    let root = install(dir);
+    let ids: Vec<String> = (0..5).map(|m| take(&root, m).id).collect();
+    let wanted = name(&ids[0]);
+    take_with(&root, 5, &mut |step| {
+        if step == wanted {
+            return Err(io::Error::other("stopped"));
+        }
+        Ok(())
+    })
+    .unwrap();
+    (root, ids)
+}
+
+#[test]
+fn a_backup_whose_deletion_started_can_t_be_locked_and_its_deletion_finishes() {
+    // Stopped after the rename: only `<id>.removing` is left.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, ids) = stopped_at(dir.path(), &|id| format!("check {id}"));
+    let base = backups_dir(&root);
+    let before = files_under(&base);
+    assert_eq!(set_locked(&root, &ids[0], true), Err(BackupError::Gone));
+    assert_eq!(set_locked(&root, &ids[0], false), Err(BackupError::Gone));
+    assert_eq!(files_under(&base), before);
+    let seventh = take(&root, 6);
+    assert!(seventh.notes.is_empty(), "{:?}", seventh.notes);
+    assert!(!base.join(format!("{}.removing", ids[0])).exists());
+    assert!(!ids_of(&root).contains(&ids[0]));
+
+    // Stopped between the record and the rename: complete at its own name.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, ids) = stopped_at(dir.path(), &|id| format!("retire {id}"));
+    let base = backups_dir(&root);
+    let before = files_under(&base);
+    assert_eq!(set_locked(&root, &ids[0], true), Err(BackupError::Gone));
+    assert_eq!(files_under(&base), before);
+    assert!(!locked_of(&root, &ids[0]));
+    let seventh = take(&root, 6);
+    assert!(seventh.notes.is_empty(), "{:?}", seventh.notes);
+    assert_eq!(seventh.pruned, [ids[0].clone(), ids[1].clone()]);
+    assert!(!base.join(RETIRING_FILE).exists());
+
+    // Gone, and not a backup.
+    assert_eq!(
+        set_locked(&root, "20261220-999999", true),
+        Err(BackupError::Gone)
+    );
+    fs::create_dir(base.join("foreign")).unwrap();
+    assert_eq!(
+        set_locked(&root, "foreign", true),
+        Err(BackupError::NotABackup)
+    );
+    assert_eq!(
+        set_locked(&root, "../x", true),
+        Err(BackupError::NotABackup)
+    );
+}
+
+#[test]
+fn a_lock_survives_a_restore_s_mark_and_a_mark_survives_a_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let first = take(&root, 0).id;
+    let second = take(&root, 1).id;
+    set_locked(&root, &first, true).unwrap();
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    let done = guarded(&root, |g| restore(g, &first, at(10), &kept, None)).unwrap();
+    assert_eq!(done.restored, ["User.ini"]);
+    let first_now = load(&root, &first).unwrap();
+    assert!(first_now.meta.locked);
+    assert_eq!(first_now.meta.restored_at, Some(at(10)));
+
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    guarded(&root, |g| restore(g, &second, at(20), &kept, None)).unwrap();
+    set_locked(&root, &second, true).unwrap();
+    let second_now = load(&root, &second).unwrap();
+    assert!(second_now.meta.locked);
+    assert_eq!(second_now.meta.restored_at, Some(at(20)));
+    set_locked(&root, &second, false).unwrap();
+    let second_now = load(&root, &second).unwrap();
+    assert!(!second_now.meta.locked);
+    assert_eq!(second_now.meta.restored_at, Some(at(20)));
+}
+
+#[test]
+fn locking_a_locked_or_unlocking_an_unlocked_backup_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let id = take(&root, 0).id;
+    let base = backups_dir(&root);
+    let before = files_under(&base);
+    set_locked(&root, &id, false).unwrap();
+    assert_eq!(files_under(&base), before);
+    set_locked(&root, &id, true).unwrap();
+    let locked = files_under(&base);
+    set_locked(&root, &id, true).unwrap();
+    assert_eq!(files_under(&base), locked);
+}
+
+#[test]
+fn a_backup_json_without_locked_is_read_as_unlocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let id = take(&root, 0).id;
+    let path = backups_dir(&root).join(&id).join(META_FILE);
+    assert!(!fs::read_to_string(&path).unwrap().contains("locked"));
+    assert!(!list(&root).unwrap()[0].meta.locked);
+    set_locked(&root, &id, true).unwrap();
+    assert!(fs::read_to_string(&path)
+        .unwrap()
+        .contains("\"locked\": true"));
+    assert!(list(&root).unwrap()[0].meta.locked);
+}
+
+#[test]
+fn a_lock_stopped_before_its_move_leaves_the_old_backup_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let id = take(&root, 0).id;
+    let base = backups_dir(&root);
+    let before = files_under(&base);
+    let err = set_locked_with(&root, &id, true, &mut |step| {
+        assert_eq!(step, "lock");
+        Err(io::Error::other("stopped"))
+    })
+    .unwrap_err();
+    assert_eq!(err, BackupError::Io("stopped".into()));
+    assert_eq!(files_under(&base), before);
+    assert!(!list(&root).unwrap()[0].meta.locked);
+}

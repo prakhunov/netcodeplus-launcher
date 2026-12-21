@@ -173,6 +173,7 @@ impl From<BackupError> for Ut99RestoreRefusal {
             BackupError::Io(_)
             | BackupError::Space { .. }
             | BackupError::NotABackup
+            | BackupError::Gone
             | BackupError::RemovalsChanged { .. } => Self::from(message),
         }
     }

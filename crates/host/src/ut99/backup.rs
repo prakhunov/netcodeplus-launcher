@@ -19,6 +19,12 @@
 //! backup deletes old ones: a restore without one marks the backup it put
 //! back and deletes none. A deletion that fails is a note, not an error.
 //!
+//! The player can lock a backup ([`set_locked`], `locked` in its
+//! `backup.json`, kept in its own folder so it outlives the launcher's
+//! state): a locked backup is never deleted by the launcher and is not
+//! counted toward [`Plan::limit`]; the lock is read again right before a
+//! deletion starts, so one taken meanwhile keeps the backup.
+//!
 //! The folders are made fresh with plain names, nothing followed through a
 //! link (the folder `backups` itself included), the files placed with moves
 //! that never replace. Before a backup is started, the free space is
@@ -205,6 +211,11 @@ pub struct Meta {
     /// launchers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pg_keys: Option<Keys>,
+    /// The player locked it: never deleted by the launcher, not counted
+    /// toward the limit. Absent when not, and in backups of earlier
+    /// launchers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 /// The settings of a PG settings list by name only, no values: per file
@@ -464,6 +475,9 @@ pub enum BackupError {
         /// The files it would remove now, in [`ORDER`].
         now: Vec<String>,
     },
+    /// The backup is gone or its deletion started: nothing was changed.
+    #[error("That backup isn't there any more.")]
+    Gone,
 }
 
 /// Where a restore stopped ([`BackupError::PartWay`]).
@@ -640,6 +654,7 @@ fn capture_held(
         reason,
         restored_at: None,
         pg_keys: plan.keys.cloned(),
+        locked: false,
         files: held
             .files
             .iter()
@@ -867,7 +882,8 @@ fn write_retiring(base: &Path, entries: &[Retiring]) -> io::Result<()> {
 }
 
 /// Delete the backups of `root` beyond the `limit()` most recently used,
-/// oldest first, never one of `keep`. `limit()` is asked again before
+/// oldest first, never one of `keep` nor a locked one; locked ones are not
+/// counted. `limit()` is asked again before
 /// every single deletion, so a number saved while this runs decides the
 /// deletions that are still to come; deletions an earlier prune started
 /// are finished first ([`finish_recorded`]). Returns the ones deleted and a
@@ -880,8 +896,8 @@ fn prune(
     step: &mut Step<'_>,
 ) -> (Vec<String>, Vec<String>) {
     let base = backups_dir(root);
-    let all = match list(root) {
-        Ok(all) => all,
+    let all: Vec<Backup> = match list(root) {
+        Ok(all) => all.into_iter().filter(|b| !b.meta.locked).collect(),
         Err(e) => {
             tracing::warn!(error = %e, "old backups not looked at");
             return (Vec::new(), Vec::new());
@@ -912,7 +928,8 @@ fn prune(
             continue;
         }
         match delete(root, &old.id, &mut record, step) {
-            Ok(()) => pruned.push(old.id.clone()),
+            Ok(true) => pruned.push(old.id.clone()),
+            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(backup = %old.id, error = %e, "an old backup couldn't be deleted");
                 notes.push(not_deleted(&old.id, &e));
@@ -1049,16 +1066,18 @@ fn leftover(root: &Path, id: &str) -> Option<Vec<&'static str>> {
 }
 
 /// Delete the backup `id` of `root`, looked at again right before: only a
-/// complete backup ([`load`]) whose folder's identity can be read is
+/// complete backup ([`load`]) whose folder's identity can be read, and
+/// that is not locked (read again right before the record is written), is
 /// recorded in `record` ([`RETIRING_FILE`], written first), renamed to
 /// `<id>.removing` (never over anything there) and emptied
 /// ([`finish_removal`]); its entry is cleared once the folder is gone.
+/// `Ok(false)`: locked, left as it is.
 fn delete(
     root: &Path,
     id: &str,
     record: &mut Vec<Retiring>,
     step: &mut Step<'_>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     load(root, id).ok_or_else(|| io::Error::other("it changed"))?;
     let base = backups_dir(root);
     let from = base.join(id);
@@ -1071,12 +1090,20 @@ fn delete(
     }
     let identity = crate::ut99::switch::readable_identity(&from)
         .ok_or_else(|| io::Error::other("its folder can't be identified"))?;
+    step(&format!("record {id}"))?;
+    // A lock taken since the candidates were chosen keeps the backup.
+    if load(root, id)
+        .ok_or_else(|| io::Error::other("it changed"))?
+        .meta
+        .locked
+    {
+        return Ok(false);
+    }
     record.retain(|e| e.id != id);
     record.push(Retiring {
         id: id.to_string(),
         identity: identity.clone(),
     });
-    step(&format!("record {id}"))?;
     write_retiring(&base, record)?;
     step(&format!("retire {id}"))?;
     if let Err(e) = retire(&from, &to, &identity) {
@@ -1098,7 +1125,7 @@ fn delete(
     finish_removal(root, id, &identity, step)?;
     record.retain(|e| e.id != id);
     step(&format!("unrecord {id}"))?;
-    write_retiring(&base, record)
+    write_retiring(&base, record).map(|()| true)
 }
 
 /// Move the backup folder `from` to its retirement name `to` with a move
@@ -1255,6 +1282,78 @@ fn load(root: &Path, id: &str) -> Option<Backup> {
         meta,
         copies: copies_read,
     })
+}
+
+/// Lock (`locked`) or unlock the complete backup `id` of the install at
+/// `root` ([`Meta::locked`]): its `backup.json` is rewritten whole beside
+/// the folder `backups/<id>` (never inside it, so the backup stays complete
+/// throughout), synced, and moved over the old one in one step, only while
+/// the backup is still the one read and its deletion has not started. The
+/// copies and the rest of `backup.json` are never changed. Already so:
+/// nothing is written.
+///
+/// # Errors
+///
+/// [`BackupError::Gone`] when its folder is gone or its deletion started;
+/// [`BackupError::NotABackup`] for a folder that is not a complete backup;
+/// [`BackupError::Io`] when `backups` is a link or not a folder, or a read
+/// or write failed. Nothing is changed on any error.
+pub fn set_locked(root: &Path, id: &str, locked: bool) -> Result<(), BackupError> {
+    set_locked_with(root, id, locked, &mut |_| Ok(()))
+}
+
+/// [`set_locked`] with `step` asked right before the write.
+pub(crate) fn set_locked_with(
+    root: &Path,
+    id: &str,
+    locked: bool,
+    step: &mut Step<'_>,
+) -> Result<(), BackupError> {
+    let source = lockable(root, id)?;
+    if source.meta.locked == locked {
+        return Ok(());
+    }
+    let meta = Meta {
+        locked,
+        ..source.meta.clone()
+    };
+    let json = serde_json::to_vec_pretty(&meta).map_err(|e| BackupError::Io(e.to_string()))?;
+    let base = backups_dir(root);
+    let mut tmp = NamedTempFile::new_in(&base).map_err(|e| io_error(&e))?;
+    tmp.write_all(&json).map_err(|e| io_error(&e))?;
+    let tmp = commit::finish(tmp).map_err(|e| io_error(&e))?;
+    step("lock")?;
+    if lockable(root, id)? != source {
+        return Err(BackupError::NotABackup);
+    }
+    commit::persist_over(tmp, &base.join(id).join(META_FILE)).map_err(|e| io_error(&e))
+}
+
+/// The complete backup `id` of `root` whose deletion has not started.
+fn lockable(root: &Path, id: &str) -> Result<Backup, BackupError> {
+    let base = backups_dir(root);
+    if !links::plain_folder(&base).map_err(|_| refused_base(&base))? {
+        return Err(BackupError::Gone);
+    }
+    if !plain_id(id) {
+        return Err(BackupError::NotABackup);
+    }
+    let retiring = read_retiring(&base).map_err(|e| {
+        BackupError::Io(format!(
+            "The launcher's list of old backups it is deleting ({}) can't be read ({e}), so nothing was changed.",
+            base.join(RETIRING_FILE).display()
+        ))
+    })?;
+    if retiring.iter().any(|e| e.id == id) {
+        return Err(BackupError::Gone);
+    }
+    match load(root, id) {
+        Some(backup) => Ok(backup),
+        None => match fs::symlink_metadata(base.join(id)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(BackupError::Gone),
+            _ => Err(BackupError::NotABackup),
+        },
+    }
 }
 
 /// Put the settings files of the game in use back as the backup `id` holds
