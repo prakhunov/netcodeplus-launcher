@@ -469,8 +469,8 @@ function noticesHtml(s: Ut99Status, locked: boolean): string {
   });
   if (lines.length === 0) return "";
   const off = locked ? " disabled" : "";
-  const row = (text: string, buttons: string, dismiss: string | null, cls = "") =>
-    `<div${cls}><span>${text}</span><span class="ut99-note-btns">${buttons}${
+  const row = (text: string, buttons: string, dismiss: string | null, tone = "attention") =>
+    `<div class="ut99-note-${tone}"><span>${text}</span><span class="ut99-note-btns">${buttons}${
       dismiss
         ? `<button type="button" class="link-btn" data-ut99-dismiss="${escape(dismiss)}"${ut99.dismissing ? " disabled" : ""}>Dismiss</button>`
         : ""
@@ -488,19 +488,19 @@ function noticesHtml(s: Ut99Status, locked: boolean): string {
           s.installed
             ? `<button type="button" class="link-btn" data-ut99-import="pick"${off}>Import settings</button>`
             : "You can import your settings after installation.",
-          l.dismiss);
+          l.dismiss, "info");
       case "step": {
         // The backend's step goes away through its own dismiss.
         const said = step ? stepLine(step, when) : null;
         return step && said
           ? row(escape(said.text),
               `<button type="button" class="link-btn" data-ut99-backup="restore" data-id="${escape(step.id)}"${off}>${said.button}</button>${stepDismissHtml(step.id)}`,
-              null)
+              null, "history")
           : "";
       }
     }
   });
-  return `<aside class="ut99-old-ini" role="note">
+  return `<aside class="ut99-notes" role="note">
     ${s.installed ? "" : "<strong>Before you play</strong>"}
     ${html.join("")}
   </aside>`;
@@ -914,6 +914,12 @@ function settingsHtml(s: Ut99Status): string {
     <div class="ut99-card ut99-settings">
       <h3>Video &amp; audio</h3>
       <div class="controls"><label>Renderer<select id="ut99-renderer"${dis}>${custom}${options}</select></label></div>
+      <details class="ut99-renderer-guide">
+        <summary>Which renderer should I use?</summary>
+        <div><strong>Modern PC</strong>Direct3D 11 → Vulkan → ICBIND → OpenGL → XOpenGL</div>
+        <div><strong>Older or low-end PC, including older Intel graphics</strong>Direct3D 9 → OpenGL</div>
+        <div><strong>Intel Arc</strong>Vulkan → OpenGL</div>
+      </details>
       ${notice}
       <label class="ut99-audio">3D headphone audio<input id="ut99-hrtf" type="checkbox"${set.headphone_audio ? " checked" : ""}${dis} /></label>
       <div class="src">Turn off Windows Sonic and other surround effects.</div>
@@ -1245,7 +1251,7 @@ async function launchUt99(): Promise<void> {
     void refreshUt99SettingsCheckLocal();
   } catch (err) {
     stopLaunching();
-    showResult("tab", `<span class="warn">Launch failed: ${escape(String(err))}</span>`);
+    showResult("tab", `<span class="ut99-danger">Launch failed: ${escape(String(err))}</span>`);
     void refreshAfterGame();
   }
 }
@@ -1313,7 +1319,7 @@ async function lookForGame(): Promise<void> {
   if (ut99.launching) {
     if (Date.now() - launchedAt < LAUNCH_WAIT_MS) return followGame();
     ut99.launching = false;
-    showResult("tab", `<span class="warn">Unreal Tournament didn't start within 30 seconds.</span>`);
+    showResult("tab", `<span class="ut99-danger">Unreal Tournament didn't start within 30 seconds.</span>`);
     drawUt99();
     return;
   }

@@ -565,7 +565,7 @@ const EXPORT_GAME_RUNNING: &str = "Close Unreal Tournament first. It saves your 
 /// What the tab says when the export can't check the settings: the
 /// settings list of the installed build isn't in this session and can't be
 /// downloaded.
-const EXPORT_NO_LIST: &str = "Export settings checks your settings against PG's settings list first. Connect to the internet, click Check for updates, then click Export settings again.";
+const EXPORT_NO_LIST: &str = "Export settings checks your settings against PG's settings list first. Connect to the internet, click Check for updates, then click Export to ZIP again.";
 
 /// What the tab says when the manifest names no settings list for the
 /// installed build.

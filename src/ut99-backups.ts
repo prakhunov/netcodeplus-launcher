@@ -1,10 +1,12 @@
 // ---- UT99 tab: the "Settings backups" box ------------------------------------
 //
-// Lists the launcher's backups of the settings files (newest first; the
-// backend keeps as many as the player sets), takes one on Back up now, puts
-// one back on Restore, and holds how many backups are kept. The note at the top of the
-// tab offers Restore of the backend's step backup as its Undo
-// (data-ut99-backup="restore" there too) and its Dismiss
+// A full-width strip: whether the launcher backs up by itself or asks, the
+// newest backup, Back up now, how many backups are kept (Change opens the
+// number), and Show backups, which opens the list (newest first, the newest
+// few until Show all). Back up now takes one, Restore puts one back. Read
+// errors and results stay outside the list, so they show while it is closed.
+// The note at the top of the tab offers Restore of the backend's step
+// backup as its Undo (data-ut99-backup="restore" there too) and its Dismiss
 // (data-ut99-backup="dismiss-step"). The commands and their answers are
 // fixed by tests/wire/backups.json.
 
@@ -16,8 +18,10 @@ import { invoke } from "./ut99-log";
 import { clearResult, flashResult, resultHtml, showResult, startUt99Action } from "./ut99-result";
 import {
   BACKUPS_KEPT_REFUSAL,
+  archLabel,
   backsUpAutomatically,
   backupNowCall,
+  backupReasonText,
   backupRowText,
   backupsKeptOf,
   backupsListCall,
@@ -55,8 +59,12 @@ const box = {
   readError: null as string | null,
   // Back up now, a Restore or a Dismiss of the step is running.
   busy: false,
+  // The list of backups is open (closed when the tab opens).
+  open: false,
   // Every row shows, not only the newest few.
   all: false,
+  // The number of backups kept is being changed (Change pressed).
+  editing: false,
   // What the number box holds while the player edits it; null: the saved
   // number.
   keptText: null as string | null,
@@ -79,6 +87,13 @@ function keep(list: Ut99Backups): void {
   readSeq++;
   box.list = list;
   box.readError = null;
+}
+
+// Draws the tab again and puts the focus back on the box's control `sel`
+// (the drawing replaces every control).
+function redrawFocus(sel: string): void {
+  hooks.redraw();
+  document.querySelector<HTMLElement>(`#ut99-backups ${sel}`)?.focus();
 }
 
 // Reads the list again and draws the tab. The newest backup's folder name;
@@ -128,10 +143,54 @@ export function notesHtml(notes: readonly string[]): string {
 }
 
 function rowHtml(b: Ut99Backup, off: string): string {
-  const what = escape(backupRowText(b, when));
-  const build = b.same_build ? "" : `<div class="src">${escape(otherBuildText(b))}</div>`;
-  const action = `<button type="button" class="ut99-secondary" data-ut99-backup="restore" data-id="${escape(b.id)}"${off}>Restore</button>`;
-  return `<li><div><strong>${escape(when(b.at))}</strong><div class="src">${what}</div>${build}</div>${action}</li>`;
+  const at = escape(when(b.at));
+  const other = b.same_build
+    ? ""
+    : ` <span class="ut99-backups-other" title="${escape(otherBuildText(b))}">Other build</span>`;
+  const build = `${escape(b.build.tag)} · ${escape(archLabel(b.build.arch))}${other}`;
+  const action = `<button type="button" class="ut99-secondary" data-ut99-backup="restore" data-id="${escape(b.id)}" aria-label="Restore the backup from ${at}"${off}>Restore</button>`;
+  return `<tr${b.same_build ? "" : ` class="ut99-backups-cross"`}>
+    <td class="ut99-backups-when">${at}</td>
+    <td class="ut99-backups-reason">${escape(backupRowText(b, when))}</td>
+    <td class="ut99-backups-build">${build}</td>
+    <td class="ut99-backups-act">${action}</td></tr>`;
+}
+
+// The open list: what a backup holds, the rows, and Show all.
+function historyHtml(list: Ut99Backups, off: string): string {
+  const shown = shownBackups(list.backups, box.all);
+  const more =
+    shown.more === null
+      ? ""
+      : `<button type="button" class="link-btn ut99-backups-more" data-ut99-backup="all" aria-expanded="${box.all}">${escape(shown.more)}</button>`;
+  const cross = list.backups.some((b) => !b.same_build)
+    ? `<div class="src">A backup marked Other build was made on another game build. Restore puts its settings files back too; settings that are new in the build you have now get PG's values or the game's defaults.</div>`
+    : "";
+  return `<div id="ut99-backups-history" class="ut99-backups-history">
+    <div class="src">Restore puts your settings files back as they were at that time. These are your settings files only: to go back to the game build you had before an update, use Restore previous build under Advanced options.</div>
+    ${cross}
+    <table class="ut99-backups-table">
+      <thead><tr><th scope="col">When</th><th scope="col">Reason</th><th scope="col">Game build</th><th scope="col"><span class="ut99-backups-sr">Restore</span></th></tr></thead>
+      <tbody>${shown.rows.map((b) => rowHtml(b, off)).join("")}</tbody>
+    </table>${more}</div>`;
+}
+
+// The number of backups kept: the line with Change, or, after Change (or
+// while a typed number is not saved yet), the box to change it.
+function keptHtml(kept: number | undefined): string {
+  if (!box.editing && box.keptText === null) {
+    const count = kept === undefined ? "Backups kept" : kept === 0 ? "Automatic backups off" : `Keep last ${kept}`;
+    return `<span class="ut99-backups-keep">${count} · <button type="button" class="link-btn" data-ut99-backup="edit-kept" aria-expanded="false" aria-controls="ut99-backups-kept-edit">Change</button></span>`;
+  }
+  const text = box.keptText ?? String(kept ?? "");
+  const saving = box.saving ? " disabled" : "";
+  return `<div id="ut99-backups-kept-edit" class="ut99-backups-kept-edit">
+    <div class="ut99-row ut99-backups-kept"><label for="ut99-backups-kept">Keep my last</label>
+      <input id="ut99-backups-kept" type="number" min="0" max="100" step="1" inputmode="numeric" aria-describedby="ut99-backups-kept-hint" value="${escape(text)}"${saving} />
+      <span>settings backups</span>
+      <button type="button" class="ut99-secondary" data-ut99-backup="kept"${saving}>Save</button>
+      <button type="button" class="link-btn" data-ut99-backup="cancel-kept"${saving}>Cancel</button></div>
+    <div id="ut99-backups-kept-hint" class="src">Keep 1–100 backups. Set 0 to ask before imports, resets and build changes. You can still back up manually.</div></div>`;
 }
 
 // The box. `locked` while the game runs or may run, or another change runs:
@@ -140,29 +199,35 @@ function rowHtml(b: Ut99Backup, off: string): string {
 export function backupsHtml(locked: boolean): string {
   const off = locked || box.busy ? " disabled" : "";
   const list = box.list;
-  let body = "";
+  const kept = hooks.backupsKept();
+  const auto = backsUpAutomatically(kept);
+  const badge = auto
+    ? `<span class="ut99-backups-badge ut99-backups-auto" title="Back up before imports, resets and build changes.">Automatic</span>`
+    : `<span class="ut99-backups-badge" title="Choose whether to back up before imports, resets and build changes.">Ask every time</span>`;
+  const newest = list?.backups[0];
+  let summary = "";
   if (box.readError !== null) {
-    body = `<div class="warn">${escape(box.readError)}</div>`;
-  } else if (list && list.backups.length === 0) {
-    body = `<div class="src">No backups yet. The launcher makes one before an import and before Restore PG settings.</div>`;
-  } else if (list) {
-    const shown = shownBackups(list.backups, box.all);
-    const more = shown.more === null ? "" : `<button type="button" class="link-btn" data-ut99-backup="all" aria-expanded="${box.all}">${escape(shown.more)}</button>`;
-    body = `<ul class="ut99-backups-list">${shown.rows.map((b) => rowHtml(b, off)).join("")}</ul>${more}`;
+    summary = `<div class="ut99-danger">${escape(box.readError)}</div>`;
+  } else if (list && !newest) {
+    summary = `<div class="src">No backups yet. Use Back up now to save your current settings.</div>`;
+  } else if (newest) {
+    summary = `<div class="src ut99-backups-last">Last backup: <strong>${escape(when(newest.at))}</strong> · ${escape(backupReasonText(newest.reason, when))}</div>`;
   }
-  const kept = box.keptText ?? String(hooks.backupsKept() ?? "");
-  const saving = box.saving ? " disabled" : "";
-  return `<div id="ut99-backups" class="ut99-card">
-    <div class="ut99-row ut99-backups-head"><h3>Settings backups</h3>
+  const count = list?.backups.length ?? 0;
+  const toggle =
+    count === 0 || box.readError !== null
+      ? ""
+      : `<button type="button" class="link-btn ut99-backups-toggle" data-ut99-backup="history" aria-expanded="${box.open}" aria-controls="ut99-backups-history">${
+          box.open ? "Hide backups" : "Show backups"
+        } (${count})</button>`;
+  const history = box.open && list && count > 0 && box.readError === null ? historyHtml(list, off) : "";
+  return `<div id="ut99-backups" class="ut99-card ut99-backups">
+    <div class="ut99-row ut99-backups-head">
+      <h3>Settings backups</h3>${badge}
       <button type="button" class="ut99-secondary" data-ut99-backup="now"${off}>Back up now</button></div>
-    <div class="ut99-row ut99-backups-kept"><label for="ut99-backups-kept">Keep my last</label>
-      <input id="ut99-backups-kept" type="number" min="0" max="100" step="1" inputmode="numeric" aria-describedby="ut99-backups-kept-hint" value="${escape(kept)}"${saving} />
-      <span>settings backups</span>
-      <button type="button" data-ut99-backup="kept"${saving}>Save</button></div>
-    <div id="ut99-backups-kept-hint" class="src">The launcher makes a backup before it changes your settings. Set 0 to turn that off: it then asks before each step.</div>
-    <div class="src">The launcher saves your settings files here before it changes them. Restore puts them back as they were at that time.</div>
-    <div class="src">These are your settings files only. To go back to the game build you had before an update, use Restore previous build under Advanced options.</div>
-    ${body}${resultHtml("backups")}</div>`;
+    ${summary}
+    <div class="ut99-row ut99-backups-bar">${toggle}${keptHtml(kept)}</div>
+    ${resultHtml("backups")}${history}</div>`;
 }
 
 // Save of the number of backups kept: a number that isn't a whole number
@@ -182,16 +247,30 @@ async function saveBackupsKept(): Promise<void> {
   box.saving = true;
   hooks.redraw();
   const call = setBackupsKeptCall(count);
+  let saved = false;
   try {
     hooks.statusChanged(await invoke<unknown>(call.command, call.args));
     box.keptText = null;
+    box.editing = false;
+    saved = true;
     flashResult("backups", `<span class="ok">✓ Saved</span>`);
   } catch (err) {
-    showResult("backups", `<span class="warn">${escape(errorText(err))}</span>`);
+    showResult("backups", `<span class="ut99-danger">${escape(errorText(err))}</span>`);
   } finally {
     box.saving = false;
   }
-  hooks.redraw();
+  redrawFocus(saved ? `[data-ut99-backup="edit-kept"]` : "#ut99-backups-kept");
+}
+
+// Change closes the line and opens the box with the number; Cancel puts the
+// line back and forgets what was typed.
+function editKept(on: boolean): void {
+  box.editing = on;
+  if (!on) {
+    box.keptText = null;
+    clearResult("backups");
+  }
+  redrawFocus(on ? "#ut99-backups-kept" : `[data-ut99-backup="edit-kept"]`);
 }
 
 async function backUpNow(): Promise<void> {
@@ -204,7 +283,7 @@ async function backUpNow(): Promise<void> {
     keep(r.list);
     showResult("backups", `<span class="ok">✓ Backed up your settings.</span>${notesHtml(r.notes)}`);
   } catch (err) {
-    showResult("backups", `<span class="warn">${escape(errorText(err))}</span>`);
+    showResult("backups", `<span class="ut99-danger">${escape(errorText(err))}</span>`);
   } finally {
     box.busy = false;
   }
@@ -233,7 +312,7 @@ async function restore(id: string, fromNote: boolean): Promise<void> {
     if (!r.already) hooks.filesChanged();
   } catch (err) {
     const refused = restoreRefusal(err);
-    showResult("backups", `<span class="warn">${escape(refused.message)}</span>`);
+    showResult("backups", `<span class="ut99-danger">${escape(refused.message)}</span>`);
     box.busy = false;
     // Part-way: files may have been put back.
     if (refused.restored.length > 0) hooks.filesChanged();
@@ -257,7 +336,7 @@ async function dismissStep(id: string): Promise<void> {
     // The answer is shown as it comes: a newer step's line stays.
     keep(await invoke<Ut99Backups>(call.command, call.args));
   } catch (err) {
-    showResult("tab", `<span class="warn">${escape(errorText(err))}</span>`);
+    showResult("tab", `<span class="ut99-danger">${escape(errorText(err))}</span>`);
     box.busy = false;
     await readUt99Backups();
   } finally {
@@ -279,9 +358,14 @@ export function initUt99Backups(given: BackupsHooks): void {
     else if (action === "restore") void restore(btn.dataset.id ?? "", !btn.closest("#ut99-backups"));
     else if (action === "dismiss-step") void dismissStep(btn.dataset.id ?? "");
     else if (action === "kept") void saveBackupsKept();
-    else if (action === "all") {
+    else if (action === "edit-kept") editKept(true);
+    else if (action === "cancel-kept") editKept(false);
+    else if (action === "history") {
+      box.open = !box.open;
+      redrawFocus(`[data-ut99-backup="history"]`);
+    } else if (action === "all") {
       box.all = !box.all;
-      hooks.redraw();
+      redrawFocus(`[data-ut99-backup="all"]`);
     }
   });
   view?.addEventListener("input", (ev) => {
@@ -292,9 +376,13 @@ export function initUt99Backups(given: BackupsHooks): void {
   });
   view?.addEventListener("keydown", (ev) => {
     const t = ev.target as HTMLInputElement | null;
-    if (t?.id === "ut99-backups-kept" && ev.key === "Enter" && !t.disabled) {
+    if (t?.id !== "ut99-backups-kept" || t.disabled) return;
+    if (ev.key === "Enter") {
       ev.preventDefault();
       void saveBackupsKept();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      editKept(false);
     }
   });
 }

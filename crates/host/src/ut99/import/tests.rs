@@ -2477,7 +2477,7 @@ fn the_renderer_the_old_install_played_with_is_offered_first_and_written_with_th
         assert!(first.ticked && !first.unit);
         assert_eq!(
             first.lines,
-            ["The file you picked was played with Direct3D 9 (not recommended)."]
+            ["The file you picked was played with Direct3D 9."]
         );
         // What the Renderer list writes for Direct3D 9, nothing else.
         let edits = crate::ut99::tune::renderer_edits(D3D9).unwrap();

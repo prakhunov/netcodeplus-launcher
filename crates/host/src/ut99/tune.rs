@@ -95,7 +95,7 @@ pub const RENDERERS: [Renderer; 6] = [
     },
     Renderer {
         id: "D3D9Drv.D3D9RenderDevice",
-        label: "Direct3D 9 (not recommended)",
+        label: "Direct3D 9",
     },
 ];
 

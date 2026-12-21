@@ -1275,7 +1275,7 @@ fn a_setting_whose_value_can_t_be_told_refuses_the_export() {
     let err = refused_export(&source, gate());
     assert_eq!(
         err,
-        "Your settings can't be fully checked, so they can't be exported: 1 setting PG checks is missing from your files, and PG's settings list doesn't say what the game uses without it (Direct3D 11: UseVSync). Restore PG settings under Advanced options puts PG's file back with it; your settings are saved as a backup first. Then click Export settings again."
+        "Your settings can't be fully checked, so they can't be exported: 1 setting PG checks is missing from your files, and PG's settings list doesn't say what the game uses without it (Direct3D 11: UseVSync). Restore PG settings under Advanced options puts PG's file back with it; your settings are saved as a backup first. Then click Export to ZIP again."
     );
     assert_eq!(
         export::ready(&source.root, gate()).unwrap_err().to_string(),
@@ -1308,7 +1308,7 @@ fn a_setting_whose_value_can_t_be_told_refuses_the_export() {
     fs::remove_file(source.system().join("User.ini")).unwrap();
     assert_eq!(
         refused_export(&source, gate()),
-        "This install has no User.ini, so your settings can't be checked or exported. Start the game once and close it, so the game writes it, then click Export settings again."
+        "This install has no User.ini, so your settings can't be checked or exported. Start the game once and close it, so the game writes it, then click Export to ZIP again."
     );
 }
 
@@ -1354,7 +1354,7 @@ fn a_flagged_setting_refuses_the_export_until_it_is_pg_s_value() {
     let err = refused_export(&source, gate());
     assert_eq!(
         err,
-        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: Direct3D 11: UseVSync). Click Use PG's value in the Settings check. Then click Export settings again."
+        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: Direct3D 11: UseVSync). Click Use PG's value in the Settings check. Then click Export to ZIP again."
     );
     set_game(&source, "D3D11Drv.D3D11RenderDevice", "UseVSync", "False");
     let out = tempfile::tempdir().unwrap();
@@ -1411,7 +1411,7 @@ fn a_required_setting_off_refuses_the_export_and_is_not_fixed_by_it() {
     let err = refused_export(&source, gate());
     assert_eq!(
         err,
-        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: Direct3D 11: LODBias). With the game closed, click Check for updates: it sets the settings the launcher keeps at PG's value. Then click Export settings again."
+        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: Direct3D 11: LODBias). With the game closed, click Check for updates: it sets the settings the launcher keeps at PG's value. Then click Export to ZIP again."
     );
 }
 
@@ -1430,7 +1430,7 @@ fn a_low_lag_setting_off_refuses_the_export_and_is_not_fixed_by_it() {
     let err = refused_export(&source, gate());
     assert_eq!(
         err,
-        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: bEnableLocationOffsetFix). With the game closed, click Check for updates: it sets the settings the launcher keeps at PG's value. Then click Export settings again."
+        "Your settings don't pass PG's settings check, so they can't be exported (1 setting: bEnableLocationOffsetFix). With the game closed, click Check for updates: it sets the settings the launcher keeps at PG's value. Then click Export to ZIP again."
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), text);
 }

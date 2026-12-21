@@ -1,9 +1,11 @@
-// ---- UT99 tab: which rows of the import list are sent ----------------------
+// ---- UT99 tab: which rows of the import list are sent and shown ------------
 //
 // The parts of "Settings from another UT99" that decide what a group's box
-// shows and what Import sends. A group's box shows three states: every row
-// ticked, none, or some. A group with some rows ticked still sends those
-// rows, so its box must not look empty.
+// shows, what Import sends and which rows the search and the Show filter
+// leave in view. A group's box shows three states: every row ticked, none,
+// or some. A group with some rows ticked still sends those rows, so its box
+// must not look empty. What is shown never changes what is sent: the
+// search and the filter only take rows out of view.
 
 export interface PickRow<E> {
   id: string;
@@ -146,4 +148,91 @@ export function applyRequest<E>(
   answers: ReadonlyMap<string, boolean>,
 ): { list: number; digest: string; rows: Pick<E>[] } {
   return { list, digest: preview.digest, rows: picksOf(preview.groups, ticked, answers) };
+}
+
+// The number of settings the list offers with the answers given (the "of N
+// settings" of the count above Import): every row of every group, whatever
+// the search or the filter shows.
+export function settingsTotal<E>(groups: PickGroup<E>[], answers: ReadonlyMap<string, boolean>): number {
+  return groups.flatMap((g) => g.rows).reduce((n, r) => n + rowEntries(r, answers).length, 0);
+}
+
+// ---- what the list shows ----------------------------------------------------
+
+// Show: every row, the ticked ones, or the ones not ticked.
+export type Show = "all" | "selected" | "unselected";
+
+// A row as the search sees it: the names it is shown under (its group's and
+// its own) and the keys of the settings it writes.
+export interface FindRow {
+  id: string;
+  names: readonly string[];
+  keys: readonly string[];
+}
+
+export interface FindGroup {
+  group: string;
+  rows: readonly FindRow[];
+}
+
+// The words of a search, lowercased; none for a blank search.
+export function searchTerms(query: string): string[] {
+  return query.toLowerCase().split(/\s+/).filter((t) => t !== "");
+}
+
+// Whether a row matches every word of the search, each in one of its names
+// or keys, without regard to case. Every row matches a blank search.
+export function matchesSearch(row: FindRow, terms: readonly string[]): boolean {
+  const hay = [...row.names, ...row.keys].map((s) => s.toLowerCase());
+  return terms.every((t) => hay.some((h) => h.includes(t)));
+}
+
+// Whether the search or the filter can take a row out of view.
+export function filtering(query: string, show: Show): boolean {
+  return show !== "all" || searchTerms(query).length > 0;
+}
+
+// The ids of the rows in view for this search and filter, with the ticks as
+// they are. Taken when the search or the filter changes and kept while boxes
+// are ticked or cleared, so a row clicked under Selected or Not selected
+// stays where it is (and keeps the focus) until the view is taken again.
+export function viewOf(groups: readonly FindGroup[], query: string, show: Show, ticked: ReadonlySet<string>): Set<string> {
+  const terms = searchTerms(query);
+  return new Set(
+    groups
+      .flatMap((g) => g.rows)
+      .filter((r) => (show === "all" || (show === "selected") === ticked.has(r.id)) && matchesSearch(r, terms))
+      .map((r) => r.id),
+  );
+}
+
+// Whether the rows kept in view are no longer the ones this search and
+// filter would show with the ticks as they are now.
+export function viewStale(
+  view: ReadonlySet<string>,
+  groups: readonly FindGroup[],
+  query: string,
+  show: Show,
+  ticked: ReadonlySet<string>,
+): boolean {
+  const now = viewOf(groups, query, show, ticked);
+  return now.size !== view.size || [...now].some((id) => !view.has(id));
+}
+
+// A group's rows against the view: how many are shown and how many of the
+// hidden ones are ticked. The group's box still ticks or clears all of its
+// rows, the hidden ones too; `hidden` is what its header says about that.
+export interface GroupView {
+  shown: number;
+  hidden: number;
+  hiddenTicked: number;
+}
+
+export function groupView(ids: readonly string[], view: ReadonlySet<string> | null, ticked: ReadonlySet<string>): GroupView {
+  const hiddenIds = view === null ? [] : ids.filter((id) => !view.has(id));
+  return {
+    shown: ids.length - hiddenIds.length,
+    hidden: hiddenIds.length,
+    hiddenTicked: hiddenIds.filter((id) => ticked.has(id)).length,
+  };
 }

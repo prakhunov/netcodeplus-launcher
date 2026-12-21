@@ -15,8 +15,17 @@ import {
   answersFor,
   applyRequest,
   chooseRequest,
+  filtering,
+  groupBox,
+  groupView,
   picksOf,
+  searchTerms,
   setGroup,
+  settingsTotal,
+  viewOf,
+  viewStale,
+  type FindGroup,
+  type Show,
 } from "../../src/ut99-import-pick.js";
 
 interface Entry {
@@ -33,8 +42,10 @@ interface Preview {
   digest: string;
   groups: {
     group: string;
+    label: string;
     rows: {
       id: string;
+      label: string;
       entries: Entry[];
       question: { text: string; key: string; no_label: string | null; no: Entry[]; no_line: string; with: string[] } | null;
     }[];
@@ -141,4 +152,84 @@ test("each After import value is what Import writes at that setting", () => {
   for (const name of ["unanswered", "question unticked", "group unticked"]) {
     assert.deepEqual(after(name), [null, null, null], name);
   }
+});
+
+// The list as the search sees it, as the tab makes it: each row under its
+// group's name and its own, with the keys it writes on Yes and on No.
+const findable: FindGroup[] = preview.groups.map((g) => ({
+  group: g.group,
+  rows: g.rows.map((r) => ({
+    id: r.id,
+    names: [g.label, r.label],
+    keys: [...r.entries, ...(r.question?.no ?? [])].map((e) => e.key),
+  })),
+}));
+const [igplusRow, listRow, opacityRow] = rowIds;
+const ids = (view: ReadonlySet<string>) => rowIds.filter((id) => view.has(id));
+
+test("the search matches each word in a row's names or keys, without regard to case", () => {
+  const all = new Set(rowIds);
+  const found = (query: string) => ids(viewOf(findable, query, "all", all));
+  assert.deepEqual(found("opacity"), [opacityRow], "a row's own name");
+  assert.deepEqual(found("CROSSHAIRS[1]"), [listRow], "a key, in capitals");
+  assert.deepEqual(found("instagib layers"), [igplusRow], "a name word and a key word");
+  assert.deepEqual(found("bUseCrosshairFactory"), [igplusRow], "a key only No writes");
+  assert.deepEqual(found("hud opacity"), [opacityRow], "the group's name narrows nothing on its own");
+  assert.deepEqual(found("hud"), rowIds, "the group's name finds its rows");
+  assert.deepEqual(found("opacity layers"), [], "every word must match");
+  assert.deepEqual(searchTerms("  \t "), []);
+  assert.equal(filtering("  ", "all"), false, "a blank search shows every row");
+  assert.equal(filtering("", "selected"), true);
+});
+
+test("Selected and Not selected split the rows by their ticks, and the search narrows each", () => {
+  const ticked = new Set([igplusRow, opacityRow]);
+  assert.deepEqual(ids(viewOf(findable, "", "selected", ticked)), [igplusRow, opacityRow]);
+  assert.deepEqual(ids(viewOf(findable, "", "unselected", ticked)), [listRow]);
+  assert.deepEqual(ids(viewOf(findable, "opacity", "selected", ticked)), [opacityRow]);
+  assert.deepEqual(ids(viewOf(findable, "opacity", "unselected", ticked)), []);
+});
+
+test("a row ticked or cleared stays in view until the view is taken again", () => {
+  const ticked = new Set(rowIds);
+  const view = viewOf(findable, "", "selected", ticked);
+  assert.equal(viewStale(view, findable, "", "selected", ticked), false);
+  // Clearing a row under Selected: it stays, and the view says it is out of date.
+  ticked.delete(opacityRow);
+  assert.deepEqual(ids(view), rowIds);
+  assert.equal(viewStale(view, findable, "", "selected", ticked), true);
+  // Taken again, the cleared row leaves; ticking it back makes that view out of date.
+  const again = viewOf(findable, "", "selected", ticked);
+  assert.deepEqual(ids(again), [igplusRow, listRow]);
+  ticked.add(opacityRow);
+  assert.equal(viewStale(again, findable, "", "selected", ticked), true);
+});
+
+test("the search and the filter never change the ticks, what Import sends or the total", () => {
+  const c = caseNamed("no");
+  const ticked = new Set(c.ticked);
+  const answers = answersOf(c);
+  const total = settingsTotal(preview.groups, answers);
+  for (const show of ["all", "selected", "unselected"] as Show[]) {
+    for (const query of ["", "opacity", "nothing matches this"]) {
+      viewOf(findable, query, show, ticked);
+      assert.deepEqual([...ticked], c.ticked, `${show} "${query}"`);
+      assert.deepEqual(picksOf(preview.groups, ticked, answers), c.picks, `${show} "${query}"`);
+      assert.equal(settingsTotal(preview.groups, answers), total, `${show} "${query}"`);
+    }
+  }
+  // No writes 3 settings for the IG+ row instead of 1: the total follows the answer.
+  assert.equal(total, 3 + 3 + 1);
+  assert.equal(settingsTotal(preview.groups, new Map()), 1 + 3 + 1);
+});
+
+test("the group's box covers the rows the search hides, and its header counts them", () => {
+  const ticked = new Set([igplusRow, opacityRow]);
+  const view = viewOf(findable, "opacity", "all", ticked);
+  assert.deepEqual(groupView(rowIds, view, ticked), { shown: 1, hidden: 2, hiddenTicked: 1 });
+  assert.deepEqual(groupView(rowIds, null, ticked), { shown: 3, hidden: 0, hiddenTicked: 0 });
+  // The box reads and sets the whole group, not only the row in view.
+  assert.deepEqual(groupBox(rowIds, ticked), { state: "some", on: 2, total: 3 });
+  assert.deepEqual([...setGroup(rowIds, ticked, true)].sort(), [...rowIds].sort());
+  assert.deepEqual([...setGroup(rowIds, ticked, false)], []);
 });

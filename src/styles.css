@@ -2442,18 +2442,3 @@ body {
   }
 }
 
-.ut99-old-ini {
-  margin-bottom: 0.7rem;
-  padding: 0.6rem 0.8rem;
-  border: 1px solid var(--orange);
-  border-left-width: 4px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--orange) 10%, transparent);
-  line-height: 1.5;
-}
-.ut99-old-ini strong {
-  color: #fbbf24;
-}
-:root[data-theme="light"] .ut99-old-ini strong {
-  color: #b45309;
-}

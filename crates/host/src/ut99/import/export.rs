@@ -211,7 +211,7 @@ pub enum ExportError {
     NoCheck,
     /// A settings file the game always has is missing, so the settings
     /// can't be checked.
-    #[error("This install has no {0}, so your settings can't be checked or exported. Start the game once and close it, so the game writes it, then click Export settings again.")]
+    #[error("This install has no {0}, so your settings can't be checked or exported. Start the game once and close it, so the game writes it, then click Export to ZIP again.")]
     Missing(&'static str),
     /// The settings don't pass PG's settings check; the sentence names what
     /// failed and what to do ([`passes`]).
@@ -329,7 +329,7 @@ pub fn passes(files: &PlayerFiles, gate: Gate<'_>) -> Result<(), ExportError> {
     if !fixes.is_empty() {
         text.push_str(" With the game closed, click Check for updates: it sets the settings the launcher keeps at PG's value.");
     }
-    text.push_str(" Then click Export settings again.");
+    text.push_str(" Then click Export to ZIP again.");
     Err(ExportError::NotPg(text))
 }
 
@@ -370,7 +370,7 @@ fn unknown_sentence(names: &[String]) -> String {
         ("are", "them")
     };
     format!(
-        "Your settings can't be fully checked, so they can't be exported: {n} setting{} PG checks {are} missing from your files, and PG's settings list doesn't say what the game uses without {them} ({listed}). Restore PG settings under Advanced options puts PG's file back with {them}; your settings are saved as a backup first. Then click Export settings again.",
+        "Your settings can't be fully checked, so they can't be exported: {n} setting{} PG checks {are} missing from your files, and PG's settings list doesn't say what the game uses without {them} ({listed}). Restore PG settings under Advanced options puts PG's file back with {them}; your settings are saved as a backup first. Then click Export to ZIP again.",
         if n == 1 { "" } else { "s" }
     )
 }

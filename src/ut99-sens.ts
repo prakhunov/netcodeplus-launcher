@@ -1,9 +1,9 @@
 // ---- UT99 tab: mouse sensitivity card ---------------------------------------
 //
 // Sets the installed game's mouse sensitivity, at the field of view and the
-// two mouse speeds in the editor, in one of two ways. "Distance / 360°" has
-// a distance box (centimetres for a full turn at the player's DPI) and a
-// Game sensitivity box. The distance (typed, or as shown) is what is kept:
+// two mouse speeds in the editor, in one of two ways. "UT99 sensitivity" has
+// a distance box (centimetres for a full turn at the player's DPI) linked
+// (⇄) with a Game sensitivity box. The distance (typed, or as shown) is kept:
 // the Game sensitivity box shows the sensitivity that gives it at the DPI,
 // field of view and left/right speed, so a new field of view or speed alone
 // keeps the turn and changes the sensitivity. Only once the player types in
@@ -28,12 +28,14 @@
 // change. The card shows a short summary of what the game has now; "Adjust
 // sensitivity" and "Match my UT4 sensitivity" open the editor below it, one
 // way (and its fields) at a time; the field of view and mouse speed boxes
-// are shared by both. While they type, an "After" line shows what Apply
-// would write, asked from the same backend code (a preview that writes
-// nothing). When up and down turn at another rate than left and right,
-// their distance is shown too. When a setting the turn formula does not
-// model is on (mouse smoothing, acceleration), every distance says "about"
-// and the summary says why.
+// are shared by both and folded away under a line that shows their values.
+// While they type, a Before / After comparison and the "After" line show
+// what Apply would write, asked from the same backend code (a preview that
+// writes nothing). When up and down turn at another rate than left and
+// right, their distance is shown too. When a setting the turn formula does
+// not model is on (mouse smoothing, acceleration), every distance says
+// "about" and the summary says why. While something typed is not applied,
+// Done reads Cancel and puts every box back to what is saved.
 
 import { invoke } from "./ut99-log";
 import { flashResult, resultHtml, showResult, startUt99Action } from "./ut99-result";
@@ -136,6 +138,11 @@ const mouse = {
   readError: "",
   // The "After" line of each way (already escaped HTML); empty = none.
   after: { cm: "", ut4: "" } as Record<Way, string>,
+  // The UT4 boxes as of the last UT4 Apply that went through (they have no
+  // saved value in the game): what Cancel brings back.
+  ut4Kept: { sensitivity: "", fov: "" },
+  // The field of view and mouse speeds fold-out is open.
+  moreOpen: false,
   // The editor is open, showing `mode`'s fields; `opener` is the summary
   // button that opened it, which gets focus back on Done.
   open: false,
@@ -282,8 +289,22 @@ export function initUt99Mouse(): void {
     }
     const ui = target?.closest<HTMLButtonElement>("#ut99-mouse [data-ut99-mouse-ui]")?.dataset.ut99MouseUi;
     if (ui === "cm" || ui === "ut4") selectMode(ui, false);
-    else if (ui === "done") closeEditor();
+    // Cancel while something typed is not applied, else Done.
+    else if (ui === "done") {
+      if (hasEdits()) cancelEdits();
+      else closeEditor();
+    }
   });
+  // `toggle` does not bubble: listen in the capture phase, so the fold-out
+  // stays as the player left it across redraws of the tab.
+  view?.addEventListener(
+    "toggle",
+    (ev) => {
+      const t = ev.target;
+      if (t instanceof HTMLDetailsElement && t.classList.contains("ut99-sens-more")) mouse.moreOpen = t.open;
+    },
+    true,
+  );
   view?.addEventListener("keydown", (ev) => {
     const t = ev.target as HTMLElement | null;
     if (!t?.closest(".ut99-sens-editor")) return;
@@ -334,6 +355,63 @@ function closeEditor(): void {
   mouse.open = false;
   drawEditor();
   document.querySelector<HTMLButtonElement>(`#ut99-mouse [data-ut99-mouse="open-${mouse.opener}"]`)?.focus();
+}
+
+// Something typed is not applied yet: a distance or Game sensitivity, a
+// field of view or mouse speed, a DPI other than the remembered one, or UT4
+// boxes other than the last applied. Not while a change runs (it retires
+// them when it goes through).
+function hasEdits(): boolean {
+  if (mouse.busy) return false;
+  const savedDpi = mouse.status?.dpi != null ? String(mouse.status.dpi) : "";
+  return (
+    mouse.last !== null ||
+    mouse.fovTyped ||
+    mouse.turnSpeedTyped ||
+    mouse.lookSpeedTyped ||
+    (mouse.dpiTyped && mouse.dpi.trim() !== savedDpi) ||
+    mouse.ut4Sensitivity !== mouse.ut4Kept.sensitivity ||
+    mouse.ut4Fov !== mouse.ut4Kept.fov
+  );
+}
+
+// Cancel: drop everything typed and not applied. Typing still to be
+// answered is dropped; the DPI goes back to the remembered one, the UT4
+// boxes to the last applied, and every other box to the game's values (the
+// last read now, the read below brings any newer one). Then fold away.
+function cancelEdits(): void {
+  (["dpi", "shared", "cm", "ut4"] as const).forEach((k) => {
+    clearTimeout(timers[k]);
+    timers[k] = undefined;
+  });
+  mouse.last = null;
+  mouse.dpiTyped = false;
+  mouse.fovTyped = false;
+  mouse.turnSpeedTyped = false;
+  mouse.lookSpeedTyped = false;
+  const s = mouse.status;
+  const restore: [string, string, (v: string) => void][] = [
+    ["ut99-dpi", s?.dpi != null ? String(s.dpi) : "", (v) => (mouse.dpi = v)],
+    ["ut99-ut4-sens", mouse.ut4Kept.sensitivity, (v) => (mouse.ut4Sensitivity = v)],
+    ["ut99-ut4-fov", mouse.ut4Kept.fov, (v) => (mouse.ut4Fov = v)],
+    // Emptied so keep() below fills them from the file.
+    ["ut99-cm360", "", (v) => (mouse.cm = v)],
+    ["ut99-game-sens", "", (v) => (mouse.gameSens = v)],
+    ["ut99-fov", "", (v) => (mouse.fov = v)],
+    ["ut99-speed-x", "", (v) => (mouse.turnSpeed = v)],
+    ["ut99-speed-y", "", (v) => (mouse.lookSpeed = v)],
+  ];
+  restore.forEach(([id, value, set]) => {
+    set(value);
+    setBox(id, value);
+  });
+  mouse.cmExact = null;
+  if (s) keep(s);
+  // keep() asks for previews; Cancel shows none until the player types.
+  staleAfter("cm");
+  staleAfter("ut4");
+  closeEditor();
+  void readNow();
 }
 
 // Show the summary's buttons or the editor, and the chosen way's fields,
@@ -510,7 +588,41 @@ function lookHtml(look: Ut99MouseLook | null, approximate: boolean): string {
   return `<div class="src">${escape(`Up and down: ${turn} (mouse speed up/down ${look.speed}${inverted}).`)}</div>`;
 }
 
-// The After line for a preview of `command`.
+// One side of the Before / After comparison: the turn when both sides have
+// it at the same DPI, else the sensitivity alone.
+function sideHtml(label: string, turn: string | null, sensitivity: string, after: boolean): string {
+  const main = turn
+    ? `<span class="ut99-sens-side-val">${escape(turn)}</span><span class="ut99-sens-side-sub">sensitivity ${escape(sensitivity)}</span>`
+    : `<span class="ut99-sens-side-val">${escape(sensitivity)}</span><span class="ut99-sens-side-sub">sensitivity</span>`;
+  return `<div class="ut99-sens-side${after ? " ut99-sens-side-after" : ""}"><span class="ut99-sens-side-label">${label}</span>${main}</div>`;
+}
+
+// What the game has now beside what Apply would write. No words about
+// which is faster: the numbers say it.
+function compareHtml(a: NonNullable<Ut99MousePreview["after"]>): string {
+  const now = mouse.status?.now ?? null;
+  const sameDpi = now !== null && now.dpi !== null && now.dpi === a.dpi;
+  const turnOf = (cm: number | null, approximate: boolean): string | null =>
+    cm !== null ? `${approximate ? "about " : ""}${cm.toFixed(2)} cm / 360°` : null;
+  const beforeTurn = sameDpi ? turnOf(now.cm360, now.inexact.length > 0) : null;
+  const afterTurn = sameDpi ? turnOf(a.cm360, a.approximate) : null;
+  const both = beforeTurn !== null && afterTurn !== null;
+  const beforeSens = now?.sensitivity != null ? String(now.sensitivity) : "Not set";
+  return `<div class="ut99-sens-compare">${sideHtml(
+    "Before",
+    both ? beforeTurn : null,
+    beforeSens,
+    false,
+  )}<span class="ut99-sens-compare-arrow" aria-hidden="true">→</span>${sideHtml(
+    "After",
+    both ? afterTurn : null,
+    String(Number(a.sensitivity)),
+    true,
+  )}</div>`;
+}
+
+// The After line for a preview of `command`, under the Before / After
+// comparison when it changes something.
 function afterHtml(command: Command, p: Ut99MousePreview): string {
   if (p.refused !== null || p.after === null) return warn(p.refused ?? "");
   const a = p.after;
@@ -523,20 +635,18 @@ function afterHtml(command: Command, p: Ut99MousePreview): string {
           ? "After: no change. The game already has these values."
           : "After: no change. Your sensitivity already gives this turn.";
   else {
-    const set = `sensitivity ${a.sensitivity}, mouse speed ${a.speed}, field of view ${a.fov}`;
-    const values = `(${set})`;
+    const now = mouse.status?.now;
     const about = a.approximate ? "about " : "";
-    const cm =
-      a.cm360 !== null && a.dpi !== null ? `${about}${a.cm360.toFixed(2)} cm for a full turn at ${a.dpi} DPI` : null;
-    if (command === "cm") text = `After: ${cm ?? "the turn you typed"} ${values}.`;
-    else if (command === "game")
-      text = cm ? `After: ${cm} ${values}.` : `After: ${set}. Enter your DPI to see cm / 360°.`;
-    else
-      text = cm
-        ? `After: ${cm}, ${about}the same as in UT4 ${values}.`
-        : `After: ${about}the same turn as in UT4 ${values}.`;
+    const turn = a.cm360 !== null && a.dpi !== null && (now?.cm360 == null || now.dpi !== a.dpi)
+      ? `${about}${a.cm360.toFixed(2)} cm / 360° at ${a.dpi} DPI. `
+      : "";
+    const match = command === "ut4" ? `Matches ${a.approximate ? "approximately " : ""}your UT4 turn. ` : "";
+    const hint = command === "game" && a.dpi === null ? " Enter your DPI to see cm / 360°." : "";
+    text = `${turn}${match}Mouse speed ${a.speed} · Field of view ${a.fov}°${hint}`;
   }
-  return `<div class="src">${escape(text)}</div>${a.unchanged ? "" : lookHtml(a.look, a.approximate)}`;
+  return `${a.unchanged ? "" : compareHtml(a)}<div class="src">${escape(text)}</div>${
+    a.unchanged ? "" : lookHtml(a.look, a.approximate)
+  }`;
 }
 
 // Label/value pairs of the summary.
@@ -588,6 +698,24 @@ function nowHtml(): string {
   ])}`;
 }
 
+// The line on the folded field of view and mouse speeds: the values the
+// boxes hold (the game's, or what was typed), and "changed" when typed.
+function moreSummaryHtml(): string {
+  const fov = mouse.fov.trim();
+  const speed = mouse.turnSpeed.trim();
+  const look = mouse.lookSpeed.trim();
+  const parts = [
+    fov !== "" ? `Field of view ${fov}` : "",
+    speed !== "" ? `mouse speed ${speed}` : "",
+    look !== "" ? `up/down ${look}` : !mouse.lookSpeedTyped && speed !== "" ? "up/down same as left/right" : "",
+  ].filter((p) => p !== "");
+  const text = parts.join(", ");
+  const changed = mouse.fovTyped || mouse.turnSpeedTyped || mouse.lookSpeedTyped;
+  return `${escape(text.charAt(0).toUpperCase() + text.slice(1))}${
+    changed ? `<span class="ut99-sens-more-changed">changed</span>` : ""
+  }`;
+}
+
 // The mouse sensitivity card, shown with the installed game. `disabled` is
 // the tab's own busy state.
 export function mouseHtml(disabled: boolean): string {
@@ -613,13 +741,16 @@ export function mouseHtml(disabled: boolean): string {
       </div>
       <div class="ut99-sens-editor"${hide(!mouse.open)}>
         <div class="ut99-sens-seg" role="tablist" aria-label="Set the sensitivity from">
-          ${tab("cm", "Distance / 360°")}${tab("ut4", "Match UT4")}
+          ${tab("cm", "UT99 sensitivity")}${tab("ut4", "Match UT4")}
         </div>
         <div id="ut99-sens-panel-cm" role="tabpanel" aria-labelledby="ut99-sens-tab-cm"${hide(mouse.mode !== "cm")}>
-          <div class="controls ut99-sens-fields ut99-sens-three">
+          <div class="controls ut99-sens-fields ut99-sens-linked">
             ${box("Mouse DPI", "ut99-dpi", `min="100" max="64000" step="50"`, mouse.dpi)}
-            ${box("cm / 360°", "ut99-cm360", `min="1" max="300" step="0.1"`, mouse.cm)}
-            ${box("Game sensitivity", "ut99-game-sens", `min="0.000001" max="10000" step="0.01"`, mouse.gameSens)}
+            <div class="ut99-sens-pair" role="group" aria-label="Distance and game sensitivity, linked">
+              ${box("cm / 360°", "ut99-cm360", `min="1" max="300" step="0.1"`, mouse.cm)}
+              <span class="ut99-sens-link-mark" aria-hidden="true">⇄</span>
+              ${box("Game sensitivity", "ut99-game-sens", `min="0.000001" max="10000" step="0.01"`, mouse.gameSens)}
+            </div>
           </div>
           <div class="src ut99-sens-hint">Type the distance or the game sensitivity; the other one follows.</div>
           <div id="ut99-mouse-after-cm" class="ut99-sens-after">${mouse.after.cm}</div>
@@ -632,15 +763,18 @@ export function mouseHtml(disabled: boolean): string {
           <div class="src ut99-sens-hint">Enter both as UT4's settings show them.</div>
           <div id="ut99-mouse-after-ut4" class="ut99-sens-after">${mouse.after.ut4}</div>
         </div>
-        <div class="controls ut99-sens-fields ut99-sens-three">
-          ${box("Mouse speed left/right", "ut99-speed-x", `min="0.001" max="1000" step="0.1"`, mouse.turnSpeed)}
-          ${box("Mouse speed up/down", "ut99-speed-y", `min="-1000" max="1000" step="0.1"`, mouse.lookSpeed)}
-          ${box("Field of view", "ut99-fov", `min="80" max="130" step="1"`, mouse.fov)}
-        </div>
-        <div class="src ut99-sens-note">Apply sets the sensitivity together with this field of view and these mouse speeds. Boxes you leave as they are keep the game's values. A negative up/down speed turns up and down the other way.</div>
+        <details class="ut99-sens-more"${mouse.moreOpen ? " open" : ""}>
+          <summary><span class="ut99-sens-more-title">Mouse speeds &amp; field of view</span><span id="ut99-mouse-more-sum" class="ut99-sens-more-sum">${moreSummaryHtml()}</span></summary>
+          <div class="controls ut99-sens-fields ut99-sens-three">
+            ${box("Mouse speed left/right", "ut99-speed-x", `min="0.001" max="1000" step="0.1"`, mouse.turnSpeed)}
+            ${box("Mouse speed up/down", "ut99-speed-y", `min="-1000" max="1000" step="0.1"`, mouse.lookSpeed)}
+            ${box("Field of view", "ut99-fov", `min="80" max="130" step="1"`, mouse.fov)}
+          </div>
+          <div class="src ut99-sens-note">Apply sets the sensitivity together with this field of view and these mouse speeds. Boxes you leave as they are keep the game's values. A negative up/down speed turns up and down the other way.</div>
+        </details>
         <div class="ut99-sens-buttons">
           <button type="button" data-ut99-mouse="apply"${applyDis}>Apply sensitivity</button>
-          <button type="button" class="ut99-secondary" data-ut99-mouse-ui="done">Done</button>
+          <button type="button" class="ut99-secondary" id="ut99-mouse-done" data-ut99-mouse-ui="done">${hasEdits() ? "Cancel" : "Done"}</button>
         </div>
       </div>
       <div id="ut99-mouse-error">${mouse.readError}</div>
@@ -650,18 +784,23 @@ export function mouseHtml(disabled: boolean): string {
 
 // Redraw the card's text and the controls' disabled state, leaving the
 // inputs (and what has focus) alone. The tabs and Done stay usable while a
-// change runs; Apply also waits while a read is on its way.
+// change runs; Apply also waits while a read is on its way. Done reads
+// Cancel while something typed is not applied.
 function drawMouseParts(): void {
   const parts: [string, string][] = [
     ["ut99-mouse-now", nowHtml()],
     ["ut99-mouse-after-cm", mouse.after.cm],
     ["ut99-mouse-after-ut4", mouse.after.ut4],
     ["ut99-mouse-error", mouse.readError],
+    ["ut99-mouse-more-sum", moreSummaryHtml()],
   ];
   parts.forEach(([id, html]) => {
     const el = document.getElementById(id);
     if (el) el.innerHTML = html;
   });
+  const done = document.getElementById("ut99-mouse-done");
+  const label = hasEdits() ? "Cancel" : "Done";
+  if (done && done.textContent !== label) done.textContent = label;
   const off = mouse.busy || mouse.tabBusy;
   document
     .querySelectorAll<HTMLInputElement | HTMLButtonElement>("#ut99-mouse input, #ut99-mouse [data-ut99-mouse]")
@@ -694,6 +833,7 @@ async function change(way: Way): Promise<void> {
     mouse.fovTyped = false;
     mouse.turnSpeedTyped = false;
     mouse.lookSpeedTyped = false;
+    if (way === "ut4") mouse.ut4Kept = { sensitivity: mouse.ut4Sensitivity, fov: mouse.ut4Fov };
     keep(c.status);
     flashResult("mouse", `<span class="ok">${escape(c.message)}</span>`);
     clearTimeout(timers.dpi);

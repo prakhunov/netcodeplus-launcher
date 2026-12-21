@@ -8461,10 +8461,9 @@ mod tests {
         assert_eq!(settings.renderers.len(), 6);
         let json = serde_json::to_value(&settings).unwrap();
         assert_eq!(json["renderers"][0]["id"], "D3D11Drv.D3D11RenderDevice");
-        assert_eq!(
-            json["renderers"][5]["label"],
-            "Direct3D 9 (not recommended)"
-        );
+        assert_eq!(json["renderers"][3]["label"], "OpenGL");
+        assert_eq!(json["renderers"][4]["label"], "XOpenGL");
+        assert_eq!(json["renderers"][5]["label"], "Direct3D 9");
 
         // Keys that disagree name no renderer at all.
         let mixed = GAME_INI.replacen(

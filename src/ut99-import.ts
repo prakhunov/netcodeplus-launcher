@@ -1,25 +1,45 @@
 // ---- UT99 tab: settings from another UT99 ---------------------------------
 //
-// "Import settings", a full-width card under "Game settings" in the
-// installed view. The player picks their other UT99 folder, or a .zip file
-// made with Export settings (the backend checks it and unpacks it into a
-// folder of the launcher's own, then reads that folder the same way); the
-// backend (src-tauri ut99::import) reads its settings files, which it never
-// changes, and answers with a grouped list: this install's value next to the
-// old one, with a box per group and per row. While the list is read and
-// shown, the card is the tab's only content (ut99-import.css hides the rest
-// while #ut99-import has .ut99-import-open): Back to UT99, Cancel and Escape
-// leave it, focus goes back to what opened it. Import sends exactly the
-// ticked rows as they were shown; the backend refuses when anything changed
-// since, and backs the settings files up before it changes the first one.
-// Export settings saves this install's settings files, without saved
-// passwords, and the crosshair and hit sound files they name into one .zip.
-// Also reached from the message after a first install and from the old-ini
-// note.
+// "Transfer settings", a full-width card under "Game settings" in the
+// installed view, in two equal columns: Import settings (From UT99 folder…,
+// From ZIP file…) and Export settings (Export to ZIP…). The player picks
+// their other UT99 folder, or a .zip file made with Export to ZIP (the
+// backend checks it and unpacks it into a folder of the launcher's own, then
+// reads that folder the same way); the backend (src-tauri ut99::import)
+// reads its settings files, which it never changes, and answers with a
+// grouped list: this install's value next to the old one, with a box per
+// group and per row. While the list is read and shown, the card is the
+// tab's only content (ut99-import.css hides the rest while #ut99-import has
+// .ut99-import-open): Back to UT99, Cancel and Escape leave it, focus goes
+// back to what opened it. Above the list, a search (names and keys), a Show
+// filter (All, Selected, Not selected) and Collapse all only change what is
+// in view, never what is ticked or counted. Import sends exactly the ticked
+// rows as they were shown; the backend refuses when anything changed since,
+// and backs the settings files up before it changes the first one (or asks
+// first, when the player keeps no backups). Export to ZIP saves this
+// install's settings files, without saved passwords, and the crosshair and
+// hit sound files they name into one .zip. Also reached from the message
+// after a first install and from the old-ini note.
 
 import { open, save } from "@tauri-apps/plugin-dialog";
 
-import { afterValue, answer, answersFor, applyRequest, chooseRequest, groupBox, rowEntries, setGroup } from "./ut99-import-pick";
+import {
+  afterValue,
+  answer,
+  answersFor,
+  applyRequest,
+  chooseRequest,
+  filtering,
+  groupBox,
+  groupView,
+  rowEntries,
+  setGroup,
+  settingsTotal,
+  viewOf,
+  viewStale,
+  type FindGroup,
+  type Show,
+} from "./ut99-import-pick";
 import { askStep } from "./ut99-ask";
 import { notesHtml } from "./ut99-backups";
 import { invoke } from "./ut99-log";
@@ -173,6 +193,12 @@ const imp = {
   answers: new Map<string, boolean>(),
   // Groups whose rows are shown.
   open: new Set<string>(),
+  // The search, the Show filter, and the ids of the rows they left in view
+  // when last applied (null: every row is shown). Ticking a box keeps the
+  // rows in view as they are; see viewOf.
+  query: "",
+  show: "all" as Show,
+  view: null as Set<string> | null,
   keptOpen: false,
   // The tab disables its controls (an install or another change runs).
   tabBusy: false,
@@ -216,10 +242,6 @@ function shown(value: string | null, bind: boolean): string {
   return `<code>${escape(value)}</code>`;
 }
 
-function changes(n: number): string {
-  return `${n} change${n === 1 ? "" : "s"}`;
-}
-
 // "sensitivity 6 → 1.36, field of view 106 → 101" for the mouse group.
 function mouseSummary(group: Row[]): string {
   const entries = group.flatMap((r) => r.entries);
@@ -230,7 +252,7 @@ function mouseSummary(group: Row[]): string {
   if (sens) parts.push(`sensitivity ${escape(num(sens.now))} → ${escape(num(sens.yours))}`);
   const fov = pick("DefaultFOV") ?? pick("DesiredFOV");
   if (fov) parts.push(`field of view ${escape(num(fov.now))} → ${escape(num(fov.yours))}`);
-  return parts.length ? parts.join(", ") : changes(entries.length);
+  return parts.length ? parts.join(", ") : settings(entries.length);
 }
 
 // The renderer row (mirrors look::RENDERER): its values are named as the
@@ -326,6 +348,46 @@ function isOpen(): boolean {
 
 function settings(n: number): string {
   return `${n} setting${n === 1 ? "" : "s"}`;
+}
+
+// A row of the list is an "item" (one box), which can hold several
+// settings: the counts name each for what it counts.
+function items(n: number): string {
+  return `${n} item${n === 1 ? "" : "s"}`;
+}
+
+// The list as the search sees it: each row under its group's name, its own
+// and the names of the renderers its settings are in, with the keys of what
+// it writes on Yes and on No.
+function findGroups(p: Preview): FindGroup[] {
+  return p.groups.map((g) => ({
+    group: g.group,
+    rows: g.rows.map((r) => {
+      const entries = [...r.entries, ...(r.question?.no ?? [])];
+      const where = entries.map((e) => SECTION_NAMES[e.section.toLowerCase()]).filter((n): n is string => n !== undefined);
+      return { id: r.id, names: [g.label, r.label, ...where], keys: entries.map((e) => e.key) };
+    }),
+  }));
+}
+
+// The search or the Show filter changed: the rows in view are taken again
+// with the ticks as they are, and every group with a row in view opens so
+// its rows are seen. Ticks, answers and counts stay as they are.
+function applyView(): void {
+  const p = imp.preview;
+  if (!p || !filtering(imp.query, imp.show)) {
+    imp.view = null;
+    return;
+  }
+  const view = viewOf(findGroups(p), imp.query, imp.show, imp.ticked);
+  imp.view = view;
+  for (const g of p.groups) if (g.rows.some((r) => view.has(r.id))) imp.open.add(g.group);
+}
+
+// The groups with a row in view.
+function shownGroups(p: Preview): Preview["groups"] {
+  const view = imp.view;
+  return view === null ? p.groups : p.groups.filter((g) => g.rows.some((r) => view.has(r.id)));
 }
 
 // The "After import" value: what the import writes at that setting with the
@@ -429,27 +491,38 @@ function rowHtml(r: Row, disabled: string): string {
     })
     .join("");
   return `<li class="${cls}"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
-    <span class="src">${changes(subs.length)}, together</span>${note}${held}${packs}<div class="ut99-import-subs"><div class="ut99-import-sub ut99-import-subhead src" aria-hidden="true">${headCells()}</div>${inner}</div></li>`;
+    <span class="src">${settings(subs.length)}, imported together</span>${note}${held}${packs}<div class="ut99-import-subs"><div class="ut99-import-sub ut99-import-subhead src" aria-hidden="true">${headCells()}</div>${inner}</div></li>`;
 }
 
-// A group: its box ticks or clears every row; the rest of its header shows
-// or hides the rows, whatever the box says.
+// A group: its box ticks or clears every row of the group, the ones the
+// search or the Show filter hides too (its header says how many are
+// hidden); the rest of its header shows or hides the rows, whatever the box
+// says. A group with no row in view isn't drawn.
 function groupHtml(g: Preview["groups"][number], dis: string): string {
-  const box = groupBox(
-    g.rows.map((r) => r.id),
-    imp.ticked,
-  );
+  const ids = g.rows.map((r) => r.id);
+  const box = groupBox(ids, imp.ticked);
+  const seen = groupView(ids, imp.view, imp.ticked);
+  if (seen.shown === 0) return "";
+  const view = imp.view;
+  const inView = view === null ? g.rows : g.rows.filter((r) => view.has(r.id));
   // A group with some rows ticked sends those rows: its box shows that
   // (drawn mixed by markMixed), with the count beside it.
   const mark = box.state === "all" ? " checked" : box.state === "some" ? ` data-ut99-import-mixed aria-checked="mixed"` : "";
-  const check = `<input type="checkbox" data-ut99-import-group="${escape(g.group)}" aria-label="${escape(g.label)}"${mark}${dis} />`;
-  const summary =
-    g.group === "mouse" ? mouseSummary(g.rows) : changes(g.rows.reduce((n, r) => n + (chosen(r)?.entries.length ?? 0), 0));
+  const boxSays = `Select or clear all ${items(box.total)} in ${g.label}${seen.hidden ? ", including the ones not shown" : ""}`;
+  const check = `<input type="checkbox" data-ut99-import-group="${escape(g.group)}" aria-label="${escape(boxSays)}" title="${escape(boxSays)}"${mark}${dis} />`;
+  const writes = g.rows.reduce((n, r) => n + (chosen(r)?.entries.length ?? 0), 0);
+  const summary = g.group === "mouse" ? mouseSummary(g.rows) : writes === 0 ? "no settings to import" : `${settings(writes)} to import`;
   const isOpen = imp.open.has(g.group);
   const id = `ut99-import-g-${escape(g.group)}`;
   const body = isOpen
     ? `<div id="${id}"><div class="ut99-import-head src">${headCells()}</div>
-       <ul>${g.rows.map((r) => rowHtml(r, dis)).join("")}</ul></div>`
+       <ul>${inView.map((r) => rowHtml(r, dis)).join("")}</ul></div>`
+    : "";
+  // Rows out of view still count and are still sent: said under the header.
+  const hidden = seen.hidden
+    ? `<div class="src ut99-import-hidden">${seen.hidden} of its ${items(box.total)} ${seen.hidden === 1 ? "is" : "are"} not shown${
+        seen.hiddenTicked ? ` (${seen.hiddenTicked} still selected)` : ""
+      }. The group's box selects or clears all of them.</div>`
     : "";
   const notes = g.notes.map((n) => `<div class="src">${escape(n)}</div>`).join("");
   return `<section class="ut99-import-group">
@@ -459,8 +532,31 @@ function groupHtml(g: Preview["groups"][number], dis: string): string {
       }>
         <span class="ut99-import-chev" aria-hidden="true"></span><strong>${escape(g.label)}</strong>
         <span class="src">${summary}</span>
-        <span class="ut99-import-count ut99-import-${box.state}">${box.on} of ${box.total} selected</span></button></div>
-    ${notes}${body}</section>`;
+        <span class="ut99-import-count ut99-import-${box.state}">${box.on} of ${items(box.total)} selected</span></button></div>
+    ${hidden}${notes}${body}</section>`;
+}
+
+// Above the groups: the search, the Show filter and Collapse all. They
+// change what is in view only. Under them, how many items are in view and,
+// when ticking has made the rows in view differ from what the filter would
+// pick now, a way to take the view again (the rows stay put until then, so
+// a row just ticked doesn't vanish from under the pointer or the focus).
+function toolsHtml(p: Preview): string {
+  const showBtn = (show: Show, label: string) =>
+    `<button type="button" class="ut99-import-seg" data-ut99-import="show" data-show="${show}" aria-pressed="${imp.show === show}">${label}</button>`;
+  const anyOpen = shownGroups(p).some((g) => imp.open.has(g.group));
+  const view = imp.view;
+  const status = view === null ? "" : `Showing ${view.size} of ${items(rows(p).length)}.`;
+  const stale =
+    view !== null && viewStale(view, findGroups(p), imp.query, imp.show, imp.ticked)
+      ? `<span class="src">Rows stay in place while you tick them.</span><button type="button" class="link-btn" data-ut99-import="refreshview">Refresh the view</button>`
+      : "";
+  return `<div class="ut99-import-tools">
+      <input type="search" id="ut99-import-search" class="ut99-import-search" placeholder="Search names and keys" aria-label="Search settings by name or key" autocomplete="off" spellcheck="false" value="${escape(imp.query)}" />
+      <div class="ut99-import-segs" role="group" aria-label="Show">${showBtn("all", "All")}${showBtn("selected", "Selected")}${showBtn("unselected", "Not selected")}</div>
+      <button type="button" class="link-btn ut99-import-collapse" data-ut99-import="collapse">${anyOpen ? "Collapse all" : "Expand all"}</button>
+    </div>
+    <div class="ut99-row ut99-import-viewline"><span class="src" role="status">${status}</span>${stale}</div>`;
 }
 
 // The top of the list and of its reading: the way back, and the title the
@@ -501,6 +597,14 @@ function previewHtml(p: Preview): string {
       : `There are no settings to import from the ${what} you picked.`;
   const nothing = p.groups.length === 0 ? `<div class="${p.unread.length ? "warn" : "ok"}">${nothingText}</div>` : "";
   const groups = p.groups.map((g) => groupHtml(g, dis)).join("");
+  // The search and the filter left nothing in view.
+  const noMatch =
+    imp.view !== null && imp.view.size === 0
+      ? `<div class="src ut99-import-nomatch">No items match. Ticks and counts are unchanged. <button type="button" class="link-btn" data-ut99-import="clearfilter">Show all items</button></div>`
+      : "";
+  const tools = p.groups.length ? toolsHtml(p) : "";
+  // Crosshair and hit sound files in the list are loaded by the game.
+  const trust = rows(p).some((r) => r.packs.length > 0) ? `<div class="ut99-import-trust" role="note">${TRUST}</div>` : "";
   const kept = p.kept.length
     ? `<div class="ut99-import-kept"><div class="ut99-row"><strong>Kept as it is: ${settings(p.kept.length)}</strong>
         <button type="button" class="link-btn" data-ut99-import="kept" aria-expanded="${imp.keptOpen}">${
@@ -512,15 +616,22 @@ function previewHtml(p: Preview): string {
     ? `<div class="ut99-row ut99-import-demos"><span class="src">Your demos and screenshots stay in the folder you picked.</span>
         <button type="button" class="link-btn" data-ut99-import="source">Open the folder</button></div>`
     : "";
-  const total = rows(p).reduce((sum, r) => sum + rowEntries(r, imp.answers).length, 0);
+  const total = settingsTotal(p.groups, imp.answers);
+  const all = rows(p);
+  const on = all.filter((r) => imp.ticked.has(r.id)).length;
   const n = imp.choice?.settings ?? 0;
+  // With backups kept, Import backs up first without asking; with none, it
+  // asks (askStep), so the line only says what will happen.
+  const backupLine = backsUpAutomatically(hooks.backupsKept())
+    ? "Your settings are backed up first, so you can undo the import."
+    : "Import will ask whether to back up your settings first. Without a backup, the import can't be undone.";
   const footer = p.groups.length
     ? `<div class="ut99-import-footrow">
         <div><strong class="ut99-import-total">${
           // The count is of the choice before, while the one for the ticks and answers as they are is asked for.
           imp.choosing ? "Updating the list…" : `${n} of ${settings(total)} selected`
-        }</strong>
-          <div class="src">We'll back up your settings so you can undo the import.</div></div>
+        }</strong> <span class="src ut99-import-items">in ${on} of ${items(all.length)}</span>
+          <div class="src">${backupLine}</div></div>
         <div class="ut99-row ut99-import-footbtns">
           <button type="button" class="link-btn" data-ut99-import="cancel"${imp.busy ? " disabled" : ""}>Cancel</button>
           <button type="button" class="ut99-primary" data-ut99-import="apply"${n === 0 || dis || imp.choosing ? " disabled" : ""}>${
@@ -528,34 +639,42 @@ function previewHtml(p: Preview): string {
           }</button></div></div>`
     : `<div class="ut99-import-footrow"><span></span><div class="ut99-row ut99-import-footbtns">
         <button type="button" class="ut99-secondary" data-ut99-import="cancel">Back to UT99</button></div></div>`;
-  return `${topHtml()}${from}${unread}${nothing}${groups}${kept}${demos}
+  return `${topHtml()}${from}${trust}${unread}${nothing}${tools}<div class="ut99-import-groups"${imp.choosing ? ` aria-busy="true"` : ""}>${groups}${noMatch}</div>${kept}${demos}
     <div class="ut99-import-footer">${msgHtml()}${footer}</div>`;
 }
 
-// The card's line and buttons when no list is open. Only states: what the
-// card is for. What an Import did is that click's result (the store), never
-// this.
-function idleState(dis: string): [string, string] {
-  const choose = `<button type="button" class="ut99-secondary" data-ut99-import="pick"${dis}>Choose folder…</button><button type="button" class="ut99-secondary" data-ut99-import="pickzip"${dis}>Import from export (.zip)</button>`;
-  const what = `<div class="src">Choose the UT99 folder containing System to review your binds, mouse, HUD and IG+ settings. Your old files won't change.</div>`;
-  return [what, choose];
-}
-
-// Said wherever the player picks what to import from: a folder or a file
-// can carry crosshair and hit sound files, which the game loads.
+// Said wherever the player picks what to import from, and above a list that
+// copies such files: a folder or a file can carry crosshair and hit sound
+// files, which the game loads.
 const TRUST =
-  "Crosshair and hit sound files from what you import go into your game, so only import from your own UT99 folder or from a file made by someone you trust.";
+  "Only import from sources you trust. UT99 loads imported crosshair and hit sound files.";
 
+// The card when no list is open, in two equal columns: Import settings and
+// Export settings. Only states what each is for; what an Import or an export
+// did is that click's result (the store), never this.
 function idleHtml(): string {
   const dis = imp.busy || imp.tabBusy || imp.scanning ? " disabled" : "";
-  const [line, buttons] = idleState(dis);
-  const exportBtn = `<button type="button" class="ut99-secondary" data-ut99-import="export"${dis}>${
-    imp.exporting ? "Exporting…" : "Export settings"
-  }</button>`;
-  return `<div class="ut99-import-idle"><div class="ut99-import-text"><h3>Import settings</h3>${line}<div class="src">${TRUST}</div></div>
-    <div class="ut99-row ut99-import-btns">${buttons}</div></div>
-    <div class="ut99-import-idle ut99-import-export"><div class="ut99-import-text"><div class="src">Export settings saves your settings and the crosshair and hit sound files they use into one .zip file, which Import from export (.zip) reads on another PC. Saved passwords are left out of the file.</div></div>
-    <div class="ut99-row ut99-import-btns">${exportBtn}</div></div>${msgHtml()}`;
+  return `<h3 class="ut99-import-h">Transfer settings</h3>
+    <div class="ut99-import-transfer">
+      <section class="ut99-import-col" aria-labelledby="ut99-import-in">
+        <h4 id="ut99-import-in">Import settings</h4>
+        <div class="src">Review binds, mouse, HUD and IG+ settings before importing. Choose the folder containing System or a launcher ZIP.</div>
+        <div class="src">Your original files stay unchanged.</div>
+        <div class="ut99-row ut99-import-btns">
+          <button type="button" class="ut99-secondary" data-ut99-import="pick"${dis}>From UT99 folder…</button>
+          <button type="button" class="ut99-secondary" data-ut99-import="pickzip"${dis}>From ZIP file…</button>
+        </div>
+      </section>
+      <section class="ut99-import-col" aria-labelledby="ut99-import-out">
+        <h4 id="ut99-import-out">Export settings</h4>
+        <div class="src">Save your settings, crosshairs and hit sounds in one ZIP file for another PC.</div>
+        <div class="src ut99-import-nopw">Saved passwords and binds that might contain one are excluded.</div>
+        <div class="ut99-row ut99-import-btns">
+          <button type="button" class="ut99-secondary" data-ut99-import="export"${dis}>${imp.exporting ? "Exporting…" : "Export to ZIP…"}</button>
+        </div>
+      </section>
+    </div>
+    <div class="ut99-import-trust" role="note">${TRUST}</div>${msgHtml()}`;
 }
 
 function inner(): string {
@@ -570,7 +689,7 @@ export function importHtml(disabled: boolean, renderers: { id: string; label: st
   imp.tabBusy = disabled;
   imp.renderers = renderers;
   const wide = isOpen() ? " ut99-import-open" : "";
-  const keep = focusKey();
+  const keep = focusMark();
   // The tab puts the returned markup in place right after this call.
   queueMicrotask(() => {
     markMixed();
@@ -586,28 +705,44 @@ function markMixed(): void {
     .forEach((box) => (box.indeterminate = true));
 }
 
-// A selector for the control in the card that has the focus, to find it
-// again after the card is drawn again. `null` when the focus is elsewhere.
-function focusKey(): string | null {
-  const a = document.activeElement;
-  if (!(a instanceof HTMLElement) || !a.closest("#ut99-import")) return null;
-  const d = a.dataset;
-  if (d.ut99ImportRow !== undefined) return `[data-ut99-import-row="${CSS.escape(d.ut99ImportRow)}"]`;
-  if (d.ut99ImportGroup !== undefined) return `[data-ut99-import-group="${CSS.escape(d.ut99ImportGroup)}"]`;
-  if (d.ut99Import !== undefined) {
-    const group = d.group !== undefined ? `[data-group="${CSS.escape(d.group)}"]` : "";
-    return `[data-ut99-import="${CSS.escape(d.ut99Import)}"]${group}`;
-  }
-  return a.id ? `#${CSS.escape(a.id)}` : null;
+// The control in the card that has the focus, to find it again after the
+// card is drawn again: a selector for it and, in the search, where the caret
+// was. `null` when the focus is elsewhere.
+interface FocusMark {
+  key: string;
+  caret: [number, number] | null;
 }
 
-// The focus back on that control; on the list's title when it is gone or
-// off while the list is open.
-function restoreFocus(key: string | null): void {
-  if (!key) return;
-  const el = document.getElementById("ut99-import")?.querySelector<HTMLElement>(key);
+function focusMark(): FocusMark | null {
+  const a = document.activeElement;
+  if (!(a instanceof HTMLElement) || !a.closest("#ut99-import")) return null;
+  const caret: [number, number] | null =
+    a instanceof HTMLInputElement && a.selectionStart !== null && a.selectionEnd !== null ? [a.selectionStart, a.selectionEnd] : null;
+  const d = a.dataset;
+  const attr = (name: string, value: string | undefined) => (value === undefined ? "" : `[${name}="${CSS.escape(value)}"]`);
+  const key =
+    d.ut99ImportRow !== undefined
+      ? attr("data-ut99-import-row", d.ut99ImportRow)
+      : d.ut99ImportGroup !== undefined
+        ? attr("data-ut99-import-group", d.ut99ImportGroup)
+        : d.ut99ImportAnswer !== undefined
+          ? `${attr("data-ut99-import-answer", d.ut99ImportAnswer)}${attr("value", (a as HTMLInputElement).value)}`
+          : d.ut99Import !== undefined
+            ? `${attr("data-ut99-import", d.ut99Import)}${attr("data-group", d.group)}${attr("data-show", d.show)}`
+            : a.id
+              ? `#${CSS.escape(a.id)}`
+              : null;
+  return key === null ? null : { key, caret };
+}
+
+// The focus back on that control (and the caret where it was); on the
+// list's title when it is gone or off while the list is open.
+function restoreFocus(mark: FocusMark | null): void {
+  if (!mark) return;
+  const el = document.getElementById("ut99-import")?.querySelector<HTMLElement>(mark.key);
   if (el && !(el instanceof HTMLButtonElement && el.disabled) && !(el instanceof HTMLInputElement && el.disabled)) {
     el.focus({ preventScroll: true });
+    if (mark.caret && el instanceof HTMLInputElement && el.type === "search") el.setSelectionRange(...mark.caret);
   } else if (isOpen()) {
     document.getElementById("ut99-import-title")?.focus({ preventScroll: true });
   }
@@ -638,7 +773,7 @@ function redraw(): void {
   }
   const open = isOpen();
   const content = el.closest<HTMLElement>(".content");
-  const keep = focusKey();
+  const keep = focusMark();
   if (open && !drawnOpen) imp.scrolledTo = content?.scrollTop ?? 0;
   el.classList.toggle("ut99-import-open", open);
   el.innerHTML = inner();
@@ -703,7 +838,7 @@ async function pickUt99ImportZip(): Promise<void> {
     file = await open({
       directory: false,
       multiple: false,
-      title: "Choose a .zip file made with Export settings",
+      title: "Choose a .zip file made with Export to ZIP",
       filters: [{ name: "Settings export", extensions: ["zip"] }],
     });
   } catch (err) {
@@ -736,12 +871,16 @@ async function pickUt99ImportZip(): Promise<void> {
   await scan("", unpacked.name, file, unpacked.id);
 }
 
-// The list is gone; the folder of an export file it came from goes too.
+// The list is gone; the folder of an export file it came from goes too, and
+// the search and the filter start empty for the next list.
 function dropList(): void {
   imp.preview = null;
   imp.choice = null;
   imp.zip = null;
   imp.unpacked = null;
+  imp.query = "";
+  imp.show = "all";
+  imp.view = null;
   if (imp.list !== null) {
     void invoke("ut99_import_discard", { id: imp.list }).catch(() => {});
     imp.list = null;
@@ -777,6 +916,9 @@ async function scan(dir: string, zip: string | null = null, reading: string = di
     // A group with a question starts open, so the question is seen.
     imp.open = new Set(p.groups.filter((g) => g.rows.some((r) => r.question)).map((g) => g.group));
     imp.keptOpen = false;
+    // A list read again (Change folder, or a list that changed before
+    // Import) keeps the search and the filter, applied to the new rows.
+    applyView();
     void refreshChoice();
   } catch (err) {
     if (seq !== readSeq) return;
@@ -903,8 +1045,12 @@ async function apply(): Promise<void> {
     const now = await refreshStatus();
     if (now === undefined ? refused.kind === "other" : now !== before) dropList();
     else if (refused.kind === "changed") relist = true;
-    // The unanswered question is shown: its group opens.
+    // The unanswered question is shown: the search and the filter are
+    // cleared, so its row is in view, and its group opens.
     else if (refused.kind === "unanswered" && imp.preview) {
+      imp.query = "";
+      imp.show = "all";
+      imp.view = null;
       for (const g of imp.preview.groups) if (g.rows.some((r) => r.question)) imp.open.add(g.group);
     }
     // User.ini may have changed before it stopped, as after a whole import.
@@ -971,7 +1117,37 @@ export function initUt99Import(given: ImportHooks): void {
       if (imp.open.has(group)) imp.open.delete(group);
       else imp.open.add(group);
       redraw();
+    } else if (action === "show") {
+      const show = btn.dataset.show;
+      if (show !== "all" && show !== "selected" && show !== "unselected") return;
+      imp.show = show;
+      applyView();
+      redraw();
+    } else if (action === "collapse" && imp.preview) {
+      // Collapse all when a group in view is open, else Expand all.
+      const groups = shownGroups(imp.preview);
+      if (groups.some((g) => imp.open.has(g.group))) imp.open.clear();
+      else for (const g of groups) imp.open.add(g.group);
+      redraw();
+    } else if (action === "refreshview" || action === "clearfilter") {
+      if (action === "clearfilter") {
+        imp.query = "";
+        imp.show = "all";
+      }
+      applyView();
+      redraw();
+      // The button clicked is gone: the focus goes to the search.
+      document.getElementById("ut99-import-search")?.focus({ preventScroll: true });
     }
+  });
+  // Typing in the search takes the rows in view again; the card is drawn
+  // again with the focus and the caret kept in the search.
+  view?.addEventListener("input", (ev) => {
+    const t = ev.target;
+    if (!(t instanceof HTMLInputElement) || t.id !== "ut99-import-search") return;
+    imp.query = t.value;
+    applyView();
+    redraw();
   });
   view?.addEventListener("change", (ev) => {
     const t = ev.target as HTMLInputElement | null;
@@ -999,10 +1175,20 @@ export function initUt99Import(given: ImportHooks): void {
       toggleGroup(group, t.checked);
     }
   });
-  // Escape leaves the list wherever the focus is, while the card is shown.
+  // Escape in a search with text clears the search; otherwise Escape leaves
+  // the list wherever the focus is, while the card is shown.
   document.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Escape" || ev.defaultPrevented || !isOpen() || imp.busy) return;
+    if (ev.key !== "Escape" || ev.defaultPrevented || !isOpen()) return;
     if (!document.getElementById("ut99-import")?.getClientRects().length) return;
+    const t = ev.target;
+    if (t instanceof HTMLInputElement && t.id === "ut99-import-search" && imp.query !== "") {
+      ev.preventDefault();
+      imp.query = "";
+      applyView();
+      redraw();
+      return;
+    }
+    if (imp.busy) return;
     ev.preventDefault();
     closeList();
   });
