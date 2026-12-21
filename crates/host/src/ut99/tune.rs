@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use thiserror::Error;
 
+use super::backup::Held;
 use super::boundary::{Closed, Refused};
 use super::commit;
 use super::ini::{IniDoc, IniError};
@@ -199,6 +200,20 @@ pub enum TuneError {
         /// The file's name.
         file: &'static str,
     },
+
+    /// The step couldn't be recorded before the first write ([`apply_from`]):
+    /// nothing was written. The sentence says why.
+    #[error("{0}")]
+    NotRecorded(String),
+}
+
+/// Why [`apply_from`] stopped, and the files it had written by then.
+#[derive(Debug)]
+pub struct Stopped {
+    /// The files written before it stopped, by name, in the order written.
+    pub written: Vec<&'static str>,
+    /// Why it stopped.
+    pub error: TuneError,
 }
 
 /// Apply `edits` to the ini files of the game in use, inside the boundary
@@ -221,49 +236,94 @@ pub enum TuneError {
 /// or a file can't be read or written, [`TuneError::MissingSection`] and
 /// [`TuneError::Ini`] as [`edit_doc`].
 pub fn apply(inside: &Closed<'_>, edits: &[Edit]) -> Result<(), TuneError> {
-    apply_with(inside, edits, &mut |from, to| std::fs::rename(from, to))
+    apply_with(inside, edits, None, &mut || Ok(()), &mut |from, to| {
+        std::fs::rename(from, to)
+    })
+    .map(drop)
+    .map_err(|stopped| stopped.error)
 }
 
-/// [`apply`] with each try of a rename over a file made by `rename`. Tests
-/// fail a try here.
+/// [`apply`] over the bytes `base` holds (a backup just taken), not those
+/// the files hold now: the edits are worked out from them, and a file is
+/// replaced only while it still holds them, so a save made after they were
+/// taken is never written over and stops it. Without `base`, as [`apply`].
+/// `writing` is asked once, right before the first write; when it fails,
+/// nothing is written. Returns the files written, by name, in order.
+///
+/// # Errors
+///
+/// As [`apply`], with the files written before it stopped; a file `base`
+/// holds none of is [`TuneError::MissingFile`];
+/// [`TuneError::NotRecorded`] when `writing` failed.
+pub fn apply_from(
+    inside: &Closed<'_>,
+    edits: &[Edit],
+    base: Option<&Held>,
+    writing: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Vec<&'static str>, Stopped> {
+    apply_with(inside, edits, base, writing, &mut |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+/// [`apply_from`] with each try of a rename over a file made by `rename`.
+/// Tests fail a try here.
 pub(crate) fn apply_with(
     inside: &Closed<'_>,
     edits: &[Edit],
+    base: Option<&Held>,
+    writing: &mut dyn FnMut() -> Result<(), String>,
     rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
-) -> Result<(), TuneError> {
-    let system = inside.folder(SYSTEM).map_err(|source| TuneError::Io {
-        action: "use folder",
-        path: inside.game().join(SYSTEM),
-        source,
+) -> Result<Vec<&'static str>, Stopped> {
+    let mut written = Vec::new();
+    let none = |error| Stopped {
+        written: Vec::new(),
+        error,
+    };
+    let system = inside.folder(SYSTEM).map_err(|source| {
+        none(TuneError::Io {
+            action: "use folder",
+            path: inside.game().join(SYSTEM),
+            source,
+        })
     })?;
-    let changed = edited(system.path(), edits)?;
+    let changed = edited(system.path(), edits, base).map_err(none)?;
     if changed.is_empty() {
-        return Ok(());
+        return Ok(written);
     }
-    inside.recheck().map_err(TuneError::Refused)?;
+    inside
+        .recheck()
+        .map_err(|e| none(TuneError::Refused(e)))?;
+    writing().map_err(|e| none(TuneError::NotRecorded(e)))?;
     for (file, path, doc, read) in changed {
         let write = |source| TuneError::Io {
             action: "write",
             path: path.clone(),
             source,
         };
-        let dest = inside
+        let replaced = inside
             .file(&format!("{SYSTEM}/{}", file.name()))
-            .map_err(write)?;
-        let tmp = doc.staged_beside(&path).map_err(write)?;
-        // Only over the bytes read above, compared again right before every
-        // try: a save made meanwhile is never written over.
-        commit::replace_if_with(inside, tmp, &dest, Some(read.as_slice()), &mut *rename).map_err(
-            |source| {
-                if commit::is_changed(&source) {
-                    TuneError::Changed { file: file.name() }
-                } else {
-                    write(source)
-                }
-            },
-        )?;
+            .and_then(|dest| Ok((dest, doc.staged_beside(&path)?)))
+            .map_err(write)
+            .and_then(|(dest, tmp)| {
+                // Only over the bytes the edits were made from, compared
+                // again right before every try: a save made meanwhile is
+                // never written over.
+                commit::replace_if_with(inside, tmp, &dest, Some(read.as_slice()), &mut *rename)
+                    .map_err(|source| {
+                        if commit::is_changed(&source) {
+                            TuneError::Changed { file: file.name() }
+                        } else {
+                            write(source)
+                        }
+                    })
+            });
+        if let Err(error) = replaced {
+            return Err(Stopped { written, error });
+        }
+        written.push(file.name());
     }
-    Ok(())
+    Ok(written)
 }
 
 /// The game's folder of settings files, as the launcher's trees spell it.
@@ -277,7 +337,7 @@ const SYSTEM: &str = "System";
 ///
 /// As [`apply`], without [`TuneError::Refused`].
 pub(crate) fn apply_in_build(system: &Path, edits: &[Edit]) -> Result<(), TuneError> {
-    for (_, path, doc, _) in edited(system, edits)? {
+    for (_, path, doc, _) in edited(system, edits, None)? {
         doc.save(&path).map_err(|source| TuneError::Io {
             action: "write",
             path: path.clone(),
@@ -287,13 +347,14 @@ pub(crate) fn apply_in_build(system: &Path, edits: &[Edit]) -> Result<(), TuneEr
     Ok(())
 }
 
-/// A settings file [`edited`] changed: its path, new text and the bytes read.
+/// A settings file [`edited`] changed: its path, new text and the bytes the
+/// edits were made from.
 type Edited = (SettingsFile, PathBuf, IniDoc, Vec<u8>);
 
-/// Read every file `edits` are for from `system` and apply them; the files
-/// that changed, with their paths, new text and the bytes read. Writes
-/// nothing.
-fn edited(system: &Path, edits: &[Edit]) -> Result<Vec<Edited>, TuneError> {
+/// Apply `edits` to every file they are for in `system`, as `base` holds it
+/// or, without, as read now; the files that changed, with their paths, new
+/// text and the bytes the edits were made from. Writes nothing.
+fn edited(system: &Path, edits: &[Edit], base: Option<&Held>) -> Result<Vec<Edited>, TuneError> {
     super::links::plain_folder(system).map_err(|source| TuneError::Io {
         action: "use folder",
         path: system.to_path_buf(),
@@ -308,17 +369,23 @@ fn edited(system: &Path, edits: &[Edit]) -> Result<Vec<Edited>, TuneError> {
     let mut changed = Vec::with_capacity(files.len());
     for file in files {
         let path = system.join(file.name());
-        let bytes = super::ini::read_game_file(&path).map_err(|source| {
-            if source.kind() == io::ErrorKind::NotFound {
-                TuneError::MissingFile { file: file.name() }
-            } else {
-                TuneError::Io {
-                    action: "read",
-                    path: path.clone(),
-                    source,
+        let bytes = match base {
+            Some(held) => held
+                .bytes(file)
+                .map(<[u8]>::to_vec)
+                .ok_or(TuneError::MissingFile { file: file.name() })?,
+            None => super::ini::read_game_file(&path).map_err(|source| {
+                if source.kind() == io::ErrorKind::NotFound {
+                    TuneError::MissingFile { file: file.name() }
+                } else {
+                    TuneError::Io {
+                        action: "read",
+                        path: path.clone(),
+                        source,
+                    }
                 }
-            }
-        })?;
+            })?,
+        };
         let mut doc = IniDoc::parse(&bytes);
         let before = doc.clone();
         edit_doc(&mut doc, edits.iter().filter(|e| e.file == file))?;
@@ -686,7 +753,7 @@ VkExclusiveFullscreen=True\r\n";
     fn apply_locked_once(system: &Path, meanwhile: &dyn Fn(&Path)) -> Result<(), TuneError> {
         let mut tries = 0;
         crate::ut99::boundary::testing::guarded_system(system, |inside| {
-            apply_with(inside, &pc_edits(&pc(2560, 1440, 165)), &mut |from, to| {
+            apply_with(inside, &pc_edits(&pc(2560, 1440, 165)), None, &mut || Ok(()), &mut |from, to| {
                 tries += 1;
                 if tries == 1 {
                     meanwhile(to);
@@ -694,6 +761,8 @@ VkExclusiveFullscreen=True\r\n";
                 }
                 fs::rename(from, to)
             })
+            .map(drop)
+            .map_err(|s| s.error)
         })
     }
 

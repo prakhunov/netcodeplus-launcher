@@ -2125,20 +2125,25 @@ fn judge_previous(
 
 /// What [`switch_and_settle`] needs about the player's settings files: the
 /// tab's state file, whether nothing of the player's is carried (`fresh`: a
-/// first install or a clean reinstall), the build switched to, and PG's
-/// settings list for a build tag.
+/// first install or a clean reinstall), the build switched to, PG's
+/// settings list for a build tag, and for a clean reinstall the settings
+/// step it is, with the backup it took (`Some(None)`: none).
 struct Carry<'a> {
     state_file: &'a Path,
     fresh: bool,
     to: ncp_host::ut99::backup::Build,
     list_for: &'a dyn Fn(&str) -> super::fill::List,
+    settings_step: Option<Option<String>>,
 }
 
 /// [`build_and_switch`] for the tab: right before the switch, what is owed
 /// to the settings files carried into another build is noted
 /// ([`super::fill::owe`]); once switched, the state records the build and
 /// the owed fill is settled ([`super::fill::settle_held`]), which never
-/// fails the switch.
+/// fails the switch. A clean reinstall's settings step is recorded once
+/// the tree is built, before the switch (a record that fails switches
+/// nothing), and settled by whether the switch was made; one that stopped
+/// with the switch half-made is settled by its recovery.
 #[allow(clippy::too_many_arguments)]
 fn switch_and_settle(
     carry: &Carry<'_>,
@@ -2150,7 +2155,17 @@ fn switch_and_settle(
     build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
     switching: impl Fn(u64),
 ) -> Result<BuildRecord, String> {
-    let record = build_and_switch(root, reinstall, may, slot, &game_running, build, |done| {
+    let under_way = std::cell::RefCell::new(None);
+    let built = |staging: &Path| {
+        let record = build(staging)?;
+        if let Some(backup) = &carry.settings_step {
+            let begun = super::backup::begin_switch_step(carry.state_file, root, backup.as_deref())
+                .map_err(|e| not_noted(&e))?;
+            *under_way.borrow_mut() = Some(begun);
+        }
+        Ok(record)
+    };
+    let switched = build_and_switch(root, reinstall, may, slot, &game_running, built, |done| {
         if done == 0 {
             let from = (!carry.fresh)
                 .then(|| owner::installed(root).ok())
@@ -2164,7 +2179,25 @@ fn switch_and_settle(
             );
         }
         switching(done);
-    })?;
+    });
+    let step = under_way.into_inner();
+    let record = match switched {
+        Ok(record) => record,
+        Err(e) => {
+            // Without a journal the tree in use is the one before the step.
+            if let Some(step) = step.filter(|_| !journal_path(root).exists()) {
+                if let Err(note) = step.settle_switch(false) {
+                    tracing::warn!(error = %note, "the reinstall that stopped couldn't be noted");
+                }
+            }
+            return Err(e);
+        }
+    };
+    if let Some(step) = step {
+        if let Err(note) = step.settle_switch(true) {
+            tracing::warn!(error = %note, "the reinstall's settings step couldn't be noted");
+        }
+    }
     state::update(carry.state_file, |s| {
         s.install_path = Some(root.to_path_buf());
         s.installed_build = Some(installed_from(&record));
@@ -2536,22 +2569,6 @@ fn switch_reason(
 /// starts its backup.
 const SWITCH_GAME_RUNNING: &str = "Close Unreal Tournament first. Nothing was changed.";
 
-/// Once the reinstall `made` the new build and switched it in, its backup
-/// `taken` is the latest settings step; a reinstall that failed or was
-/// cancelled leaves the step as it was (the backup stays in the list).
-fn publish_reinstall_step<T>(
-    state_file: &Path,
-    root: &Path,
-    taken: Option<&ncp_host::ut99::backup::Taken>,
-    made: Result<T, String>,
-) -> Result<T, String> {
-    let made = made?;
-    if let Some(taken) = taken {
-        super::backup::note_step(state_file, root, Some(taken.id.clone()))?;
-    }
-    Ok(made)
-}
-
 /// [`ut99_install`], or with `reinstall` [`ut99_reinstall`]; `backup` as
 /// they take it.
 async fn install(
@@ -2690,17 +2707,13 @@ async fn install(
             pg_list: None,
             installer: Installer::Allowed,
             first_install,
+            // A clean reinstall is the latest settings step once switched,
+            // with its backup or none; an update carries the settings over.
+            settings_step: reinstall.then(|| taken.as_ref().map(|t| t.id.clone())),
         },
     )
     .await;
-    // Only a clean reinstall's backup is offered as the latest step: an
-    // update carries the settings over.
-    let made = publish_reinstall_step(
-        &state_file,
-        &root,
-        taken.as_ref().filter(|_| reinstall),
-        made,
-    )?;
+    let made = made?;
     let (downloads, client) = (made.downloads, made.client);
 
     // The game is installed now. The runtime is a step of its own, checked on
@@ -3209,6 +3222,9 @@ struct Exact<'a> {
     /// No game in the root yet: one started from another folder holds none
     /// of the files the switch moves.
     first_install: bool,
+    /// A clean reinstall: the settings step it is once switched, with the
+    /// backup it took (`Some(None)`: none). `None` otherwise.
+    settings_step: Option<Option<String>>,
 }
 
 /// What [`make_and_switch`] leaves for the steps after the switch.
@@ -3357,6 +3373,7 @@ async fn make_and_switch(
         state_preset: exact.state_preset,
     };
     let (reinstall, first_install, agreed) = (exact.reinstall, exact.first_install, exact.agreed);
+    let settings_step = exact.settings_step;
     let pg_list = exact.pg_list;
     let app_bg = app.clone();
     let root_bg = root.clone();
@@ -3368,6 +3385,7 @@ async fn make_and_switch(
             fresh,
             to,
             list_for: &super::fill::session_list,
+            settings_step,
         };
         switch_and_settle(
             &carry,
@@ -3604,6 +3622,7 @@ pub(super) async fn repair_game(
             pg_list,
             installer: Installer::Asked(runtime_agreed),
             first_install: false,
+            settings_step: None,
         },
     )
     .await;
@@ -4342,75 +4361,139 @@ pub(super) fn write_installed(
     edits: &[Edit],
     game_running: impl Fn(&Path) -> bool,
 ) -> Result<(), String> {
-    write_installed_backed(state_file, edits, game_running, None).result
+    write_installed_backed(state_file, edits, game_running, AsStep::No).result
 }
 
-/// What [`write_installed_backed`] did: the install root, the backup taken
-/// first, whether the edit was reached (the boundary let it in and the
-/// backup asked for is complete), and how the edit ended.
+/// Whether [`write_installed_backed`] is a settings step, and its backup.
+pub(super) enum AsStep<'p> {
+    /// A single setting the tab changes: no settings step.
+    No,
+    /// A settings step without a backup.
+    Unbacked,
+    /// A settings step after a backup as the plan says, for the reason.
+    Backed(
+        &'p ncp_host::ut99::backup::Plan<'p>,
+        ncp_host::ut99::backup::Reason,
+    ),
+}
+
+/// What [`write_installed_backed`] did: the backup taken first, the
+/// settings files written (in order), the sentence about a settings step
+/// that couldn't be recorded after files changed, and how the edit ended.
 pub(super) struct Backed {
-    pub root: Option<PathBuf>,
     pub taken: Option<ncp_host::ut99::backup::Taken>,
-    pub started: bool,
+    pub written: Vec<&'static str>,
+    pub unrecorded: Option<String>,
     pub result: Result<(), String>,
 }
 
-/// [`write_installed`] with a settings backup for `backup` first, inside
-/// the same boundary and complete before the first write: a backup that
-/// fails writes nothing.
+/// [`write_installed`] as a settings step (`step`): with a settings backup
+/// first, inside the same boundary and complete before the first write (a
+/// backup that fails writes nothing), whose bytes are the ones the edits
+/// are made from and the only ones a file is replaced over; the step is
+/// recorded right before the first write (a record that fails writes
+/// nothing) and settled with the files written.
 pub(super) fn write_installed_backed(
     state_file: &Path,
     edits: &[Edit],
     game_running: impl Fn(&Path) -> bool,
-    backup: Option<(
-        &ncp_host::ut99::backup::Plan<'_>,
-        ncp_host::ut99::backup::Reason,
-    )>,
+    step: AsStep<'_>,
 ) -> Backed {
     let root = match installed_root_with(state_file, &game_running) {
         Ok((root, _)) => root,
         Err(e) => {
             return Backed {
-                root: None,
                 taken: None,
-                started: false,
+                written: Vec::new(),
+                unrecorded: None,
                 result: Err(e),
             }
         }
     };
+    let mut files: Vec<&str> = Vec::new();
+    for edit in edits {
+        if !files.contains(&edit.file.name()) {
+            files.push(edit.file.name());
+        }
+    }
     let entered = boundary::with_closed_owned_game(
         &root,
         &CallerHolds,
         &game_running,
         Ownership::Installed,
         |inside| {
-            let taken = match backup {
-                Some((plan, reason)) => {
-                    match ncp_host::ut99::backup::capture(inside, reason, plan, &[]) {
+            let taken = match &step {
+                AsStep::Backed(plan, reason) => {
+                    match ncp_host::ut99::backup::capture(inside, reason.clone(), plan, &[]) {
                         Ok(taken) => Some(taken),
-                        Err(e) => return (None, false, Err(e.to_string())),
+                        Err(e) => return (None, None, Err((Vec::new(), e.to_string()))),
                     }
                 }
-                None => None,
+                AsStep::No | AsStep::Unbacked => None,
             };
-            let written = tune::apply(inside, edits).map_err(|e| tune_text(&root, e));
-            (taken, true, written)
+            let mut under_way = None;
+            let mut writing = || {
+                if !matches!(step, AsStep::No) {
+                    let id = taken.as_ref().map(|t| t.id.as_str());
+                    let begun = super::backup::begin_step(state_file, &root, id, &files)
+                        .map_err(|e| not_noted(&e))?;
+                    under_way = Some(begun);
+                }
+                Ok(())
+            };
+            let base = taken.as_ref().map(|t| &t.held);
+            let written = tune::apply_from(inside, edits, base, &mut writing)
+                .map_err(|stopped| stopped_text(&root, stopped));
+            (taken, under_way, written)
         },
     );
-    match entered {
-        Ok((taken, started, result)) => Backed {
-            root: Some(root),
-            taken,
-            started,
-            result,
-        },
-        Err(e) => Backed {
-            result: Err(refused_text(&root, &e, GAME_RUNNING_CHANGE)),
-            root: Some(root),
-            taken: None,
-            started: false,
-        },
+    let (taken, under_way, written) = match entered {
+        Ok(done) => done,
+        Err(e) => (
+            None,
+            None,
+            Err((Vec::new(), refused_text(&root, &e, GAME_RUNNING_CHANGE))),
+        ),
+    };
+    let (written, result) = match written {
+        Ok(written) => (written, Ok(())),
+        Err((written, e)) => (written, Err(e)),
+    };
+    let unrecorded = under_way.and_then(|step| step.settle(&written).err());
+    Backed {
+        taken,
+        written,
+        unrecorded,
+        result,
     }
+}
+
+/// What a settings step says when its record couldn't be written before
+/// its first change (`e`): nothing was changed.
+pub(super) fn not_noted(e: &str) -> String {
+    format!(
+        "The launcher couldn't note this change ({}), so nothing was changed.",
+        e.trim_end_matches('.')
+    )
+}
+
+/// What a settings change says when [`tune::apply_from`] stopped, with the
+/// files it had written: as [`tune_text`] with none; otherwise which file
+/// stopped it and which were saved.
+fn stopped_text(root: &Path, stopped: tune::Stopped) -> (Vec<&'static str>, String) {
+    let tune::Stopped { written, error } = stopped;
+    let saved = match written.as_slice() {
+        [] => return (written, tune_text(root, error)),
+        [one] => format!("{one} was saved."),
+        [rest @ .., last] => format!("{} and {last} were saved.", rest.join(", ")),
+    };
+    let first = match error {
+        tune::TuneError::Changed { file } => {
+            format!("{file} changed while the launcher was saving, so it was left as it is.")
+        }
+        other => format!("{}.", tune_text(root, other).trim_end_matches('.')),
+    };
+    (written, format!("{first} {saved}"))
 }
 
 /// What a settings change says when [`tune::apply`] wrote nothing.
@@ -9370,40 +9453,6 @@ mod switch_backup_tests {
     }
 
     #[test]
-    fn the_reinstall_step_is_published_only_once_the_switch_succeeded() {
-        let _serial = crate::ut99::content::tests::GLOBALS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = tempfile::tempdir().unwrap();
-        let root = installed(dir.path());
-        let state_file = dir.path().join(ncp_host::ut99::state::STATE_FILE);
-        state::update(&state_file, |s| {
-            s.set_settings_step(&root, Some("20261219-100000".into()));
-        })
-        .unwrap();
-        let (taken, ()) = tauri::async_runtime::block_on(backed_up_then(
-            &state_file,
-            &root,
-            Some(Reason::CleanReinstall),
-            room,
-            closed,
-            || async { Ok::<_, String>(()) },
-        ))
-        .unwrap();
-        let taken = taken.unwrap();
-        for failed in ["cancelled", "the download failed"] {
-            let err =
-                publish_reinstall_step::<()>(&state_file, &root, Some(&taken), Err(failed.into()))
-                    .unwrap_err();
-            assert_eq!(err, failed);
-            assert_eq!(step(&state_file, &root).as_deref(), Some("20261219-100000"));
-        }
-        assert_eq!(backup::list(&root).unwrap().len(), 1, "the backup stays");
-        publish_reinstall_step(&state_file, &root, Some(&taken), Ok(())).unwrap();
-        assert_eq!(step(&state_file, &root), Some(taken.id));
-    }
-
-    #[test]
     fn a_settings_command_during_a_reinstall_is_refused_as_busy() {
         let _turn = slot_turn();
         let held = InstallSlot::claim().unwrap();
@@ -9762,6 +9811,7 @@ mod fill_switch_tests {
             fresh: false,
             to: to_b(),
             list_for: &holds_b,
+            settings_step: None,
         };
         switch_and_settle(
             &carry,
@@ -9848,6 +9898,191 @@ mod fill_switch_tests {
         assert!(!owed(&state_file));
         assert_eq!(user(&root), PLAYER);
         assert_eq!(fill::take_notice(Some(&game_dir(&root))), None);
+    }
+
+    const EARLIER: &str = "20261219-100000";
+
+    fn step_now(state_file: &Path, root: &Path) -> Option<String> {
+        state::read(state_file)
+            .unwrap()
+            .settings_step(root)
+            .map(str::to_string)
+    }
+
+    /// A clean reinstall to B over an install whose latest step is
+    /// [`EARLIER`], as the Reinstall command does: `backup` the one it took
+    /// (`None`: none), `running` asked for the game, `build` the build.
+    fn reinstall_b(
+        backup: Option<&str>,
+        running: impl Fn(&Path) -> bool,
+        build: impl FnOnce(&Path) -> Result<BuildRecord, String>,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf, Result<BuildRecord, String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = on_a(&dir);
+        state::update(&state_file, |s| {
+            s.set_settings_step(&root, Some(EARLIER.into()));
+        })
+        .unwrap();
+        let carry = Carry {
+            state_file: &state_file,
+            fresh: true,
+            to: to_b(),
+            list_for: &holds_b,
+            settings_step: Some(backup.map(str::to_string)),
+        };
+        let done = switch_and_settle(
+            &carry,
+            &root,
+            true,
+            MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
+            || running(&state_file),
+            build,
+            |_| {},
+        );
+        (dir, root, state_file, done)
+    }
+
+    /// A clean reinstall that switched is the latest step: with its backup
+    /// Undo offers it; without one nothing is offered, never the step
+    /// before it.
+    #[test]
+    fn a_clean_reinstall_that_switched_is_the_latest_step_with_or_without_a_backup() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_dir, root, state_file, done) = reinstall_b(Some("20261220-120000"), |_| false, build_b);
+        done.unwrap();
+        assert_eq!(step_now(&state_file, &root).as_deref(), Some("20261220-120000"));
+        let (_dir, root, state_file, done) = reinstall_b(None, |_| false, build_b);
+        done.unwrap();
+        assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc8");
+        assert_eq!(step_now(&state_file, &root), None);
+        assert!(state::read(&state_file).unwrap().pending_step.is_none());
+    }
+
+    /// A clean reinstall that never switched (the build failed, it was
+    /// cancelled, or the game started once its step was recorded) leaves
+    /// the earlier step as it was; so does an update, which carries the
+    /// settings over.
+    #[test]
+    fn a_clean_reinstall_that_did_not_switch_and_an_update_keep_the_earlier_step() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for backup in [Some("20261220-120000"), None] {
+            let (_dir, root, state_file, done) =
+                reinstall_b(backup, |_| false, |_| Err("the download failed".into()));
+            assert_eq!(done.unwrap_err(), "the download failed");
+            assert_eq!(step_now(&state_file, &root).as_deref(), Some(EARLIER));
+
+            let (_dir, root, state_file, done) = reinstall_b(backup, |_| false, |staging| {
+                let built = build_b(staging);
+                CANCEL.store(true, Ordering::Relaxed);
+                built
+            });
+            CANCEL.store(false, Ordering::Relaxed);
+            assert_eq!(done.unwrap_err(), "cancelled");
+            assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc7");
+            assert_eq!(step_now(&state_file, &root).as_deref(), Some(EARLIER));
+
+            // The game starts once the step is recorded: nothing switches.
+            let started = |state_file: &Path| state::read(state_file).unwrap().pending_step.is_some();
+            let (_dir, root, state_file, done) = reinstall_b(backup, started, build_b);
+            assert_eq!(done.unwrap_err(), STARTED_DURING_INSTALL);
+            assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc7");
+            assert_eq!(step_now(&state_file, &root).as_deref(), Some(EARLIER));
+            assert!(state::read(&state_file).unwrap().pending_step.is_none());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = on_a(&dir);
+        state::update(&state_file, |s| {
+            s.set_settings_step(&root, Some(EARLIER.into()));
+        })
+        .unwrap();
+        update(&root, &state_file, || false, |_| {}).unwrap();
+        assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc8");
+        assert_eq!(step_now(&state_file, &root).as_deref(), Some(EARLIER));
+    }
+
+    /// A clean reinstall whose step can't be recorded switches nothing.
+    #[test]
+    fn a_clean_reinstall_whose_step_cant_be_recorded_switches_nothing() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let (root, state_file) = on_a(&dir);
+        state::refuse_writes(
+            &state_file,
+            Some(|before, after| before.pending_step.is_none() && after.pending_step.is_some()),
+        );
+        let carry = Carry {
+            state_file: &state_file,
+            fresh: true,
+            to: to_b(),
+            list_for: &holds_b,
+            settings_step: Some(None),
+        };
+        let done = switch_and_settle(
+            &carry,
+            &root,
+            true,
+            MayReplace::Any,
+            &crate::ut99::boundary_tests::Slot,
+            || false,
+            build_b,
+            |_| {},
+        );
+        state::refuse_writes(&state_file, None);
+        let err = done.unwrap_err();
+        assert!(err.ends_with("so nothing was changed."), "{err}");
+        assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc7");
+    }
+
+    /// The switch is made but the launcher stops before the step is settled
+    /// (here: the state write fails): Undo offers the reinstall's backup,
+    /// never the earlier step, then and after the next start.
+    #[test]
+    fn a_clean_reinstall_stopped_after_the_switch_offers_its_own_backup() {
+        let _serial = crate::ut99::content::tests::GLOBALS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for backup in [Some("20261220-120000"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let (root, state_file) = on_a(&dir);
+            state::update(&state_file, |s| {
+                s.set_settings_step(&root, Some(EARLIER.into()));
+            })
+            .unwrap();
+            state::refuse_writes(
+                &state_file,
+                Some(|before, after| before.pending_step.is_some() && after.pending_step.is_none()),
+            );
+            let carry = Carry {
+                state_file: &state_file,
+                fresh: true,
+                to: to_b(),
+                list_for: &holds_b,
+                settings_step: Some(backup.map(str::to_string)),
+            };
+            switch_and_settle(
+                &carry,
+                &root,
+                true,
+                MayReplace::Any,
+                &crate::ut99::boundary_tests::Slot,
+                || false,
+                build_b,
+                |_| {},
+            )
+            .unwrap();
+            state::refuse_writes(&state_file, None);
+            assert_eq!(owner::installed(&root).unwrap().tag, "v469f-rc8");
+            assert_eq!(step_now(&state_file, &root).as_deref(), backup);
+            installed_root(&state_file).unwrap();
+            assert_eq!(step_now(&state_file, &root).as_deref(), backup);
+        }
     }
 
     #[test]

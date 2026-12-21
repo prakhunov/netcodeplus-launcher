@@ -287,11 +287,6 @@ fn begin(
 }
 
 impl StepUnderWay {
-    /// The backup the step took first; `None`: none.
-    pub(super) fn backup(&self) -> Option<&str> {
-        self.pending.backup.as_deref()
-    }
-
     /// Settle the step: `changed` names the settings files it changed
     /// (none: it changed nothing, and the step before it is the latest
     /// again). With any changed it is the latest step.
@@ -360,9 +355,22 @@ pub(super) fn note_step(
     state::update(state_file, |s| s.set_settings_step(root, backup)).map(drop)
 }
 
+/// Tests: each call of [`retire_owed`], by state file, with its files.
+#[cfg(test)]
+pub(super) static RETIRED: std::sync::Mutex<Vec<(PathBuf, Vec<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// PG's values still owed to the settings files `files` of the install at
 /// `root` are dropped: a step put them as it wanted them.
 fn retire_owed(state_file: &Path, root: &Path, files: &[&str]) {
+    #[cfg(test)]
+    RETIRED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((
+            state_file.to_path_buf(),
+            files.iter().map(|f| (*f).to_string()).collect(),
+        ));
     tracing::debug!(state = %state_file.display(), root = %root.display(), files = ?files, "owed settings retired");
 }
 
