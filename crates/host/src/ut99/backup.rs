@@ -766,7 +766,7 @@ fn finish_recorded(
             ));
             return false;
         }
-        match finish_removal(root, &entry.id, step) {
+        match finish_removal(root, &entry.id, &entry.identity, step) {
             Ok(()) => false,
             Err(e) => {
                 tracing::warn!(backup = %entry.id, error = %e, "an old backup couldn't be deleted");
@@ -860,23 +860,63 @@ fn delete(
     record.retain(|e| e.id != id);
     record.push(Retiring {
         id: id.to_string(),
-        identity,
+        identity: identity.clone(),
     });
     step(&format!("record {id}"))?;
     write_retiring(&base, record)?;
     step(&format!("retire {id}"))?;
-    fs::rename(&from, &to)?;
-    finish_removal(root, id, step)?;
+    if let Err(e) = retire(&from, &to, &identity) {
+        // Nothing was moved: the entry goes, the folders stay as they are.
+        record.retain(|e| e.id != id);
+        if let Err(w) = write_retiring(&base, record) {
+            tracing::warn!(error = %w, "the record of old backups being deleted couldn't be written");
+        }
+        return Err(e);
+    }
+    finish_removal(root, id, &identity, step)?;
     record.retain(|e| e.id != id);
     step(&format!("unrecord {id}"))?;
     write_retiring(&base, record)
 }
 
+/// Move the backup folder `from` to its retirement name `to` with a move
+/// that never replaces or merges into anything there, its identity read
+/// again right before each try: a folder put in its place since the record
+/// was written is not moved.
+fn retire(from: &Path, to: &Path, identity: &str) -> io::Result<()> {
+    let moved = commit::retrying(|| {
+        if crate::ut99::switch::readable_identity(from).as_deref() != Some(identity) {
+            return Err(io::Error::other(format!(
+                "{} isn't the folder the launcher started deleting",
+                from.display()
+            )));
+        }
+        crate::ut99::no_replace::move_to_free_name(from, to)
+    })?;
+    if moved {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is in the way", to.display()),
+        ))
+    }
+}
+
 /// Delete what is left of the backup `id` ([`leftover`]): its copies, then
-/// `System`, then `backup.json`, then the folder.
-fn finish_removal(root: &Path, id: &str, step: &mut Step<'_>) -> io::Result<()> {
-    let left = leftover(root, id).ok_or_else(|| io::Error::other("it changed"))?;
+/// `System`, then `backup.json`, then the folder. Right before, the folder
+/// at its retirement name must have the recorded `identity` and still match
+/// its `backup.json`; otherwise nothing in it is deleted.
+fn finish_removal(root: &Path, id: &str, identity: &str, step: &mut Step<'_>) -> io::Result<()> {
     let dir = backups_dir(root).join(format!("{id}{REMOVING}"));
+    step(&format!("check {id}"))?;
+    if crate::ut99::switch::readable_identity(&dir).as_deref() != Some(identity) {
+        return Err(io::Error::other(format!(
+            "{} isn't the folder the launcher started deleting",
+            dir.display()
+        )));
+    }
+    let left = leftover(root, id).ok_or_else(|| io::Error::other("it changed"))?;
     for name in left {
         step(&format!("delete {id} {name}"))?;
         fs::remove_file(dir.join(COPIES).join(name))?;
