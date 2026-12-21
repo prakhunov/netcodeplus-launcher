@@ -15,8 +15,9 @@
 //! when each was made and when it was last put back ([`Backup::used`]):
 //! once a new one is complete, older ones are deleted, oldest first, never
 //! the one just made nor one a restore reads from. A backup put back is
-//! marked so (`restored_at`) and so is kept. A deletion that fails is a
-//! note, not an error.
+//! marked so (`restored_at`) and so is kept. Only a step that took a new
+//! backup deletes old ones: a restore without one marks the backup it put
+//! back and deletes none. A deletion that fails is a note, not an error.
 //!
 //! The folders are made fresh with plain names, nothing followed through a
 //! link (the folder `backups` itself included), the files placed with moves
@@ -30,8 +31,11 @@
 //! exactly the bytes backed up, or (without a backup) the bytes all three
 //! held when read first, compared again right before every try ([`commit::replace_if`],
 //! [`commit::remove_if`]); a file that changed meanwhile stops it there,
-//! written over by nothing. Once a file is put back, the backup restored is
-//! marked so (`restored_at` in its `backup.json`). Every state it can stop
+//! written over by nothing. A file that needed no change is read again
+//! right before it is passed over: one that changed meanwhile stops it
+//! there too. Once a file is put back, the backup restored is marked so
+//! (`restored_at` in its `backup.json`); a restore that changed nothing
+//! marks nothing, even when it took a backup first. Every state it can stop
 //! in is a valid one, so no journal is needed: Restore runs again.
 //!
 //! A backup made on the installed build is put back exactly: a file it
@@ -275,6 +279,25 @@ impl Backup {
         self.meta.build == Build::of(installed)
     }
 
+    /// The settings files a restore of it would remove from the game whose
+    /// files are `held`, in [`ORDER`]: made on the installed build, each one
+    /// the game has (an empty file too) that the backup didn't have; made on
+    /// another build, none (a file it doesn't hold is left as it is).
+    #[must_use]
+    pub fn would_remove(&self, installed: &BuildRecord, held: &Held) -> Vec<&'static str> {
+        removals(&wanted(self, self.same_build(installed), None).0, held)
+    }
+
+    /// What a restore of it onto `installed` does about the settings new in
+    /// that build ([`NewSettings`]), with `pg` PG's settings list for it
+    /// (`None`: not at hand): PG's values are added only when both that list
+    /// and the backup's record of its own build's list are there, and
+    /// [`NewSettings::Added`] then names each setting that gets one.
+    #[must_use]
+    pub fn new_settings(&self, installed: &BuildRecord, pg: Option<&Index>) -> NewSettings {
+        wanted(self, self.same_build(installed), pg).1
+    }
+
     /// When it was last made or put back, whichever is later: the order of
     /// the list and of what is kept.
     #[must_use]
@@ -434,6 +457,13 @@ pub enum BackupError {
     /// as they were.
     #[error("{}", part_way(&.0.file, &.0.restored, .0.error.as_deref()))]
     PartWay(Box<PartWay>),
+    /// The files the restore would remove are not the ones the player was
+    /// shown: nothing was written.
+    #[error("Your settings files changed since the launcher asked, so nothing was restored. Click Restore again to see what it would delete now.")]
+    RemovalsChanged {
+        /// The files it would remove now, in [`ORDER`].
+        now: Vec<String>,
+    },
 }
 
 /// Where a restore stopped ([`BackupError::PartWay`]).
@@ -571,11 +601,25 @@ pub(crate) fn capture_with(
     keep: &[&str],
     step: &mut Step<'_>,
 ) -> Result<Taken, BackupError> {
+    let held = read_now(inside)?;
+    capture_held(inside, reason, plan, keep, held, step)
+}
+
+/// [`capture_with`] of the files as `held` holds them, read by the caller:
+/// what the backup holds is exactly what the caller's later steps compare
+/// against.
+fn capture_held(
+    inside: &Closed<'_>,
+    reason: Reason,
+    plan: &Plan<'_>,
+    keep: &[&str],
+    held: Held,
+    step: &mut Step<'_>,
+) -> Result<Taken, BackupError> {
     let record = match inside.record() {
         Some(record) => record.clone(),
         None => BuildRecord::load(&inside.game()).map_err(|e| io_error(&e))?,
     };
-    let held = read_now(inside)?;
     let base = backups_dir(inside.root());
     let here = links::plain_folder(&base).map_err(|_| refused_base(&base))?;
     let copies: u64 = held
@@ -642,6 +686,16 @@ pub(crate) fn capture_with(
         take_away(&base.join(&id), &made);
         return Err(e);
     }
+    // Only a backup that is complete as written, read back, lets a caller
+    // change the files it holds.
+    if load(inside.root(), &id).is_none_or(|done| done.meta != meta) {
+        tracing::warn!(backup = %id, "a settings backup didn't match what was written");
+        take_away(&base.join(&id), &made);
+        return Err(BackupError::Io(
+            "The settings backup wasn't complete when the launcher checked it, so nothing was changed. Try again."
+                .into(),
+        ));
+    }
     let (pruned, notes) = prune(
         inside.root(),
         plan.limit,
@@ -686,7 +740,8 @@ fn fill(
         }
     }
     step("record")?;
-    place_in_root(inside, &format!("{BACKUPS}/{id}/{META_FILE}"), json)?;
+    let meta = place_in_root(inside, &format!("{BACKUPS}/{id}/{META_FILE}"), json)?;
+    made.push(meta);
     Ok(())
 }
 
@@ -867,13 +922,37 @@ fn prune(
     (pruned, notes)
 }
 
+/// What is at `dir` right now: `Ok(None)` when it is certainly gone, the
+/// identity of the folder there, or an error when that can't be told.
+fn look_up(dir: &Path) -> io::Result<Option<String>> {
+    #[cfg(test)]
+    if LOOKUP_FAILS.with(std::cell::Cell::get) {
+        return Err(io::Error::other("it can't be looked at right now"));
+    }
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    crate::ut99::switch::readable_identity(dir)
+        .map(Some)
+        .ok_or_else(|| io::Error::other("its folder can't be identified"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: every [`look_up`] fails.
+    static LOOKUP_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Finish each deletion `record` names: its `<id>.removing` folder is
 /// emptied and deleted only while its identity is the one recorded. An
-/// entry whose folder is gone, or was never renamed (stopped between the
-/// record and the rename: the backup is still complete at its own name, and
-/// a later prune retires it again if it is still beyond the limit), is
-/// cleared. A folder of that name with another identity is left as it is,
-/// with a note, and its entry cleared.
+/// entry whose folder is certainly gone, or was never renamed (stopped
+/// between the record and the rename: the backup is still complete at its
+/// own name, and a later prune retires it again if it is still beyond the
+/// limit), is cleared. A folder of that name with another identity is left
+/// as it is, with a note, and its entry cleared. An entry whose folder
+/// can't be looked at stays, with a note: the next prune tries again.
 fn finish_recorded(
     root: &Path,
     record: &mut Vec<Retiring>,
@@ -884,16 +963,22 @@ fn finish_recorded(
     let before = record.clone();
     record.retain(|entry| {
         let dir = base.join(format!("{}{REMOVING}", entry.id));
-        if fs::symlink_metadata(&dir).is_err() {
-            return false;
-        }
-        if crate::ut99::switch::readable_identity(&dir).as_deref() != Some(entry.identity.as_str()) {
-            tracing::warn!(path = %dir.display(), "a folder named as an old backup being deleted is another one");
-            notes.push(format!(
-                "{} isn't the folder the launcher started deleting, so it was left as it is.",
-                dir.display()
-            ));
-            return false;
+        match look_up(&dir) {
+            Ok(None) => return false,
+            Ok(Some(found)) if found != entry.identity => {
+                tracing::warn!(path = %dir.display(), "a folder named as an old backup being deleted is another one");
+                notes.push(format!(
+                    "{} isn't the folder the launcher started deleting, so it was left as it is.",
+                    dir.display()
+                ));
+                return false;
+            }
+            Ok(Some(_)) => {}
+            Err(e) => {
+                tracing::warn!(backup = %entry.id, error = %e, "an old backup being deleted can't be looked at");
+                notes.push(not_deleted(&entry.id, &e));
+                return true;
+            }
         }
         match finish_removal(root, &entry.id, &entry.identity, step) {
             Ok(()) => false,
@@ -995,12 +1080,20 @@ fn delete(
     write_retiring(&base, record)?;
     step(&format!("retire {id}"))?;
     if let Err(e) = retire(&from, &to, &identity) {
-        // Nothing was moved: the entry goes, the folders stay as they are.
-        record.retain(|e| e.id != id);
-        if let Err(w) = write_retiring(&base, record) {
-            tracing::warn!(error = %w, "the record of old backups being deleted couldn't be written");
+        match look_up(&to) {
+            // Moved after all: finished below.
+            Ok(Some(found)) if found == identity => {}
+            // Certainly not moved: the entry goes, the folders stay as they are.
+            Ok(_) => {
+                record.retain(|e| e.id != id);
+                if let Err(w) = write_retiring(&base, record) {
+                    tracing::warn!(error = %w, "the record of old backups being deleted couldn't be written");
+                }
+                return Err(e);
+            }
+            // Can't be told: the entry stays for the next prune.
+            Err(_) => return Err(e),
         }
-        return Err(e);
     }
     finish_removal(root, id, &identity, step)?;
     record.retain(|e| e.id != id);
@@ -1142,7 +1235,8 @@ fn load(root: &Path, id: &str) -> Option<Backup> {
                     && entry.size_bytes == b.len() as u64
                     && entry.sha256.as_deref() == Some(hex_digest(b).as_str())
             }
-            None => !entry.present,
+            // Absent says so in every field: no size, no digest.
+            None => !entry.present && entry.size_bytes == 0 && entry.sha256.is_none(),
         };
         if !matches {
             return None;
@@ -1188,7 +1282,17 @@ pub(crate) fn restore_with(
     plan: Option<&Plan<'_>>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
-    restore_onto_with(inside, id, now, limit, plan, None, step)
+    restore_onto_with(
+        inside,
+        id,
+        now,
+        limit,
+        plan,
+        None,
+        None,
+        &mut |_| Ok(()),
+        step,
+    )
 }
 
 /// Put the settings files of the game in use back as the backup `id` holds
@@ -1197,14 +1301,22 @@ pub(crate) fn restore_with(
 /// read right before its change. A backup made on another build gets PG's
 /// value for each setting new in the installed build (in `pg`, PG's
 /// settings list for it, and not in [`Meta::pg_keys`]) its files lack. Once a file is put back, the backup `id` is
-/// marked as put back at `now`. Older backups beyond `limit()` are deleted
-/// after it (the plan's own limit is not used).
+/// marked as put back at `now`. When it took a backup first, older backups
+/// beyond `limit()` are deleted after it (the plan's own limit is not
+/// used); without, none is.
 ///
 /// # Errors
 ///
 /// [`BackupError::NotABackup`] and [`BackupError::Space`] before anything
 /// is written; [`BackupError::Io`]; [`BackupError::PartWay`] when a file
-/// changed meanwhile.
+/// changed meanwhile; [`BackupError::RemovalsChanged`] before anything is
+/// taken or written when `agreed` (the files the player was shown as to be
+/// removed; `None`: none shown) is not, as a set, what it would remove from
+/// the files as read. `writing` is asked exactly once, after the backup
+/// taken first (its id; `None` without), right before the first settings
+/// file is written or removed, and never when nothing is: its `Err` stops
+/// the restore there, nothing written, as [`BackupError::Io`] with its text.
+#[allow(clippy::too_many_arguments)]
 pub fn restore_onto(
     inside: &Closed<'_>,
     id: &str,
@@ -1212,11 +1324,58 @@ pub fn restore_onto(
     limit: &dyn Fn() -> usize,
     plan: Option<&Plan<'_>>,
     pg: Option<&Index>,
+    agreed: Option<&[&str]>,
+    writing: &mut Writing<'_>,
 ) -> Result<Restored, BackupError> {
-    restore_onto_with(inside, id, now, limit, plan, pg, &mut |_| Ok(()))
+    restore_onto_with(
+        inside,
+        id,
+        now,
+        limit,
+        plan,
+        pg,
+        agreed,
+        writing,
+        &mut |_| Ok(()),
+    )
 }
 
+/// The files `wants` removes from the game whose files are `held`, in
+/// [`ORDER`].
+fn removals(wants: &[(SettingsFile, Want)], held: &Held) -> Vec<&'static str> {
+    wants
+        .iter()
+        .filter(|(file, want)| *want == Want::Absent && held.bytes(*file).is_some())
+        .map(|(file, _)| file.name())
+        .collect()
+}
+
+/// Whether the removals of `wants` from `held` are, as a set, the ones
+/// `agreed` (`None`: nothing was shown, so anything is).
+fn removals_agreed(
+    wants: &[(SettingsFile, Want)],
+    held: &Held,
+    agreed: Option<&[&str]>,
+) -> Result<(), BackupError> {
+    let Some(agreed) = agreed else {
+        return Ok(());
+    };
+    let now = removals(wants, held);
+    let set = std::collections::BTreeSet::<&str>::from_iter;
+    if set(now.iter().copied()) == set(agreed.iter().copied()) {
+        Ok(())
+    } else {
+        Err(BackupError::RemovalsChanged {
+            now: now.into_iter().map(str::to_string).collect(),
+        })
+    }
+}
+
+/// What [`restore_onto`] asks right before its first write.
+pub type Writing<'a> = dyn FnMut(Option<&str>) -> Result<(), String> + 'a;
+
 /// [`restore_onto`] with `step` asked right before each write.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn restore_onto_with(
     inside: &Closed<'_>,
     id: &str,
@@ -1224,6 +1383,8 @@ pub(crate) fn restore_onto_with(
     limit: &dyn Fn() -> usize,
     plan: Option<&Plan<'_>>,
     pg: Option<&Index>,
+    agreed: Option<&[&str]>,
+    writing: &mut Writing<'_>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
     let source = load(inside.root(), id).ok_or(BackupError::NotABackup)?;
@@ -1235,6 +1396,8 @@ pub(crate) fn restore_onto_with(
     // Already as the backup holds them: no new backup, nothing written; the
     // backup is still marked as used.
     let now_held = read_now(inside)?;
+    // What the player was shown is checked before anything is taken.
+    removals_agreed(&wants, &now_held, agreed)?;
     if wants
         .iter()
         .all(|(file, want)| !want.differs(now_held.bytes(*file)))
@@ -1256,41 +1419,45 @@ pub(crate) fn restore_onto_with(
             },
         });
     }
+    // One read decides it all: the removals agreed, the backup's copies and
+    // the bytes every write is conditional on.
     let taken = match plan {
-        Some(plan) => Some(capture_with(
-            inside,
-            Reason::Restore {
-                from: source.meta.at,
-            },
-            &Plan { limit, ..*plan },
-            &[id],
-            step,
-        )?),
+        Some(plan) => Some({
+            step("capture")?;
+            capture_held(
+                inside,
+                Reason::Restore {
+                    from: source.meta.at,
+                },
+                &Plan { limit, ..*plan },
+                &[id],
+                now_held.clone(),
+                step,
+            )?
+        }),
         None => None,
     };
-    let mut result = put_back(inside, &wants, taken.as_ref(), step).map(|done| Restored {
-        new_settings,
-        ..done
-    });
+    let mut result =
+        put_back(inside, &wants, &now_held, taken.as_ref(), writing, step).map(|done| Restored {
+            new_settings,
+            ..done
+        });
     let changed = match &result {
         Ok(done) => !done.restored.is_empty() || !done.removed.is_empty(),
         Err(BackupError::PartWay(stop)) => !stop.restored.is_empty(),
         Err(_) => false,
     };
-    // Without a new backup and nothing put back, nothing changed. Otherwise
-    // the backup is marked as used (the most recently used, so the prune
-    // keeps it) and the retention pass runs, whatever the restore reached.
-    if !changed && taken.is_none() {
+    // Nothing put back: nothing is marked, a backup taken first stays as
+    // the capture's own retention pass left it. A file back: the source is
+    // marked as used (the most recently used, so a prune keeps it). Old
+    // backups are deleted only when this restore took a new one.
+    if !changed {
         return result;
     }
-    let (pruned, mut notes) = match mark(inside, &source, now, step) {
-        Ok(()) => prune(
-            inside.root(),
-            limit,
-            &[taken.as_ref().map_or(id, |t| t.id.as_str())],
-            step,
-        ),
-        Err(e) => (Vec::new(), vec![not_marked(id, &e)]),
+    let (pruned, mut notes) = match (mark(inside, &source, now, step), &taken) {
+        (Ok(()), Some(taken)) => prune(inside.root(), limit, &[taken.id.as_str(), id], step),
+        (Ok(()), None) => (Vec::new(), Vec::new()),
+        (Err(e), _) => (Vec::new(), vec![not_marked(id, &e)]),
     };
     match &mut result {
         Ok(done) => {
@@ -1470,10 +1637,22 @@ fn with_pg(
 ///
 /// # Errors
 ///
-/// [`BackupError::Io`]: a file is a link, changed meanwhile, or a read or
-/// write failed; the files before it keep what was added to them.
-pub fn fill_new(inside: &Closed<'_>, pg: &Index, old: &Keys) -> Result<Vec<String>, BackupError> {
+/// [`FillStopped`]: a file is a link, changed meanwhile, or a read or
+/// write failed; the files before it keep what was added to them, and
+/// [`FillStopped::added`] names those settings.
+pub fn fill_new(inside: &Closed<'_>, pg: &Index, old: &Keys) -> Result<Vec<String>, FillStopped> {
     fill_new_with(inside, pg, old, &mut |_| Ok(()))
+}
+
+/// Where [`fill_new`] stopped: the settings it had already added to the
+/// files before it (still there), and why it stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{error}")]
+pub struct FillStopped {
+    /// The keys already added, one per setting.
+    pub added: Vec<String>,
+    /// Why it stopped.
+    pub error: BackupError,
 }
 
 /// [`fill_new`] with `step` asked right before each write.
@@ -1482,15 +1661,19 @@ pub(crate) fn fill_new_with(
     pg: &Index,
     old: &Keys,
     step: &mut Step<'_>,
-) -> Result<Vec<String>, BackupError> {
+) -> Result<Vec<String>, FillStopped> {
+    let stop = |added: &[String], error: BackupError| FillStopped {
+        added: added.to_vec(),
+        error,
+    };
     inside
         .recheck()
-        .map_err(|e| BackupError::Io(e.to_string()))?;
+        .map_err(|e| stop(&[], BackupError::Io(e.to_string())))?;
     let system = inside
         .folder("System")
-        .map_err(|e| io_error(&e))?
+        .map_err(|e| stop(&[], io_error(&e)))?
         .into_path();
-    let held = read_now(inside)?;
+    let held = read_now(inside).map_err(|e| stop(&[], e))?;
     let mut added = Vec::new();
     for (file, path, bytes) in &held.files {
         let Some(bytes) = bytes else { continue };
@@ -1499,24 +1682,29 @@ pub(crate) fn fill_new_with(
         if keys.is_empty() {
             continue;
         }
-        step(&format!("fill {}", file.name()))?;
-        let dest = inside.file_at(path)?;
-        let mut tmp = NamedTempFile::new_in(&system)?;
-        tmp.write_all(&filled)?;
-        let tmp = commit::finish(tmp)?;
-        commit::replace_if(inside, tmp, &dest, Some(bytes))?;
+        (|| -> io::Result<()> {
+            step(&format!("fill {}", file.name()))?;
+            let dest = inside.file_at(path)?;
+            let mut tmp = NamedTempFile::new_in(&system)?;
+            tmp.write_all(&filled)?;
+            let tmp = commit::finish(tmp)?;
+            commit::replace_if(inside, tmp, &dest, Some(bytes))
+        })()
+        .map_err(|e| stop(&added, io_error(&e)))?;
         added.extend(keys);
     }
     Ok(added)
 }
 
 /// The writes of [`restore_onto_with`]: each file changed to what `wants`
-/// says, conditional on the bytes `taken` holds (without: all three read
-/// first, so a link refuses before anything is written).
+/// says, conditional on the bytes `held` holds (read once, first, so a link
+/// refuses before anything is written; `taken`, the backup of them).
 fn put_back(
     inside: &Closed<'_>,
     wants: &[(SettingsFile, Want)],
+    held: &Held,
     taken: Option<&Taken>,
+    writing: &mut Writing<'_>,
     step: &mut Step<'_>,
 ) -> Result<Restored, BackupError> {
     let taken = taken.cloned();
@@ -1527,10 +1715,6 @@ fn put_back(
         .folder("System")
         .map_err(|e| io_error(&e))?
         .into_path();
-    let held = match &taken {
-        Some(t) => t.held.clone(),
-        None => read_now(inside)?,
-    };
     let mut done = Restored {
         backup: taken.as_ref().map(|t| t.id.clone()),
         restored: Vec::new(),
@@ -1549,37 +1733,55 @@ fn put_back(
             .path(*file)
             .map_or_else(|| system.join(name), Path::to_path_buf);
         let have = held.bytes(*file).map(<[u8]>::to_vec);
+        // Changed meanwhile (`None`), or any failure once an earlier file is
+        // back: where it stopped. A failure before any write changes nothing.
+        let stopped = |e: Option<io::Error>| {
+            let changed = e
+                .as_ref()
+                .is_none_or(|e| commit::is_changed(e) || e.kind() == io::ErrorKind::AlreadyExists);
+            match e {
+                Some(e) if !changed && back.is_empty() => io_error(&e),
+                e => {
+                    let mut left = vec![name.to_string()];
+                    left.extend(
+                        wants[i + 1..]
+                            .iter()
+                            .filter(|(f, w)| w.differs(held.bytes(*f)))
+                            .map(|(f, _)| f.name().to_string()),
+                    );
+                    BackupError::PartWay(Box::new(PartWay {
+                        file: name.to_string(),
+                        backup: done.backup.clone(),
+                        restored: back.clone(),
+                        left,
+                        pruned: done.pruned.clone(),
+                        notes: done.notes.clone(),
+                        error: e.filter(|_| !changed).map(|e| e.to_string()),
+                    }))
+                }
+            }
+        };
         let want = match want {
             Want::Keep => continue,
-            _ if !want.differs(have.as_deref()) => continue,
+            _ if !want.differs(have.as_deref()) => {
+                // Needed no change when read: passed over only while it is
+                // still so right now, there or absent as it was.
+                let now = find_in(&system, name)
+                    .and_then(|found| read_here(&found.unwrap_or_else(|| system.join(name))));
+                match now {
+                    Ok(now) if now == have => continue,
+                    Ok(_) => return Err(stopped(None)),
+                    Err(e) => return Err(stopped(Some(e))),
+                }
+            }
             Want::Bytes(bytes) => Some(bytes),
             Want::Absent => None,
         };
-        // Changed meanwhile, or any failure once an earlier file is back:
-        // where it stopped. A failure before any write changes nothing.
-        let stopped = |e: io::Error| {
-            let changed = commit::is_changed(&e) || e.kind() == io::ErrorKind::AlreadyExists;
-            if changed || !back.is_empty() {
-                let mut left = vec![name.to_string()];
-                left.extend(
-                    wants[i + 1..]
-                        .iter()
-                        .filter(|(f, w)| w.differs(held.bytes(*f)))
-                        .map(|(f, _)| f.name().to_string()),
-                );
-                BackupError::PartWay(Box::new(PartWay {
-                    file: name.to_string(),
-                    backup: done.backup.clone(),
-                    restored: back.clone(),
-                    left,
-                    pruned: done.pruned.clone(),
-                    notes: done.notes.clone(),
-                    error: (!changed).then(|| e.to_string()),
-                }))
-            } else {
-                io_error(&e)
-            }
-        };
+        // The first write: the caller is told right before it, and may stop
+        // it with nothing written.
+        if back.is_empty() {
+            writing(done.backup.as_deref()).map_err(BackupError::Io)?;
+        }
         // The place is looked at right before each change: a System swapped
         // for a link after an earlier file stops the restore there.
         let written = (|| -> io::Result<bool> {
@@ -1601,7 +1803,7 @@ fn put_back(
                 }
             }
         })()
-        .map_err(stopped)?;
+        .map_err(|e| stopped(Some(e)))?;
         if written {
             done.restored.push(name.to_string());
         } else {
