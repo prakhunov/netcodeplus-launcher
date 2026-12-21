@@ -1217,7 +1217,9 @@ fn restore_stops_at_a_settings_file_that_is_a_file_link_where_links_can_be_made(
     }
     let err = fx.restore_import().unwrap_err();
     assert!(
-        matches!(&err, BackupError::Io(m) if m.contains("link")),
+        // The refusal names the file; its wording for a file link differs
+        // by system, what counts is that nothing went through the link.
+        matches!(&err, BackupError::Io(m) if m.contains("InstaGibPlus.ini")),
         "{err:?}"
     );
     assert!(fs::symlink_metadata(&at).unwrap().file_type().is_symlink());
