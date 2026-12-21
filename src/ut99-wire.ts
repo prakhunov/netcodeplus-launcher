@@ -238,6 +238,9 @@ export interface Ut99Restored extends Ut99Pruned {
   backup: string | null;
   restored: string[];
   removed: string[];
+  // The settings files already were as the backup holds them: nothing was
+  // taken or written.
+  already: boolean;
   list: Ut99Backups;
 }
 
@@ -257,8 +260,12 @@ export interface Ut99ResetBackup extends Ut99Pruned {
 
 export const backupsListCall = { command: "ut99_backups_list", args: {} } as const;
 export const backupNowCall = { command: "ut99_backup_now", args: {} } as const;
-// The note's Dismiss of the step line; answers the list.
-export const dismissStepCall = { command: "ut99_backup_dismiss_step", args: {} } as const;
+// The note's Dismiss of the step line shown, `id` being its backup; the
+// backend clears the step only while it still names `id`, and answers the
+// list (with a newer step, when there is one).
+export function dismissStepCall(id: string): { command: "ut99_backup_dismiss_step"; args: { id: string } } {
+  return { command: "ut99_backup_dismiss_step", args: { id } };
+}
 
 // What Restore of `b` sends; `backup` from [`backupArg`].
 export function restoreCall(b: Ut99Backup, backup: boolean): { command: "ut99_backup_restore"; args: { id: string; backup: boolean } } {
@@ -342,4 +349,10 @@ export function withBackup<A extends object>(args: A, backup: boolean): A & { ba
 export function backupRowText(b: Ut99Backup, date: (at: string) => string): string {
   const made = backupReasonText(b.reason, date);
   return b.restored_at === null ? made : `${made}, restored on ${date(b.restored_at)}`;
+}
+
+// What a finished restore of the backup made at `at` says (plain text).
+export function restoredText(r: Ut99Restored, at: string, date: (at: string) => string): string {
+  if (r.already) return `Your settings already are as they were on ${date(at)}.`;
+  return `✓ Your settings are back as they were on ${date(at)}.${r.backup === null ? ` ${NO_BACKUP}` : ""}`;
 }

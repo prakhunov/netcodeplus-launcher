@@ -38,6 +38,7 @@ import {
   otherBuildText,
   restoreCall,
   restoreRefusal,
+  restoredText,
   stepBackup,
   stepLine,
   type Ut99BackedUp,
@@ -200,7 +201,12 @@ test("the note at the top shows each line until it is followed or dismissed", ()
 
 const backupsWire = read("backups.json") as {
   list: { command: string; args: unknown; returns: { name: string; value: Ut99Backups }[] };
-  dismiss: { command: string; args: unknown; returns: { value: Ut99Backups }[] };
+  dismiss: {
+    command: string;
+    args: { id: string };
+    requests: { name: string; args: { id: string } }[];
+    returns: { name: string; value: Ut99Backups }[];
+  };
   back_up_now: { command: string; args: unknown; returns: { value: Ut99BackedUp }[]; refusals: { value: string }[] };
   restore: {
     command: string;
@@ -254,7 +260,7 @@ test("the backups the backend sends have exactly the fields the tab reads", () =
   for (const r of backupsWire.restore.returns) {
     assert.deepEqual(
       keys(r.value),
-      keys({ ...PRUNED_KEYS, backup: 1, restored: 1, removed: 1, list: 1 } satisfies Record<keyof Ut99Restored, 1>),
+      keys({ ...PRUNED_KEYS, backup: 1, restored: 1, removed: 1, already: 1, list: 1 } satisfies Record<keyof Ut99Restored, 1>),
     );
     checkList(r.value.list, "restore");
   }
@@ -274,7 +280,7 @@ test("the backups the backend sends have exactly the fields the tab reads", () =
 test("the tab sends the backups commands as the backend takes them", () => {
   assert.deepEqual(backupsListCall, { command: backupsWire.list.command, args: backupsWire.list.args });
   assert.deepEqual(backupNowCall, { command: backupsWire.back_up_now.command, args: backupsWire.back_up_now.args });
-  assert.deepEqual(dismissStepCall, { command: backupsWire.dismiss.command, args: backupsWire.dismiss.args });
+  assert.deepEqual(dismissStepCall(backupsWire.dismiss.args.id), { command: backupsWire.dismiss.command, args: backupsWire.dismiss.args });
   const listed = backupsWire.list.returns[1].value.backups.find((b) => b.id === backupsWire.restore.args.id);
   if (!listed) throw new Error("the restored backup is not in the list");
   assert.deepEqual(restoreCall(listed, backupsWire.restore.args.backup), { command: backupsWire.restore.command, args: backupsWire.restore.args });
@@ -291,6 +297,7 @@ test("the tab sends the backups commands as the backend takes them", () => {
 test("Dismiss of the Undo line takes it away, through the backend's answer", () => {
   const before = backupsWire.list.returns[1].value;
   const after = backupsWire.dismiss.returns[0].value;
+  assert.equal(backupsWire.dismiss.requests[0].args.id, before.step);
   const undo = (step: string | null) =>
     noteLines({ launcherLimit: null, limitSet: false, step, dismissed: [] }).some((l) => l.kind === "step");
   assert.equal(undo(before.step), true);
@@ -365,4 +372,33 @@ test("a row says when its backup was last put back", () => {
   const never = listed.find((b) => b.restored_at === null);
   if (!never) throw new Error("the fixture has no backup that was never restored");
   assert.equal(backupRowText(never, date), backupReasonText(never.reason, date));
+});
+
+test("Dismiss sends the backup of the line shown, and the line the answer names stays", () => {
+  const d = backupsWire.dismiss;
+  // Every request sends exactly the id of its line; the ids differ, so none can be hard-coded.
+  for (const q of d.requests) assert.deepEqual(dismissStepCall(q.args.id), { command: d.command, args: q.args }, q.name);
+  assert.equal(new Set(d.requests.map((q) => q.args.id)).size, d.requests.length);
+  // Each request pairs with the return of the same index: the line shown goes; a stale one leaves the newer step's line.
+  const undo = (list: Ut99Backups) =>
+    noteLines({ launcherLimit: null, limitSet: false, step: list.step, dismissed: [] }).some((l) => l.kind === "step");
+  assert.equal(undo(d.returns[0].value), false, d.returns[0].name);
+  assert.equal(undo(d.returns[1].value), true, d.returns[1].name);
+  assert.notEqual(d.returns[1].value.step, d.requests[1].args.id);
+  assert.equal(stepBackup(d.returns[1].value)?.id, d.returns[1].value.step);
+});
+
+test("a restore says what it did: put back, put back without a backup, or already as in the backup", () => {
+  const date = (at: string) => `<${at}>`;
+  const at = "2026-12-20T09:15:00Z";
+  const said = backupsWire.restore.returns.map((r) => restoredText(r.value, at, date));
+  assert.deepEqual(said, [
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>.",
+    "✓ Your settings are back as they were on <2026-12-20T09:15:00Z>. No backup was made, so the launcher can't undo this.",
+    "Your settings already are as they were on <2026-12-20T09:15:00Z>.",
+  ]);
+  // Already: the backend leaves the step as it was, so the note's Undo line doesn't change.
+  const already = backupsWire.restore.returns[2].value;
+  assert.equal(already.already, true);
+  assert.equal(already.backup, null);
 });

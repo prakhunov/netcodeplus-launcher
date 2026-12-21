@@ -492,7 +492,7 @@ function noticesHtml(s: Ut99Status, locked: boolean): string {
         const said = step ? stepLine(step, when) : null;
         return step && said
           ? row(escape(said.text),
-              `<button type="button" class="link-btn" data-ut99-backup="restore" data-id="${escape(step.id)}"${off}>${said.button}</button>${stepDismissHtml()}`,
+              `<button type="button" class="link-btn" data-ut99-backup="restore" data-id="${escape(step.id)}"${off}>${said.button}</button>${stepDismissHtml(step.id)}`,
               null)
           : "";
       }
