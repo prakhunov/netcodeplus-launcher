@@ -2992,3 +2992,53 @@ fn an_overwrite_unlocks_the_copy_it_replaced() {
     assert!(!locked_of(&root, &a));
     assert_eq!(pinned(&root), [b]);
 }
+
+#[test]
+fn an_overwrite_made_with_the_clock_set_back_is_still_the_pinned_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 10).id;
+    set_locked(&root, &a, true).unwrap();
+    // Made at minute 5, before its source.
+    let b = overwrite_at(&root, 5, &a, &kept, &mut ok_step).unwrap().id;
+    assert_eq!(pinned(&root), [b.as_str()]);
+    assert!(!locked_of(&root, &a));
+    assert_eq!(load(&root, &b).unwrap().meta.rev, 1);
+    // Restore the old copy, unlock the new one, back up until the line is
+    // gone: nothing of it is ever pinned again.
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    guarded(&root, |g| restore(g, &a, at(11), &kept, None)).unwrap();
+    assert_eq!(pinned(&root), [b.as_str()]);
+    set_locked(&root, &b, false).unwrap();
+    for m in 20..40 {
+        take(&root, m);
+        assert!(pinned(&root).is_empty(), "minute {m}");
+        let ids = ids_of(&root);
+        assert!(!ids.contains(&a) || ids.contains(&b), "minute {m}");
+    }
+}
+
+#[test]
+fn two_overwrites_in_the_same_second_pin_the_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let a = take(&root, 0).id;
+    set_locked(&root, &a, true).unwrap();
+    let b = overwrite_at(&root, 1, &a, &kept, &mut ok_step).unwrap().id;
+    let c = overwrite_at(&root, 1, &b, &kept, &mut ok_step).unwrap().id;
+    assert_ne!(b, c);
+    assert_eq!(pinned(&root), [c.as_str()]);
+    assert_eq!(load(&root, &c).unwrap().meta.rev, 2);
+    assert!(!locked_of(&root, &a) && !locked_of(&root, &b));
+}
+
+#[test]
+fn a_new_line_writes_no_revision_and_one_without_reads_as_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let id = take(&root, 0).id;
+    let path = backups_dir(&root).join(&id).join(META_FILE);
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert!(json.get("rev").is_none());
+    assert_eq!(load(&root, &id).unwrap().meta.rev, 0);
+}

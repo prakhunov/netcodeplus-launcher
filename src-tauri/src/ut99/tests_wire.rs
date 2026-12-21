@@ -846,7 +846,7 @@ fn a_refused_rename_or_overwrite_carries_the_sentence_and_the_list() {
     let not: super::backup::Ut99LockRefusal = round_trips(&over[0].0, &over[0].1);
     assert_eq!(not.message, BackupError::NotPinned.to_string());
     let list = not.list.expect("the list as it is now");
-    listed_in_order("no longer locked", &list);
+    listed_in_order("no longer a profile", &list);
     let running: super::backup::Ut99LockRefusal = round_trips(&over[1].0, &over[1].1);
     assert_eq!(running.message, super::backup::NOW_GAME_RUNNING);
     assert_eq!(running.list, None);

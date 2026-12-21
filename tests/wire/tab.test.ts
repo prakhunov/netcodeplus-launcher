@@ -87,6 +87,8 @@ import {
   backupCellsHtml,
   backupAria,
   NO_PINNED,
+  PROFILES_NOTE,
+  afterBackUpNow,
   LOCKED_NOT_COUNTED,
   type Ut99BackedUp,
   type Ut99Backup,
@@ -391,7 +393,6 @@ test("Lock and Unlock are sent as the backend takes them, and a refusal keeps it
   if (shown.list) checkList(shown.list, gone.name);
   assert.deepEqual(lockRefusal(busy.value), { message: busy.value.message, list: null });
   assert.deepEqual(lockRefusal("no"), { message: "no", list: null });
-  assert.equal(LOCKED_NOT_COUNTED, "Locked backups are never deleted and don't count toward this number.");
 });
 
 test("the backups the backend sends have exactly the fields the tab reads", () => {
@@ -1090,8 +1091,8 @@ test("pinned rows always show under Locked; every other row is behind Show other
     split.other.map((b) => b.id),
     after.list.backups.filter((b) => b.id !== after.id).map((b) => b.id),
   );
-  assert.equal(otherToggle(split.other, false), `Show other backups (${split.other.length})`);
-  assert.equal(otherToggle(split.other, true), "Hide other backups");
+  assert.equal(otherToggle(split.other, false), `Show backups (${split.other.length})`);
+  assert.equal(otherToggle(split.other, true), "Hide backups");
   assert.equal(otherToggle([], false), null);
   // A row says it is pinned; locked alone (an older copy) is not pinned.
   const row = after.list.backups[1];
@@ -1101,7 +1102,9 @@ test("pinned rows always show under Locked; every other row is behind Show other
   // Every pinned row, however many: no cut there.
   const many = Array.from({ length: 12 }, (_, n) => ({ ...row, id: `p${n}`, pinned: true, locked: true }));
   assert.equal(splitBackups(many).pinned.length, 12);
-  assert.equal(NO_PINNED, "Lock a backup to keep it here. The launcher never deletes a locked backup.");
+  assert.equal(NO_PINNED, "Lock a backup to make it a profile.");
+  assert.equal(PROFILES_NOTE, "A profile is a backup you locked. The launcher never deletes it.");
+  assert.equal(LOCKED_NOT_COUNTED, "Profiles are never deleted and don't count toward this number.");
 });
 
 test("Lock or Unlock on the newest copy only, Overwrite on a pinned row", () => {
@@ -1153,8 +1156,8 @@ test("a row's title is its name, else its time; the name is escaped everywhere i
   assert.equal(backupAria("Restore", b, date), `Restore the backup &quot;${escaped}&quot;`);
   // Dialogs and the top line are plain text (a dialog, or escaped by the
   // tab): the name as typed, in quotes.
-  assert.equal(overwriteQuestion(b, date), `Overwrite "${name}" with your current settings? The copy it replaces moves to the other backups.`);
-  assert.equal(overwriteQuestion(plain, date), `Overwrite [${plain.at}] with your current settings? The copy it replaces moves to the other backups.`);
+  assert.equal(overwriteQuestion(b, date), `Overwrite "${name}" with your current settings? The copy it replaces moves to Automatic backups.`);
+  assert.equal(overwriteQuestion(plain, date), `Overwrite [${plain.at}] with your current settings? The copy it replaces moves to Automatic backups.`);
   assert.equal(restoreQuestion(restoreStep(b, "2026-12-20 10:15")).startsWith(`Restore "${name}"? It puts your settings back as they were on 2026-12-20 10:15.`), true);
   assert.equal(backupPrompt(restoreStep(b, "2026-12-20 10:15")).text.startsWith(`Restore "${name}"?`), true);
   const line = stepLine(b, date);
@@ -1168,4 +1171,16 @@ test("a backup's time reads YYYY-MM-DD HH:MM, with seconds when two share a minu
   assert.equal(/:40$/.test(two("2026-12-20T10:15:40Z")), true, two("2026-12-20T10:15:40Z"));
   assert.equal(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(two("2026-12-20T11:00:00Z")), true, two("2026-12-20T11:00:00Z"));
   assert.equal(when("not a time"), "not a time");
+});
+
+test("a manual backup opens the automatic backups at its Lock; a profile or a missing row opens nothing", () => {
+  const done = backupsWire.back_up_now.returns[0].value;
+  const after = afterBackUpNow(done.list, done.id);
+  assert.deepEqual(after, { open: true, focus: `[data-ut99-backup="lock"][data-id="${done.id}"]` });
+  assert.deepEqual(afterBackUpNow(done.list, "20261220-999999"), { open: false, focus: null });
+  const pinnedList = {
+    ...done.list,
+    backups: done.list.backups.map((b) => (b.id === done.id ? { ...b, locked: true, pinned: true } : b)),
+  };
+  assert.deepEqual(afterBackUpNow(pinnedList, done.id), { open: false, focus: null });
 });
