@@ -1822,11 +1822,15 @@ where
             (once.borrow_mut())(from, to)
         })
     };
+    let first = if leftover {
+        FirstMove::Retire(&mut retire)
+    } else {
+        FirstMove::Aside(&mut aside)
+    };
     match move_trees(
         root,
         &trees,
-        leftover.then_some(&mut retire),
-        &mut aside,
+        first,
         &plan.moves,
         &plan.displaced,
         &mut done,
@@ -1903,16 +1907,24 @@ where
     }
 }
 
+/// The first move of [`move_trees`], each try checked by the closure.
+enum FirstMove<'a, G, H> {
+    /// Retire the tree found in `outgoing` (marking it first).
+    Retire(&'a mut G),
+    /// No tree in `outgoing`: move the game in use there.
+    Aside(&'a mut H),
+}
+
 /// Move the trees of an operation and carry `moves`, noting each step in
-/// `done` so it can be undone: the tree found in `outgoing` (with `retire`,
+/// `done` so it can be undone: the tree found in `outgoing` (with `first`,
 /// which marks it first, when there is one) to [`retired_dir`], the game in
-/// use to `outgoing`, the incoming tree to `game`, its copies that give way
-/// to the player's to [`DISPLACED`], then the player's files.
+/// use to `outgoing` (with `first` when nothing was in `outgoing`), the
+/// incoming tree to `game`, its copies that give way to the player's to
+/// [`DISPLACED`], then the player's files.
 fn move_trees<F, G, H>(
     root: &Path,
     trees: &Trees,
-    retire: Option<&mut G>,
-    aside: &mut H,
+    first: FirstMove<'_, G, H>,
     moves: &[Move],
     displaced: &[PathBuf],
     done: &mut Done,
@@ -1923,14 +1935,14 @@ where
     G: FnMut(&Path, &Path) -> io::Result<()>,
     H: FnMut(&Path, &Path) -> io::Result<()>,
 {
-    let moved_aside = match retire {
-        Some(retire) => {
+    let moved_aside = match first {
+        FirstMove::Retire(retire) => {
             retire(&trees.outgoing, &trees.retired)
                 .map_err(|e| annotate(e, "move the previous build away", &trees.outgoing))?;
             done.retired = true;
             rename(&trees.game, &trees.outgoing)
         }
-        None => aside(&trees.game, &trees.outgoing),
+        FirstMove::Aside(aside) => aside(&trees.game, &trees.outgoing),
     };
     moved_aside.map_err(|e| annotate(e, "move the game in use aside", &trees.game))?;
     done.moved_aside = true;
