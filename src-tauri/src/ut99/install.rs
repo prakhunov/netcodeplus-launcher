@@ -2922,7 +2922,7 @@ fn built_then_listed(
     pg_list: Option<Sha256Digest>,
     authorized: fn(&Sha256Digest) -> bool,
 ) -> impl FnOnce(&Path) -> Result<BuildRecord, String> {
-    move |staging| {
+    move |staging: &Path| {
         let record = build(staging)?;
         still_listed(pg_list, authorized)?;
         Ok(record)
