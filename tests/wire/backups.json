@@ -17,6 +17,7 @@
             {
               "id": "20261220-111500",
               "at": "2026-12-20T10:15:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "restore",
                 "from": "2026-12-19T18:02:00Z"
@@ -35,6 +36,7 @@
             {
               "id": "20261220-101500",
               "at": "2026-12-20T09:15:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "import",
                 "source": "C:\\UnrealTournament"
@@ -52,6 +54,7 @@
             {
               "id": "20261219-190200",
               "at": "2026-12-19T18:02:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "manual"
               },
@@ -69,6 +72,7 @@
             {
               "id": "20261210-213000-2",
               "at": "2026-12-10T20:30:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "import",
                 "source": "D:\\Games\\UT99 export.zip"
@@ -95,6 +99,7 @@
             {
               "id": "20261220-120000",
               "at": "2026-12-20T11:00:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "manual"
               },
@@ -112,6 +117,7 @@
             {
               "id": "20261220-093000",
               "at": "2026-12-20T08:30:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "restore_pg",
                 "file": "User.ini"
@@ -138,6 +144,7 @@
             {
               "id": "20261210-213000",
               "at": "2026-12-10T20:30:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "restore_pg",
                 "file": "UnrealTournament.ini"
@@ -163,6 +170,7 @@
             {
               "id": "20261220-101500",
               "at": "2026-12-20T09:15:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "import",
                 "source": "C:\\UnrealTournament"
@@ -183,7 +191,7 @@
         }
       }
     ],
-    "note": "Reads only, no network, works while the game runs. backups: every complete backup, newest first, at most five. step: the backup taken by the latest settings-changing step (import, Restore PG settings, restore) for this install, while that backup is still listed and restorable; null when the latest such step ran without a backup, after Dismiss, when that backup was deleted or is of another build, and before any step. Never another backup in its place. Back up now leaves it as it was."
+    "note": "Reads only, no network, works while the game runs. backups: every complete backup, newest first, at most five. step: the backup taken by the latest settings-changing step (import, Restore PG settings, restore) for this install, while that backup is still listed and restorable; null when the latest such step ran without a backup, after Dismiss, when that backup was deleted or is of another build, and before any step. Never another backup in its place. Back up now leaves it as it was. Order: newest first by the later of at and restored_at (a backup that was put back counts as used then); restored_at is null for one never restored."
   },
   "dismiss": {
     "command": "ut99_backup_dismiss_step",
@@ -197,6 +205,7 @@
             {
               "id": "20261220-111500",
               "at": "2026-12-20T10:15:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "restore",
                 "from": "2026-12-19T18:02:00Z"
@@ -215,6 +224,7 @@
             {
               "id": "20261220-101500",
               "at": "2026-12-20T09:15:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "import",
                 "source": "C:\\UnrealTournament"
@@ -232,6 +242,7 @@
             {
               "id": "20261219-190200",
               "at": "2026-12-19T18:02:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "manual"
               },
@@ -249,6 +260,7 @@
             {
               "id": "20261210-213000-2",
               "at": "2026-12-10T20:30:00Z",
+              "restored_at": null,
               "reason": {
                 "kind": "import",
                 "source": "D:\\Games\\UT99 export.zip"
@@ -285,6 +297,7 @@
               {
                 "id": "20261220-120000",
                 "at": "2026-12-20T11:00:00Z",
+                "restored_at": null,
                 "reason": {
                   "kind": "manual"
                 },
@@ -319,6 +332,7 @@
               {
                 "id": "20261220-120000",
                 "at": "2026-12-20T11:00:00Z",
+                "restored_at": null,
                 "reason": {
                   "kind": "manual"
                 },
@@ -375,6 +389,7 @@
               {
                 "id": "20261220-111500",
                 "at": "2026-12-20T10:15:00Z",
+                "restored_at": null,
                 "reason": {
                   "kind": "restore",
                   "from": "2026-12-20T09:15:00Z"
@@ -393,6 +408,7 @@
               {
                 "id": "20261220-101500",
                 "at": "2026-12-20T09:15:00Z",
+                "restored_at": "2026-12-20T10:15:00Z",
                 "reason": {
                   "kind": "import",
                   "source": "C:\\UnrealTournament"
@@ -427,6 +443,7 @@
               {
                 "id": "20261220-101500",
                 "at": "2026-12-20T09:15:00Z",
+                "restored_at": "2026-12-20T10:15:00Z",
                 "reason": {
                   "kind": "import",
                   "source": "C:\\UnrealTournament"
