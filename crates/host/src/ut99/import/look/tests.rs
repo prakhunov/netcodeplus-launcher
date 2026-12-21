@@ -2412,6 +2412,41 @@ fn an_unreadable_tone_read_with_another_build_is_not_taken_as_the_same() {
 }
 
 #[test]
+fn an_unreadable_tone_stays_the_same_when_only_lines_it_does_not_read_changed() {
+    // Exported at the lowest brightness (PG's inactive Direct3D 9 tone
+    // can't be read on either side), then this install's Direct3D 9 is
+    // changed by hand before the file is imported again.
+    let dir = tempfile::tempdir().unwrap();
+    let install = install_in(dir.path());
+    let lowest = ["WinDrv.WindowsClient", "SDLDrv.SDLClient"]
+        .iter()
+        .fold(PG_LOOK.to_string(), |text, client| {
+            with_value(&text, client, "Brightness", "0.200000")
+        });
+    with_table(vec![fake(BIN32, "UT v469f - RC7", Profile::Rc7)], || {
+        let zip = exported(dir.path(), "Lowest", &lowest);
+        // A line no picture unit reads: no picture change.
+        let refresh = with_value(&lowest, D3D9.section(), "RefreshRate", "144");
+        let l = listed(&zip, &install, &refresh);
+        assert_eq!(rows_of(&l), [], "refresh rate");
+        assert_eq!(l.kept, Vec::<String>::new(), "refresh rate");
+        // A line only the filtering reads: the filtering alone.
+        let af = with_value(&lowest, D3D9.section(), "MaxAnisotropy", "16");
+        let rows = rows_of(&listed(&zip, &install, &af));
+        let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, [super::FILTER]);
+        assert_eq!(
+            rows[0].1,
+            [(
+                D3D9.section().to_string(),
+                "MaxAnisotropy".to_string(),
+                "8".to_string()
+            )]
+        );
+    });
+}
+
+#[test]
 fn a_value_the_conversion_reads_is_not_named_as_skipped() {
     // The file played with Direct3D 9 and has a Brightness of its own
     // there, which PG's preset doesn't set: the tone is read from it.

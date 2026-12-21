@@ -12,7 +12,8 @@
 use std::cell::RefCell;
 
 use super::model::{
-    Aa, Bloom, Curve, Filter, Light, Look, Platform, Profile, Raw11, Renderer, Tone, Unit, World,
+    Aa, Bloom, Curve, Filter, Inputs, Light, Look, Platform, Profile, Raw11, Renderer, Tone, Unit,
+    World,
 };
 use super::tone::{colour_pre, w_of};
 use crate::ut99::import::read::OldFile;
@@ -27,6 +28,9 @@ struct Section<'a> {
     skipped: &'a RefCell<Vec<&'static str>>,
     /// The keys a formula reads (lower case), outside [`Self::unused`].
     used: &'a RefCell<Vec<String>>,
+    /// Every (section, key) read (lower case), those a formula doesn't use
+    /// included: what a unit's reading rests on.
+    touched: &'a RefCell<Vec<(String, String)>>,
 }
 
 /// A value that is there but not one the setting takes.
@@ -38,6 +42,9 @@ type Got<T> = Result<Option<T>, Bad>;
 impl Section<'_> {
     fn raw(&self, key: &str) -> Option<String> {
         self.used.borrow_mut().push(key.to_ascii_lowercase());
+        self.touched
+            .borrow_mut()
+            .push((self.name.to_ascii_lowercase(), key.to_ascii_lowercase()));
         self.file.get(self.name, key).map(|v| v.trim().to_string())
     }
 
@@ -165,22 +172,37 @@ fn read_with(
 ) -> Look {
     let skipped = RefCell::new(Vec::new());
     let used = RefCell::new(Vec::new());
+    let touched = RefCell::new(Vec::new());
     let s = Section {
         file,
         name: renderer.section(),
         strict,
         skipped: &skipped,
         used: &used,
+        touched: &touched,
     };
     let client = client_section(file, platform);
+    // What each unit read, taken off after it.
+    let since = |mark: &mut usize| {
+        let all = touched.borrow();
+        let read = all[*mark..].to_vec();
+        *mark = all.len();
+        read
+    };
+    let mut mark = 0;
     let tone = unit(tone(file, &s, &client, renderer, profile));
+    let tone_inputs = since(&mut mark);
     let light = unit(light(&s, renderer));
+    let light_inputs = since(&mut mark);
     let aa = unit(aa(&s, renderer, profile));
+    let aa_inputs = since(&mut mark);
     let filter = unit(filter(&s, renderer, profile));
+    let filter_inputs = since(&mut mark);
     let bloom = match renderer {
         Renderer::D3d11 | Renderer::Vulkan => unit(bloom(&s)),
         _ => Unit::Absent,
     };
+    let bloom_inputs = since(&mut mark);
     Look {
         renderer,
         profile,
@@ -192,6 +214,13 @@ fn read_with(
         client,
         skipped: skipped.into_inner(),
         used: used.into_inner(),
+        inputs: Inputs {
+            tone: tone_inputs,
+            light: light_inputs,
+            aa: aa_inputs,
+            filter: filter_inputs,
+            bloom: bloom_inputs,
+        },
     }
 }
 
@@ -279,6 +308,7 @@ fn tone(
         strict: s.strict,
         skipped: s.skipped,
         used: &elsewhere,
+        touched: s.touched,
     };
     let b = needed(client.number("Brightness"))?;
     let w = w_of(b);

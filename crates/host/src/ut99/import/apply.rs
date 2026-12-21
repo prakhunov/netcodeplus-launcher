@@ -8,7 +8,8 @@
 //! its choices included, and with what the answer writes ([`choose`]): Yes
 //! the row's settings, No the question's own (then the crosshair list and
 //! pick row isn't written: No selects PG's crosshair). Without an answer
-//! neither the row nor the crosshair list and pick is written. Any
+//! neither the row nor the crosshair list and pick is written, and a
+//! question row that isn't sent counts as one without an answer. Any
 //! difference refuses, before anything is written. So does a folder it would write
 //! into that is a link or a file ([`super::dest`]). Then, with the game
 //! checked closed once more:
@@ -35,15 +36,19 @@
 //!    nor the result. Then every file's new text is staged complete beside
 //!    it. Any difference or a file that can't be staged stops the import
 //!    with no settings file touched;
-//! 4. the import is named the latest ([`super::latest`]), so Undo finds it
-//!    from here on, whatever happens next;
+//! 4. the settings list must still be the accepted one; then the import is
+//!    named the latest ([`super::latest`]), so Undo finds it from here on,
+//!    whatever happens next;
 //! 5. each settings file is written once, every value through
 //!    [`IniDoc::set`] ([`tune::edit_doc`]); a section the file lacks is
 //!    added at its end. Right before each file, `System` is looked at again
-//!    and the file must still hold the bytes copied in 1: one changed since
-//!    stops the import there. A file the install had replaces it in one
-//!    step; one it didn't have is placed only where nothing is, never over
-//!    a file that showed up meanwhile ([`commit_ini`]);
+//!    and the settings list must still be the accepted one; one that was
+//!    withdrawn or replaced stops the import there. A file the install had
+//!    replaces it in one step, only while it still holds the bytes copied
+//!    in 1, compared again right before every try ([`commit::replace_if`]):
+//!    one changed since stops the import there. One it didn't have is
+//!    placed only where nothing is, never over a file that showed up
+//!    meanwhile ([`commit_ini`]);
 //! 6. the record gets the files' new digests and `state: done`.
 //!
 //! A failure in 5 or 6 leaves `state: writing`, names the file it stopped
@@ -181,7 +186,9 @@ impl Choice<'_> {
 ///   [`plan::Question::with`] (the crosshair list and pick) are not
 ///   written: No selects PG's crosshair instead;
 /// - no answer writes nothing for the row, and the rows of `with` are not
-///   written either: nothing of either crosshair comes over.
+///   written either: nothing of either crosshair comes over;
+/// - a row with a question that isn't sent counts as one without an
+///   answer: the rows of its `with` are not written.
 ///
 /// # Errors
 ///
@@ -250,6 +257,22 @@ pub fn choose<'a>(preview: &'a plan::Preview, picks: &[Pick]) -> Result<Choice<'
             lines.extend(row.left_out.iter().cloned());
         }
         rows.push(chosen);
+    }
+    // A question row not sent holds back what goes with it, as no answer
+    // does.
+    for row in preview.rows() {
+        if let Some(q) = &row.question {
+            if !seen.contains(row.id.as_str()) {
+                let held = q
+                    .with
+                    .iter()
+                    .filter(|w| rows.iter().any(|c| c.row.id == **w));
+                if held.clone().next().is_some() {
+                    unanswered = true;
+                }
+                out.extend(held.map(|w| (w.as_str(), false)));
+            }
+        }
     }
     for (id, no) in out {
         let Some(at) = rows.iter().position(|c| c.row.id == id) else {
@@ -384,8 +407,10 @@ pub fn apply(
 pub type PlacePack<'a> = dyn FnMut(&Closed<'_>, &Path, &Path, &[u8]) -> io::Result<()> + 'a;
 
 /// Put the settings file staged in the temporary file (beside its place)
-/// at the path; `true` for a file the install doesn't have ([`commit_ini`]).
-pub type WriteIni<'a> = dyn FnMut(&Closed<'_>, TempPath, &Path, bool) -> io::Result<()> + 'a;
+/// at the path, only over the bytes given, or only where nothing is for
+/// `None` ([`commit_ini`]).
+pub type WriteIni<'a> =
+    dyn FnMut(&Closed<'_>, TempPath, &Path, Option<&[u8]>) -> io::Result<()> + 'a;
 
 /// The two kinds of write [`apply_with`] makes, given so a caller can watch
 /// or fail them. Both run inside the boundary.
@@ -397,21 +422,24 @@ pub struct Steps<'a> {
 }
 
 /// Put the settings file staged in `tmp` at `path`, the way the import
-/// writes one: over the file there in one step ([`commit::replace_atomic`]),
-/// or, for a file the install doesn't have (`new`), only where nothing is
-/// ([`commit::place_new`], an error of kind
+/// writes one: over the file there in one step, only while it still holds
+/// `expected`, compared again right before every try
+/// ([`commit::replace_if`]); or, for a file the install doesn't have
+/// (`None`), only where nothing is (an error of kind
 /// [`io::ErrorKind::AlreadyExists`] when something is).
 ///
 /// # Errors
 ///
-/// The commit's error; `tmp` is deleted.
-pub fn commit_ini(inside: &Closed<'_>, tmp: TempPath, path: &Path, new: bool) -> io::Result<()> {
+/// The commit's error ([`commit::is_changed`] for a file that changed);
+/// `tmp` is deleted.
+pub fn commit_ini(
+    inside: &Closed<'_>,
+    tmp: TempPath,
+    path: &Path,
+    expected: Option<&[u8]>,
+) -> io::Result<()> {
     let dest = inside.file_at(path)?;
-    if new {
-        commit::place_new(inside, tmp, &dest)
-    } else {
-        commit::replace_atomic(inside, tmp, &dest)
-    }
+    commit::replace_if(inside, tmp, &dest, expected)
 }
 
 /// [`apply`] with its writes given.
@@ -642,6 +670,13 @@ pub fn apply_with(
                 }
             }
         }
+        // The settings list again once everything is staged: one withdrawn
+        // or replaced meanwhile gets no settings file, and Undo keeps
+        // pointing at the import before.
+        if !accepted() {
+            record.save(inside, &dir)?;
+            return Err(ImportError::Changed);
+        }
         record.save(inside, &dir)?;
         let snapshots = dest::checked(&game, SNAPSHOTS)?;
         latest::point(inside, &snapshots, &folder)?;
@@ -656,12 +691,6 @@ pub fn apply_with(
                 break;
             };
             let stop = |e: String| stopped(&e, names[i], &names[..i]);
-            let showed_up = || {
-                format!(
-                    "{} showed up while the import ran, so the import left it as it is",
-                    names[i]
-                )
-            };
             // System is looked at again right before each change: one
             // swapped for a link after an earlier file stops the import there.
             if let Err(e) = dest::still(&game, &[system.as_path()]) {
@@ -672,26 +701,26 @@ pub fn apply_with(
                 }
                 return Err(stop(e.to_string()));
             }
-            // The file again right before it is written: an edit made since
-            // the copy is never written over.
-            let now = match fs::symlink_metadata(path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                _ => Some(read_game_file(path).map_err(|e| stop(e.to_string()))?),
-            };
-            if now != current.bytes {
-                return Err(stop(if current.bytes.is_none() {
-                    showed_up()
-                } else {
+            // The settings list again right before each file.
+            if !accepted() {
+                return Err(stop(
+                    "PG's settings list for this build changed while the import ran".into(),
+                ));
+            }
+            // Written only over the bytes copied in the snapshot, compared
+            // again right before every try: an edit made since is never
+            // written over.
+            (steps.write_ini)(inside, tmp, path, current.bytes.as_deref()).map_err(|e| {
+                stop(if commit::is_changed(&e) {
                     format!(
                         "{} changed while the import ran, so the import left it as it is",
                         names[i]
                     )
-                }));
-            }
-            let new = current.bytes.is_none();
-            (steps.write_ini)(inside, tmp, path, new).map_err(|e| {
-                stop(if new && e.kind() == io::ErrorKind::AlreadyExists {
-                    showed_up()
+                } else if current.bytes.is_none() && e.kind() == io::ErrorKind::AlreadyExists {
+                    format!(
+                        "{} showed up while the import ran, so the import left it as it is",
+                        names[i]
+                    )
                 } else {
                     e.to_string()
                 })

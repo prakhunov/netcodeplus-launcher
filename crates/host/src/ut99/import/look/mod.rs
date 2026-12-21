@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest as _, Sha256};
 
 use self::builds::Build;
-use self::model::{Look, Platform, Profile, Renderer, Unit};
+use self::model::{Inputs, Look, Platform, Profile, Renderer, Unit};
 use self::tone::D3d9Gamma;
 use self::write::{Out, Set};
 use super::plan::{Entry, Row, Target};
@@ -837,9 +837,9 @@ fn known_builds<T>(f: impl FnOnce(&[Build]) -> T) -> T {
 }
 
 /// The file's look and this install's ([`here_look`]) in every renderer the
-/// launcher offers, with whether both were read from the same inputs
-/// ([`same_inputs`]). The file's active renderer is `look`; another one is
-/// read with the build the file's marker names for it, else with the
+/// launcher offers, with, per unit, whether both were read from the same
+/// inputs ([`same_inputs`]). The file's active renderer is `look`; another
+/// one is read with the build the file's marker names for it, else with the
 /// formulas the look writes for (469f RC7: the build an export file is made
 /// from), on `platform`, the active renderer's.
 fn both_looks(
@@ -847,7 +847,7 @@ fn both_looks(
     old: &OldFolder,
     here: &OldFile,
     platform: Platform,
-) -> Vec<(Look, Look, bool)> {
+) -> Vec<(Look, Look, SameInputs)> {
     let Some(file) = old.file(SettingsFile::UnrealTournament) else {
         return Vec::new();
     };
@@ -864,45 +864,63 @@ fn both_looks(
                     source::read_export(file, r, profile, platform)
                 };
                 let mine = here_look(here, r);
-                let same = same_inputs(&file.doc, &here.doc, r, &theirs, &mine);
+                let same = |unit: fn(&Inputs) -> &[(String, String)]| {
+                    same_inputs(&file.doc, &here.doc, &theirs, &mine, unit)
+                };
+                let same = SameInputs {
+                    tone: same(|i| i.tone.as_slice()),
+                    light: same(|i| i.light.as_slice()),
+                    aa: same(|i| i.aa.as_slice()),
+                    filter: same(|i| i.filter.as_slice()),
+                    bloom: same(|i| i.bloom.as_slice()),
+                };
                 (theirs, mine, same)
             })
             .collect()
     })
 }
 
-/// Whether the looks `theirs` (from `theirs_doc`) and `mine` (from
-/// `mine_doc`) of `renderer` were read with the same formulas from the same
-/// text: the same profile and client section, the same lines in the
-/// renderer's section, and the same client `Brightness` and
-/// `StartupFullscreen`. A unit neither can read then reads the same way in
-/// both, whatever it is.
+/// Per unit of a renderer, whether the file and this install read it from
+/// the same inputs ([`same_inputs`]).
+#[derive(Debug, Clone, Copy)]
+struct SameInputs {
+    tone: bool,
+    light: bool,
+    aa: bool,
+    filter: bool,
+    bloom: bool,
+}
+
+/// Whether one unit (`unit` picks its inputs) of the looks `theirs` (from
+/// `theirs_doc`) and `mine` (from `mine_doc`) was read with the same
+/// formulas from the same values: the same profile and client section, and
+/// the same value at every setting either reading looked at for it. A line
+/// that unit doesn't read (another unit's, or one no formula reads) does
+/// not count. A unit neither can read then reads the same way in both,
+/// whatever it is.
 fn same_inputs(
     theirs_doc: &IniDoc,
     mine_doc: &IniDoc,
-    renderer: Renderer,
     theirs: &Look,
     mine: &Look,
+    unit: fn(&Inputs) -> &[(String, String)],
 ) -> bool {
-    let lines = |doc: &IniDoc| -> Vec<(String, String)> {
-        doc.entries(renderer.section())
-            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
-            .collect()
+    let value = |doc: &IniDoc, (section, key): &(String, String)| {
+        super::read::get(doc, section, key).map(|v| v.trim().to_string())
     };
     theirs.profile == mine.profile
         && theirs.client.eq_ignore_ascii_case(&mine.client)
-        && lines(theirs_doc) == lines(mine_doc)
-        && ["Brightness", "StartupFullscreen"].iter().all(|k| {
-            super::read::get(theirs_doc, &theirs.client, k).map(|v| v.trim().to_string())
-                == super::read::get(mine_doc, &mine.client, k).map(|v| v.trim().to_string())
-        })
+        && unit(&theirs.inputs)
+            .iter()
+            .chain(unit(&mine.inputs))
+            .all(|at| value(theirs_doc, at) == value(mine_doc, at))
 }
 
 /// Whether the unit `id` reads the same in the file and in this install in
 /// every renderer of `pairs` ([`both_looks`]): this install already has
 /// that picture, so there is nothing to carry over. A unit neither side can
 /// read counts as the same only where both were read from the same inputs.
-fn unchanged(id: &str, pairs: &[(Look, Look, bool)]) -> bool {
+fn unchanged(id: &str, pairs: &[(Look, Look, SameInputs)]) -> bool {
     fn same_unit<T: PartialEq>(theirs: &Unit<T>, mine: &Unit<T>, inputs: bool) -> bool {
         match (theirs, mine) {
             (Unit::Read(a), Unit::Read(b)) => a == b,
@@ -911,12 +929,12 @@ fn unchanged(id: &str, pairs: &[(Look, Look, bool)]) -> bool {
             _ => false,
         }
     }
-    let agree = |(theirs, mine, inputs): &(Look, Look, bool)| match id {
-        TONE => same_unit(&theirs.tone, &mine.tone, *inputs),
-        LIGHT => same_unit(&theirs.light, &mine.light, *inputs),
-        AA => same_unit(&theirs.aa, &mine.aa, *inputs),
-        FILTER => same_unit(&theirs.filter, &mine.filter, *inputs),
-        BLOOM => same_unit(&theirs.bloom, &mine.bloom, *inputs),
+    let agree = |(theirs, mine, same): &(Look, Look, SameInputs)| match id {
+        TONE => same_unit(&theirs.tone, &mine.tone, same.tone),
+        LIGHT => same_unit(&theirs.light, &mine.light, same.light),
+        AA => same_unit(&theirs.aa, &mine.aa, same.aa),
+        FILTER => same_unit(&theirs.filter, &mine.filter, same.filter),
+        BLOOM => same_unit(&theirs.bloom, &mine.bloom, same.bloom),
         _ => false,
     };
     !pairs.is_empty() && pairs.iter().all(agree)

@@ -1305,13 +1305,14 @@ fn a_setting_whose_value_can_t_be_told_refuses_the_export() {
 }
 
 /// An install the launcher made from PG's published preset passes the
-/// export's check as it stands, read only. Run with
+/// export's check as it stands, and exports into a zip in a temporary
+/// folder (the install is only read). Run with
 /// `UT99_REAL_INSTALL=<install folder> UT99_SETTINGS_INDEX=<published
 /// settings.json> UT99_PRESET_BUILD=<tag> cargo test -p ncp-host --features
 /// ut99 a_real_install -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs a launcher-made install and its build's published settings list"]
-fn a_real_install_passes_the_export_check() {
+fn a_real_install_passes_the_export_check_and_exports() {
     let root = std::path::PathBuf::from(std::env::var("UT99_REAL_INSTALL").unwrap());
     let index = fs::read(std::env::var("UT99_SETTINGS_INDEX").unwrap()).unwrap();
     let tag = std::env::var("UT99_PRESET_BUILD").unwrap();
@@ -1324,6 +1325,18 @@ fn a_real_install_passes_the_export_check() {
         client: crate::ut99::check::Client::Windows,
     };
     export::ready(&root, gate).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let dest = out.path().join("settings.zip");
+    let exported = export::export(&root, &dest, "1.2.3", Utc::now(), gate).unwrap();
+    println!(
+        "{} files, {} lines left out ({} key binds)",
+        exported.files.len(),
+        exported.secrets,
+        exported.binds
+    );
+    let names: Vec<String> = entries(&dest).into_keys().collect();
+    assert_eq!(names.len(), exported.files.len());
+    assert!(names.iter().any(|n| n.ends_with("User.ini")), "{names:?}");
 }
 
 #[test]

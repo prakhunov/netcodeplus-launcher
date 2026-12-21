@@ -19,7 +19,7 @@
 
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
 
-import { applyRequest, chooseRequest, groupBox, rowEntries, setGroup } from "./ut99-import-pick";
+import { afterValue, answer, answersFor, applyRequest, chooseRequest, groupBox, rowEntries, setGroup } from "./ut99-import-pick";
 import { invoke } from "./ut99-log";
 import { clearResult, resultHtml, resultOf, showResult, startUt99Action } from "./ut99-result";
 import { refreshUt99Mouse } from "./ut99-sens";
@@ -337,18 +337,21 @@ function settings(n: number): string {
   return `${n} setting${n === 1 ? "" : "s"}`;
 }
 
-// The "After import" value: what the import writes, marked when it differs
-// from this install's, while the row is ticked; this install's value, dimmed,
-// while it isn't.
-function afterCell(e: Entry | undefined, bind: boolean, on: boolean): string {
-  if (!on) return `<span class="ut99-import-after ut99-import-same">${shown(e?.now ?? null, bind)}</span>`;
-  const changed = (e?.now ?? null) !== (e?.yours ?? "");
-  return `<span class="ut99-import-after${changed ? " ut99-import-changed" : ""}">${shown(e?.yours ?? "", bind)}</span>`;
+// The "After import" value: what the import writes at that setting with the
+// ticks and answers as they are (the last row written that writes it, as
+// Import does), marked when it differs from this install's; this install's
+// value, dimmed, where no row written writes it.
+function afterCell(e: Entry | undefined, bind: boolean): string {
+  const value = e ? afterValue(imp.choice?.rows ?? null, e) : null;
+  if (value === null) return `<span class="ut99-import-after ut99-import-same">${shown(e?.now ?? null, bind)}</span>`;
+  const changed = (e?.now ?? null) !== value;
+  return `<span class="ut99-import-after${changed ? " ut99-import-changed" : ""}">${shown(value, bind)}</span>`;
 }
 
 // A row's question, with Yes and No; neither is chosen to start with.
 // Without a No (PG's crosshair can't be selected here), Yes is a box to tick
-// and the line under it says what happens when it isn't.
+// and the line under it says what happens when it isn't. While the row isn't
+// ticked its choices are off and it has no answer: neither crosshair changes.
 function questionHtml(r: Row, disabled: string): string {
   const q = r.question;
   if (!q) return "";
@@ -394,7 +397,7 @@ function rowHtml(r: Row, disabled: string): string {
   // skipped, with why.
   const note =
     (r.note ? `<div class="warn">${escape(r.note)}</div>` : "") +
-    questionHtml(r, disabled) +
+    questionHtml(r, on ? disabled : " disabled") +
     (no ? "" : r.left_out.map((n) => `<div class="ut99-import-skip">${escape(n)}</div>`).join("")) +
     r.lines.map((l) => `<div class="src">${escape(l)}</div>`).join("");
   const cls = `ut99-import-row${r.unit ? " ut99-import-unit" : ""}${on ? "" : " ut99-import-off"}`;
@@ -417,14 +420,14 @@ function rowHtml(r: Row, disabled: string): string {
   if (!r.unit) {
     const e = r.entries[0];
     return `<li class="${cls}"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
-      <span>${shown(e?.now ?? null, bind)}</span>${oldCell(e, bind)}${afterCell(e, bind, now !== null)}${note}${held}${packs}</li>`;
+      <span>${shown(e?.now ?? null, bind)}</span>${oldCell(e, bind)}${afterCell(e, bind)}${note}${held}${packs}</li>`;
   }
   const subs = shownEntries(r);
   const inner = subs
     .map((e) => {
       const b = e.section === "Engine.Input";
       return `<div class="ut99-import-sub"><span>${escape(subName(r, e))}</span><span>${shown(e.now, b)}</span>
-        ${oldCell(e, b)}${afterCell(e, b, now !== null)}</div>`;
+        ${oldCell(e, b)}${afterCell(e, b)}</div>`;
     })
     .join("");
   return `<li class="${cls}"><label>${box}<span class="ut99-import-key">${escape(r.label)}</span></label>
@@ -874,8 +877,8 @@ async function exportSettings(): Promise<void> {
       r.binds === 0
         ? ""
         : r.binds === 1
-          ? " 1 key bind that holds a password was left out."
-          : ` ${r.binds} key binds that hold a password were left out.`;
+          ? " 1 key bind that might hold a password was left out."
+          : ` ${r.binds} key binds that might hold a password were left out.`;
     showResult("import", `<span class="ok">✓ Saved your settings to <code>${escape(r.name)}</code>. Saved passwords were left out.${binds}${packs}</span>${left}`);
   } catch (err) {
     showResult("import", `<span class="warn">${escape(String(err))}</span>`);
@@ -1005,6 +1008,7 @@ function toggleGroup(group: string, on: boolean): void {
     imp.ticked,
     on,
   );
+  imp.answers = answersFor(imp.ticked, imp.answers);
   void refreshChoice();
   redraw();
 }
@@ -1055,8 +1059,8 @@ export function initUt99Import(changed: (status: unknown) => void): void {
     const answered = t.dataset.ut99ImportAnswer;
     if (answered !== undefined && (t.type === "radio" || t.type === "checkbox")) {
       // Yes without a No is a box: cleared, the question is unanswered again.
-      if (t.type === "checkbox" && !t.checked) imp.answers.delete(answered);
-      else imp.answers.set(answered, t.value === "yes");
+      const yes = t.type === "checkbox" && !t.checked ? null : t.value === "yes";
+      imp.answers = answer(answered, yes, imp.ticked, imp.answers);
       void refreshChoice();
       redraw();
       return;
@@ -1067,6 +1071,8 @@ export function initUt99Import(changed: (status: unknown) => void): void {
     if (row !== undefined) {
       if (t.checked) imp.ticked.add(row);
       else imp.ticked.delete(row);
+      // An unticked row's question has no answer: ticking it again asks again.
+      imp.answers = answersFor(imp.ticked, imp.answers);
       void refreshChoice();
       redraw();
     } else if (group !== undefined) {

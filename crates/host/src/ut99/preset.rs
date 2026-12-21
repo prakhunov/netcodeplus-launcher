@@ -441,12 +441,17 @@ pub fn prepare_reset(
 /// game has the file is looked at again. When it has (found under any
 /// spelling), it is copied beside itself as `<name>.backup-<stamp>.ini`, or
 /// `<name>.backup-<stamp>-2.ini` and up when that is taken, so no backup is
-/// ever overwritten (the game reads no file of that name); its bytes are
-/// compared with the backup right before the new file replaces it in one
-/// step ([`commit::replace_atomic`]). When the game has no such file, the
-/// new one is placed with no backup, never over a file that showed up
-/// meanwhile ([`commit::place_new`]). `stamp` is the local time as
-/// `YYYYMMDD-HHMMSS`.
+/// ever overwritten (the game reads no file of that name); the new file
+/// replaces it in one step only while it still holds the bytes the backup
+/// holds, compared again right before every try ([`commit::replace_if`]).
+/// When the game has no such file, the new one is placed with no backup,
+/// never over a file that showed up meanwhile ([`commit::place_new`]).
+/// `stamp` is the local time as `YYYYMMDD-HHMMSS`.
+///
+/// Every package placed and the settings file, once in, are noted in the
+/// game's record as placed by the launcher with the bytes put there
+/// ([`BuildRecord::note_placed`]), so a copy still exactly so stays with its
+/// build; a backup and a package left as it was are never noted.
 ///
 /// # Errors
 ///
@@ -459,16 +464,20 @@ pub fn commit_reset(
     prepared: &PreparedReset,
     stamp: &str,
 ) -> Result<Reset, PresetError> {
-    commit_reset_with(inside, prepared, stamp, &mut || {})
+    commit_reset_with(inside, prepared, stamp, &mut || {}, &mut |from, to| {
+        fs::rename(from, to)
+    })
 }
 
 /// [`commit_reset`] with `between` run right after it looked at whether the
-/// game has the file, before the file is placed.
+/// game has the file, before the file is placed, and each try of the rename
+/// over the file made by `rename`.
 fn commit_reset_with(
     inside: &Closed<'_>,
     prepared: &PreparedReset,
     stamp: &str,
     between: &mut dyn FnMut(),
+    rename: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
 ) -> Result<Reset, PresetError> {
     let tree = inside.game();
     let file = prepared.file;
@@ -492,6 +501,8 @@ fn commit_reset_with(
     let (placed, kept) = place_packages(inside, prepared.scratch.path(), &prepared.written)?;
     let system = Folder::open(&tree, 0)?;
     let tmp = copy_to_temp(&prepared.source, &system.path)?;
+    // What goes in, for the note once it is in.
+    let hash = placed_hash(&prepared.source);
     // Looked at again now: the packages take a moment.
     let existing = existing(&system)?;
     linked(&existing)?;
@@ -499,17 +510,29 @@ fn commit_reset_with(
     let changed = || PresetError::Changed {
         file: file.name().to_string(),
     };
+    let note = |at: &Path| {
+        let name = at.file_name().map_or_else(
+            || file.name().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        if let Some(hash) = hash {
+            BuildRecord::note_placed(inside, &[(format!("System/{name}"), hash)]);
+        }
+    };
     let Some(current) = existing else {
         let target = system.path.join(file.name());
         let dest = inside
             .file_at(&target)
             .map_err(io_error("place file", &target))?;
         return match commit::place_new(inside, tmp, &dest) {
-            Ok(()) => Ok(Reset {
-                backup: None,
-                placed,
-                kept,
-            }),
+            Ok(()) => {
+                note(&target);
+                Ok(Reset {
+                    backup: None,
+                    placed,
+                    kept,
+                })
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(changed()),
             Err(e) => Err(io_error("place file", &target)(e)),
         };
@@ -518,15 +541,14 @@ fn commit_reset_with(
     let dest = inside
         .file_at(&current)
         .map_err(io_error("place file", &current))?;
-    // What the backup holds is what is replaced.
-    let now = fs::symlink_metadata(&current)
-        .is_ok_and(|m| m.is_file())
-        .then(|| same_bytes(&current, &backup))
-        .transpose()?;
-    if now != Some(true) {
-        return Err(changed());
+    // What the backup holds is what is replaced, at every try.
+    let expected = fs::read(&backup).map_err(io_error("read", &backup))?;
+    match commit::replace_if_with(inside, tmp, &dest, Some(expected.as_slice()), rename) {
+        Ok(()) => {}
+        Err(e) if commit::is_changed(&e) => return Err(changed()),
+        Err(e) => return Err(io_error("place file", &current)(e)),
     }
-    commit::replace_atomic(inside, tmp, &dest).map_err(io_error("place file", &current))?;
+    note(&current);
     Ok(Reset {
         backup: Some(backup),
         placed,
@@ -534,15 +556,41 @@ fn commit_reset_with(
     })
 }
 
+/// The size and digest of the file at `path`, for a note of what the
+/// launcher placed; `None`, logged, when it can't be read: the file is then
+/// not noted, and only ever set aside, never lost.
+fn placed_hash(path: &Path) -> Option<super::record::FileHash> {
+    let mut buffer = vec![0u8; 64 * 1024];
+    super::tree::hash_file(path, &mut buffer, &mut |_| {})
+        .map_err(|e| tracing::warn!(path = %path.display(), error = %e, "couldn't hash a file to note it"))
+        .ok()
+}
+
 /// Copy every package among `written` (paths [`apply`] wrote into `scratch`)
 /// that the game in use lacks into it, each through a temporary file moved
 /// into place without replacing anything ([`commit::place_new`]). Returns
 /// the packages placed (relative paths) and the file names of those the
-/// game has with other bytes.
+/// game has with other bytes. Every package placed is noted in the game's
+/// record with the bytes put there, also when a later one fails; one that
+/// was there already is not.
 fn place_packages(
     inside: &Closed<'_>,
     scratch: &Path,
     written: &[String],
+) -> Result<(Vec<String>, Vec<String>), PresetError> {
+    let mut notes = Vec::new();
+    let got = place_packages_noting(inside, scratch, written, &mut notes);
+    BuildRecord::note_placed(inside, &notes);
+    got
+}
+
+/// [`place_packages`], each package placed added to `notes` with the size
+/// and digest of its bytes.
+fn place_packages_noting(
+    inside: &Closed<'_>,
+    scratch: &Path,
+    written: &[String],
+    notes: &mut Vec<(String, super::record::FileHash)>,
 ) -> Result<(Vec<String>, Vec<String>), PresetError> {
     let tree = inside.game();
     let tree = tree.as_path();
@@ -572,9 +620,12 @@ fn place_packages(
                 .file_at(&target)
                 .map_err(io_error("place file", &target))?;
             let tmp = copy_to_temp(&source, &folder.path)?;
+            let hash = placed_hash(&source);
             match commit::place_new(inside, tmp, &dest) {
                 Ok(()) => {
-                    placed.push(format!("{}/{name}", folder.name));
+                    let at = format!("{}/{name}", folder.name);
+                    notes.extend(hash.map(|h| (at.clone(), h)));
+                    placed.push(at);
                     folder.files.insert(key);
                     continue;
                 }
@@ -1463,9 +1514,13 @@ mod tests {
             prepare_reset(&zip, &sha, &game, SettingsFile::User, &pc(2560, 1440)).unwrap();
         // The file shows up after Restore found none, before it is placed.
         let err = crate::ut99::boundary::testing::guarded(game.parent().unwrap(), |g| {
-            commit_reset_with(g, &prepared, STAMP, &mut || {
-                fs::write(&user, "theirs").unwrap();
-            })
+            commit_reset_with(
+                g,
+                &prepared,
+                STAMP,
+                &mut || fs::write(&user, "theirs").unwrap(),
+                &mut |from, to| fs::rename(from, to),
+            )
         })
         .unwrap_err();
         assert!(matches!(err, PresetError::Changed { .. }), "{err}");
@@ -1485,6 +1540,140 @@ mod tests {
         .unwrap();
         assert_eq!(reset.backup, None);
         assert_eq!(fs::read(&user).unwrap(), standard_entries()[1].1);
+    }
+
+    /// Restore of `User.ini` whose first try of the rename over it finds
+    /// it locked; `meanwhile` runs while it is (an editor saving it, or not).
+    fn reset_user_locked_once(
+        game: &Path,
+        zip: &Path,
+        sha: &Sha256Digest,
+        meanwhile: &dyn Fn(&Path),
+    ) -> Result<Reset, PresetError> {
+        let prepared = prepare_reset(zip, sha, game, SettingsFile::User, &pc(2560, 1440)).unwrap();
+        let mut tries = 0;
+        crate::ut99::boundary::testing::guarded(game.parent().unwrap(), |g| {
+            commit_reset_with(g, &prepared, STAMP, &mut || {}, &mut |from, to| {
+                tries += 1;
+                if tries == 1 {
+                    meanwhile(to);
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                fs::rename(from, to)
+            })
+        })
+    }
+
+    #[test]
+    fn an_edit_saved_while_a_locked_restore_waits_is_never_written_over() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        let user = game.join("System/User.ini");
+        let err = reset_user_locked_once(&game, &zip, &sha, &|at| {
+            fs::write(at, "saved meanwhile").unwrap();
+        })
+        .unwrap_err();
+        assert!(matches!(err, PresetError::Changed { .. }), "{err}");
+        assert!(err.to_string().contains("User.ini"), "{err}");
+        assert_eq!(fs::read_to_string(&user).unwrap(), "saved meanwhile");
+        // The copy made before is there, and no temporary file is left.
+        assert_eq!(
+            fs::read_to_string(game.join("System/User.backup-20261217-153000.ini")).unwrap(),
+            "mine:User.ini"
+        );
+        let mut system = files_under(&game.join("System"));
+        system.retain(|n| !n.ends_with(".ini"));
+        assert!(system.is_empty(), "{system:?}");
+    }
+
+    #[test]
+    fn a_locked_restore_over_an_unchanged_file_goes_in_on_a_retry() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        let reset = reset_user_locked_once(&game, &zip, &sha, &|_| {}).unwrap();
+        assert_eq!(
+            fs::read(game.join("System/User.ini")).unwrap(),
+            standard_entries()[1].1
+        );
+        assert_eq!(
+            fs::read_to_string(reset.backup.unwrap()).unwrap(),
+            "mine:User.ini"
+        );
+    }
+
+    /// The launcher's record in `game`, as a build makes it.
+    fn recorded(game: &Path) {
+        BuildRecord {
+            tag: "v469f-rc7".into(),
+            arch: ncp_manifest::ut99::Arch::WindowsAmd64,
+            sha256: Sha256Digest::from_bytes([1; 32]),
+            files: Default::default(),
+            hashes: Default::default(),
+            options: None,
+            preset: None,
+            clean_install: true,
+            settings_from: None,
+            placed: Default::default(),
+        }
+        .save(game)
+        .unwrap();
+    }
+
+    /// What Restore placed stays with its build until it is edited: the
+    /// settings file made at this PC's resolution, and the packages placed;
+    /// never the dated copy or a package of the player's left as it was.
+    #[test]
+    fn what_restore_placed_is_noted_as_the_launchers_until_it_is_edited() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        recorded(&game);
+        fs::create_dir(game.join("Textures")).unwrap();
+        fs::write(game.join("Textures/PGCross.utx"), b"my own crosshairs").unwrap();
+        let reset = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::UnrealTournament,
+            &pc(2560, 1440),
+            STAMP,
+        )
+        .unwrap();
+        assert_eq!(reset.kept, ["PGCross.utx"]);
+        assert_eq!(reset.placed, ["Sounds/PGHit.uax"]);
+        let ini = "System/UnrealTournament.ini";
+        assert!(mine(&game, "UnrealTournament.ini").contains("2560"));
+        let record = BuildRecord::load(&game).unwrap();
+        let placed = |relative: &str| record.placed_as_is(&game, relative).unwrap();
+        assert!(placed(ini));
+        assert!(placed("Sounds/PGHit.uax"));
+        assert!(!placed("Textures/PGCross.utx"));
+        assert!(!placed(
+            "System/UnrealTournament.backup-20261217-153000.ini"
+        ));
+        // Edited afterwards, it is the player's.
+        fs::write(game.join(ini), "edited").unwrap();
+        assert!(!placed(ini));
+    }
+
+    /// A settings file Restore makes where the game had none is noted too.
+    #[test]
+    fn a_settings_file_restore_makes_is_noted_as_the_launchers() {
+        let (dir, _) = setup();
+        let (game, zip, sha) = installed_game(dir.path());
+        recorded(&game);
+        fs::remove_file(game.join("System/User.ini")).unwrap();
+        let reset = reset_file(
+            &zip,
+            &sha,
+            &game,
+            SettingsFile::User,
+            &pc(2560, 1440),
+            STAMP,
+        )
+        .unwrap();
+        assert_eq!(reset.backup, None);
+        let record = BuildRecord::load(&game).unwrap();
+        assert!(record.placed_as_is(&game, "System/User.ini").unwrap());
     }
 
     #[test]
