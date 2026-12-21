@@ -443,29 +443,35 @@ fn set_error(system: &Path, e: commit::SetNotPlaced) -> RuntimeFilesError {
 /// whether its new copy is still in place and where its old copy is.
 fn not_undone(left: &[(PathBuf, PathBuf)], new_left: &[PathBuf]) -> String {
     let name = |p: &Path| {
-        p.file_name()
-            .map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+        p.file_name().map_or_else(
+            || p.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
     };
     let mut parts: Vec<String> = new_left
         .iter()
-        .map(|new| {
-            match left.iter().find(|(n, _)| n == new) {
-                Some((_, old)) => format!(
-                    "{} is the new copy, and the old one is at {}",
-                    name(new),
-                    old.display()
-                ),
-                None => format!(
-                    "{} is the new copy, and there was no copy before",
-                    name(new)
-                ),
-            }
+        .map(|new| match left.iter().find(|(n, _)| n == new) {
+            Some((_, old)) => format!(
+                "{} is the new copy, and the old one is at {}",
+                name(new),
+                old.display()
+            ),
+            None => format!(
+                "{} is the new copy, and there was no copy before",
+                name(new)
+            ),
         })
         .collect();
     parts.extend(
         left.iter()
             .filter(|(n, _)| !new_left.contains(n))
-            .map(|(n, old)| format!("{} is missing, and the old one is at {}", name(n), old.display())),
+            .map(|(n, old)| {
+                format!(
+                    "{} is missing, and the old one is at {}",
+                    name(n),
+                    old.display()
+                )
+            }),
     );
     parts.join("; ")
 }

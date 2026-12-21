@@ -104,8 +104,9 @@ fn preview() -> Preview {
                 entry("Engine.HUD", "Crosshair", "3", "9"),
                 entry("Botpack.ChallengeHUD", "CrosshairCount", "12", "20"),
             ],
-            no_line: "The InstaGibPlus crosshair is switched off, so the game shows PG's crosshair."
-                .into(),
+            no_line:
+                "The InstaGibPlus crosshair is switched off, so the game shows PG's crosshair."
+                    .into(),
             with: vec![CROSSHAIR_ROW.into()],
             key: "crosshair-question-key-1".into(),
         }),

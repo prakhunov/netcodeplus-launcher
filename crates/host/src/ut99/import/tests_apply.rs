@@ -808,8 +808,8 @@ fn import_with_locked_game_ini(fx: &Fx, meanwhile: &dyn Fn(&Path)) -> Result<App
 #[test]
 fn an_edit_saved_while_a_locked_settings_file_waits_is_never_written_over() {
     let fx = fixture();
-    let err = import_with_locked_game_ini(&fx, &|path| fs::write(path, THEIRS).unwrap())
-        .unwrap_err();
+    let err =
+        import_with_locked_game_ini(&fx, &|path| fs::write(path, THEIRS).unwrap()).unwrap_err();
     assert_eq!(
         err,
         ImportError::Io(
@@ -825,7 +825,12 @@ fn an_edit_saved_while_a_locked_settings_file_waits_is_never_written_over() {
     let names: Vec<String> = fx.system_bytes().into_iter().map(|(n, _)| n).collect();
     assert_eq!(
         names,
-        ["Botpack.u", "InstaGibPlus.ini", "UnrealTournament.ini", "User.ini"]
+        [
+            "Botpack.u",
+            "InstaGibPlus.ini",
+            "UnrealTournament.ini",
+            "User.ini"
+        ]
     );
     // Undo is for this import: it puts the first file back and keeps the
     // save as a dated copy.

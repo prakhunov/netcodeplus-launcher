@@ -1051,7 +1051,7 @@ mod tests {
             let mut n = 0;
             let mut place =
                 |_: &Closed<'_>, _: &Path, target: &Path, bytes: &[u8]| fs::write(target, bytes);
-            let mut write = |g: &Closed<'_>, tmp, path: &Path, new| {
+            let mut write = |g: &Closed<'_>, tmp, path: &Path, new: Option<&[u8]>| {
                 n += 1;
                 if n == fail_at {
                     return Err(io::Error::other("disk full"));

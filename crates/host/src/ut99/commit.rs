@@ -765,7 +765,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let b = dir.path().join("b.dll");
             let err = rollback_with_b_locked(dir.path(), b_before, usize::MAX);
-            assert_eq!(err.new_left, [b.clone()], "{b_before}");
+            assert_eq!(err.new_left, std::slice::from_ref(&b), "{b_before}");
             assert_eq!(fs::read(&b).unwrap(), b"new b.dll", "{b_before}");
             if b_before {
                 // The old one stays aside, named.

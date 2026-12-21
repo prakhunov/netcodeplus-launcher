@@ -511,9 +511,10 @@ fn commit_reset_with(
         file: file.name().to_string(),
     };
     let note = |at: &Path| {
-        let name = at
-            .file_name()
-            .map_or_else(|| file.name().to_string(), |n| n.to_string_lossy().into_owned());
+        let name = at.file_name().map_or_else(
+            || file.name().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         if let Some(hash) = hash {
             BuildRecord::note_placed(inside, &[(format!("System/{name}"), hash)]);
         }
@@ -1594,7 +1595,10 @@ mod tests {
             fs::read(game.join("System/User.ini")).unwrap(),
             standard_entries()[1].1
         );
-        assert_eq!(fs::read_to_string(reset.backup.unwrap()).unwrap(), "mine:User.ini");
+        assert_eq!(
+            fs::read_to_string(reset.backup.unwrap()).unwrap(),
+            "mine:User.ini"
+        );
     }
 
     /// The launcher's record in `game`, as a build makes it.
@@ -1643,7 +1647,9 @@ mod tests {
         assert!(placed(ini));
         assert!(placed("Sounds/PGHit.uax"));
         assert!(!placed("Textures/PGCross.utx"));
-        assert!(!placed("System/UnrealTournament.backup-20261217-153000.ini"));
+        assert!(!placed(
+            "System/UnrealTournament.backup-20261217-153000.ini"
+        ));
         // Edited afterwards, it is the player's.
         fs::write(game.join(ini), "edited").unwrap();
         assert!(!placed(ini));
