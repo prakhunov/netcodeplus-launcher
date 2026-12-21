@@ -16,6 +16,16 @@ export function size(bytes: number): string {
   return bytes >= 1e9 ? `${(bytes / 1e9).toFixed(2)} GB` : `${(bytes / 1e6).toFixed(1)} MB`;
 }
 
+// An RFC 3339 time as the tab says it: "20 Dec 2026 at 19:16", local time;
+// the text as sent when it isn't a time.
+export function when(at: string): string {
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return at;
+  const date = d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
+  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return `${date} at ${time}`;
+}
+
 // A command's error as a sentence: the backend's text, or the `message` of
 // a refusal sent as an object ({ kind, message }).
 export function errorText(err: unknown): string {

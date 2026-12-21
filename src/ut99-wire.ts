@@ -152,3 +152,185 @@ export function gameLine(look: GameLook, launching: boolean, running: boolean): 
     return "The launcher can't tell whether Unreal Tournament is running. Click Check for updates to look again.";
   return launching || running ? "Close UT99 to change settings, import files or install updates." : null;
 }
+
+// ---- UT99 tab: the lines of the note at the top --------------------------
+
+// One line of the note: which, and what its Dismiss does: a line id the
+// launcher's state remembers for this install (ut99_dismiss), "step" for
+// the backend's own dismiss of the step, or null when it has no Dismiss.
+export interface NoteLine {
+  kind: "frame-here" | "frame-driver" | "old-ini" | "step";
+  dismiss: "frame-driver" | "old-ini" | "step" | null;
+}
+
+export interface NoteFacts {
+  // The build's own frame rate limit is the one to use (true) or the
+  // graphics driver's (false); null when there is no build to tell.
+  launcherLimit: boolean | null;
+  // The game's own limit is set.
+  limitSet: boolean;
+  // The backups list's `step`: the backup Undo puts back, null for none.
+  step: string | null;
+  // The line ids dismissed for this install (Ut99Status.dismissed).
+  dismissed: readonly string[];
+}
+
+// The lines the note shows, top to bottom; none: no note at all. The line
+// that asks for the launcher's limit has no Dismiss: it goes once the limit
+// is set. The old INI and driver lines can't tell whether the advice was
+// followed. The Undo line is there exactly while the backend names a step.
+export function noteLines(f: NoteFacts): NoteLine[] {
+  const gone = new Set(f.dismissed);
+  const lines: NoteLine[] = [];
+  if (f.launcherLimit === true && !f.limitSet) lines.push({ kind: "frame-here", dismiss: null });
+  if (f.launcherLimit === false && !gone.has("frame-driver")) lines.push({ kind: "frame-driver", dismiss: "frame-driver" });
+  if (!gone.has("old-ini")) lines.push({ kind: "old-ini", dismiss: "old-ini" });
+  if (f.step !== null) lines.push({ kind: "step", dismiss: "step" });
+  return lines;
+}
+
+// ---- UT99 tab: settings backups ---------------------------------------------
+//
+// Mirrors the backups commands of src-tauri ut99, as tests/wire/backups.json
+// fixes them.
+
+export type Ut99BackupReason =
+  | { kind: "import"; source: string }
+  | { kind: "restore_pg"; file: string }
+  | { kind: "restore"; from: string }
+  | { kind: "manual" };
+
+export interface Ut99Backup {
+  // The backup's folder name; sent back with Restore.
+  id: string;
+  at: string;
+  reason: Ut99BackupReason;
+  build: { tag: string; arch: Ut99Arch };
+  // Made on the installed build: only then can it be put back.
+  restorable: boolean;
+  files: string[];
+}
+
+// Newest first. `step`: the newest restorable backup made before an
+// import, a Restore PG settings or a restore; null when there is none.
+export interface Ut99Backups {
+  backups: Ut99Backup[];
+  step: string | null;
+}
+
+// Carried by every result that made a backup (or could have): the backups
+// deleted to keep five, and sentences about any that couldn't be.
+export interface Ut99Pruned {
+  pruned: string[];
+  notes: string[];
+}
+
+export interface Ut99BackedUp extends Ut99Pruned {
+  id: string;
+  list: Ut99Backups;
+}
+
+export interface Ut99Restored extends Ut99Pruned {
+  // The backup of the files as they were just before; null when the
+  // request said no backup.
+  backup: string | null;
+  restored: string[];
+  removed: string[];
+  list: Ut99Backups;
+}
+
+// A refused or part-way restore: part-way when `restored` names a file.
+export interface Ut99RestoreRefusal {
+  message: string;
+  backup: string | null;
+  restored: string[];
+  left: string[];
+}
+
+// What Restore PG settings answers (the tab's own fields aside).
+export interface Ut99ResetBackup extends Ut99Pruned {
+  backup: string | null;
+  kept: string[];
+}
+
+export const backupsListCall = { command: "ut99_backups_list", args: {} } as const;
+export const backupNowCall = { command: "ut99_backup_now", args: {} } as const;
+// The note's Dismiss of the step line; answers the list.
+export const dismissStepCall = { command: "ut99_backup_dismiss_step", args: {} } as const;
+
+// What Restore of `b` sends; `backup` from [`backupArg`].
+export function restoreCall(b: Ut99Backup, backup: boolean): { command: "ut99_backup_restore"; args: { id: string; backup: boolean } } {
+  return { command: "ut99_backup_restore", args: { id: b.id, backup } };
+}
+
+// What Restore PG settings of `file` sends.
+export function resetSettingsCall(file: string, backup: boolean): { command: "ut99_reset_settings"; args: { file: string; backup: boolean } } {
+  return { command: "ut99_reset_settings", args: { file, backup } };
+}
+
+// A restore's error as the tab reads it: a refusal object, or a sentence.
+export function restoreRefusal(err: unknown): Ut99RestoreRefusal {
+  if (typeof err === "object" && err !== null && "message" in err) {
+    const r = err as Partial<Ut99RestoreRefusal>;
+    return { message: String(r.message), backup: r.backup ?? null, restored: r.restored ?? [], left: r.left ?? [] };
+  }
+  return { message: String(err), backup: null, restored: [], left: [] };
+}
+
+// The backup the note's Undo puts back, from the list.
+export function stepBackup(list: Ut99Backups | null): Ut99Backup | null {
+  return list?.backups.find((b) => b.id === list.step) ?? null;
+}
+
+// What a row says made the backup (plain text; `date` formats a time).
+export function backupReasonText(r: Ut99BackupReason, date: (at: string) => string): string {
+  switch (r.kind) {
+    case "import":
+      return `Before the import from ${r.source}`;
+    case "restore_pg":
+      return `Before Restore PG settings (${r.file})`;
+    case "restore":
+      return `Before restoring the backup from ${date(r.from)}`;
+    case "manual":
+      return "You made this backup";
+  }
+}
+
+// What the row of a backup of another build says instead of Restore.
+export function otherBuildText(b: Ut99Backup): string {
+  return `Made on ${b.build.tag} (${archLabel(b.build.arch)}). It can't be put back on this build.`;
+}
+
+// The note's line about the step backup `b` (plain text) and its button;
+// null for a backup no step made.
+export function stepLine(b: Ut99Backup, date: (at: string) => string): { text: string; button: string } | null {
+  switch (b.reason.kind) {
+    case "import":
+      return { text: `You imported settings from ${b.reason.source} on ${date(b.at)}.`, button: "Undo the import" };
+    case "restore_pg":
+      return { text: `You restored PG's ${b.reason.file} on ${date(b.at)}.`, button: "Undo" };
+    case "restore":
+      return { text: `You put back your settings from ${date(b.reason.from)} on ${date(b.at)}.`, button: "Undo" };
+    case "manual":
+      return null;
+  }
+}
+
+// ---- UT99 tab: whether a step backs the settings up first -------------------
+
+// What a step that changes the settings files (an import, a Restore PG
+// settings, a restore) sends as `backup`: true with automatic backups on,
+// without asking; otherwise the player's answer to the question (true:
+// back up and continue, false: continue without a backup). null: the
+// question wasn't answered (Cancel), and no request is sent.
+export function backupArg(auto: boolean, answer: boolean | null): boolean | null {
+  return auto ? true : answer;
+}
+
+// Added to the result of a step that ran without a backup.
+export const NO_BACKUP = "No backup was made, so the launcher can't undo this.";
+
+// A step's request arguments with the `backup` it sends ([`backupArg`]).
+export function withBackup<A extends object>(args: A, backup: boolean): A & { backup: boolean } {
+  return { ...args, backup };
+}
