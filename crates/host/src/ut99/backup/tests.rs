@@ -2726,6 +2726,125 @@ fn an_overwrite_at_a_limit_of_one_keeps_the_copy_it_replaced_until_the_next_back
 }
 
 #[test]
+fn an_overwrite_at_a_limit_of_one_keeps_an_older_ordinary_backup_until_the_next_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let one = || 1;
+    let stamp = "20261220-000000";
+    let a = guarded(&root, |g| {
+        capture(
+            g,
+            Reason::Import {
+                source: "elsewhere".into(),
+            },
+            &plan_at(stamp, 0, &one),
+            &[],
+        )
+    })
+    .unwrap()
+    .id;
+    fs::write(game_dir(&root).join("System/User.ini"), b"profile").unwrap();
+    let b = profile_at(&root, 1, "Sniper", &one, &mut ok_step).unwrap();
+    assert!(b.pruned.is_empty(), "{:?}", b.pruned);
+    fs::write(game_dir(&root).join("System/User.ini"), b"changed").unwrap();
+    let new = overwrite_at(&root, 2, &b.id, &one, &mut ok_step).unwrap();
+    // Neither the ordinary backup nor the copy replaced goes in this pass.
+    assert!(new.pruned.is_empty(), "{:?}", new.pruned);
+    assert!(ids_of(&root).contains(&a) && ids_of(&root).contains(&b.id));
+    assert_eq!(pinned(&root), [new.id.as_str()]);
+    let back = guarded(&root, |g| restore(g, &a, at(3), &one, None)).unwrap();
+    assert_eq!(back.restored, ["User.ini"]);
+    assert_eq!(read(&root, "User.ini").unwrap(), USER);
+    let back = guarded(&root, |g| restore(g, &b.id, at(4), &one, None)).unwrap();
+    assert_eq!(back.restored, ["User.ini"]);
+    assert_eq!(read(&root, "User.ini").unwrap(), b"profile");
+    // The next backup counts both again and keeps one.
+    let next = take_keeping(&root, 5, &one, &mut ok_step);
+    let mut pruned = next.pruned.clone();
+    pruned.sort();
+    let mut both = vec![a, b.id];
+    both.sort();
+    assert_eq!(pruned, both);
+    assert_eq!(pinned(&root), [new.id.as_str()]);
+    assert_eq!(ids_of(&root), [next.id, new.id]);
+}
+
+/// Named lines of `root`, one per name, each overwritten once with settings
+/// of its own, then unlocked: the original and the newer copy of each, in
+/// the order of `names`. Minutes 0 up to 4 per line are used.
+fn unlocked_lines(root: &Path, names: &[&str]) -> Vec<(String, String)> {
+    let mut lines = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let m = i64::try_from(n).unwrap() * 4;
+        let user = game_dir(root).join("System/User.ini");
+        fs::write(&user, format!("{name}0")).unwrap();
+        let first = profile_at(root, m, name, &kept, &mut ok_step).unwrap().id;
+        fs::write(&user, format!("{name}1")).unwrap();
+        let second = overwrite_at(root, m + 1, &first, &kept, &mut ok_step)
+            .unwrap()
+            .id;
+        set_locked(root, &second, false).unwrap();
+        lines.push((first, second));
+    }
+    assert!(pinned(root).is_empty());
+    lines
+}
+
+/// Each original of `lines` restored without a backup, in that order, from
+/// minute `from`.
+fn restore_originals(root: &Path, lines: &[(String, String)], from: i64) {
+    for (n, (first, _)) in lines.iter().enumerate() {
+        let m = from + i64::try_from(n).unwrap();
+        guarded(root, |g| restore(g, first, at(m), &kept, None)).unwrap();
+    }
+}
+
+#[test]
+fn the_slot_an_older_copy_leaves_takes_the_newest_copy_of_its_own_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let lines = unlocked_lines(&root, &["A", "B"]);
+    let [(a0, a1), (b0, b1)] = [lines[0].clone(), lines[1].clone()];
+    restore_originals(&root, &lines, 20);
+    let two = || 2;
+    let c = take_keeping(&root, 30, &two, &mut ok_step);
+    // Used last first: C, B0, A0, B1, A1.
+    assert_eq!(c.pruned, [a0, b0, a1]);
+    assert_eq!(ids_of(&root), [c.id, b1]);
+    assert!(pinned(&root).is_empty());
+}
+
+#[test]
+fn each_line_s_vacated_slot_takes_only_that_line_s_newest_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = install(dir.path());
+    let lines = unlocked_lines(&root, &["A", "B", "D"]);
+    restore_originals(&root, &lines, 20);
+    let two = || 2;
+    let c = take_keeping(&root, 30, &two, &mut ok_step);
+    // Used last first: C, D0, B0, A0, D1, B1, A1. D's copies were used
+    // after B's and B's after A's, so A goes, then B, and D's newest stays.
+    assert_eq!(ids_of(&root), [c.id.clone(), lines[2].1.clone()]);
+    let mut pruned = c.pruned.clone();
+    pruned.sort();
+    let mut gone = vec![
+        lines[0].0.clone(),
+        lines[0].1.clone(),
+        lines[1].0.clone(),
+        lines[1].1.clone(),
+        lines[2].0.clone(),
+    ];
+    gone.sort();
+    assert_eq!(pruned, gone);
+    // A line loses its newest copy only after its older one.
+    for (first, second) in &lines[..2] {
+        let place = |id: &String| c.pruned.iter().position(|p| p == id).unwrap();
+        assert!(place(first) < place(second), "{:?}", c.pruned);
+    }
+    assert!(pinned(&root).is_empty());
+}
+
+#[test]
 fn restoring_an_older_copy_never_pins_it_and_unlocking_the_newest_pins_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let root = install(dir.path());
