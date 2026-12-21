@@ -37,13 +37,24 @@ import {
   type Ut99ResultPlace,
 } from "./ut99-result";
 import {
+  archLabel,
   FIRST_REPAIR,
+  GAME_KNOWN,
+  gameHeading,
+  gameLine,
   installRequest,
+  lookFailed,
   offerOf,
+  REINSTALL_OFFER_CHANGED,
+  reinstallAfterQuestion,
+  reinstallOffer,
+  reinstallQuestion,
   repairAgain,
+  type GameLook,
   type RepairArgs,
   type RepairAsk,
   type Ut99Arch,
+  type Ut99Offer,
   type Ut99PreviousBuild,
 } from "./ut99-wire";
 import "./ut99.css";
@@ -215,9 +226,9 @@ const ut99 = {
   statusError: null as string | null,
   // Play or Aim trainer was clicked and the game has not appeared yet.
   launching: false,
-  // The launcher couldn't find out whether the game runs: treated as
-  // running until a look succeeds.
-  gameUnknown: false,
+  // What the tab knows from its looks at the game; while it can't tell,
+  // the game counts as running until a look succeeds.
+  look: GAME_KNOWN as GameLook,
   // The list of files that differ from PG's is shown.
   differOpen: false,
 };
@@ -236,15 +247,6 @@ let gamePoll: number | null = null;
 
 // When the last Launching began.
 let launchedAt = 0;
-
-// Looks in a row that got no answer, and how many make the tab say it
-// can't tell whether the game runs.
-let lookFailures = 0;
-const GAME_LOOK_TRIES = 3;
-
-function archLabel(arch: Ut99Arch): string {
-  return arch === "windows-amd64" ? "64-bit" : "32-bit";
-}
 
 // Cancel is offered only for an install started from this window, and only
 // until its point of no return.
@@ -400,7 +402,7 @@ export async function renderUt99(): Promise<void> {
 function keepRecovered(s: Ut99Status): void {
   ut99.status = s;
   // A status that was read says whether the game runs.
-  ut99.gameUnknown = false;
+  ut99.look = GAME_KNOWN;
   if (s.recovered) {
     showResult("recovered", escape(s.recovered));
     treeChanged();
@@ -627,7 +629,9 @@ function optionsHtml(s: Ut99Status, busy: boolean): string {
        ${name}<span class="src">${file}</span></button>`).join("")}</div>` : "";
   const path = escape(s.install_path ?? s.default_install_path);
   const installation = s.installed ? `<div class="ut99-advanced-row"><code title="${path}">${path}</code>
-    <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${off}>Clean reinstall</button></div>` : "";
+    <button type="button" class="ut99-secondary ut99-danger" data-ut99="reinstall"${
+      locked || !reinstallOffer(ut99.manifest, ut99.manifestError) ? " disabled" : ""
+    }>Clean reinstall</button></div>` : "";
   return `<div class="ut99-advanced">
     <button type="button" data-ut99="advanced" aria-controls="ut99-options" aria-expanded="${ut99.advancedOpen}">Advanced options</button>
     <div id="ut99-options"${ut99.advancedOpen ? "" : " hidden"}>
@@ -745,10 +749,11 @@ function drawUt99(): void {
     : "";
   const blocked = s.vc_runtime_missing || s.runtime_files_missing;
   const open = gameOpen();
-  const play = ut99.launching ? "Launching…" : s.game_running ? "Playing" : "Play";
+  const play = ut99.launching ? "Launching…" : s.game_running && !ut99.look.unknown ? "Playing" : "Play";
   setUt99SettingsCheckLocked(open);
-  const title = ut99.launching ? "Launching…" : open ? "Game running" : blocked && !switch32 ? "Setup required"
-    : update.available ? "Update available" : "Ready to play";
+  const title = gameHeading(ut99.look, ut99.launching, !!s.game_running)
+    ?? (blocked && !switch32 ? "Setup required" : update.available ? "Update available" : "Ready to play");
+  const line = gameLine(ut99.look, ut99.launching, !!s.game_running);
   const action = s.vc_runtime_missing && !switch32
     ? `<button type="button" class="ut99-primary" data-ut99="vcruntime"${off}>Install runtime</button>`
     : update.available
@@ -765,7 +770,7 @@ function drawUt99(): void {
         <button type="button" class="${action ? "ut99-secondary" : "ut99-primary"}" data-ut99="play"${blocked || open ? " disabled" : ""}>${play}</button>
         ${action}
       </div>
-      ${open ? `<div class="src">Close UT99 to change settings, import files or install updates.</div>` : ""}
+      ${line ? `<div class="${ut99.look.unknown ? "warn" : "src"}">${escape(line)}</div>` : ""}
       ${runtime}
       ${msg}
       <div class="ut99-row ut99-health">
@@ -889,8 +894,13 @@ async function pickUt99Folder(): Promise<void> {
 }
 
 // Fresh install (asks first), update of the recorded install, or a
-// Reinstall (asked for by reinstallUt99).
-async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> {
+// Reinstall (asked for by reinstallUt99, with the build `asked` its
+// question named).
+async function installUt99(
+  isUpdate: boolean,
+  reinstall = false,
+  asked: Extract<Ut99Offer, { kind: "build" }> | null = null,
+): Promise<void> {
   if (ut99.installing) return;
   if (!isUpdate && !reinstall) {
     const ok = await confirm(
@@ -904,11 +914,16 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
   const repairing = isUpdate && !reinstall && !!ut99.manifest?.up_to_date;
   // What is offered goes with the click: the backend does nothing when the
   // fresh manifest says otherwise, and sends back what is on offer now. A
-  // click the tab can't name an offer for sends nothing.
-  const offer = offerOf(ut99.manifest, ut99.manifestError, repairing);
+  // click the tab can't name an offer for sends nothing. A Clean reinstall
+  // sends the build its question named, only while that is still on offer.
+  const offer = asked
+    ? reinstallAfterQuestion(asked, reinstallOffer(ut99.manifest, ut99.manifestError))
+    : offerOf(ut99.manifest, ut99.manifestError, repairing);
   const button = reinstall ? "Clean reinstall" : !isUpdate ? "Install" : "Update";
   if (!offer) {
-    showResult("tab", `<span class="warn">The launcher can't tell what ${button} would install right now, so nothing was done. Click Check for updates, then click ${button} again.</span>`);
+    showResult("tab", asked
+      ? `<span class="warn">${escape(REINSTALL_OFFER_CHANGED)}</span>`
+      : `<span class="warn">The launcher can't tell what ${button} would install right now, so nothing was done. Click Check for updates, then click ${button} again.</span>`);
     drawUt99();
     return;
   }
@@ -974,12 +989,18 @@ async function installUt99(isUpdate: boolean, reinstall = false): Promise<void> 
 // A clean install of the selected build with PG's settings; the install in
 // use becomes the previous build.
 async function reinstallUt99(): Promise<void> {
-  const ok = await confirm(
-    "Make a clean install with PG's settings?\n\nYour settings and downloaded maps are not carried over to the new install. Your demos and screenshots are.\n\nYour current install is kept as the previous build, so you can go back to it, until you delete it or the next change replaces it.",
-    { title: "Clean reinstall", kind: "warning", okLabel: "Clean reinstall", cancelLabel: "Cancel" },
-  );
+  // The build is named in the question and taken now: a check that ends
+  // while the question is open can't change what this click installs.
+  const asked = reinstallOffer(ut99.manifest, ut99.manifestError);
+  if (!asked) return;
+  const ok = await confirm(reinstallQuestion(asked), {
+    title: "Clean reinstall",
+    kind: "warning",
+    okLabel: "Clean reinstall",
+    cancelLabel: "Cancel",
+  });
   if (!ok) return;
-  await installUt99(true, true);
+  await installUt99(true, true, asked);
 }
 
 // Repairs what the last Verify found: the game's files (the same build made
@@ -1134,7 +1155,7 @@ async function launchUt99(): Promise<void> {
 // Whether our game runs or is launching: Play, Aim trainer and everything
 // that only works with the game closed are off meanwhile.
 function gameOpen(): boolean {
-  return ut99.launching || ut99.gameUnknown || !!ut99.status?.game_running;
+  return ut99.launching || ut99.look.unknown || !!ut99.status?.game_running;
 }
 
 // Play or Aim trainer was clicked: the button reads "Launching…" until the
@@ -1168,22 +1189,19 @@ async function lookForGame(): Promise<void> {
     // No answer is not "not running": what the tab knew stays, and it looks
     // again. The failure is in the log. After a few failures, or once the
     // wait for a launch is over, the state is unknown: Play and everything
-    // that needs the game closed stay off until a look succeeds.
-    lookFailures++;
+    // that needs the game closed stay off until a look succeeds, and the
+    // tab, drawn from that state, says so.
     const waited = ut99.launching && Date.now() - launchedAt >= LAUNCH_WAIT_MS;
     if (waited) ut99.launching = false;
-    if ((lookFailures >= GAME_LOOK_TRIES || waited) && !ut99.gameUnknown) {
-      ut99.gameUnknown = true;
-      showResult("tab", `<span class="warn">The launcher can't tell whether Unreal Tournament is running. Click Check for updates to look again.</span>`);
-      drawUt99();
-    }
+    const wasUnknown = ut99.look.unknown;
+    ut99.look = lookFailed(ut99.look, waited);
+    if (ut99.look.unknown !== wasUnknown || waited) drawUt99();
     if (gameOpen()) followGame();
     return;
   }
-  lookFailures = 0;
   // A look that worked ends the unknown state; the tab is drawn from it.
-  const wasUnknown = ut99.gameUnknown;
-  ut99.gameUnknown = false;
+  const wasUnknown = ut99.look.unknown;
+  ut99.look = GAME_KNOWN;
   const s = ut99.status;
   if (running) {
     if (ut99.launching || wasUnknown || (s && !s.game_running)) {

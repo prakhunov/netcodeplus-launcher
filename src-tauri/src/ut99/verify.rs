@@ -461,7 +461,7 @@ fn stopped_after_changes(error: &str) -> String {
 
 /// What Repair says when PG's list of maps and files is not the one Verify
 /// checked them against.
-const PG_CHANGED_SINCE_VERIFY: &str =
+pub(super) const PG_CHANGED_SINCE_VERIFY: &str =
     "PG's list of maps and files changed since Verify. Nothing was changed. Click Verify again.";
 
 /// Whether PG's list the manifest names now (`now`) is the one Verify
@@ -494,11 +494,14 @@ trait RepairSteps {
     fn game_running(&self) -> bool;
     /// The verified manifest.
     async fn manifest(&mut self) -> Result<Ut99Manifest, String>;
-    /// The game's files made again ([`repair_game`]).
+    /// The game's files made again ([`repair_game`]); `pg_list` is the
+    /// digest of PG's list Verify checked PG's files against, when they are
+    /// repaired too.
     async fn game(
         &mut self,
         manifest: &Ut99Manifest,
         consent: Consent<'_>,
+        pg_list: Option<Sha256Digest>,
     ) -> Result<GameRepair, String>;
     /// PG's files ([`content::repair_files`]).
     async fn files(
@@ -541,7 +544,9 @@ async fn repair_with(
     }
     pg_list_unchanged(found, manifest.content.as_ref())?;
     let build_note = if found.game {
-        match steps.game(&manifest, consent).await? {
+        // PG's list is held to Verify's only when PG's files are repaired.
+        let pg_list = found.pg_list.filter(|_| found.pg());
+        match steps.game(&manifest, consent, pg_list).await? {
             GameRepair::Done(note) => note,
             GameRepair::Ask(questions) => {
                 if steps.cancelled() {
@@ -623,6 +628,7 @@ impl RepairSteps for Live<'_> {
         &mut self,
         manifest: &Ut99Manifest,
         consent: Consent<'_>,
+        pg_list: Option<Sha256Digest>,
     ) -> Result<GameRepair, String> {
         repair_game(
             self.app,
@@ -631,6 +637,7 @@ impl RepairSteps for Live<'_> {
             self.slot,
             consent.previous,
             consent.runtime,
+            pg_list,
         )
         .await
     }
@@ -796,6 +803,8 @@ mod tests {
         runtime: Option<Result<Option<String>, String>>,
         ran: Vec<&'static str>,
         consent: Option<(bool, bool)>,
+        /// The PG list digest the game step was given.
+        pg_list: Option<Option<Sha256Digest>>,
     }
 
     impl RepairSteps for Fake {
@@ -819,9 +828,11 @@ mod tests {
             &mut self,
             _manifest: &Ut99Manifest,
             consent: Consent<'_>,
+            pg_list: Option<Sha256Digest>,
         ) -> Result<GameRepair, String> {
             self.ran.push("game");
             self.consent = Some((consent.previous.is_some(), consent.runtime));
+            self.pg_list = Some(pg_list);
             self.cancelled |= self.cancel_during_game;
             Ok(self.game.take().unwrap_or(GameRepair::Done(None)))
         }
@@ -986,6 +997,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fake.consent, Some((true, true)));
+    }
+
+    /// The game step is held to Verify's PG list only when PG's files are
+    /// repaired with it: a game-only Repair gives it none.
+    #[test]
+    fn the_game_step_gets_verify_s_pg_list_only_with_pg_work() {
+        for (differ, absent, want) in [
+            (1, 0, Some(Sha256Digest::from_bytes([7; 32]))),
+            (0, 2, Some(Sha256Digest::from_bytes([7; 32]))),
+            (0, 0, None),
+        ] {
+            let mut fake = Fake {
+                content: Some(list(7)),
+                ..Fake::default()
+            };
+            run(
+                &mut fake,
+                &found(true, differ, absent, false),
+                Consent::default(),
+            )
+            .unwrap();
+            assert_eq!(fake.pg_list, Some(want), "{differ} {absent}");
+        }
     }
 
     #[test]

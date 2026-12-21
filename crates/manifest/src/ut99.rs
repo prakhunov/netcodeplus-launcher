@@ -267,6 +267,8 @@ impl Ut99Manifest {
     ///   is not `https://`.
     /// - [`Error::NoArtifact`] if the base game has no mirror, or a build has
     ///   no archive for any architecture.
+    /// - [`Error::AmbiguousBuild`] if stable and testing share a tag but not
+    ///   everything the launcher looks up by that tag ([`Build::same_files`]).
     pub fn load_and_verify(
         json_bytes: &[u8],
         signatures: &ManifestSignatures,
@@ -286,6 +288,7 @@ impl Ut99Manifest {
         }
         .check(now, current_launcher_version, min_sequence)?;
         manifest.check_downloads()?;
+        manifest.check_tags()?;
         Ok(manifest)
     }
 
@@ -350,6 +353,42 @@ impl Ut99Manifest {
             require_https("content", &content.url)?;
         }
         Ok(())
+    }
+}
+
+impl Ut99Manifest {
+    /// Reject a manifest whose stable and testing builds share a tag but
+    /// differ in what the launcher looks up by that tag
+    /// ([`Self::build_by_tag`] finds stable first): an install of the
+    /// testing build would be checked against stable's file list, or its
+    /// settings against stable's preset.
+    fn check_tags(&self) -> Result<()> {
+        match &self.testing {
+            Some(testing) if testing.tag == self.stable.tag && !self.stable.same_files(testing) => {
+                Err(Error::AmbiguousBuild {
+                    tag: testing.tag.clone(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Build {
+    /// Whether `other` names the same files as this build for everything
+    /// looked up by tag: each architecture's archive (digest and size; the
+    /// URL may be another mirror), and its file list and the settings preset
+    /// and settings index whole, each present in both or in neither.
+    fn same_files(&self, other: &Self) -> bool {
+        let archive = |a: Option<&Artifact>| a.map(|a| (a.sha256, a.size_bytes));
+        [Arch::WindowsAmd64, Arch::WindowsX86]
+            .into_iter()
+            .all(|arch| {
+                archive(self.artifact(arch)) == archive(other.artifact(arch))
+                    && self.tree(arch) == other.tree(arch)
+            })
+            && self.preset == other.preset
+            && self.preset_settings == other.preset_settings
     }
 }
 

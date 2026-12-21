@@ -311,7 +311,7 @@ pub(super) fn note_manifest(content: Option<&Artifact>, sequence: u64, expires_a
 
 /// Whether the newest verified manifest, not expired, names the index with
 /// `digest`.
-fn authorized(digest: &Sha256Digest) -> bool {
+pub(super) fn authorized(digest: &Sha256Digest) -> bool {
     MANIFEST
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -913,7 +913,7 @@ where
     let requested: Vec<String> = differ.iter().chain(absent).cloned().collect();
     let differ = differ.to_vec();
     let (slot, probe) = held;
-    let (replaced, end, placed, totals) = tauri::async_runtime::spawn_blocking(move || {
+    let (replaced, end, downloaded, totals) = tauri::async_runtime::spawn_blocking(move || {
         let state_t = state_p.clone();
         let tree_t = Some(tree.clone());
         let mut fetch = WhileCurrent {
@@ -961,7 +961,7 @@ where
             });
             super::log::content_downloaded(&downloaded);
             let totals = content::totals(&index, layout).ok();
-            (replaced, end, downloaded.placed, totals)
+            (replaced, end, downloaded, totals)
         })
     })
     .await
@@ -971,7 +971,8 @@ where
         failed = replaced.failed.len(),
         stranded = replaced.stranded.len(),
         untouched = replaced.untouched.len(),
-        placed = placed.len(),
+        placed = downloaded.placed.len(),
+        updated = downloaded.updated.len(),
         stopped = end.is_err(),
         "UT99 repair: PG files"
     );
@@ -984,7 +985,7 @@ where
         &replaced,
         stop.as_deref(),
         totals.as_ref(),
-        placed.len(),
+        &downloaded,
         &requested,
     );
     // A stop before anything in the game changed is the step's error, as
@@ -995,31 +996,48 @@ where
     }
 }
 
-/// What the tab says after a Repair of PG's files that did `r` and put
-/// `placed` missing files in, stopped with the tab's text `stop`
+/// What the tab says after a Repair of PG's files that did `r` and moved
+/// the files of `d` into the game, stopped with the tab's text `stop`
 /// (`"cancelled"` for a cancel), leaving PG's files as `totals` says: what
 /// was put in and where the player's file of it is, what was not, and what
 /// to do next; whether every path of `requested` (what Verify named) holds
-/// PG's bytes now; and whether anything in the game folder changed.
+/// PG's bytes now; and whether anything in the game folder changed. The
+/// files moved in are named whenever the Repair did not finish, whatever
+/// Verify had named.
 fn repair_outcome(
     r: &content::Replaced,
     stop: Option<&str>,
     totals: Option<&Totals>,
-    placed: usize,
+    d: &content::Downloaded,
     requested: &[String],
 ) -> FilesRepaired {
     let shown = |p: &str| p.replace('/', "\\");
+    // What Verify named and is still not PG's: a file of the player's that
+    // was not named is not a failure.
+    let unresolved: Vec<&String> = match totals {
+        Some(t) => requested
+            .iter()
+            .filter(|p| {
+                let is = |list: &[String]| list.iter().any(|q| q.eq_ignore_ascii_case(p));
+                is(&t.other) || is(&t.absent) || is(&t.linked) || is(&t.held)
+            })
+            .collect(),
+        None => requested.iter().collect(),
+    };
+    let finished = stop.is_none()
+        && r.failed.is_empty()
+        && r.untouched.is_empty()
+        && r.stranded.is_empty()
+        && totals.is_some()
+        && unresolved.is_empty();
     let mut parts = Vec::new();
     match stop {
         Some("cancelled") => parts.push("Repair was cancelled.".to_string()),
         Some(why) => parts.push(why.to_string()),
         None => {}
     }
-    if stop.is_some() && placed > 0 {
-        parts.push(format!(
-            "Before it stopped, Repair put {} into the game.",
-            plural(placed, "missing PG file", "missing PG files")
-        ));
+    if !finished || !d.failed.is_empty() || !d.place_failed.is_empty() {
+        parts.extend(committed_text("Repair", stop.is_some(), d));
     }
     for (path, at) in &r.kept {
         parts.push(format!(
@@ -1071,18 +1089,6 @@ fn repair_outcome(
             shown(path)
         ));
     }
-    // What Verify named and is still not PG's: a file of the player's that
-    // was not named is not a failure.
-    let unresolved: Vec<&String> = match totals {
-        Some(t) => requested
-            .iter()
-            .filter(|p| {
-                let is = |list: &[String]| list.iter().any(|q| q.eq_ignore_ascii_case(p));
-                is(&t.other) || is(&t.absent) || is(&t.linked) || is(&t.held)
-            })
-            .collect(),
-        None => requested.iter().collect(),
-    };
     let missing = totals.and_then(after_update);
     let named = |p: &str| {
         r.failed.iter().any(|(q, _)| q == p)
@@ -1095,12 +1101,6 @@ fn repair_outcome(
         .filter(|p| !named(p))
         .map(|p| shown(p))
         .collect();
-    let finished = stop.is_none()
-        && r.failed.is_empty()
-        && r.untouched.is_empty()
-        && r.stranded.is_empty()
-        && totals.is_some()
-        && unresolved.is_empty();
     match missing {
         Some(m) => parts.push(m),
         None if stop.is_none() && !unexplained.is_empty() => parts.push(format!(
@@ -1115,7 +1115,49 @@ fn repair_outcome(
     FilesRepaired {
         note: (!parts.is_empty()).then(|| parts.join(" ")),
         finished,
-        changed: !r.replaced.is_empty() || !r.stranded.is_empty() || placed > 0,
+        changed: !r.replaced.is_empty()
+            || !r.stranded.is_empty()
+            || !d.placed.is_empty()
+            || !d.updated.is_empty(),
+    }
+}
+
+/// The sentences naming what a step (`step`: "Repair", "Update") moved into
+/// the game, `d`: PG's files put where none was, and PG's older copies
+/// replaced with the new ones; `stopped` when the step stopped part-way.
+/// None when it moved nothing.
+pub(super) fn committed_text(step: &str, stopped: bool, d: &content::Downloaded) -> Vec<String> {
+    let lead = if stopped {
+        format!("Before it stopped, {step}")
+    } else {
+        step.to_string()
+    };
+    let mut parts = Vec::new();
+    if !d.placed.is_empty() {
+        parts.push(format!(
+            "{lead} put PG's copy of {} into the game.",
+            listed(&d.placed)
+        ));
+    }
+    if !d.updated.is_empty() {
+        parts.push(format!(
+            "{lead} replaced PG's older copy of {} with the new one.",
+            listed(&d.updated)
+        ));
+    }
+    parts
+}
+
+/// `paths` as Windows spells them, at most [`DIFFER_LISTED`], then a count.
+fn listed(paths: &[String]) -> String {
+    let names: Vec<String> = paths
+        .iter()
+        .take(DIFFER_LISTED)
+        .map(|p| p.replace('/', "\\"))
+        .collect();
+    match paths.len().saturating_sub(DIFFER_LISTED) {
+        0 => names.join(", "),
+        more => format!("{} and {more} more", names.join(", ")),
     }
 }
 
@@ -1138,7 +1180,9 @@ pub(super) const REPAIR_WHILE_OPEN: &str =
 /// calls [`stop_step`].
 ///
 /// Returns where the content stands afterwards ([`after_update`] says what
-/// is still missing). Errors are the tab's text; "cancelled" for a cancel.
+/// is still missing) or why it stopped, as the tab's text ("cancelled" for
+/// a cancel), and on every outcome what the step moved into the game
+/// ([`committed_text`] names it).
 pub(super) async fn update_files(
     state_file: &Path,
     root: &Path,
@@ -1146,8 +1190,11 @@ pub(super) async fn update_files(
     entry: Option<&Artifact>,
     on_progress: impl FnMut(&Progress) + Send + 'static,
     cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
-) -> Result<Totals, String> {
-    let client = super::net_client(ncp_net::ClientConfig::default()).map_err(offline_text)?;
+) -> (Result<Totals, String>, content::Downloaded) {
+    let client = match super::net_client(ncp_net::ClientConfig::default()) {
+        Ok(client) => client,
+        Err(e) => return (Err(offline_text(e)), content::Downloaded::default()),
+    };
     update_files_with(
         state_file,
         root,
@@ -1174,32 +1221,41 @@ async fn update_files_with<F, Fut, S, P>(
     fetch_files: impl content::Fetch + Send + 'static,
     on_progress: impl FnMut(&Progress) + Send + 'static,
     cancelled: impl Fn() -> bool + Send + Sync + Copy + 'static,
-) -> Result<Totals, String>
+) -> (Result<Totals, String>, content::Downloaded)
 where
     F: FnOnce(String, u64) -> Fut,
     Fut: Future<Output = Result<Vec<u8>, ncp_net::NetError>>,
     S: SlotHeld + Send + 'static,
     P: GameProbe + Send + 'static,
 {
+    let nothing = |why: String| -> (Result<Totals, String>, content::Downloaded) {
+        (Err(why), content::Downloaded::default())
+    };
     let key = tree_key(root, GENERATION.load(Ordering::Acquire));
     let tree = Some(key.clone());
     if !begin_step(key.generation) || cancelled() {
-        return Err(error_text(&step_stopped(cancelled())));
+        return nothing(error_text(&step_stopped(cancelled())));
     }
-    owner::installed(root).map_err(|_| error_text(&ContentError::NotOurs))?;
+    if owner::installed(root).is_err() {
+        return nothing(error_text(&ContentError::NotOurs));
+    }
     // Checked again before each file goes in.
     if switch_pending(root) {
-        return Err(error_text(&ContentError::SwitchPending));
+        return nothing(error_text(&ContentError::SwitchPending));
     }
     let Some(entry) = entry else {
-        return Ok(Totals::default());
+        return (Ok(Totals::default()), content::Downloaded::default());
     };
-    let index = in_step(
+    let index = match in_step(
         load_index(&key, entry, fetch_list, || current_tree(state_file)),
         key.generation,
         cancelled,
     )
-    .await?;
+    .await
+    {
+        Ok(index) => index,
+        Err(why) => return nothing(why),
+    };
     let digest = entry.sha256;
     let state_p = state_file.to_path_buf();
     let root_p = root.to_path_buf();
@@ -1216,27 +1272,30 @@ where
         let enter = |work: &mut dyn FnMut(&Closed<'_>) -> Result<(), ContentError>| {
             enter_with(&root_p, &slot, &probe, &still, work)
         };
-        with_layout(&root_p, digest, |layout| {
-            content::download(
+        let mut done = content::Downloaded::default();
+        let end = with_layout(&root_p, digest, |layout| {
+            content::download_into(
                 &index,
                 layout,
                 &mut fetch,
                 &STEP_STOP,
                 &mut on_progress,
                 &enter,
+                &mut done,
             )
-            .inspect(super::log::content_downloaded)
-            .and_then(|_| content::totals(&index, layout))
-        })
-        .map_err(|e| match e {
+            .and_then(|()| content::totals(&index, layout))
+        });
+        super::log::content_downloaded(&done);
+        let end = end.map_err(|e| match e {
             // The step's own stop: a cancel, the launcher closes or the tree
             // changed.
             ContentError::Cancelled => error_text(&step_stopped(cancelled())),
             other => error_text(&other),
-        })
+        });
+        (end, done)
     })
     .await
-    .map_err(|e| format!("the PG files step failed to run: {e}"))?
+    .unwrap_or_else(|e| nothing(format!("the PG files step failed to run: {e}")))
 }
 
 /// Place what an earlier Update downloaded right before Play starts the
@@ -2066,6 +2125,7 @@ mod tests {
                 |_| {},
                 move || cancelled,
             ))
+            .0
         };
         // Another test's cancel (the install tests take some) also stops a
         // running step; such a stop is tried again, a few times at most.
@@ -2284,7 +2344,7 @@ mod tests {
             other: vec!["Maps/CTF-B.unr".into()],
             ..Totals::default()
         };
-        let out = repair_outcome(&r, Some("cancelled"), Some(&left), 0, &asked);
+        let out = repair_outcome(&r, Some("cancelled"), Some(&left), &nothing(), &asked);
         assert!(!out.finished);
         assert!(out.changed);
         assert_eq!(
@@ -2303,7 +2363,7 @@ mod tests {
             other: vec!["Maps/CTF-Mine.unr".into()],
             ..Totals::default()
         };
-        let out = repair_outcome(&all, None, Some(&mine), 0, &asked[..1]);
+        let out = repair_outcome(&all, None, Some(&mine), &nothing(), &asked[..1]);
         assert!(out.finished);
         // A missing file that could not be downloaded is not a success.
         let short = Totals {
@@ -2311,11 +2371,32 @@ mod tests {
             absent: vec!["Maps/CTF-B.unr".into()],
             ..Totals::default()
         };
-        assert!(!repair_outcome(&all, None, Some(&short), 0, &asked).finished);
+        assert!(!repair_outcome(&all, None, Some(&short), &nothing(), &asked).finished);
+    }
+
+    /// A Repair that moved nothing.
+    fn nothing() -> content::Downloaded {
+        content::Downloaded::default()
+    }
+
+    /// What a Repair moved in: `placed` where no file was, `updated` over
+    /// PG's older copies, and `failed` downloads.
+    fn moved(placed: &[&str], updated: &[&str], failed: &[&str]) -> content::Downloaded {
+        let paths = |p: &[&str]| p.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        content::Downloaded {
+            placed: paths(placed),
+            updated: paths(updated),
+            failed: failed
+                .iter()
+                .map(|p| ((*p).to_string(), "404".to_string()))
+                .collect(),
+            ..content::Downloaded::default()
+        }
     }
 
     /// Cancelled on the second of two missing maps after the first went in:
-    /// the first is in the result and the step changed the game folder.
+    /// the first is named in the result and the step changed the game
+    /// folder. A cancel that moved nothing changed nothing.
     #[test]
     fn a_cancel_after_one_missing_map_went_in_keeps_it_in_the_result() {
         let asked = ["Maps/CTF-A.unr".to_string(), "Maps/CTF-B.unr".to_string()];
@@ -2329,14 +2410,307 @@ mod tests {
             &content::Replaced::default(),
             Some("cancelled"),
             Some(&left),
-            1,
+            &moved(&["Maps/CTF-A.unr"], &[], &[]),
             &asked,
         );
         assert!(out.changed && !out.finished);
         assert_eq!(
             out.note.as_deref(),
-            Some("Repair was cancelled. Before it stopped, Repair put 1 missing PG file into the game. 1 PG map couldn't be downloaded. Click Check for updates to try again. Click Verify to check again.")
+            Some("Repair was cancelled. Before it stopped, Repair put PG's copy of Maps\\CTF-A.unr into the game. 1 PG map couldn't be downloaded. Click Check for updates to try again. Click Verify to check again.")
         );
+        let both = Totals {
+            files_missing: 2,
+            maps_missing: 2,
+            absent: asked.to_vec(),
+            ..Totals::default()
+        };
+        let out = repair_outcome(
+            &content::Replaced::default(),
+            Some("cancelled"),
+            Some(&both),
+            &nothing(),
+            &asked,
+        );
+        assert!(!out.changed);
+        assert!(!out.note.unwrap().contains("put PG's copy"));
+    }
+
+    /// One map went in and the other failed every download try: no stop,
+    /// but not finished, and the map that went in is named, also when
+    /// Verify named only the other one.
+    #[test]
+    fn a_map_in_beside_one_that_failed_every_try_is_named() {
+        let left = Totals {
+            files_missing: 1,
+            maps_missing: 1,
+            absent: vec!["Maps/CTF-B.unr".into()],
+            ..Totals::default()
+        };
+        let done = moved(&["Maps/CTF-A.unr"], &[], &["Maps/CTF-B.unr"]);
+        for asked in [
+            vec!["Maps/CTF-A.unr".to_string(), "Maps/CTF-B.unr".to_string()],
+            vec!["Maps/CTF-B.unr".to_string()],
+            vec![],
+        ] {
+            let out = repair_outcome(
+                &content::Replaced::default(),
+                None,
+                Some(&left),
+                &done,
+                &asked,
+            );
+            assert!(out.changed, "{asked:?}");
+            let note = out.note.unwrap();
+            assert!(
+                note.starts_with("Repair put PG's copy of Maps\\CTF-A.unr into the game. "),
+                "{note}"
+            );
+        }
+    }
+
+    /// A mod's file whose older copy of PG's was replaced is said to be
+    /// replaced, never to have been missing.
+    #[test]
+    fn an_updated_trainer_file_is_never_called_missing() {
+        let asked = ["Maps/DM-AimRange.unr".to_string()];
+        let left = Totals {
+            other: vec!["Maps/CTF-Mine.unr".into()],
+            ..Totals::default()
+        };
+        let out = repair_outcome(
+            &content::Replaced::default(),
+            Some("cancelled"),
+            Some(&left),
+            &moved(&["Maps/DM-AimRange.unr"], &["System/AimTrainer.u"], &[]),
+            &asked,
+        );
+        assert_eq!(
+            out.note.as_deref(),
+            Some("Repair was cancelled. Before it stopped, Repair put PG's copy of Maps\\DM-AimRange.unr into the game. Before it stopped, Repair replaced PG's older copy of System\\AimTrainer.u with the new one. Click Verify to check again.")
+        );
+    }
+
+    /// What an Update moved in is named apart from why it stopped.
+    #[test]
+    fn the_files_an_update_moved_in_are_named_apart_from_why_it_stopped() {
+        let done = moved(&["Maps/CTF-A.unr"], &["System/AimTrainer.u"], &[]);
+        assert_eq!(
+            committed_text("Update", true, &done),
+            [
+                "Before it stopped, Update put PG's copy of Maps\\CTF-A.unr into the game.",
+                "Before it stopped, Update replaced PG's older copy of System\\AimTrainer.u with the new one.",
+            ]
+        );
+        assert!(committed_text("Update", true, &nothing()).is_empty());
+    }
+
+    /// Set by a test download to stop its Update as the player's cancel
+    /// does.
+    static STOP_UPDATE: AtomicBool = AtomicBool::new(false);
+
+    /// A zip holding `bytes` under `name`.
+    fn stored_zip(name: &str, bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        w.start_file(name, opts).unwrap();
+        w.write_all(bytes).unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    /// An installed tree the launcher built and the newest verified
+    /// manifest's index of two maps the game lacks, `Maps/CTF-A.unr` and
+    /// `Maps/CTF-B.unr`: the root, the state file, the index entry and its
+    /// bytes, each map's download URL with its zip, and the map's bytes.
+    #[allow(clippy::type_complexity)]
+    fn two_maps(
+        dir: &Path,
+    ) -> (
+        PathBuf,
+        PathBuf,
+        Artifact,
+        Vec<u8>,
+        Vec<(String, Vec<u8>)>,
+        Vec<u8>,
+    ) {
+        let root = tree_at(&dir.join("root"));
+        let state_file = dir.join("state").join(ncp_host::ut99::state::STATE_FILE);
+        state::update(&state_file, |s| s.install_path = Some(root.clone())).unwrap();
+        let (map, guid) = map_package();
+        let zips: Vec<(String, Vec<u8>)> = ["CTF-A", "CTF-B"]
+            .iter()
+            .map(|name| {
+                (
+                    format!("https://launcher.test/ut99/content/{name}.zip"),
+                    stored_zip(&format!("{name}.unr"), &map),
+                )
+            })
+            .collect();
+        let file = |name: &str, (url, zip): &(String, Vec<u8>)| {
+            serde_json::json!({
+                "path": format!("Maps/{name}.unr"),
+                "guid": guid,
+                "sha256": digest_of(dir, &map).to_string(),
+                "size_bytes": map.len(),
+                "download": {
+                    "url": url,
+                    "sha256": digest_of(dir, zip).to_string(),
+                    "size_bytes": zip.len()
+                },
+                "groups": ["ctf"]
+            })
+        };
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-18T09:00:00Z",
+            "groups": [{ "id": "ctf", "label": "CTF" }],
+            "files": [file("CTF-A", &zips[0]), file("CTF-B", &zips[1])]
+        }))
+        .unwrap();
+        let entry = Artifact {
+            url: "https://launcher.test/ut99/content/index/4.json".into(),
+            sha256: digest_of(dir, &bytes),
+            size_bytes: bytes.len() as u64,
+        };
+        *MANIFEST.lock().unwrap() = None;
+        note_manifest(Some(&entry), 5, Utc::now() + chrono::Duration::days(30));
+        (root, state_file, entry, bytes, zips, map)
+    }
+
+    /// Serves each URL its zip; `act` runs first with the URL and the game
+    /// folder, and may end that download with an error.
+    struct ByUrl<A> {
+        zips: Vec<(String, Vec<u8>)>,
+        game: PathBuf,
+        act: A,
+    }
+
+    impl<A: FnMut(&str, &Path) -> Option<FetchError>> content::Fetch for ByUrl<A> {
+        fn fetch(
+            &mut self,
+            url: &str,
+            _size: u64,
+            part: &Path,
+            on_bytes: &mut dyn FnMut(u64),
+        ) -> Result<(), FetchError> {
+            if let Some(e) = (self.act)(url, &self.game) {
+                return Err(e);
+            }
+            let (_, zip) = self.zips.iter().find(|(u, _)| u == url).unwrap();
+            std::fs::write(part, zip).map_err(|e| FetchError::Failed(e.to_string()))?;
+            on_bytes(zip.len() as u64);
+            Ok(())
+        }
+    }
+
+    /// An Update of [`two_maps`] whose downloads do `act`, from an empty
+    /// cache and a game without the maps, again until no other test's tree
+    /// change came in ([`steady`]). Returns its result, what it moved in,
+    /// the bytes at `Maps/CTF-A.unr` afterwards and the map's bytes.
+    fn update_two_maps(
+        act: impl FnMut(&str, &Path) -> Option<FetchError> + Clone + Send + 'static,
+    ) -> (
+        Result<Totals, String>,
+        content::Downloaded,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (root, state_file, entry, bytes, zips, map) = two_maps(dir.path());
+        let game = game_dir(&root);
+        let (end, done) = steady(|| {
+            *INDEX.lock().unwrap() = None;
+            STOP_UPDATE.store(false, Ordering::SeqCst);
+            let _ = std::fs::remove_dir_all(game.join("Maps"));
+            let _ = std::fs::remove_dir_all(root.join("downloads"));
+            tauri::async_runtime::block_on(update_files_with(
+                &state_file,
+                &root,
+                (crate::ut99::boundary_tests::Slot, |_: &Path| false),
+                Some(&entry),
+                |_url: String, _limit: u64| std::future::ready(Ok(bytes.clone())),
+                ByUrl {
+                    zips: zips.clone(),
+                    game: game.clone(),
+                    act: act.clone(),
+                },
+                |_| {},
+                || STOP_UPDATE.load(Ordering::SeqCst),
+            ))
+        });
+        *MANIFEST.lock().unwrap() = None;
+        *INDEX.lock().unwrap() = None;
+        // Read before the temporary folder goes with `dir`.
+        let a = std::fs::read(game.join("Maps").join("CTF-A.unr")).unwrap_or_default();
+        drop(dir);
+        (end, done, a, map)
+    }
+
+    /// Map A goes in, then the player cancels during B: the result says
+    /// cancelled and still names A, which is in the game.
+    #[test]
+    fn an_update_cancelled_after_one_map_still_names_it() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (end, done, a, map) = update_two_maps(|url, _| {
+            url.ends_with("CTF-B.zip").then(|| {
+                STOP_UPDATE.store(true, Ordering::SeqCst);
+                FetchError::Cancelled
+            })
+        });
+        assert_eq!(end, Err("cancelled".to_string()));
+        assert_eq!(done.placed, ["Maps/CTF-A.unr"]);
+        assert_eq!(a, map);
+    }
+
+    /// Map A goes in and B fails every download try: the step ends, says
+    /// what is missing, and names A; B's failure is in the result.
+    #[test]
+    fn an_update_whose_second_map_fails_every_try_still_names_the_first() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (end, done, a, map) = update_two_maps(|url, _| {
+            url.ends_with("CTF-B.zip")
+                .then(|| FetchError::Failed("offline".into()))
+        });
+        let totals = end.unwrap();
+        assert_eq!(totals.absent, ["Maps/CTF-B.unr"]);
+        assert_eq!(done.placed, ["Maps/CTF-A.unr"]);
+        assert_eq!(done.failed.len(), 1);
+        assert_eq!(done.failed[0].0, "Maps/CTF-B.unr");
+        assert_eq!(a, map);
+        assert_eq!(
+            committed_text("Update", false, &done),
+            ["Update put PG's copy of Maps\\CTF-A.unr into the game."]
+        );
+    }
+
+    /// The player puts map A in while it downloads: A is not among the
+    /// files the Update moved in, and the player's file stays.
+    #[test]
+    fn a_map_the_player_puts_in_during_an_update_is_not_named() {
+        let _serial = GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
+        let (end, done, a, _) = update_two_maps(|url, game| {
+            if url.ends_with("CTF-A.zip") {
+                let maps = game.join("Maps");
+                std::fs::create_dir_all(&maps).unwrap();
+                std::fs::write(maps.join("CTF-A.unr"), b"the player's map").unwrap();
+            }
+            None
+        });
+        end.unwrap();
+        assert_eq!(done.placed, ["Maps/CTF-B.unr"]);
+        assert_eq!(a, b"the player's map");
+    }
+
+    /// More files than the tab lists are counted past the list.
+    #[test]
+    fn many_files_moved_in_are_listed_up_to_the_cap() {
+        let paths: Vec<String> = (0..DIFFER_LISTED + 3)
+            .map(|k| format!("Maps/CTF-{k}.unr"))
+            .collect();
+        let text = listed(&paths);
+        assert!(text.ends_with(" and 3 more"), "{text}");
+        assert!(text.starts_with("Maps\\CTF-0.unr, "), "{text}");
     }
 
     /// Nothing went in and one file failed: not finished, and nothing in
@@ -2352,7 +2726,7 @@ mod tests {
             other: vec!["Maps/CTF-A.unr".into()],
             ..Totals::default()
         };
-        let out = repair_outcome(&r, None, Some(&left), 0, &asked);
+        let out = repair_outcome(&r, None, Some(&left), &nothing(), &asked);
         assert!(!out.finished && !out.changed);
     }
 
@@ -2376,7 +2750,7 @@ mod tests {
             absent: vec!["Maps/CTF-A.unr".into()],
             ..Totals::default()
         };
-        let out = repair_outcome(&r, None, Some(&left), 0, &asked);
+        let out = repair_outcome(&r, None, Some(&left), &nothing(), &asked);
         assert!(out.changed && !out.finished);
         let note = out.note.unwrap();
         assert!(note.contains("Your copy of Maps\\CTF-A.unr couldn't go back after PG's copy failed to go in; it is in /kept/Maps/CTF-A.unr."), "{note}");
@@ -2393,7 +2767,13 @@ mod tests {
             absent: vec!["System/AimTrainer.int".into()],
             ..Totals::default()
         };
-        let out = repair_outcome(&content::Replaced::default(), None, Some(&held), 0, &asked);
+        let out = repair_outcome(
+            &content::Replaced::default(),
+            None,
+            Some(&held),
+            &nothing(),
+            &asked,
+        );
         assert!(!out.finished);
         assert_eq!(
             out.note.as_deref(),
