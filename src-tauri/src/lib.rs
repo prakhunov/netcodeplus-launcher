@@ -290,6 +290,8 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::install::ut99_set_renderer,
             #[cfg(feature = "ut99")]
+            ut99::install::ut99_set_borderless,
+            #[cfg(feature = "ut99")]
             ut99::install::ut99_set_hrtf,
             #[cfg(feature = "ut99")]
             ut99::install::ut99_set_frame_rate_limit,
