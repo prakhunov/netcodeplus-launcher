@@ -37,7 +37,14 @@
   font-weight: 400;
   color: var(--txt-dim);
 }
-#view-ut99 #ut99-help-toggle { margin: 0; }
+.ut99-header-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.ut99-header-links .src { color: var(--txt-dim); font-size: 13px; }
+#view-ut99 .ut99-header-links button { margin: 0; }
 #ut99-panel button { margin: 0; }
 #ut99-panel button:disabled { opacity: .55; cursor: not-allowed; }
 #ut99-panel .link-btn { font-size: 13px; text-underline-offset: 3px; }
