@@ -300,9 +300,13 @@ pub fn run() {
             #[cfg(feature = "ut99")]
             ut99::mouse::ut99_mouse_from_ut4,
             #[cfg(feature = "ut99")]
+            ut99::mouse::ut99_mouse_from_ut2004,
+            #[cfg(feature = "ut99")]
             ut99::mouse::ut99_preview_mouse,
             #[cfg(feature = "ut99")]
             ut99::mouse::ut99_preview_mouse_from_ut4,
+            #[cfg(feature = "ut99")]
+            ut99::mouse::ut99_preview_mouse_from_ut2004,
             #[cfg(feature = "ut99")]
             ut99::mouse::ut99_set_game_sensitivity,
             #[cfg(feature = "ut99")]

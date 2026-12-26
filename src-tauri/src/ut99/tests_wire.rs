@@ -131,6 +131,57 @@ fn the_mouse_apply_the_tab_sends_is_read_by_the_command() {
     }
 }
 
+/// The arguments of `ut99_mouse_from_ut2004`, as the command takes them; an
+/// argument it does not take is refused here.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FromUt2004 {
+    sensitivity: f64,
+    fov: f64,
+    speed: f64,
+    dpi: Option<u32>,
+    shared: Ut99MouseShared,
+    shown: Option<Ut99MouseBasis>,
+}
+
+/// Each "Match UT2004" the tab sends (`mouse-ut2004.json`), previewed and
+/// applied, is read by the two commands with its values as sent.
+#[test]
+fn the_ut2004_match_the_tab_sends_is_read_by_the_command() {
+    let cases = read("mouse-ut2004.json");
+    let cases = cases["cases"].as_array().expect("cases");
+    assert!(!cases.is_empty());
+    for case in cases {
+        for (call, command) in [
+            ("preview", "ut99_preview_mouse_from_ut2004"),
+            ("apply", "ut99_mouse_from_ut2004"),
+        ] {
+            let name = &case["name"];
+            let call = &case[call];
+            assert_eq!(call["command"], command, "{name}");
+            let args = &call["args"];
+            let got: FromUt2004 =
+                serde_json::from_value(args.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(Some(got.sensitivity), args["sensitivity"].as_f64());
+            assert_eq!(Some(got.fov), args["fov"].as_f64());
+            assert_eq!(Some(got.speed), args["speed"].as_f64());
+            assert_eq!(got.dpi.map(u64::from), args["dpi"].as_u64());
+            assert_eq!(got.shared.fov, args["shared"]["fov"].as_f64());
+            assert_eq!(got.shared.turn_speed, args["shared"]["turnSpeed"].as_f64());
+            assert_eq!(got.shared.look_speed, args["shared"]["lookSpeed"].as_f64());
+            assert_eq!(
+                serde_json::to_value(got.shared.mode).expect("JSON"),
+                args["shared"]["mode"]
+            );
+            // The preview sends no basis.
+            assert_eq!(
+                serde_json::to_value(&got.shown).expect("JSON"),
+                args.get("shown").cloned().unwrap_or(Value::Null)
+            );
+        }
+    }
+}
+
 /// What the mouse row reads (`mouse-status.json`) is what the backend
 /// sends: the mode, the number the field of view box shows, the number it
 /// shows after a switch of mode and the screen size, for Hor+, Stretch and
