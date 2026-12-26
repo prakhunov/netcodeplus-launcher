@@ -26,7 +26,7 @@
 // boxes are read again. Opening the editor reads the file again, and Apply
 // waits while a read is on its way, so it never sends a box that is about to
 // change. The card shows a short summary of what the game has now; "Adjust
-// sensitivity", "Match my UT4 sensitivity" and "Match my UT2004 sensitivity"
+// sensitivity", "Match UT4" and "Match UT2004"
 // open the editor below it, one way (and its fields) at a time; the field of
 // view and mouse speed boxes are shared by all and folded away under a line
 // that shows their values.
@@ -876,8 +876,8 @@ export function mouseHtml(disabled: boolean): string {
       <div id="ut99-mouse-now">${nowHtml()}</div>
       <div class="ut99-sens-actions"${hide(mouse.open)}>
         <button type="button" class="ut99-secondary" data-ut99-mouse="open-cm"${dis}>Adjust sensitivity</button>
-        <button type="button" class="ut99-secondary" data-ut99-mouse="open-ut4"${dis}>Match my UT4 sensitivity</button>
-        <button type="button" class="ut99-secondary" data-ut99-mouse="open-ut2004"${dis}>Match my UT2004 sensitivity</button>
+        <button type="button" class="ut99-secondary" data-ut99-mouse="open-ut4"${dis}>Match UT4</button>
+        <button type="button" class="ut99-secondary" data-ut99-mouse="open-ut2004"${dis}>Match UT2004</button>
       </div>
       <div class="ut99-sens-editor"${hide(!mouse.open)}>
         <div class="ut99-sens-seg" role="tablist" aria-label="Set the sensitivity from">
